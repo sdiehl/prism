@@ -1,0 +1,118 @@
+-- | Human-readable computations for the interactive inspector. The wire
+-- format remains the interchange used by dump and the bootstrap comparison.
+import Core (..)
+import Data.List (map, append, filter_map, is_nil)
+import Data.Foldable (elem)
+import Data.Name (name_id, bound_name)
+import Data.String (str_join)
+import Syntax.Format.Text (escape_str)
+
+fn local_id(x : Local) = "v{name_id(bound_name(x.binder))}"
+
+fn params(xs) = str_join(", ", map(local_id, xs))
+
+fn values(xs : List(Value)) : String = str_join(", ", map(value, xs))
+
+fn value(v : Value) : String =
+  match v of
+    UnitVal => "()"
+    IntVal(n) => show(n)
+    LongVal(n) => "{n}i64"
+    WordVal(n) => "{n}u64"
+    BoolVal(b) => show(b)
+    TextVal(s) => "\"{escape_str(s)}\""
+    AsChar(x) => "char({value(x)})"
+    AsInt(x) => "int({value(x)})"
+    Var(n, _, _) => "v{name_id(n)}"
+    Product(_, xs) => "({values(xs)})"
+    Unboxed(_, xs) => "(# {values(xs)} #)"
+    Thunk(c) => "thunk ({body(c, "  ")})"
+    Packed(ctor, _, xs) =>
+      if is_nil(xs) then
+        ctor.name
+      else
+        "{ctor.name}({values(xs)})"
+
+fn optional_local(x) =
+  match x of
+    None => "_"
+    Some(l) => local_id(l)
+
+fn pattern_text(p : Branch) =
+  match p of
+    Otherwise => "_"
+    Whole(l) => local_id(l)
+    Split(ls) => "({params(ls)})"
+    Unpack(ctor, _, ls) =>
+      "{ctor.name}({str_join(", ", map(optional_local, ls))})"
+
+fn operator(op : IntOp) =
+  match op of
+    IntAdd => "+"
+    IntSub => "-"
+    IntMul => "*"
+    IntDiv => "/"
+    IntRem => "%"
+    IntEq => "=="
+    IntNe => "/="
+    IntLt => "<"
+    IntLe => "<="
+    IntGt => ">"
+    IntGe => ">="
+
+fn clause_text(c : ClauseBody, pad : String) : String =
+  "{pad}{c.request.op.name}({params(c.params)}) resume {local_id(c.resume)} => {body(c.body, pad)}"
+
+fn body(c : Comp, pad : String) : String =
+  let deeper = "{pad}  "
+  match c.node of
+    Return(v) => "return {value(v)}"
+    Bind(rhs, x, rest) =>
+      "{body(rhs, pad)} to {local_id(x)}\n{pad}{body(rest, pad)}"
+    Force(v) => "force {value(v)}"
+    Lam(_, xs, b) => "lambda ({params(xs)}) -> {body(b, deeper)}"
+    App(f, xs) => "({body(f, pad)})({values(xs)})"
+    Direct(name, _, _, xs, _) => "{name}({values(xs)})"
+    IntPrim(op, a, b) | FloatPrim(op, a, b) =>
+      "{value(a)} {operator(op)} {value(b)}"
+    Negate(v) => "-{value(v)}"
+    BuiltinCall(op, xs) => "{op.name}({values(xs)})"
+    PrintInt(v) | PrintText(v) => "print({value(v)})"
+    Newline => "newline"
+    Trap(v) => "trap({value(v)})"
+    DeferredFault(msg) => "fault({escape_str(msg)})"
+    IfThenElse(v, yes, no) =>
+      "if {value(v)} then\n{deeper}{body(yes, deeper)}\n{pad}else\n{deeper}{body(no, deeper)}"
+    Switch(v, arms) =>
+      let lines = map(
+          \(arm) -> "{deeper}{pattern_text(fst(arm))} => {body(snd(arm), deeper)}",
+          arms,
+        )
+      "case {value(v)} of\n{str_join("\n", lines)}"
+    Perform(r, xs) => "perform {r.op.name}({values(xs)})"
+    Mask(ops, b) =>
+      let names = map(\(o : Operation) -> o.name, ops)
+      "mask {str_join(", ", names)} in {body(b, deeper)}"
+    Handle(b, x, ret, cleanup, clauses, forwards, _) =>
+      let lines = map(\(arm) -> clause_text(arm, deeper), clauses)
+      let rest = map(\(r : Request) -> "{deeper}forward {r.op.name}", forwards)
+      let last =
+        match cleanup of
+          Some(fin) => "\n{deeper}finally {body(fin, deeper)}"
+          None => ""
+      "handle {body(b, deeper)} with\n{str_join("\n", append(lines, rest))}\n{deeper}return {local_id(x)} => {body(ret, deeper)}{last}"
+
+-- | Exclude imported helpers and the synthetic session entry point.
+pub fn session_core(
+  functions : List(CoreFn),
+  names : List(String),
+  expression : Bool
+) =
+  let selected = filter_map(
+      \(f : CoreFn) -> if expression then if f.name == "main" then Some(body(f.body, "")) else None elif f.name /= "main" && elem(f.name, names) then Some("fn {f.name}({params(f.params)}) =\n  {body(f.body, "  ")}") else None,
+      functions,
+    )
+  if is_nil(selected) then
+    "nothing defined yet"
+  else
+    str_join("\n\n", selected)

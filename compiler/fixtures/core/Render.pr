@@ -1,0 +1,5 @@
+type Score = Score { points: Int, live: Bool } deriving (Show)
+
+fn main() =
+  let row = (42, false)
+  println(show(Score { live = not(snd(row)), points = fst(row) }))

@@ -1,0 +1,29 @@
+-- | Shared constant semantics for untagged operands at both Core boundaries.
+import Infer.IntegerRange (fits_immediate)
+
+-- | Constants produced by a successful integer contraction.
+pub type Literal = Number(Int) | Truth(Bool) deriving (Eq, Show)
+
+-- | Arithmetic outside the signed 63-bit payload must promote at runtime.
+pub fn immediate(n : Int) =
+  if fits_immediate(n) then
+    Some(Number(n))
+  else
+    None
+
+-- | Only the integer lane. Float and fixed-width operations have distinct
+-- representations. Zero divisors must still reach the runtime fault.
+pub fn fold_int(op : String, x : Int, y : Int) =
+  match op of
+    _ if op == "Add" => immediate(x + y)
+    _ if op == "Sub" => immediate(x - y)
+    _ if op == "Mul" => immediate(x * y)
+    _ if op == "Div" && y /= 0 => immediate(x / y)
+    _ if op == "Rem" && y /= 0 => immediate(x % y)
+    _ if op == "Eq" => Some(Truth(x == y))
+    _ if op == "Ne" => Some(Truth(x /= y))
+    _ if op == "Lt" => Some(Truth(x < y))
+    _ if op == "Gt" => Some(Truth(x > y))
+    _ if op == "Le" => Some(Truth(x <= y))
+    _ if op == "Ge" => Some(Truth(x >= y))
+    _ => None

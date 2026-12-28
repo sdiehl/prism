@@ -1,0 +1,84 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Prism Pages checks</title>
+<pre id="results"></pre>
+<iframe title="Prism" style="width:100%; height:70vh"></iframe>
+<script type="module">
+const frame = document.querySelector("iframe");
+const log = document.querySelector("#results");
+const cases = [
+  ["edit", "fn main() = println(21 * 2)", /^42$/],
+  ["import", "import Data.List (reverse)\nfn main() = println(reverse([1, 2, 3]))", /^\[3, 2, 1\]$/],
+  ["recursion", "fn fact(n : Int) : Int = if n == 0 then 1 else n * fact(n - 1)\nfn main() = println(fact(6))", /^720$/],
+  ["unicode", 'fn main() = println("雪 ❄ 🌈")', /^雪 ❄ 🌈$/],
+  ["type error", 'fn main() = 1 + "text"', /E1022[\s\S]*Main\.pr:1:17/],
+  ["runaway", "fn main() =\n  var i := 0\n  while i >= 0 do\n    i += 1\n  println(i)", /timed out|budget exhausted/],
+  ["recovery", "fn main() = println(43)", /^43$/],
+];
+async function wait(predicate) {
+  const end = Date.now() + 110000;
+  while (!predicate()) {
+    if (Date.now() > end) throw Error("control did not become ready");
+    await new Promise(resolve => setTimeout(resolve, 80));
+  }
+}
+const rows = [];
+function report(name, value, pass) {
+  rows.push({name, value: value.slice(0, 240), pass});
+  log.textContent += (pass ? "PASS " : "FAIL ") + name + " " + value.slice(0, 90) + "\n";
+}
+for (const [ui, page] of [["play", "play/"], ["book", "tutorial/functions.html"]]) {
+  try {
+    await new Promise(resolve => {
+      frame.onload = resolve;
+      frame.src = page;
+    });
+    const doc = frame.contentDocument;
+    const play = ui === "play";
+    const edit = doc.querySelector(".prism-edit");
+    if (!play) edit.click();
+    const source = doc.querySelector(play ? "#src" : ".prism-editor");
+    const run = play ? doc.querySelector("#run") : edit.parentNode.querySelector(".prism-run-btn");
+    const out = play ? doc.querySelector("#out") : edit.parentNode.nextElementSibling;
+    await wait(() => !run.disabled || out.getAttribute("role") === "alert");
+    if (run.disabled) {
+      report(ui + "/unsupported", out.textContent, false);
+      continue;
+    }
+    if (play) {
+      const select = doc.querySelector("#examples");
+      for (const [name, expected] of [
+        ["vectors", /l2 norm of u = 3.*\nl1 norm of u = 5/],
+        ["simd", /^14(?:\.0)?\n2(?:\.0)?\n3\.5\n8\n123$/],
+        ["stencil", /^below the hot edge: 0\.\d+\ncentre: 0\.\d+\nabove the cold edge: 0\.\d+$/],
+        ["pendulum", /^double pendulum: [^\n]+(?:\n[^\n]+){7}$/],
+      ]) {
+        select.value = name;
+        if (!select.value) throw Error("missing example " + name);
+        select.dispatchEvent(new Event("change"));
+        run.click();
+        await wait(() => !run.disabled && out.textContent.length);
+        const value = out.textContent.trim();
+        report(ui + "/" + name, value, expected.test(value));
+      }
+    }
+    for (const [name, text, expected] of cases) {
+      source.value = text;
+      source.dispatchEvent(new Event("input", { bubbles: true }));
+      run.click();
+      await wait(() => !run.disabled && out.textContent.length);
+      const value = out.textContent.trim();
+      if (value.includes("Prism cannot run in this browser")) {
+        report(ui + "/unsupported", value, false);
+        break;
+      }
+      report(ui + "/" + name, value, expected.test(value));
+    }
+  } catch (err) {
+    report(ui, String(err), false);
+  }
+}
+frame.remove();
+document.title = rows.every(row => row.pass) ? "Prism checks passed" : "Prism checks failed";
+await fetch(location.href, {method: "POST", body: JSON.stringify({browser: navigator.userAgent, rows})});
+</script>

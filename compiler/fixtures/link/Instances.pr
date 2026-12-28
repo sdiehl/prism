@@ -1,0 +1,8 @@
+fn same(x : a, y : a) : Bool given Eq(a) = x == y
+
+fn main() =
+  let xs = Some([(1, "a"), (2, "b")])
+  let ys = Some([(1, "a"), (2, "c")])
+  println(
+      if same(xs, xs) && not(same(xs, ys)) && (1, 2, 3) < (1, 2, 4) then 42 else 0,
+    )

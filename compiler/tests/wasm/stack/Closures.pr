@@ -1,0 +1,33 @@
+-- expect: 1000000 1000001 500000500000 500001
+fn delay(n : Int, k : () -> Int) : () -> Int =
+  if n == 0 then
+    k
+  else
+    delay(n - 1, \() -> k() + 1)
+
+fn next(x : Int) : Int = x + 1
+
+fn compose(n : Int, f : (Int) -> Int) : (Int) -> Int =
+  if n == 0 then
+    f
+  else
+    compose(n - 1, \(x) -> f(next(x)))
+
+fn sum_with(n : Int, k : (Int) -> Int) : Int =
+  if n == 0 then
+    k(0)
+  else
+    sum_with(n - 1, \(r) -> k(r + n))
+
+fn swap(n : Int, f : (Int) -> Int, g : (Int) -> Int) : Int =
+  if n == 0 then
+    f(0)
+  else
+    swap(n - 1, \(x) -> g(x), \(x) -> f(x) + 1)
+
+fn main() =
+  let a = delay(1000000, \() -> 0)()
+  let b = compose(1000000, next)(0)
+  let c = sum_with(1000000, \(x) -> x)
+  let d = swap(1000000, next, next)
+  println("{a} {b} {c} {d}")

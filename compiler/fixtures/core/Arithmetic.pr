@@ -1,0 +1,3 @@
+fn main() =
+  let x = 99 % 10
+  println(if x >= 9 && x /= 10 then x * 28 / 6 else -1)

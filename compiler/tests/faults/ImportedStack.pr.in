@@ -1,0 +1,3 @@
+import Slow (deep)
+fn wrap(n : Int) : Int @ bounded_stack = deep(n)
+fn main() = println(wrap(3))

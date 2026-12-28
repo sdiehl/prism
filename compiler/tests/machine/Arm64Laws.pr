@@ -1,0 +1,78 @@
+import Test (expect_equal)
+import Machine.Arm64 as A
+import Machine.Arm64 (
+  Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Minus, Unordered
+)
+
+-- Each expectation is the word the system assembler produces.
+test fn integer_forms_match_the_assembler() =
+  expect_equal(3533850249, A.movz(9, 4660, 1))
+  expect_equal(4076863466, A.movk(10, 65535, 3))
+  expect_equal(2457862315, A.movn(11, 5, 0))
+  expect_equal(2332688672, A.add(0, 9, 10))
+  expect_equal(3405971521, A.sub(1, 2, 3))
+  expect_equal(2315649188, A.bit_and(4, 5, 6))
+  expect_equal(2852716807, A.orr(7, 8, 9))
+  expect_equal(3389718857, A.eor(9, 10, 11))
+  expect_equal(2597005641, A.asr(9, 10, 11))
+  expect_equal(2597003593, A.lsl(9, 10, 11))
+  expect_equal(3943301439, A.compare_registers(9, 10))
+  expect_equal(2852717536, A.mov(0, 9))
+
+test fn immediate_and_memory_forms_match_the_assembler() =
+  expect_equal(4047502719, A.compare_imm(11, 4095))
+  expect_equal(3548379564, A.shift_left(12, 13, 1))
+  expect_equal(2474638830, A.shift_right(14, 15, 63))
+  expect_equal(2432730111, A.add_imm(A.sp, A.sp, 32))
+  expect_equal(3510632447, A.sub_imm(A.sp, A.sp, 4095))
+  expect_equal(2436893680, A.add_imm_high(16, A.sp, 2))
+  expect_equal(3510636543, A.sub_imm_high(A.sp, A.sp, 3))
+  expect_equal(2432697341, A.add_imm(A.frame_pointer, A.sp, 0))
+  expect_equal(2432697279, A.add_imm(A.sp, A.frame_pointer, 0))
+  expect_equal(4185915369, A.ldr(9, A.sp, 4095))
+  expect_equal(4177529770, A.str(10, A.frame_pointer, 2))
+
+test fn conditions_match_the_assembler() =
+  expect_equal(2594117609, A.cset(9, Equal))
+  expect_equal(2594154473, A.cset(9, Less))
+  expect_equal(2594158569, A.cset(9, GreaterEqual))
+  expect_equal(2594133993, A.cset(9, Minus))
+  expect_equal(2594142185, A.cset(9, Unordered))
+  expect_equal(2594166761, A.cset(9, Greater))
+  expect_equal(2594162665, A.cset(9, LessEqual))
+
+test fn control_forms_match_the_assembler() =
+  expect_equal(3596551104, A.ret)
+  expect_equal(3558866976, A.brk(1))
+  expect_equal(335544322, A.b(2))
+  expect_equal(2550136831, A.bl(0 - 1))
+  expect_equal(1409286273, A.b_cond(NotEqual, 4))
+  expect_equal(3053453257, A.cbnz(9, 0 - 2))
+  expect_equal(3028287466, A.cbz(10, 262143))
+  expect_equal(922746976, A.tbnz_low(0, 3))
+
+test fn float_forms_match_the_assembler() =
+  expect_equal(2657550624, A.fmov_to_float(0, 9))
+  expect_equal(2657484841, A.fmov_to_word(9, 1))
+  expect_equal(509749280, A.fadd(0, 1, 2))
+  expect_equal(509753376, A.fsub(0, 1, 2))
+  expect_equal(509741088, A.fmul(0, 1, 2))
+  expect_equal(509745184, A.fdiv(0, 1, 2))
+  expect_equal(509681664, A.fcmp(0, 1))
+  expect_equal(509657120, A.fabs(0, 1))
+  expect_equal(509689888, A.fneg(0, 1))
+  expect_equal(509722656, A.fsqrt(0, 1))
+  expect_equal(509952032, A.frintm(0, 1))
+  expect_equal(509919264, A.frintp(0, 1))
+  expect_equal(510017568, A.frinta(0, 1))
+  expect_equal(509984800, A.frintz(0, 1))
+  expect_equal(2657222944, A.scvtf(0, 9))
+  expect_equal(2658664457, A.fcvtzs(9, 0))
+
+test fn dispatch_and_count_forms_match_the_assembler() =
+  expect_equal(268435594, A.adr_words(10, 4))
+  expect_equal(3098114377, A.ldrsw_indexed(9, 10, 9))
+  expect_equal(3592356160, A.br(10))
+  expect_equal(1409286210, A.b_cond(A.UnsignedAtLeast, 2))
+  expect_equal(3084910730, A.tbnz_high(10, 60, 4))
+  expect_equal(3085959338, A.tbnz_high(10, 62, 5))

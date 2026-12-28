@@ -1,0 +1,13 @@
+effect Fresh
+  fresh() : Int
+
+fn run_counter(f : () -> a ! {Fresh}) : a =
+  var n := 20
+  handle f() with
+    fresh() resume k =>
+      let v = n
+      n := n + 2
+      k(v)
+    return x => x
+
+fn main() = println(run_counter(\() -> fresh() + fresh()))

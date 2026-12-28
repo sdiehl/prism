@@ -1,0 +1,6 @@
+pub type Tree(a)
+  = End
+  | Branch(a, Tree(a), Tree(a))
+  deriving (Eq, Show, Plate, Traverse)
+
+pub type Marked(tag) = Marked(Int) deriving (Eq, Identifiable)

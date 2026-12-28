@@ -1,0 +1,178 @@
+-- | Closed linear formulas. Only generated binder names and checked
+-- decimal literals enter the SMT grammar. A logic call starts in a fresh
+-- parameter scope, with all actuals evaluated in the caller's scope.
+import Syntax.Ast (..)
+import Data.Map (map_empty, map_insert, map_lookup, map_member)
+import Data.Foldable (elem)
+
+-- | A sorted SMT expression.
+pub type Term = Term { sort: String, code: String }
+
+-- | The earlier logic declarations and this expression's lexical bindings.
+pub type Scope = Scope { defs: Map(String, Decl), locals: Map(String, Term) }
+
+-- | Reject polymorphic or inferred sorts at the solver boundary.
+pub fn sort_of(ty : Option(Ty)) =
+  match ty of
+    Some(TyInt) => Ok("Int")
+    Some(TyBool) => Ok("Bool")
+    _ => Err("verification needs explicit Int or Bool annotations")
+
+fn expect(t : Term, wanted : String) =
+  if t.sort == wanted then
+    Ok(t)
+  else
+    Err("expected {wanted}, found {t.sort}")
+
+fn binary(op : String, a : Term, b : Term) =
+  let (symbol, operand, result) =
+    match op of
+      _ if op == "==" => ("=", a.sort, "Bool")
+      _ if op == "/=" => ("distinct", a.sort, "Bool")
+      _ if op == "&&" => ("and", "Bool", "Bool")
+      _ if op == "||" => ("or", "Bool", "Bool")
+      _ if elem(op, ["+", "-"]) => (op, "Int", "Int")
+      _ if elem(op, ["<", "<=", ">", ">="]) => (op, "Int", "Bool")
+      _ => ("", "", "")
+  if symbol == "" then
+    Err("unsupported contract operator {op}")
+  else
+    let _left = expect(a, operand)?
+    let _right = expect(b, operand)?
+    Ok(Term { sort = result, code = "({symbol} {a.code} {b.code})" })
+
+-- | A typed formula, checked independently of runtime inference.
+pub fn checked(
+  e : Sp(Expr),
+  scope : Scope,
+  wanted : String
+) : Result(Term, String) =
+  let value = term(e, scope)?
+  expect(value, wanted)
+
+-- | Convert one expression in the supported pure fragment.
+pub fn term(e : Sp(Expr), scope : Scope) : Result(Term, String) =
+  match e.node of
+    EInt(s, SufNone) =>
+      let Some(n) = parse_int(s) else Err("invalid integer in contract")
+      if n < 0 || show(n) /= s then
+        Err("expected decimal integer")
+      else
+        Ok(Term { sort = "Int", code = s })
+    EBool(b) => Ok(Term { sort = "Bool", code = if b then "true" else "false" })
+    EVar(x) =>
+      match map_lookup(x, scope.locals) of
+        Some(v) => Ok(v)
+        None => Err("unsupported free variable {x}")
+    ENeg(x) =>
+      let v = checked(x, scope, "Int")?
+      Ok(Term { sort = "Int", code = "(- {v.code})" })
+    EBin(op, a, b) =>
+      let left = term(a, scope)?
+      let right = term(b, scope)?
+      binary(op, left, right)
+    EIf(c, a, b) =>
+      let condition = checked(c, scope, "Bool")?
+      let yes = term(a, scope)?
+      let no = checked(b, scope, yes.sort)?
+      Ok(
+          Term {
+            sort = yes.sort,
+            code = "(ite {condition.code} {yes.code} {no.code})"
+          },
+        )
+    EAnn(inner, ty) =>
+      let wanted = sort_of(Some(ty))?
+      checked(inner, scope, wanted)
+    ELet(name, rhs, body) =>
+      let v = term(rhs, scope)?
+      term(body, bind_term(scope, name, v))
+    ECall(Sp { node = EVar(name), .. }, operands) =>
+      let Some(d) = map_lookup(name, scope.defs)
+      else
+        Err("unsupported logical call to {name}")
+      if map_member(name, scope.locals) then
+        Err("shadowed logic function {name}")
+      else
+        let inner = actuals(d.params, operands, scope)?
+        let result = sort_of(d.ret)?
+        checked(d.body, inner, result)
+    _ => Err("unsupported contract expression at byte {e.span.lo}")
+
+-- | Introduce a lexical binder without changing the outer scope.
+pub fn bind_term(scope : Scope, name, value) =
+  { scope | locals = map_insert(name, value, scope.locals) }
+
+-- | Instantiate a declaration's parameters simultaneously.
+pub fn actuals(
+  ps : List(Param),
+  operands : List(Sp(Expr)),
+  scope : Scope
+) : Result(Scope, String) =
+  match (ps, operands) of
+    ([], []) => Ok(Scope { defs = scope.defs, locals = map_empty })
+    (p :: rest, a :: more) =>
+      let domain = sort_of(p.ty)?
+      let value = checked(a, scope, domain)?
+      let inner = actuals(rest, more, scope)?
+      Ok(bind_term(inner, p.name, value))
+    _ => Err("partial or overapplied contract call")
+
+fn introduce(ps : List(Param), scope : Scope, i : Int) =
+  match ps of
+    [] => Ok((scope, []))
+    p :: rest =>
+      let None = p.pat else Err("pattern parameter in contract")
+      let None = p.dflt else Err("default parameter in contract")
+      let domain = sort_of(p.ty)?
+      let name = "x{i}"
+      let decl = "(declare-const {name} {domain})"
+      let inner = bind_term(scope, p.name, Term { sort = domain, code = name })
+      let (final_scope, more) = introduce(rest, inner, i + 1)?
+      Ok((final_scope, decl :: more))
+
+-- | Give parameters deterministic names independent of source spelling.
+pub fn parameters(ps, defs) =
+  introduce(ps, Scope { defs = defs, locals = map_empty }, 0)
+
+fn validate(d : Decl, defs) =
+  let [] = d.wheres else Err("unsupported local logic declarations")
+  let [] = d.reqs else Err("logic functions cannot require a precondition")
+  let [] = d.enss else Err("logic functions cannot have postconditions")
+  let (scope, _) = parameters(d.params, defs)?
+  let result = sort_of(d.ret)?
+  let _body = checked(d.body, scope, result)?
+  Ok(())
+
+-- | Check definitions before adding them, so expansion cannot recurse.
+pub fn definitions(ds : List(Decl), defs : Map(String, Decl)) =
+  match ds of
+    [] => Ok(defs)
+    d :: rest =>
+      validate(d, defs)?
+      definitions(rest, map_insert(d.name, d, defs))
+
+-- | Typecheck every clause before emitting any solver query.
+pub fn predicates(clauses : List(Sp(Expr)), scope : Scope) =
+  match clauses of
+    [] => Ok([])
+    clause :: rest =>
+      let t = checked(clause, scope, "Bool")?
+      let more = predicates(rest, scope)?
+      Ok(t.code :: more)
+
+-- | With named logic definitions, check formulas in the logical namespace
+-- instead of admitting arbitrary runtime functions to the inference scope.
+pub fn validate_clauses(d : Decl, defs) =
+  let (scope, _) = parameters(d.params, defs)?
+  let result = sort_of(d.ret)?
+  let _pre = predicates(d.reqs, scope)?
+  let value = Term { sort = result, code = "result" }
+  validate_posts(d.enss, scope, value)
+
+fn validate_posts(clauses : List(Ensure), scope, value) =
+  match clauses of
+    [] => Ok(())
+    post :: rest =>
+      let _checked = checked(post.expr, bind_term(scope, post.binder, value), "Bool")?
+      validate_posts(rest, scope, value)

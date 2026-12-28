@@ -1,0 +1,124 @@
+-- | Simplify the lifted program after lexical renaming, before ownership.
+import Lowered (..)
+import Optimize.Constants (fold_int, Number, Truth)
+import Data.List (map, take)
+import Data.Map (map_empty, map_lookup, map_insert)
+
+type Key = Local(String) | Word(Int) deriving (Eq)
+
+type Expr = Expr(String, Key, Key) deriving (Eq)
+
+type Facts = Facts {
+  words: Map(String, Int),
+  expressions: List((Expr, String))
+}
+
+-- Bound search even in a very long block.
+let window = 16
+
+fn known(env : Facts, a : Atom) =
+  match a of
+    NamedLocal(x) =>
+      match map_lookup(x, env.words) of
+        Some(w) => Immediate(w)
+        None => a
+    _ => a
+
+fn key(a : Atom) =
+  match a of
+    NamedLocal(x) => Some(Local(x))
+    Immediate(w) => Some(Word(w))
+    _ => None
+
+fn expression(b : Action) =
+  match b of
+    BinaryOp(op, Owned(a), Owned(z)) =>
+      let total = op == "Add"
+        || op == "Sub"
+        || op == "Mul"
+        || op == "Eq"
+        || op == "Ne"
+        || op == "Lt"
+        || op == "Gt"
+        || op == "Le"
+        || op == "Ge"
+      match (total, key(a), key(z)) of
+        (true, Some(x), Some(y)) => Some(Expr(op, x, y))
+        _ => None
+    _ => None
+
+fn extend(env : Facts, x, first : Action) =
+  match first of
+    Yield(Immediate(w)) => { env | words = map_insert(x, w, env.words) }
+    BinaryOp(_, _, _) =>
+      match expression(first) of
+        Some(e) =>
+          { env | expressions = (e, x) :: take(window - 1, env.expressions) }
+        None => env
+    _ => env
+
+fn earlier(e : Expr, xs : List((Expr, String))) =
+  match xs of
+    [] => None
+    (k, x) :: rest =>
+      if k == e then
+        Some(x)
+      else
+        earlier(e, rest)
+
+fn share(env : Facts, b) =
+  match expression(b) of
+    None => b
+    Some(e) =>
+      match earlier(e, env.expressions) of
+        None => b
+        Some(x) => Yield(NamedLocal(x))
+
+fn arithmetic(env, op, a, z) =
+  let left = known(env, a)
+  let right = known(env, z)
+  let b = BinaryOp(op, Owned(left), Owned(right))
+  match (left, right) of
+    (Immediate(x), Immediate(y)) =>
+      match (untagged(x), untagged(y)) of
+        (Some(i), Some(j)) =>
+          match fold_int(op, i, j) of
+            None => b
+            Some(Number(n)) => Yield(Immediate(tagged(n)))
+            Some(Truth(t)) =>
+              Yield(Immediate(if t then true_word else tagged(0)))
+        _ => b
+    _ => share(env, b)
+
+-- Keep bindings needed by closure captures and pattern scrutinees. Only
+-- remove a known literal when its continuation no longer refers to it.
+fn bind_result(first, x, rest) =
+  match (first, rest) of
+    (_, Yield(NamedLocal(y))) if x == y => first
+    (Yield(Immediate(_)), Yield(Immediate(_))) => rest
+    (Yield(Immediate(_)), BinaryOp(_, Owned(Immediate(_)), Owned(Immediate(_)))) =>
+      rest
+    _ => Bind(first, x, rest)
+
+fn walk(env : Facts, b : Action) : Action =
+  match b of
+    Yield(NamedLocal(x)) => Yield(known(env, NamedLocal(x)))
+    BinaryOp(op, Owned(a), Owned(z)) => arithmetic(env, op, a, z)
+    Bind(first, x, rest) =>
+      let code = walk(env, first)
+      bind_result(code, x, walk(extend(env, x, code), rest))
+    Choose(a, yes, no) =>
+      match known(env, a) of
+        Immediate(w) => walk(env, if w == true_word then yes else no)
+        _ => Choose(a, walk(env, yes), walk(env, no))
+    Inspect(a, arms) =>
+      Inspect(a, map(\(arm) -> (fst(arm), walk(env, snd(arm))), arms))
+    Apply(f, xs) => Apply(walk(env, f), xs)
+    _ => b
+
+-- | Each body starts with a fresh dominance scope.
+pub fn simplify_body(body) =
+  walk(Facts { words = map_empty, expressions = [] }, body)
+
+-- | Preserve closure slots and entry identities across rewrites.
+pub fn simplify_program(p : Program) = map_bodies(simplify_body, p)

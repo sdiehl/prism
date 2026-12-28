@@ -1,0 +1,1635 @@
+prism-source-bundle	v2
+scheme	prism-core-hash-v2
+package	lint	0.19.0	MIT
+std	66386c40e7bccbe5838b68726b91afe2eb7416edb1d68ca76b3794b4c78e4a50
+8	4883
+Findings-- | Lint findings as data, and the one home of the rule-code registry.
+--
+-- A finding is a rule code, the byte span it points at, and a self-contained
+-- message. Severity is a property of the corpus gate (deny here, advise
+-- there), never of the finding, so the same data renders as a human line or a
+-- JSON line without re-judging anything. Every code the linter can fire is a
+-- row of `fd_rules`; a code that is not in the table is a bug in the rule that
+-- fired it, and the tests pin the two against each other.
+
+import Data.Foldable (elem)
+import Data.List (map)
+import Syntax.Source (Span, line_col)
+
+-- | One lint finding: the rule code, the byte span it points at, and the
+-- message.
+pub type Finding = Finding {
+  code: String,
+  span: Span,
+  message: String
+} deriving (Eq, Show)
+
+-- | The result of linting one document: the findings that stand, and how many
+-- were suppressed by allow pragmas so the gate can keep counting exceptions.
+pub type LintReport = LintReport {
+  findings: List(Finding),
+  suppressed: Int
+} deriving (Eq, Show)
+
+-- The code constants rules fire through: one spelling per code, never a
+-- literal re-typed at a fire site.
+
+-- | The deep-nesting rule code.
+pub let fd_l0101 : String = "L0101"
+
+-- | The oversized-function rule code.
+pub let fd_l0102 : String = "L0102"
+
+-- | The parameter-count rule code.
+pub let fd_l0103 : String = "L0103"
+
+-- | The lambda-chain-depth rule code.
+pub let fd_l0104 : String = "L0104"
+
+-- | The accumulate-then-reverse rule code.
+pub let fd_l0105 : String = "L0105"
+
+-- | The glob-import-outside-a-vocabulary-module rule code.
+pub let fd_l0106 : String = "L0106"
+
+-- | The unused-import rule code.
+pub let fd_l0107 : String = "L0107"
+
+-- | The magic-literal rule code.
+pub let fd_l0108 : String = "L0108"
+
+-- | The codepoint-scan rule code.
+pub let fd_l0109 : String = "L0109"
+
+-- | The prelude-or-stdlib-name-capture rule code.
+pub let fd_l0201 : String = "L0201"
+
+-- | The missing-doc-comment rule code.
+pub let fd_l0202 : String = "L0202"
+
+-- | The underived-basics rule code.
+pub let fd_l0203 : String = "L0203"
+
+-- | The family-prefix-drift rule code.
+pub let fd_l0204 : String = "L0204"
+
+-- | The canonical rule registry: every code the linter can fire, with its
+-- one-line title.
+pub fn fd_rules() : List((String, String)) =
+  [
+      (fd_l0101, "deep nesting"),
+      (fd_l0102, "oversized function"),
+      (fd_l0103, "parameter count"),
+      (fd_l0104, "lambda-chain depth"),
+      (fd_l0105, "accumulate-then-reverse"),
+      (fd_l0106, "glob import outside a vocabulary module"),
+      (fd_l0107, "unused import"),
+      (fd_l0108, "magic literal"),
+      (fd_l0109, "codepoint scan"),
+      (fd_l0201, "prelude or stdlib name capture"),
+      (fd_l0202, "missing doc comment"),
+      (fd_l0203, "underived basics"),
+      (fd_l0204, "family-prefix drift"),
+    ]
+
+-- | Every registered rule code, in catalog order.
+pub fn fd_codes() : List(String) = map(fd_code_of, fd_rules())
+
+fn fd_code_of(row : (String, String)) : String =
+  match row of
+    (code, _title) => code
+
+-- | Whether a code is a registered rule.
+pub fn fd_known(code : String) : Bool = elem(code, fd_codes())
+
+-- | The registered title of a code, or the empty string for a stranger.
+pub fn fd_title(code : String) : String = fd_title_in(code, fd_rules())
+
+fn fd_title_in(code : String, rows : List((String, String))) : String =
+  match rows of
+    [] => ""
+    (c, title) :: rest =>
+      if c == code then
+        title
+      else
+        fd_title_in(code, rest)
+
+-- | The human rendering: `path:line:col: [CODE] message`.
+pub fn fd_render(path : String, text : String, f : Finding) : String =
+  match line_col(text, f.span.lo) of
+    (line, col) => "{path}:{line}:{col}: [{f.code}] {f.message}"
+
+-- | The machine rendering: one JSON object per line, keys in one fixed order,
+-- so the fixture snapshots are byte-deterministic.
+pub fn fd_render_json(path : String, text : String, f : Finding) : String =
+  match line_col(text, f.span.lo) of
+    (line, col) =>
+      concat(
+          "\{\"code\":\"{f.code}\",\"path\":\"{fd_escape(path)}\"",
+          ",\"line\":{line},\"col\":{col},\"span\":[{f.span.lo},{f.span.hi}],\"message\":\"{fd_escape(f.message)}\"\}",
+        )
+
+-- The two bytes JSON strings must escape.
+let fd_quote : Int = 34
+
+let fd_backslash : Int = 92
+
+-- | Escape a string for a JSON string body: backslash and double quote only,
+-- since finding messages and paths carry no control characters.
+pub fn fd_escape(s : String) : String =
+  string_of_buf(fd_escape_go(s, 0, byte_len(s), buf_empty()))
+
+fn fd_escape_go(s : String, i : Int, n : Int, buf : Buf) : Buf =
+  if i >= n then
+    buf
+  else
+    let b = byte_at(s, i)
+    let out =
+      if b == fd_quote || b == fd_backslash then
+        buf_push(buf_push(buf, fd_backslash), b)
+      else
+        buf_push(buf, b)
+    fd_escape_go(s, i + 1, n, out)
+6	3401
+Limits-- | The house numbers: every lint threshold in one table.
+--
+-- Each constant carries its one-line rationale. There is no config file and no
+-- per-project knob; changing a house number is one diff in this module, and
+-- the exemption lists below are data in the same spirit, never judgment
+-- scattered through rule bodies.
+
+-- | Match and if nesting deeper than this wants a rule split or an early
+-- refusal.
+pub let lm_max_nesting : Int = 6
+
+-- | A body with more nodes than this wants extraction, or names a traversal it
+-- is hand-implementing.
+pub let lm_max_body_nodes : Int = 400
+
+-- | More parameters than this want a record, or Reader and State for the
+-- context they are threading.
+pub let lm_max_params : Int = 5
+
+-- | Closures nested past this depth read as a pipeline that wants naming.
+pub let lm_max_lambda_chain : Int = 3
+
+-- | How many same-prefix public functions establish a module's family prefix.
+pub let lm_family_min : Int = 3
+
+-- | Of ten public functions, how many must share the prefix before outliers
+-- are drift rather than a second family: the numerator of eight tenths.
+pub let lm_family_num : Int = 8
+
+-- | The denominator of the family-coverage ratio.
+pub let lm_family_den : Int = 10
+
+-- | Integer literals that never count as magic: identity, unit steps, and
+-- their negations through the sign node.
+pub fn lm_exempt_ints() : List(String) = ["0", "1"]
+
+-- | The string accessors that take a position counted in codepoints. Each one
+-- walks the UTF-8 encoding from the start to reach that position, so a
+-- recursion stepping an index through them re-walks the string on every step.
+-- `str_len` is left out on purpose: it is a length query, not a walk to a
+-- position, and a recursion that only measures is not the quadratic shape.
+-- `byte_at` and `byte_len` are the constant-time alternative.
+pub fn lm_codepoint_index_fns() : List(String) = ["char_at", "substring"]
+
+-- | Modules whose exported vocabulary is designed for glob import. Everywhere
+-- else, imports name what they take. A module inside the importing package
+-- (a dotless path) is its own vocabulary and is always allowed.
+pub fn lm_vocab_globs() : List(String) =
+  [
+      "Data.List",
+      "Data.Maybe",
+      "Data.Result",
+      "Data.Map",
+      "Data.String",
+      "Data.Foldable",
+      "Control.State",
+      "Control.Layer",
+      "Control.Rewrite",
+      "Quickcheck",
+      "Syntax.Source",
+      "Syntax.Token",
+      "Syntax.Ast",
+      "Syntax.Cursor",
+      "Syntax.Lex",
+      "Syntax.Layout",
+      "Syntax.Diagnostic",
+      "Syntax.Resolved",
+      "Syntax.Codec",
+      "Syntax.Walk",
+      "Syntax.TcInput",
+      "Syntax.Edit",
+    ]
+
+-- | The self-hosted parser's internal modules glob each other's vocabulary;
+-- the family is allowed by prefix rather than one entry per generated module.
+pub fn lm_vocab_prefixes() : List(String) = ["Syntax.Parse"]
+
+-- | The embedded stdlib's single-segment module names. A dotless glob import
+-- is package-local vocabulary unless it names one of these, since a stdlib
+-- module and a project module of the same shape are indistinguishable
+-- syntactically.
+pub fn lm_stdlib_singles() : List(String) =
+  [
+      "Teleport",
+      "Replay",
+      "Concurrent",
+      "Quickcheck",
+      "Wire",
+      "Incr",
+      "Test",
+      "Blit",
+      "Time",
+      "Json",
+      "Sequence",
+      "Cli",
+      "Arena",
+      "Math",
+    ]
+4	3794
+Lint-- | The lint driver: judge decoded surface documents and speak a line
+-- protocol.
+--
+-- The Rust front end parses each target, hands the surface artifacts and the
+-- known-name list in as arguments, and renders whatever this module prints;
+-- the package reads only what the driver staged for it and never parses Prism
+-- itself. One line
+-- per record, tab-separated: a `LINT` header, registered `RULE` codes, then per document a
+-- `SUPPRESSED` count so the gate can keep score of allow pragmas and one
+-- `FINDING` per finding in source order. `DERIVE` candidates need a
+-- compiler check before the CLI can recommend the edit.
+
+import Data.List (filter)
+import Data.String (split)
+import Findings (Finding, fd_codes, fd_l0203)
+import Rules (lint_report)
+import Syntax.Codec (codec_error_message, decode_surface)
+import Syntax.Source (line_col)
+
+-- The protocol version this driver speaks.
+let lint_protocol : Int = 1
+
+-- The newline byte the known-name list is split on.
+let lint_lf : Int = 10
+
+-- The byte value of the zero digit; the document count parses relative to it.
+let lint_zero : Int = 48
+
+-- The decimal base of the document count argument.
+let lint_base : Int = 10
+
+-- How many fixed arguments precede the document/path pairs.
+let lint_head : Int = 2
+
+-- The stride of one document/path pair in the argument list.
+let lint_pair : Int = 2
+
+-- The interpreter receives each document's text directly. A native process
+-- receives paths behind this leading flag, because a surface document can
+-- exceed the operating system argument limit.
+let lint_artifact_files : String = "--artifact-files"
+
+fn known_list(text : String) : List(String) =
+  filter(\(name) -> not(name == ""), split(lint_lf, text))
+
+fn nat_go(s : String, i : Int, acc : Int) : Int =
+  if i >= byte_len(s) then
+    acc
+  else
+    nat_go(s, i + 1, acc * lint_base + (byte_at(s, i) - lint_zero))
+
+-- Parse the driver-written decimal document count.
+fn nat_of(s : String) : Int = nat_go(s, 0, 0)
+
+fn print_findings(
+  path : String,
+  text : String,
+  fs : List(Finding)
+) : Unit ! {IO} =
+  match fs of
+    [] => ()
+    f :: rest =>
+      match line_col(text, f.span.lo) of
+        (line, col) =>
+          let tag =
+            if f.code == fd_l0203 then
+              "DERIVE"
+            else
+              "FINDING"
+          println(
+              "{tag}\t{f.code}\t{path}\t{line}\t{col}\t{f.span.lo}\t{f.span.hi}\t{f.message}",
+            )
+      print_findings(path, text, rest)
+
+fn lint_one(
+  known : List(String),
+  doc_text : String,
+  path : String
+) : Unit ! {IO} =
+  match decode_surface(doc_text) of
+    Err(e) => println("ERROR\t{path}\t{codec_error_message(e)}")
+    Ok(doc) =>
+      let report = lint_report(known, doc)
+      println("SUPPRESSED\t{path}\t{report.suppressed}")
+      print_findings(path, doc.source.text, report.findings)
+
+-- The text of the document argument at `at`, which is the text itself or the
+-- name of the file holding it.
+fn lint_document(staged : Bool, at : Int) : String ! {Env, FileSystem} =
+  if staged then
+    read_file(arg(at))
+  else
+    arg(at)
+
+fn lint_docs(
+  known : List(String),
+  staged : Bool,
+  at : Int,
+  left : Int
+) : Unit ! {IO, Env, FileSystem} =
+  if left <= 0 then
+    ()
+  else
+    lint_one(known, lint_document(staged, at), arg(at + 1))
+    lint_docs(known, staged, at + lint_pair, left - 1)
+
+fn print_codes(codes : List(String)) : Unit ! {IO} =
+  match codes of
+    [] => ()
+    code :: rest =>
+      println("RULE\t{code}")
+      print_codes(rest)
+
+fn main() =
+  let staged = arg(0) == lint_artifact_files
+  let base =
+    if staged then
+      1
+    else
+      0
+  let known = known_list(arg(base))
+  let n = nat_of(arg(base + 1))
+  println("LINT\t{lint_protocol}")
+  print_codes(fd_codes())
+  lint_docs(known, staged, base + lint_head, n)
+6	3734
+Pragma-- | Allow pragmas and doc-comment detection over the embedded source text.
+--
+-- The surface tree carries no trivia, so the pragma scanner reads the
+-- document's own source: the contiguous `--` comment block directly above a
+-- declaration is its leading trivia. Two pragma spellings are recognized, both
+-- requiring explicit rule codes so an exception never becomes a blanket skip:
+--
+-- `-- lint: allow(L0101)` in leading trivia suppresses those codes for that
+-- one declaration. `-- lint: allow-file(L0108)` anywhere in the file
+-- suppresses those codes for the whole file, the escape hatch for generated
+-- parsers and hand-optimized code. Both survive `prism fmt` (they are ordinary
+-- comments), both are greppable, and the gate counts every suppression in its
+-- summary so exceptions stay visible.
+
+import Data.List (concat_map, filter, map)
+import Data.String (index_of, split, starts_with, str_slice, trim)
+
+-- The newline and comma bytes the scanner splits on.
+let pg_lf : Int = 10
+
+let pg_comma : Int = 44
+
+-- | The spelling of a per-declaration allow line.
+pub fn pg_allow_head() : String = "-- lint: allow("
+
+-- | The spelling of a whole-file allow line.
+pub fn pg_allow_file_head() : String = "-- lint: allow-file("
+
+-- | The spelling of a doc-comment head.
+pub fn pg_doc_head() : String = "-- |"
+
+-- | The offset of the first byte of the line containing `i`.
+--
+-- `i` is a byte offset (declaration spans are byte spans), so the walk back to
+-- the line start counts bytes too. A newline cannot occur inside a multi-byte
+-- character, so the byte scan finds exactly the line breaks a character scan
+-- would, in constant time per step.
+pub fn pg_line_start(text : String, i : Int) : Int =
+  if i <= 0 then
+    0
+  elif byte_at(text, i - 1) == pg_lf then
+    i
+  else
+    pg_line_start(text, i - 1)
+
+-- | The contiguous comment lines directly above the byte offset `lo`, trimmed,
+-- in source order. A blank line or code line ends the block.
+pub fn pg_leading(text : String, lo : Int) : List(String) =
+  pg_leading_go(text, pg_line_start(text, lo), Nil)
+
+fn pg_leading_go(
+  text : String,
+  start : Int,
+  acc : List(String)
+) : List(String) =
+  if start <= 0 then
+    acc
+  else
+    let prev = pg_line_start(text, start - 1)
+    let line = trim(str_slice(text, prev, start - 1))
+    if starts_with("--", line) then
+      pg_leading_go(text, prev, Cons(line, acc))
+    else
+      acc
+
+-- | Whether the declaration at `lo` carries a `-- |` doc head in its leading
+-- trivia.
+pub fn pg_has_doc(text : String, lo : Int) : Bool = pg_any_doc(pg_leading(text, lo))
+
+fn pg_any_doc(lines : List(String)) : Bool =
+  match lines of
+    [] => false
+    line :: rest => starts_with(pg_doc_head(), line) || pg_any_doc(rest)
+
+-- | The rule codes allowed for the declaration at `lo`.
+pub fn pg_allows(text : String, lo : Int) : List(String) =
+  concat_map(
+      \(line) -> pg_line_codes(pg_allow_head(), line),
+      pg_leading(text, lo),
+    )
+
+-- | The rule codes allowed for the whole file, from `allow-file` lines
+-- anywhere in it.
+pub fn pg_file_allows(text : String) : List(String) =
+  concat_map(
+      \(line) -> pg_line_codes(pg_allow_file_head(), line),
+      map(trim, split(pg_lf, text)),
+    )
+
+-- | The codes inside one pragma line, or nothing if the line is not that
+-- pragma.
+pub fn pg_line_codes(head : String, line : String) : List(String) =
+  if starts_with(head, line) then
+    let open = index_of("(", line)
+    let close = index_of(")", line)
+    if open < 0 || close <= open then
+      Nil
+    else
+      filter(
+          \(code) -> not(code == ""),
+          map(
+              trim,
+              split(pg_comma, substring(line, open + 1, close - open - 1)),
+            ),
+        )
+  else
+    Nil
+5	23977
+Rules-- | The lint rules: structural judgments over one surface document.
+--
+-- Every rule reads the decoded surface tree through the `Syntax` seams and the
+-- generic queries of `Syntax.Analysis`; none re-implements a traversal the
+-- stdlib already names. The syntactic tier judges shape (nesting, size,
+-- parameter count, closure chains, magic literals, import hygiene); the
+-- name-set tier judges the flat namespace (prelude capture, missing docs,
+-- underived basics, family-prefix drift) and needs only the caller-supplied
+-- known-name list, never the resolver. Layout is never judged: `prism fmt`
+-- owns it, so every threshold here is expressed in nodes and depths, and
+-- linting a formatted tree equals linting the tree it was formatted from.
+
+import Data.Foldable (elem, length)
+import Data.List (append, concat_map, filter, map)
+import Data.String (index_of, starts_with, str_join)
+import Findings (..)
+import Limits (..)
+import Pragma (pg_allows, pg_file_allows, pg_has_doc)
+import Syntax.Ast (..)
+import Syntax.Codec (SurfaceDoc)
+import Syntax.Source (Span)
+import Syntax.Analysis (an_call_targets, an_nodes, an_size)
+import Syntax.Walk (expr_children)
+
+-- | Lint one decoded document against the caller's known-name set. An empty
+-- known set silences the capture rule and nothing else, so a caller without
+-- the prelude index still gets the structural tier.
+pub fn lint_doc(known : List(String), d : SurfaceDoc) : List(Finding) =
+  lint_report(known, d).findings
+
+-- | Lint one document and keep the suppression count, so a deny gate can
+-- report how many findings allow pragmas absorbed.
+pub fn lint_report(known : List(String), d : SurfaceDoc) : LintReport =
+  let text = d.source.text
+  let file_allows = pg_file_allows(text)
+  let used = rl_used_names(d.items)
+  let prefix = rl_family_prefix(d.items)
+  let tagged = concat_map(
+      \(it) -> rl_item(known, text, file_allows, used, prefix, it),
+      d.items,
+    )
+  LintReport {
+    findings = map(rl_tag_finding, filter(rl_tag_kept, tagged)),
+    suppressed = length(filter(rl_tag_dropped, tagged))
+  }
+
+fn rl_tag_finding(t : (Finding, Bool)) : Finding = fst(t)
+
+fn rl_tag_kept(t : (Finding, Bool)) : Bool = snd(t)
+
+fn rl_tag_dropped(t : (Finding, Bool)) : Bool = not(snd(t))
+
+-- The five document facts are computed once in `lint_report` and fan out to
+-- every item; a bundling record would only rename the width, so the
+-- parameter-count exception is carried openly instead.
+-- lint: allow(L0103)
+fn rl_item(
+  known : List(String),
+  text : String,
+  file_allows : List(String),
+  used : List(String),
+  prefix : Option(String),
+  it : Item
+) : List((Finding, Bool)) =
+  let allows = append(file_allows, pg_allows(text, rl_item_span(it).lo))
+  map(
+      \(f) -> (f, not(elem(f.code, allows))),
+      rl_item_raw(known, text, used, prefix, it),
+    )
+
+-- | The span an item's findings anchor to.
+pub fn rl_item_span(it : Item) : Span =
+  match it of
+    IImport { span = span, .. } => span
+    IData { span = span, .. } => span
+    IEffect { span = span, .. } => span
+    IError { span = span, .. } => span
+    IEffAlias { span = span, .. } => span
+    ISynonym { span = span, .. } => span
+    IClass { span = span, .. } => span
+    IInstance { span = span, .. } => span
+    ICanonical { span = span, .. } => span
+    IPattern { span = span, .. } => span
+    IStable { span = span, .. } => span
+    IDecl { decl = decl, .. } => decl.span
+
+fn rl_item_raw(
+  known : List(String),
+  text : String,
+  used : List(String),
+  prefix : Option(String),
+  it : Item
+) : List(Finding) =
+  match it of
+    IImport {
+      path = path,
+      names = names,
+      glob = glob,
+      reexport = reexport,
+      span = span,
+      ..
+    } =>
+      append(
+          rl_glob_import(path, glob, reexport, span),
+          rl_unused_import(path, names, reexport, used, span),
+        )
+    IData {
+      name = name,
+      ctors = ctors,
+      derivs = derivs,
+      span = span,
+      vis = vis,
+      ..
+    } =>
+      append(
+          rl_missing_doc(text, vis, name, span),
+          rl_underived(name, ctors, derivs, span, vis),
+        )
+    IEffect { name = name, ops = ops, span = span, vis = vis, .. } =>
+      append(
+          rl_missing_doc(text, vis, name, span),
+          rl_op_capture(known, ops, span),
+        )
+    IError { name = name, span = span, vis = vis, .. } =>
+      rl_missing_doc(text, vis, name, span)
+    IEffAlias { name = name, span = span, vis = vis, .. } =>
+      rl_missing_doc(text, vis, name, span)
+    ISynonym { name = name, span = span, vis = vis, .. } =>
+      rl_missing_doc(text, vis, name, span)
+    IClass { name = name, span = span, vis = vis, .. } =>
+      rl_missing_doc(text, vis, name, span)
+    IPattern { name = name, span = span, vis = vis, .. } =>
+      rl_missing_doc(text, vis, name, span)
+    IStable { name = name, span = span, vis = vis, .. } =>
+      rl_missing_doc(text, vis, name, span)
+    IInstance { decls = decls, .. } => concat_map(rl_decl_rules, decls)
+    ICanonical { .. } => []
+    IDecl { decl = decl, vis = vis, .. } =>
+      rl_flat([
+          rl_missing_doc(text, vis, decl.name, decl.span),
+          rl_capture(known, decl),
+          rl_prefix_drift(prefix, vis, decl),
+          rl_decl_rules(decl),
+        ])
+
+fn rl_flat(xss : List(List(a))) : List(a) = concat_map(rl_same, xss)
+
+fn rl_same(xs : List(a)) : List(a) = xs
+
+fn rl_is_pub(vis : Option(String)) : Bool =
+  match vis of
+    Some(word) => word == "pub"
+    None => false
+
+-- The structural rules over one declaration body, shared by top-level
+-- functions and instance methods.
+
+-- | Every structural finding for one declaration: nesting, size, parameters,
+-- closure chains, backwards accumulation, and magic literals.
+pub fn rl_decl_rules(decl : Decl) : List(Finding) =
+  rl_flat([
+      rl_nesting(decl),
+      rl_size(decl),
+      rl_params(decl),
+      rl_lambda_chain(decl),
+      rl_accum_reverse(decl),
+      rl_codepoint_scan(decl),
+      rl_magic(decl),
+    ])
+
+fn rl_nesting(decl : Decl) : List(Finding) =
+  let depth = rl_ctrl_depth(decl.body)
+  if depth > lm_max_nesting then
+    [
+        Finding {
+          code = fd_l0101,
+          span = decl.span,
+          message = "`{decl.name}` nests control {depth} deep (limit {lm_max_nesting}); split a rule or refuse early"
+        },
+      ]
+  else
+    []
+
+fn rl_ctrl_depth(e : Sp(Expr)) : Int =
+  let here =
+    match node_of(e) of
+      EIf(_, _, _) => 1
+      EMatch(_, _) => 1
+      _ => 0
+  here + rl_max_over(map(rl_ctrl_depth, expr_children(e)))
+
+fn rl_max_over(xs : List(Int)) : Int =
+  match xs of
+    [] => 0
+    x :: rest => max(x, rl_max_over(rest))
+
+fn rl_size(decl : Decl) : List(Finding) =
+  let nodes = an_size(decl.body)
+  if nodes > lm_max_body_nodes then
+    [
+        Finding {
+          code = fd_l0102,
+          span = decl.span,
+          message = "`{decl.name}` has {nodes} body nodes (limit {lm_max_body_nodes}); extract, or name the traversal it hand-implements"
+        },
+      ]
+  else
+    []
+
+fn rl_params(decl : Decl) : List(Finding) =
+  let count = length(decl.params)
+  if count > lm_max_params then
+    [
+        Finding {
+          code = fd_l0103,
+          span = decl.span,
+          message = "`{decl.name}` takes {count} parameters (limit {lm_max_params}); bundle a record, or thread context through Reader or State"
+        },
+      ]
+  else
+    []
+
+fn rl_lambda_chain(decl : Decl) : List(Finding) =
+  let depth = rl_lam_depth(decl.body)
+  if depth > lm_max_lambda_chain then
+    [
+        Finding {
+          code = fd_l0104,
+          span = decl.span,
+          message = "`{decl.name}` nests closures {depth} deep (limit {lm_max_lambda_chain}); name the stages of the pipeline"
+        },
+      ]
+  else
+    []
+
+fn rl_lam_depth(e : Sp(Expr)) : Int =
+  let here =
+    match node_of(e) of
+      ELam(_, _) => 1
+      _ => 0
+  here + rl_max_over(map(rl_lam_depth, expr_children(e)))
+
+fn rl_accum_reverse(decl : Decl) : List(Finding) =
+  let targets = an_call_targets(decl.body)
+  if elem(decl.name, targets) && elem("reverse", targets) then
+    [
+        Finding {
+          code = fd_l0105,
+          span = decl.span,
+          message = "`{decl.name}` recurses and reverses its result; a fold or Writer builds it forward"
+        },
+      ]
+  else
+    []
+
+fn rl_codepoint_scan(decl : Decl) : List(Finding) =
+  let targets = an_call_targets(decl.body)
+  if elem(decl.name, targets) && rl_walks_codepoints(decl.body) then
+    [
+        Finding {
+          code = fd_l0109,
+          span = decl.span,
+          message = "`{decl.name}` recurses while indexing by codepoint; each call re-walks the encoding, so the scan is quadratic in its input (`byte_at` and `byte_len` are constant time)"
+        },
+      ]
+  else
+    []
+
+fn rl_walks_codepoints(body : Sp(Expr)) : Bool =
+  length(filter(rl_codepoint_walk, an_nodes(body))) > 0
+
+-- A call to a codepoint-indexed accessor at a computed position. Every member
+-- of the family takes that position second, and a fixed one (`char_at(s, 0)`)
+-- reads one place rather than stepping through the string, so only a computed
+-- position turns the surrounding recursion into a re-walk.
+fn rl_codepoint_walk(n : Sp(Expr)) : Bool =
+  match node_of(n) of
+    ECall(f, args) =>
+      match node_of(f) of
+        EVar(name) =>
+          elem(name, lm_codepoint_index_fns()) && rl_computed_index(args)
+        _ => false
+    _ => false
+
+fn rl_computed_index(args : List(Sp(Expr))) : Bool =
+  match args of
+    _ :: idx :: _ => not(rl_is_int_lit(idx))
+    _ => false
+
+fn rl_is_int_lit(e : Sp(Expr)) : Bool =
+  match node_of(e) of
+    EInt(_, _) => true
+    _ => false
+
+fn rl_magic(decl : Decl) : List(Finding) =
+  if decl.is_test then
+    []
+  else
+    let named = rl_named_literal_spans(decl)
+    concat_map(\(n) -> rl_magic_at(named, n), an_nodes(decl.body))
+
+fn rl_magic_at(named : List(Span), n : Sp(Expr)) : List(Finding) =
+  match node_of(n) of
+    EInt(digits, _suffix) =>
+      if (is_synth(n) || elem(digits, lm_exempt_ints()) || elem(span_of(n), named)) then
+        []
+      else
+        [
+            Finding {
+              code = fd_l0108,
+              span = span_of(n),
+              message = "magic literal {digits}; give it a named binding"
+            },
+          ]
+    _ => []
+
+-- A literal is already named when it is the whole of a binding: the body of
+-- the declaration itself, the right side of a let or var, a where binding, or
+-- a parameter default.
+fn rl_named_literal_spans(decl : Decl) : List(Span) =
+  rl_flat([
+      rl_int_span(decl.body),
+      concat_map(rl_binder_rhs, an_nodes(decl.body)),
+      concat_map(\(w) -> rl_int_span(w.value), decl.wheres),
+      concat_map(rl_param_default_span, decl.params),
+    ])
+
+fn rl_binder_rhs(n : Sp(Expr)) : List(Span) =
+  match node_of(n) of
+    ELet(_, rhs, _) => rl_int_span(rhs)
+    EVarDecl(_, rhs, _) => rl_int_span(rhs)
+    _ => []
+
+fn rl_int_span(e : Sp(Expr)) : List(Span) =
+  match node_of(e) of
+    EInt(_, _) => [span_of(e)]
+    ENeg(inner) => rl_int_span(inner)
+    _ => []
+
+fn rl_param_default_span(p : Param) : List(Span) =
+  match p.dflt of
+    Some(d) => rl_int_span(d)
+    None => []
+
+-- The import rules.
+
+fn rl_glob_import(
+  path : List(String),
+  glob : Bool,
+  reexport : Bool,
+  span : Span
+) : List(Finding) =
+  -- A `pub import` glob is a deliberate re-export of the module's whole
+  -- surface; enumerating the names would silently drop any name the module
+  -- gains later, so the rule never asks for that.
+  if not(glob) || reexport then
+    []
+  else
+    let dotted = str_join(".", path)
+    let local = length(path) <= 1 && not(elem(dotted, lm_stdlib_singles()))
+    if (local || elem(dotted, lm_vocab_globs()) || rl_vocab_prefixed(dotted)) then
+      []
+    else
+      [
+          Finding {
+            code = fd_l0106,
+            span = span,
+            message = "glob import of `{dotted}`, which is not a vocabulary module; name what you take"
+          },
+        ]
+
+fn rl_vocab_prefixed(dotted : String) : Bool =
+  rl_any_prefix(lm_vocab_prefixes(), dotted)
+
+fn rl_any_prefix(prefixes : List(String), dotted : String) : Bool =
+  match prefixes of
+    [] => false
+    p :: rest => starts_with(p, dotted) || rl_any_prefix(rest, dotted)
+
+fn rl_unused_import(
+  path : List(String),
+  names : Option(List(String)),
+  reexport : Bool,
+  used : List(String),
+  span : Span
+) : List(Finding) =
+  match names of
+    None => []
+    Some(list) =>
+      if reexport then
+        []
+      else
+        let dotted = str_join(".", path)
+        concat_map(
+            \(name) -> if elem(name, used) then [] else [Finding { code = fd_l0107, span = span, message = "imported `{name}` from `{dotted}` is never used" }],
+            list,
+          )
+
+-- The name-set rules.
+
+fn rl_capture(known : List(String), decl : Decl) : List(Finding) =
+  if elem(decl.name, known) && not(decl.name == "main") then
+    [
+        Finding {
+          code = fd_l0201,
+          span = decl.span,
+          message = "top-level `{decl.name}` captures a prelude or stdlib name; the flat namespace makes this a silent rebind"
+        },
+      ]
+  else
+    []
+
+fn rl_op_capture(
+  known : List(String),
+  ops : List(EffOp),
+  span : Span
+) : List(Finding) =
+  concat_map(
+      \(op) -> if elem(op.name, known) then [Finding { code = fd_l0201, span = span, message = "effect op `{op.name}` captures a prelude or stdlib name; ops share one flat namespace" }] else [],
+      ops,
+    )
+
+fn rl_missing_doc(
+  text : String,
+  vis : Option(String),
+  name : String,
+  span : Span
+) : List(Finding) =
+  if rl_is_pub(vis) && not(pg_has_doc(text, span.lo)) then
+    [
+        Finding {
+          code = fd_l0202,
+          span = span,
+          message = "pub `{name}` has no `-- |` doc comment"
+        },
+      ]
+  else
+    []
+
+fn rl_underived(
+  name : String,
+  ctors : List(Ctor),
+  derivs : List(Deriving),
+  span : Span,
+  vis : Option(String)
+) : List(Finding) =
+  if not(rl_is_pub(vis)) || rl_ctors_have_fun(ctors) then
+    []
+  else
+    let derived = map(rl_deriv_name, derivs)
+    let missing = filter(\(want) -> not(elem(want, derived)), ["Eq", "Show"])
+    match missing of
+      [] => []
+      wanted =>
+        let listed = str_join(", ", wanted)
+        [
+            Finding {
+              code = fd_l0203,
+              span = span,
+              message = "pub type `{name}` does not derive {listed}"
+            },
+          ]
+
+fn rl_deriv_name(dv : Deriving) : String = dv.name
+
+-- A type holding a function cannot derive Eq or Show, so it is exempt rather
+-- than condemned to an allow.
+fn rl_ctors_have_fun(ctors : List(Ctor)) : Bool =
+  match ctors of
+    [] => false
+    c :: rest => rl_shape_has_fun(c.shape) || rl_ctors_have_fun(rest)
+
+fn rl_shape_has_fun(shape : CtorShape) : Bool =
+  match shape of
+    CPositional(tys) => rl_any_fun(tys)
+    CRecord(fields) => rl_any_fun(map(rl_cfield_ty, fields))
+
+fn rl_cfield_ty(f : CField) : Ty = f.ty
+
+fn rl_any_fun(tys : List(Ty)) : Bool =
+  match tys of
+    [] => false
+    t :: rest => rl_ty_has_fun(t) || rl_any_fun(rest)
+
+fn rl_ty_has_fun(t : Ty) : Bool =
+  match t of
+    TyFun(_, _, _) => true
+    TyForall(_, inner) => rl_ty_has_fun(inner)
+    TyApp(_, args) | TyCon(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
+      rl_any_fun(args)
+    TyUnboxedRecord(fields) => rl_any_fun(map(rl_cfield_ty, fields))
+    TyUsage(inner, _) => rl_ty_has_fun(inner)
+    _ => false
+
+-- The family-prefix rule: a module that names most of its public functions
+-- through one `xx_` prefix has established a family, and a stray pub name is
+-- drift.
+
+fn rl_prefix_drift(
+  prefix : Option(String),
+  vis : Option(String),
+  decl : Decl
+) : List(Finding) =
+  match prefix of
+    None => []
+    Some(family) =>
+      -- The bare family root (`intern` beside `intern_get`) is the family's
+      -- own name, not drift.
+      let root = substring(family, 0, byte_len(family) - 1)
+      if (rl_is_pub(vis)
+          && not(decl.is_test)
+          && not(decl.name == "main")
+          && not(decl.name == root)
+          && not(starts_with(family, decl.name))) then
+        [
+            Finding {
+              code = fd_l0204,
+              span = decl.span,
+              message = "pub `{decl.name}` sits outside the module's `{family}` family prefix"
+            },
+          ]
+      else
+        []
+
+-- | The family prefix a document's public functions establish, if the dominant
+-- prefix has at least `lm_family_min` members and covers at least eight tenths
+-- of the public names.
+pub fn rl_family_prefix(items : List(Item)) : Option(String) =
+  let names = concat_map(rl_pub_fn_name, items)
+  let prefixes = concat_map(rl_prefix_of, names)
+  rl_best_prefix(rl_dedup(prefixes, Nil), prefixes, length(names), None, 0)
+
+fn rl_pub_fn_name(it : Item) : List(String) =
+  match it of
+    IDecl { decl = decl, vis = vis, .. } =>
+      if (rl_is_pub(vis) && not(decl.is_test) && not(decl.name == "main")) then
+        [decl.name]
+      else
+        []
+    _ => []
+
+fn rl_prefix_of(name : String) : List(String) =
+  let cut = index_of("_", name)
+  if cut <= 0 then
+    []
+  else
+    [substring(name, 0, cut + 1)]
+
+fn rl_best_prefix(
+  cands : List(String),
+  all : List(String),
+  total : Int,
+  best : Option(String),
+  best_count : Int
+) : Option(String) =
+  match cands of
+    [] =>
+      if (best_count >= lm_family_min
+          && best_count * lm_family_den >= total * lm_family_num) then
+        best
+      else
+        None
+    cand :: rest =>
+      let count = length(filter(\(p) -> p == cand, all))
+      if count > best_count then
+        rl_best_prefix(rest, all, total, Some(cand), count)
+      else
+        rl_best_prefix(rest, all, total, best, best_count)
+
+fn rl_dedup(xs : List(String), seen : List(String)) : List(String) =
+  match xs of
+    [] => Nil
+    x :: rest =>
+      if elem(x, seen) then
+        rl_dedup(rest, seen)
+      else
+        Cons(x, rl_dedup(rest, Cons(x, seen)))
+
+-- The occurrence table the unused-import rule checks against: every name a
+-- file's items use as an expression head, a pattern head, a type, a class, an
+-- effect label, an operator, or a handler operation. Collection errs wide on
+-- purpose: a name counted here can never be flagged unused, so a missed
+-- collector is a false finding and a spurious collector is only a silence.
+
+-- | Every name the document's items use, with repeats.
+pub fn rl_used_names(items : List(Item)) : List(String) =
+  concat_map(rl_item_uses, items)
+
+fn rl_item_uses(it : Item) : List(String) =
+  match it of
+    IImport { .. } => []
+    IData { ctors = ctors, derivs = derivs, .. } =>
+      append(concat_map(rl_ctor_uses, ctors), map(rl_deriv_name, derivs))
+    IEffect { ops = ops, .. } => concat_map(rl_op_uses, ops)
+    IError { arg_types = tys, .. } => concat_map(rl_ty_names, tys)
+    IEffAlias { labels = labels, .. } => concat_map(rl_label_names, labels)
+    ISynonym { ty = ty, .. } => rl_ty_names(ty)
+    IClass { supers = supers, methods = methods, .. } =>
+      append(supers, concat_map(rl_method_uses, methods))
+    IInstance { cls = cls, head = head, context = context, decls = decls, .. } =>
+      rl_flat([
+          [cls],
+          rl_ty_names(head),
+          concat_map(rl_constraint_names, context),
+          concat_map(rl_decl_uses, decls),
+        ])
+    ICanonical { cls = cls, head = head, .. } => Cons(cls, rl_ty_names(head))
+    IPattern { forty = forty, viewfn = viewfn, makefn = makefn, .. } =>
+      rl_flat([[forty], rl_expr_uses(viewfn), rl_opt_expr_uses(makefn)])
+    IStable { rungs = rungs, converters = converters, .. } =>
+      append(
+          concat_map(rl_rung_uses, rungs),
+          concat_map(rl_converter_uses, converters),
+        )
+    IDecl { decl = decl, .. } => rl_decl_uses(decl)
+
+fn rl_ctor_uses(c : Ctor) : List(String) =
+  match c.shape of
+    CPositional(tys) => concat_map(rl_ty_names, tys)
+    CRecord(fields) => concat_map(\(f) -> rl_ty_names(f.ty), fields)
+
+fn rl_op_uses(op : EffOp) : List(String) =
+  append(concat_map(rl_ty_names, op.params), rl_ty_names(op.ret))
+
+fn rl_method_uses(m : Method) : List(String) = rl_ty_names(m.ty)
+
+fn rl_rung_uses(r : Rung) : List(String) =
+  concat_map(
+      \(f) -> append(rl_ty_names(f.ty), rl_opt_expr_uses(f.dflt)),
+      r.fields,
+    )
+
+fn rl_converter_uses(c : Converter) : List(String) =
+  append(
+      rl_expr_uses(c.base),
+      concat_map(\(o) -> rl_expr_uses(o.value), c.overrides),
+    )
+
+fn rl_decl_uses(decl : Decl) : List(String) =
+  rl_flat([
+      concat_map(rl_param_uses, decl.params),
+      rl_opt_ty_names(decl.ret),
+      rl_opt_row_names(decl.eff),
+      concat_map(rl_constraint_names, decl.constraints),
+      rl_expr_uses(decl.body),
+      concat_map(\(w) -> rl_expr_uses(w.value), decl.wheres),
+      concat_map(rl_expr_uses, decl.reqs),
+      concat_map(\(en) -> rl_expr_uses(en.expr), decl.enss),
+      rl_opt_expr_uses(decl.measure),
+    ])
+
+fn rl_param_uses(p : Param) : List(String) =
+  rl_flat([
+      rl_opt_ty_names(p.ty),
+      rl_opt_pat_uses(p.pat),
+      rl_opt_expr_uses(p.dflt),
+    ])
+
+fn rl_opt_ty_names(o : Option(Ty)) : List(String) =
+  match o of
+    Some(t) => rl_ty_names(t)
+    None => []
+
+fn rl_opt_row_names(o : Option(Row)) : List(String) =
+  match o of
+    Some(row) => rl_row_names(row)
+    None => []
+
+fn rl_opt_expr_uses(o : Option(Sp(Expr))) : List(String) =
+  match o of
+    Some(e) => rl_expr_uses(e)
+    None => []
+
+fn rl_opt_pat_uses(o : Option(Sp(Pat))) : List(String) =
+  match o of
+    Some(p) => rl_pat_uses(p)
+    None => []
+
+fn rl_expr_uses(e : Sp(Expr)) : List(String) =
+  concat_map(rl_node_uses, an_nodes(e))
+
+fn rl_node_uses(n : Sp(Expr)) : List(String) =
+  match node_of(n) of
+    EVar(name) => [name]
+    EBin(op, _, _) => [op]
+    ERecord(name, _) => [name]
+    ERecordUpdate(_, name, _) => [name]
+    EThrow(name, _) => [name]
+    EMask(name, _) => [name]
+    EHandle(_, arms, _) => concat_map(rl_arm_op, arms)
+    ENamedHandle(_, _, arms) => concat_map(rl_arm_op, arms)
+    ETryCatch(_, arms) => map(rl_catch_name, arms)
+    EMatch(_, arms) => concat_map(\(a) -> rl_pat_uses(a.pat), arms)
+    EAnn(_, ty) => rl_ty_names(ty)
+    EInst(_, names) => names
+    ELam(params, _) => concat_map(rl_param_uses_shallow, params)
+    _ => []
+
+-- A lambda's parameter types and patterns; its default expressions are walked
+-- as ordinary children.
+fn rl_param_uses_shallow(p : Param) : List(String) =
+  append(rl_opt_ty_names(p.ty), rl_opt_pat_uses(p.pat))
+
+fn rl_arm_op(h : HandlerArm) : List(String) =
+  match h of
+    HReturn(_, _) => []
+    HOp(op, _, _, _) => [op]
+    HOnce(op, _, _) => [op]
+    HVal(op, _) => [op]
+    HNever(op, _, _) => [op]
+    HFinally(_) => []
+
+fn rl_catch_name(c : CatchArm) : String = c.name
+
+fn rl_pat_uses(p : Sp(Pat)) : List(String) =
+  match node_of(p) of
+    PCtor(name, args) => Cons(name, concat_map(rl_pat_uses, args))
+    PTuple(args) => concat_map(rl_pat_uses, args)
+    PRecord(name, fields, _) =>
+      Cons(name, concat_map(\(f) -> rl_pat_uses(f.pat), fields))
+    POr(alts) => concat_map(rl_pat_uses, alts)
+    _ => []
+
+fn rl_ty_names(t : Ty) : List(String) =
+  match t of
+    TyApp(name, args) | TyCon(name, args) =>
+      Cons(name, concat_map(rl_ty_names, args))
+    TyForall(_, inner) => rl_ty_names(inner)
+    TyFun(params, row, ret) =>
+      rl_flat([
+          concat_map(rl_ty_names, params),
+          rl_row_names(row),
+          rl_ty_names(ret),
+        ])
+    TyTuple(args) | TyUnboxedTuple(args) => concat_map(rl_ty_names, args)
+    TyUnboxedRecord(fields) => concat_map(\(f) -> rl_ty_names(f.ty), fields)
+    TyShape(row) =>
+      concat_map(\(axis) -> concat_map(rl_ty_names, axis.args), row.labels)
+    TyRowLit(row) => rl_row_names(row)
+    TyUsage(inner, _) => rl_ty_names(inner)
+    _ => []
+
+fn rl_row_names(row : Row) : List(String) =
+  concat_map(rl_label_names, row.labels)
+
+fn rl_label_names(label : EffLabel) : List(String) =
+  Cons(label.name, concat_map(rl_ty_names, label.args))
+
+fn rl_constraint_names(c : Constraint) : List(String) =
+  Cons(c.cls, rl_ty_names(c.ty))
+10	12841
+RulesTests-- | The rule fixtures, run by `prism test`: every rule firing and not firing
+-- over synthetic surface trees.
+--
+-- The trees are built by hand rather than parsed, which keeps the tests
+-- independent of the front end and pins exactly the shape each rule judges.
+-- Where a rule reads the embedded source text (docs and pragmas), the fixture
+-- carries a small real text and spans computed against it.
+
+import Data.Foldable (elem, length)
+import Data.List (map)
+import Data.String (index_of)
+import Findings (..)
+import Limits (..)
+import Pragma (pg_has_doc, pg_line_codes)
+import Rules (lint_doc, lint_report, rl_decl_rules, rl_family_prefix)
+import Syntax.Ast (..)
+import Syntax.Codec (SurfaceDoc)
+import Syntax.Source (SourceFile, Span)
+import Test (expect_equal)
+
+-- Fixture builders.
+
+fn lt_span() : Span = Span { lo = 0, hi = 0 }
+
+fn lt_e(node : Expr) : Sp(Expr) =
+  Sp { node = node, span = lt_span(), synth = false }
+
+fn lt_synth(node : Expr) : Sp(Expr) =
+  Sp { node = node, span = lt_span(), synth = true }
+
+fn lt_decl(name : String, params : List(Param), body : Sp(Expr)) : Decl =
+  Decl {
+    name = name,
+    params = params,
+    ret = None,
+    eff = None,
+    constraints = Nil,
+    body = body,
+    wheres = Nil,
+    reqs = Nil,
+    enss = Nil,
+    measure = None,
+    is_test = false,
+    totality = None,
+    fip_word = None,
+    is_replayable = false,
+    is_no_alloc = false,
+    is_bounded_stack = false,
+    is_linear = false,
+    span = lt_span()
+  }
+
+fn lt_param(name : String) : Param =
+  Param {
+    name = name,
+    pat = None,
+    ty = None,
+    is_borrow = false,
+    dflt = None
+  }
+
+fn lt_doc(text : String, items : List(Item)) : SurfaceDoc =
+  SurfaceDoc {
+    schema = "",
+    compiler = "",
+    source = SourceFile { digest = "", text = text },
+    items = items
+  }
+
+fn lt_fn(decl : Decl) : Item =
+  IDecl { decl = decl, declkind = "fn", vis = None, dep = None }
+
+fn lt_pub_fn(decl : Decl) : Item =
+  IDecl { decl = decl, declkind = "fn", vis = Some("pub"), dep = None }
+
+fn lt_import(
+  path : List(String),
+  names : Option(List(String)),
+  glob : Bool
+) : Item =
+  lt_import_re(path, names, glob, false)
+
+fn lt_import_re(
+  path : List(String),
+  names : Option(List(String)),
+  glob : Bool,
+  reexport : Bool
+) : Item =
+  IImport {
+    path = path,
+    mod_alias = None,
+    names = names,
+    glob = glob,
+    reexport = reexport,
+    span = lt_span()
+  }
+
+fn lt_fires(code : String, fs : List(Finding)) : Bool =
+  elem(code, map(lt_code, fs))
+
+fn lt_code(f : Finding) : String = f.code
+
+fn lt_unit_body() : Sp(Expr) = lt_e(EUnit)
+
+-- The registry.
+
+test fn registry_has_every_rule() = guard(length(fd_rules()) == 13)
+
+test fn registry_titles_resolve() =
+  guard(fd_known(fd_l0101) && not(fd_title(fd_l0204) == ""))
+
+-- L0101 deep nesting.
+
+fn lt_nested_if(n : Int) : Sp(Expr) =
+  if n <= 0 then
+    lt_unit_body()
+  else
+    lt_e(EIf(lt_e(EBool(true)), lt_nested_if(n - 1), lt_unit_body()))
+
+test fn nesting_fires_past_limit() =
+  let deep = lt_decl("deep", [], lt_nested_if(lm_max_nesting + 1))
+  guard(lt_fires(fd_l0101, rl_decl_rules(deep)))
+
+test fn nesting_holds_at_limit() =
+  let level = lt_decl("level", [], lt_nested_if(lm_max_nesting))
+  guard(not(lt_fires(fd_l0101, rl_decl_rules(level))))
+
+-- L0102 oversized function.
+
+fn lt_units(n : Int) : List(Sp(Expr)) =
+  if n <= 0 then
+    Nil
+  else
+    Cons(lt_unit_body(), lt_units(n - 1))
+
+test fn size_fires_past_limit() =
+  let fat = lt_decl("fat", [], lt_e(EList(lt_units(lm_max_body_nodes))))
+  guard(lt_fires(fd_l0102, rl_decl_rules(fat)))
+
+test fn size_holds_below_limit() =
+  let lean = lt_decl("lean", [], lt_e(EList(lt_units(3))))
+  guard(not(lt_fires(fd_l0102, rl_decl_rules(lean))))
+
+-- L0103 parameter count.
+
+fn lt_params(n : Int) : List(Param) =
+  if n <= 0 then
+    Nil
+  else
+    Cons(lt_param("p{n}"), lt_params(n - 1))
+
+test fn params_fire_past_limit() =
+  let wide = lt_decl("wide", lt_params(lm_max_params + 1), lt_unit_body())
+  guard(lt_fires(fd_l0103, rl_decl_rules(wide)))
+
+test fn params_hold_at_limit() =
+  let narrow = lt_decl("narrow", lt_params(lm_max_params), lt_unit_body())
+  guard(not(lt_fires(fd_l0103, rl_decl_rules(narrow))))
+
+-- L0104 lambda-chain depth.
+
+fn lt_lams(n : Int) : Sp(Expr) =
+  if n <= 0 then
+    lt_unit_body()
+  else
+    lt_e(ELam([lt_param("x{n}")], lt_lams(n - 1)))
+
+test fn lambda_chain_fires_past_limit() =
+  let curry = lt_decl("curry", [], lt_lams(lm_max_lambda_chain + 1))
+  guard(lt_fires(fd_l0104, rl_decl_rules(curry)))
+
+test fn lambda_chain_holds_at_limit() =
+  let stages = lt_decl("stages", [], lt_lams(lm_max_lambda_chain))
+  guard(not(lt_fires(fd_l0104, rl_decl_rules(stages))))
+
+-- L0105 accumulate-then-reverse.
+
+fn lt_call(name : String, args : List(Sp(Expr))) : Sp(Expr) =
+  lt_e(ECall(lt_e(EVar(name)), args))
+
+test fn accum_reverse_fires_on_recursive_reverse() =
+  let body = lt_e(ELet("flipped", lt_call("reverse", [lt_e(EVar("acc"))]), lt_call("go", [
+      lt_e(EVar("flipped")),
+    ])))
+  let go = lt_decl("go", [lt_param("acc")], body)
+  guard(lt_fires(fd_l0105, rl_decl_rules(go)))
+
+test fn accum_reverse_holds_without_recursion() =
+  let body = lt_call("reverse", [lt_e(EVar("acc"))])
+  let once = lt_decl("once", [lt_param("acc")], body)
+  guard(not(lt_fires(fd_l0105, rl_decl_rules(once))))
+
+-- L0109 codepoint scan.
+
+test fn codepoint_scan_fires_on_recursive_char_at() =
+  let body = lt_e(ELet("c", lt_call("char_at", [lt_e(EVar("s")), lt_e(EVar("i"))]), lt_call("go", [
+      lt_e(EVar("s")),
+    ])))
+  let go = lt_decl("go", [lt_param("s")], body)
+  guard(lt_fires(fd_l0109, rl_decl_rules(go)))
+
+test fn codepoint_scan_holds_on_bytes() =
+  let body = lt_e(ELet("b", lt_call("byte_at", [lt_e(EVar("s")), lt_e(EVar("i"))]), lt_call("go", [
+      lt_e(EVar("s")),
+    ])))
+  let go = lt_decl("go", [lt_param("s")], body)
+  guard(not(lt_fires(fd_l0109, rl_decl_rules(go))))
+
+test fn codepoint_scan_holds_without_recursion() =
+  let once = lt_decl("once", [lt_param("s")], lt_call("char_at", [
+      lt_e(EVar("s")),
+      lt_e(EVar("i")),
+    ]))
+  guard(not(lt_fires(fd_l0109, rl_decl_rules(once))))
+
+test fn codepoint_scan_holds_on_fixed_position() =
+  let body = lt_e(ELet("c", lt_call("char_at", [lt_e(EVar("s")), lt_e(EInt("0", SufNone))]), lt_call("go", [
+      lt_e(EVar("rest")),
+    ])))
+  let go = lt_decl("go", [lt_param("s")], body)
+  guard(not(lt_fires(fd_l0109, rl_decl_rules(go))))
+
+test fn codepoint_scan_holds_on_length_alone() =
+  let body = lt_e(ELet("n", lt_call("str_len", [lt_e(EVar("s"))]), lt_call("go", [
+      lt_e(EVar("s")),
+    ])))
+  let go = lt_decl("go", [lt_param("s")], body)
+  guard(not(lt_fires(fd_l0109, rl_decl_rules(go))))
+
+-- L0108 magic literal.
+
+fn lt_int(digits : String) : Sp(Expr) = lt_e(EInt(digits, SufNone))
+
+test fn magic_fires_on_bare_literal() =
+  let salted = lt_decl("salted", [], lt_call("f", [lt_int("42")]))
+  guard(lt_fires(fd_l0108, rl_decl_rules(salted)))
+
+test fn magic_exempts_units() =
+  let stepped = lt_decl("stepped", [], lt_call("f", [lt_int("0"), lt_int("1")]))
+  guard(not(lt_fires(fd_l0108, rl_decl_rules(stepped))))
+
+test fn magic_exempts_named_binding() =
+  let body = lt_e(ELet("answer", lt_int("42"), lt_e(EVar("answer"))))
+  let named = lt_decl("named", [], body)
+  guard(not(lt_fires(fd_l0108, rl_decl_rules(named))))
+
+test fn magic_exempts_synth_nodes() =
+  let sugar =
+    lt_decl("sugar", [], lt_call("f", [lt_synth(EInt("42", SufNone))]))
+  guard(not(lt_fires(fd_l0108, rl_decl_rules(sugar))))
+
+test fn magic_exempts_tests() =
+  let sample = lt_decl("sample", [], lt_call("f", [lt_int("42")]))
+  guard(not(lt_fires(fd_l0108, rl_decl_rules({ sample | is_test = true }))))
+
+-- L0106 glob imports.
+
+test fn glob_fires_outside_vocabulary() =
+  let found = lint_doc(Nil, lt_doc("", [lt_import(["Json"], None, true)]))
+  guard(lt_fires(fd_l0106, found))
+
+test fn glob_allows_vocabulary_module() =
+  let found =
+    lint_doc(Nil, lt_doc("", [lt_import(["Data", "List"], None, true)]))
+  guard(not(lt_fires(fd_l0106, found)))
+
+test fn glob_allows_package_local_module() =
+  let found = lint_doc(Nil, lt_doc("", [lt_import(["Util"], None, true)]))
+  guard(not(lt_fires(fd_l0106, found)))
+
+test fn glob_allows_reexport() =
+  let items = [lt_import_re(["Json"], None, true, true)]
+  guard(not(lt_fires(fd_l0106, lint_doc(Nil, lt_doc("", items)))))
+
+-- L0107 unused imports.
+
+test fn unused_import_fires() =
+  let items = [lt_import(["Data", "Char"], Some(["chr"]), false)]
+  guard(lt_fires(fd_l0107, lint_doc(Nil, lt_doc("", items))))
+
+test fn used_import_holds() =
+  let user = lt_fn(lt_decl("use_it", [], lt_call("chr", [lt_int("0")])))
+  let items = [lt_import(["Data", "Char"], Some(["chr"]), false), user]
+  guard(not(lt_fires(fd_l0107, lint_doc(Nil, lt_doc("", items)))))
+
+test fn reexport_import_holds() =
+  let items = [
+      IImport {
+        path = ["Data", "Char"],
+        mod_alias = None,
+        names = Some(["chr"]),
+        glob = false,
+        reexport = true,
+        span = lt_span()
+      },
+    ]
+  guard(not(lt_fires(fd_l0107, lint_doc(Nil, lt_doc("", items)))))
+
+-- L0201 name capture.
+
+test fn capture_fires_on_known_name() =
+  let items = [lt_fn(lt_decl("map", [], lt_unit_body()))]
+  guard(lt_fires(fd_l0201, lint_doc(["map"], lt_doc("", items))))
+
+test fn capture_holds_on_fresh_name() =
+  let items = [lt_fn(lt_decl("map_go", [], lt_unit_body()))]
+  guard(not(lt_fires(fd_l0201, lint_doc(["map"], lt_doc("", items)))))
+
+-- L0202 missing docs, over real text.
+
+test fn missing_doc_fires_on_pub() =
+  let text = "fn f() = 0\n"
+  let items = [lt_pub_fn(lt_decl("f", [], lt_unit_body()))]
+  guard(lt_fires(fd_l0202, lint_doc(Nil, lt_doc(text, items))))
+
+test fn doc_comment_satisfies() =
+  let text = "-- | Documented.\nfn f() = 0\n"
+  guard(pg_has_doc(text, index_of("fn f", text)))
+
+-- L0203 underived basics.
+
+fn lt_data(derivs : List(Deriving), field : Ty) : Item =
+  IData {
+    nt = false,
+    name = "T",
+    params = Nil,
+    param_kinds = Nil,
+    ctors = [Ctor { name = "T", shape = CPositional([field]), span = lt_span() }],
+    derivs = derivs,
+    span = lt_span(),
+    vis = Some("pub"),
+    dep = None
+  }
+
+fn lt_deriv(name : String) : Deriving =
+  Deriving { name = name, span = lt_span() }
+
+test fn underived_fires_without_eq_show() =
+  guard(lt_fires(fd_l0203, lint_doc(Nil, lt_doc("", [lt_data(Nil, TyInt)]))))
+
+test fn underived_holds_with_eq_show() =
+  let derived = lt_data([lt_deriv("Eq"), lt_deriv("Show")], TyInt)
+  guard(not(lt_fires(fd_l0203, lint_doc(Nil, lt_doc("", [derived])))))
+
+test fn underived_exempts_function_fields() =
+  let fun_ty = TyFun([TyInt], Row { labels = Nil, tail = None }, TyInt)
+  guard(not(lt_fires(fd_l0203, lint_doc(Nil, lt_doc("", [
+      lt_data(Nil, fun_ty),
+    ])))))
+
+-- L0204 family-prefix drift.
+
+fn lt_family(names : List(String)) : List(Item) =
+  map(\(name) -> lt_pub_fn(lt_decl(name, [], lt_unit_body())), names)
+
+test fn family_prefix_establishes() =
+  let items = lt_family(["ab_w", "ab_x", "ab_y", "ab_z", "stray"])
+  expect_equal(Some("ab_"), rl_family_prefix(items))
+
+test fn family_drift_fires_on_stray() =
+  let items = lt_family(["ab_w", "ab_x", "ab_y", "ab_z", "stray"])
+  guard(lt_fires(fd_l0204, lint_doc(Nil, lt_doc("", items))))
+
+test fn family_root_name_holds() =
+  let items = lt_family(["ab_w", "ab_x", "ab_y", "ab_z", "ab"])
+  guard(not(lt_fires(fd_l0204, lint_doc(Nil, lt_doc("", items)))))
+
+test fn family_below_coverage_holds() =
+  let items = lt_family(["ab_x", "ab_y", "ab_z", "stray", "loose"])
+  guard(not(lt_fires(fd_l0204, lint_doc(Nil, lt_doc("", items)))))
+
+-- Allow pragmas.
+
+test fn pragma_line_parses_codes() =
+  let codes = pg_line_codes("-- lint: allow(", "-- lint: allow(L0101, L0104)")
+  expect_equal(["L0101", "L0104"], codes)
+
+test fn allow_suppresses_and_counts() =
+  let text = "-- lint: allow(L0103)\nfn wide(a, b, c, d, e, f) = 0\n"
+  let lo = index_of("fn wide", text)
+  let base = lt_decl("wide", lt_params(lm_max_params + 1), lt_unit_body())
+  let decl = { base | span = Span { lo = lo, hi = lo + 1 } }
+  let report = lint_report(Nil, lt_doc(text, [lt_fn(decl)]))
+  guard(report.suppressed == 1 && not(lt_fires(fd_l0103, report.findings)))
+
+test fn allow_file_suppresses_everywhere() =
+  let text = "-- lint: allow-file(L0108)\nfn salted() = f(42)\n"
+  let salted = lt_decl("salted", [], lt_call("f", [lt_int("42")]))
+  let report = lint_report(Nil, lt_doc(text, [lt_fn(salted)]))
+  guard(report.suppressed == 1 && not(lt_fires(fd_l0108, report.findings)))
+
+test fn allow_does_not_leak_to_other_codes() =
+  let text = "-- lint: allow(L0101)\nfn wide(a, b, c, d, e, f) = 0\n"
+  let lo = index_of("fn wide", text)
+  let base = lt_decl("wide", lt_params(lm_max_params + 1), lt_unit_body())
+  let decl = { base | span = Span { lo = lo, hi = lo + 1 } }
+  let report = lint_report(Nil, lt_doc(text, [lt_fn(decl)]))
+  guard(lt_fires(fd_l0103, report.findings))

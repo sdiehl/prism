@@ -1,0 +1,82 @@
+-- | Explicit file formatting with the source formatter supplied by the library.
+import Filesystem (run_filesystem, is_file_at, read_text, explain)
+import Tool.Execution (stdin_text)
+import Tool.Sources (source_files)
+import Tool.Atomic (write_text_atomic)
+import Path (Path, path)
+import Syntax.Format (format)
+import Frontend.Parser (parse_file_items)
+
+fn stable_format(source : String, name : String) =
+  match format(source) of
+    Err(_) =>
+      let _parsed = parse_file_items(name, source, false)?
+      Err("{name}: formatter could not parse source [E7100]")
+    Ok(canon) =>
+      match format(canon) of
+        Ok(again) if again == canon => Ok(canon)
+        _ => Err("{name}: unstable formatting")
+
+-- | Check and stdout modes never open the input for writing.
+fn format_file(name : String, check : Bool, stdout : Bool) =
+  let Ok(p) = path(name) else Err("invalid path {name}")
+  if not(run_filesystem(\() -> is_file_at(p))) then
+    Err("expected a regular file: {name}")
+  else
+    match run_filesystem(\() -> read_text(p)) of
+      Err(e) => Err(explain(e))
+      Ok(source) =>
+        let canon = stable_format(source, name)?
+        output_file((name, p), source, canon, check, stdout)
+
+fn output_file(
+  file : (String, Path),
+  source : String,
+  canon : String,
+  check : Bool,
+  stdout : Bool
+) =
+  let (name, p) = file
+  if stdout then
+    print(canon)
+    Ok(false)
+  elif source == canon then
+    Ok(false)
+  elif check then
+    eprintln("{name}: not formatted")
+    Ok(true)
+  else
+    match run_filesystem(\() -> write_text_atomic(p, canon)) of
+      Err(e) => Err(explain(e))
+      Ok(_) => Ok(false)
+
+fn format_all(
+  files : List(String),
+  check : Bool,
+  stdout : Bool,
+  changed : Bool
+) : Result(Unit, String) ! {IO, Output} =
+  match files of
+    [] =>
+      if changed then
+        Err("Codegen Error[E7402]: formatting: some files need formatting")
+      else
+        Ok(())
+    name :: rest =>
+      let dirty = format_file(name, check, stdout)?
+      format_all(rest, check, stdout, dirty || changed)
+
+-- | Format files, directory trees or stdin.
+pub fn format_files(names, check, stdout) =
+  match names of
+    [s] if s == "-" =>
+      let raw = stdin_text()?
+      let canon = stable_format(raw, "stdin")?
+      if check then
+        format_all([], true, false, raw /= canon)
+      else
+        print(canon)
+        Ok(())
+    _ =>
+      let files = source_files(names)?
+      format_all(files, check, stdout, false)

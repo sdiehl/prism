@@ -1,0 +1,2416 @@
+-- | Bidirectional checking of expressions, patterns and handler clauses.
+
+import Control.Fresh (Fresh, gensym, run_fresh)
+import Control.Writer (Writer, run_writer, tell, tells)
+import Control.Solve (Solve)
+import Syntax.Walk (expr_children)
+import Test (expect_equal)
+import Data.Foldable (length, elem, all, any, find)
+import Data.List (..)
+import Data.Name (Name, fresh_binder, bound_name, name_id)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Infer.IntegerRange (fits_signed, fits_unsigned)
+import Solve (..)
+import Core.Unboxed (unboxed_tuple, unboxed_record, unboxed_fields)
+import Json (JStr)
+import Infer.Environment (
+  want_t1_binding, want_record_constructor, want_t1_operation, InstanceInfo,
+  Mutable, Global, EnvEntry, BDeferredHoles, BValue, BCells, BGiven, BOperation,
+  mono, lookup_scheme, instance_get, env_put, local_put, env_put_instance,
+  env_put_operation, env_put_frame, visible_ctor, held_metas, Inputs,
+  InferScope, with_bindings, cell_ops, frame_args, string_member, int_member,
+  Goal, index_ctors, family, scope_items, scope_classes, class_items,
+  loop_break_op, loop_continue_op, CtorInfo
+)
+import Infer.Variance (stored_arguments)
+import Infer.Annotation (
+  nominal_name, tyvars_of, annot_ty_of, row_names_of_params, param_rowvars,
+  rowvars_of, unique_strings, written_row_residuals
+)
+import Infer.Eligibility (
+  kind_of_expr, field_writes, variable_names, IndexCalls, index_list,
+  index_array, index_hashmap, index_float_buf, index_int_buf, index_matrix,
+  index_matrix_pair, index_tensor, index_grid, index_grid_pair, index_grid_path,
+  index_static, index_static_path, index_bytes, index_spelling
+)
+import Infer.Instance (
+  candidates, Evidence, Used, Applied, Performed, NodeType, CellOps, Aliased,
+  Alias, LetScheme, DefaultInt, DefaultNeg, tell_use, Use, CellInfo, open_use,
+  open_selected, selected_heads, evidence_use
+)
+import Infer.Pattern (infer_pat, field_type, split_ctor)
+import Infer.Mobility (mobility_note)
+import Infer.Handler (
+  body_op_uses, partial_discharged, forwards_effect, has_return_arm,
+  handler_frame, handler_ops, fresh_effect_args, named_instance_info,
+  handled_effects, op_parts_in, op_parts_with, op_label_of
+)
+
+-- A mask contributes one extra label after the ordinary ambient join.
+-- Its type arguments are fresh even when an inner handler is active.
+-- The effects no declaration introduces.
+let ambient_effects : List(String) =
+  ["IO", "Exn", "Fail", "Break", "Continue", "Return"]
+
+-- A mask names an effect some operation belongs to, or an ambient one.
+fn mask_label(
+  name : String,
+  env : List(EnvEntry)
+) : Label ! {Solve(Sol), TcFail} =
+  match env of
+    [] =>
+      if elem(name, ambient_effects) then
+        label0(name)
+      else
+        tc_fail(Mismatch("declared effect in mask", name))
+    BOperation(_, _, scheme) :: rest =>
+      match op_label_of(scheme) of
+        Some(label) =>
+          if label.name == name then
+            Label { name = name, args = fresh_effect_args(label.args) }
+          else
+            mask_label(name, rest)
+        None => mask_label(name, rest)
+    _ :: rest => mask_label(name, rest)
+
+-- A handler owns one layer per effect, even if it has several clauses.
+fn discharge_layer(row : Solve.Row, effects : List(String)) : Solve.Row =
+  foldl(remove_layer, row, unique_strings(effects))
+
+-- | Remove one handled effect while preserving the row tail.
+pub fn remove_layer(row : Solve.Row, name : String) : Solve.Row =
+  row_open(remove_label(row.labels, name), row.tail)
+
+fn remove_label(labels : List(Label), name : String) : List(Label) =
+  match labels of
+    [] => []
+    label :: rest =>
+      if label.name == name then
+        rest
+      else
+        Cons(label, remove_label(rest, name))
+
+fn list_type(item : VTy) : VTy = VCon("List", [item])
+
+alias Infer = {Solve(Sol), TcFail, Fresh, Writer(Evidence)}
+
+fn check_vector(
+  args : List(Sp(Expr)),
+  domains : List(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Infer} =
+  match (args, domains) of
+    ([], []) => ()
+    (arg :: rest, t :: ts) =>
+      check_expr(arg, t, ambient, scope)
+      check_vector(rest, ts, ambient, scope)
+    _ => tc_fail(Mismatch("argument count", "arity"))
+
+-- Concrete siblings can constrain a lambda's parameter types. Check them
+-- first, then emit the buffered evidence in syntax order for trace parity.
+fn check_arguments(
+  args : List(Sp(Expr)),
+  domains : List(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Infer} =
+  match (args, domains) of
+    ([], []) => ()
+    (arg :: rest, t :: ts) =>
+      match arg.node of
+        ELam(_, _) =>
+          let pending = prepare_args(rest, ts, ambient, scope)
+          check_expr(arg, t, ambient, scope)
+          finish_args(pending, ambient, scope)
+        _ =>
+          check_expr(arg, t, ambient, scope)
+          check_arguments(rest, ts, ambient, scope)
+    _ => tc_fail(Mismatch("argument count", "arity"))
+
+type PendingArg = Deferred(Sp(Expr), VTy) | CheckedArg(List(Evidence))
+
+fn checked_events(
+  arg : Sp(Expr),
+  expected : VTy,
+  ambient : Solve.Row,
+  scope : InferScope
+) : List(Evidence) ! {Infer} =
+  -- Defaulting waits for the full declaration, even when source
+  -- evidence is buffered for a deferred lambda or duplicated alternative.
+  let events = snd(run_writer(\() -> check_expr(arg, expected, ambient, scope)))
+  let (required, ordered) = partition(
+      \(event) -> match event of { DefaultInt(_) | DefaultNeg(_) => true, _ => false },
+      events,
+    )
+  tells(required)
+  ordered
+
+fn prepare_args(
+  args : List(Sp(Expr)),
+  domains : List(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : List(PendingArg) ! {Infer} =
+  match (args, domains) of
+    ([], []) => []
+    (arg :: rest, t :: ts) =>
+      let pending =
+        match arg.node of
+          ELam(_, _) => Deferred(arg, t)
+          _ => CheckedArg(checked_events(arg, t, ambient, scope))
+      Cons(pending, prepare_args(rest, ts, ambient, scope))
+    _ => tc_fail(Mismatch("argument count", "arity"))
+
+fn finish_args(
+  pending : List(PendingArg),
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Infer} =
+  match pending of
+    [] => ()
+    arg :: rest =>
+      match arg of
+        Deferred(sp, t) => check_expr(sp, t, ambient, scope)
+        CheckedArg(events) => tells(events)
+      finish_args(rest, ambient, scope)
+
+-- A saturated call can solve its result before checking arguments. Partial
+-- applications retain their latent row until the last argument is supplied.
+fn apply_expr(
+  ty : VTy,
+  call : (Span, List(Sp(Expr))),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let (span, args) = call
+  match open_poly(ty) of
+    VUsage(body, _) => apply_expr(body, call, expected, ambient, scope)
+    VThunk(CFun(domains, CRet(ret, effects))) =>
+      let count = length(args)
+      if count < length(domains) then
+        check_arguments(args, take(count, domains), ambient, scope)
+        v_fun(drop(count, domains), c_ret(ret, effects))
+      else
+        match expected of
+          Some(t) => subsume(ret, t)
+          None => ()
+        check_arguments(args, domains, ambient, scope)
+        if (not(is_nil(scope.inputs.rows)) && not(is_nil(effects.labels))) then
+          tell(Performed(span, effects.labels))
+        link_call_row(effects, scope.env)
+        handle link_declared(ambient, effects, scope.inputs) with
+          never tc_abort(err) =>
+            let at =
+              match args of
+                [x] => x.span
+                _ => span
+            fail_at(if is_nil(args) then "E5006" else "E1022", at, show(err))
+          return _ => ()
+        handle row_absorb(ambient, effects) with
+          never tc_abort(err) =>
+            match err of
+              RowMismatch(a, b) if not(is_nil(scope.inputs.rows)) =>
+                tc_fail(RowMismatchAt(span.lo, span.hi, a, b))
+              Mismatch(_, _) =>
+                match args of
+                  [arg] => fail_at("E1022", arg.span, show(err))
+                  _ => fail_at("E5006", span, show(err))
+              _ => tc_fail(err)
+          return _ => ()
+        ret
+    other =>
+      let arg_tys = infer_exprs(args, ambient, scope)
+      let result = fresh_ty_meta()
+      let performed = row_open([], fresh_row_meta())
+      handle unify_v(other, v_fun(arg_tys, c_ret(result, performed))) with
+        never tc_abort(err) =>
+          match err of
+            Mismatch(_, _) =>
+              fail_at("E1017", span, "cannot call a non-function")
+            _ => tc_fail(err)
+        return _ => ()
+      link_call_row(performed, scope.env)
+      row_absorb(ambient, performed)
+      result
+
+-- `ambient` is the row the enclosing computation may perform in. Only a call
+-- adds to it, and it adds by absorption rather than equality, so a pure callee
+-- is admissible wherever an effectful one is. A lambda is the one place the
+-- ambient row stops: its body performs when the thunk is forced, not where it
+-- is written, so it is checked against a row of its own.
+fn synth_expr(
+  sp : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  infer_mode(sp, None, ambient, scope)
+
+-- Whether elaborating the expression again at each use repeats no effect, no
+-- computation and no observable identity.
+fn plain_value(e : Sp(Expr)) : Bool =
+  match e.node of
+    EInt(_, _) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EStr(_) => true
+    EVar(_) | ELam(_, _) => true
+    EAnn(inner, _) => plain_value(inner)
+    ETuple(parts) | EUnboxedTuple(parts) | EList(parts) =>
+      all(plain_value, parts)
+    _ => false
+
+-- Whether the name is bound inside the enclosing declaration.
+fn bound_locally(name : String, env : List(EnvEntry)) : Bool =
+  match env of
+    [] => false
+    BValue(key, _, Global(_), _) :: rest =>
+      not(key == name) && bound_locally(name, rest)
+    BValue(key, _, _, _) :: rest => key == name || bound_locally(name, rest)
+    _ :: rest => bound_locally(name, rest)
+
+-- A binding takes more than one type only when it is a value that mentions no
+-- enclosing local. Anything else keeps the one type its uses agree on, though
+-- its effect rows still generalize.
+fn fixed_types(value : Sp(Expr), ty : VTy, env : List(EnvEntry)) : List(VTy) =
+  let closed = not(any(\(n) -> bound_locally(n, env), variable_names(value)))
+  if plain_value(value) && closed then
+    []
+  else
+    [ty]
+
+-- A local function stays monomorphic in a variable that a class goal still
+-- mentions. The goal is answered where a later use grounds the variable, or
+-- by the enclosing declaration's own assumptions.
+fn bound_value(
+  value : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : (VTy, List(VTy)) ! {Infer} =
+  match value.node of
+    ELam(_, _) =>
+      let (ty, log) = run_writer(\() -> synth_expr(value, ambient, scope))
+      tells(log)
+      (ty, concat_map(goal_types, log))
+    _ => (synth_expr(value, ambient, scope), [])
+
+fn goal_types(ev : Evidence) : List(VTy) =
+  concat_map(\(u : Use) -> map(\(g : Goal) -> g.arg, u.goals), evidence_use(ev))
+
+fn owing(
+  owed : List(VTy),
+  held : (List(Int), List(Int))
+) : (List(Int), List(Int)) ! {Solve(Sol)} =
+  let (tys, rows) = held
+  (append(concat_map(\(t) -> free_ty_metas_v(zonk_v(t)), owed), tys), rows)
+
+fn fresh_rigid(hint : String) : Name(TyVarSpace) ! {Fresh} =
+  bound_name(fresh_binder(hint))
+
+fn check_expr(
+  sp : Sp(Expr),
+  wanted : VTy,
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Infer} =
+  let expected = zonk_head(wanted)
+  match expected of
+    VRowForall(b, body) =>
+      let (tys, rows) = held_metas(ambient, scope.env)
+      let rigid = fresh_binder(b.hint)
+      let opening = subst_row(
+          subst_empty,
+          bound_name(b),
+          row_open([], TailVar(bound_name(rigid))),
+        )
+      check_expr(sp, apply_v(opening, body), ambient, scope)
+      check_scoped(
+          sp,
+          append(tys, free_ty_metas_v(body)),
+          append(rows, free_row_metas_v(body)),
+          name_id(bound_name(rigid)),
+        )
+    VForall(b, body) =>
+      let (tys, rows) = held_metas(ambient, scope.env)
+      let rigid = fresh_rigid(b.hint)
+      let opening = subst_ty(subst_empty, bound_name(b), VVar(rigid))
+      check_expr(sp, apply_v(opening, body), ambient, scope)
+      check_scoped(
+          sp,
+          append(tys, free_ty_metas_v(body)),
+          append(rows, free_row_metas_v(body)),
+          name_id(rigid),
+        )
+    _ =>
+      let found = infer_mode(sp, Some(expected), ambient, scope)
+      handle (check_boundary(found, expected, scope.constructors.ordered)) with
+        never tc_abort(err) =>
+          match err of
+            DimensionMismatch(_, _) | RowMismatch(_, _) =>
+              fail_at("E1998", sp.span, show(err))
+            Mismatch(a, b) =>
+              if nested_usage(expected) || nested_usage(found) then
+                fail_at("E1998", sp.span, show(err))
+              else
+                tc_fail(MismatchAt(sp.span.lo, sp.span.hi, a, b))
+            _ => tc_fail(err)
+        return v => v
+
+fn nested_usage(t) =
+  match t of
+    VCon(_, xs) => any(qualified_usage, xs)
+    _ => false
+
+fn qualified_usage(t) =
+  match t of
+    VUsage(_, _) => true
+    _ => false
+
+fn check_boundary(found, expected, ctors) =
+  match (found, expected) of
+    (VCon(a, xs), VCon(b, ys)) if a == b && length(xs) == length(ys) && (any(qualified_usage, xs) || any(qualified_usage, ys)) =>
+      stored_arguments(ctors, a, xs, ys)
+    _ => subsume(found, expected)
+
+-- At function boundaries the domain flows from the context to the value.
+-- Effects must still unify exactly. Nominal arguments stay invariant until
+-- the defining declaration has supplied variance evidence.
+fn subsume(found : VTy, expected : VTy) : Unit ! {Fresh, Solve(Sol), TcFail} =
+  let actual = zonk_head(found)
+  let wanted = zonk_head(expected)
+  match (actual, wanted) of
+    (VUsage(body, _), _) => subsume(body, wanted)
+    (_, VUsage(body, _)) => subsume(actual, body)
+    (_, VRowForall(b, body)) =>
+      let outer = VTuple([zonk_v(actual), body])
+      let rigid = fresh_binder(b.hint)
+      let opening = subst_row(
+          subst_empty,
+          bound_name(b),
+          row_open([], TailVar(bound_name(rigid))),
+        )
+      subsume(actual, apply_v(opening, body))
+      check_escape(
+          free_ty_metas_v(outer),
+          free_row_metas_v(outer),
+          name_id(bound_name(rigid)),
+        )
+    (_, VForall(b, body)) =>
+      let outer = VTuple([zonk_v(actual), body])
+      let rigid = fresh_rigid(b.hint)
+      let opening = subst_ty(subst_empty, bound_name(b), VVar(rigid))
+      subsume(actual, apply_v(opening, body))
+      check_escape(
+          free_ty_metas_v(outer),
+          free_row_metas_v(outer),
+          name_id(rigid),
+        )
+    (VForall(_, _), _) | (VRowForall(_, _), _) =>
+      subsume(open_poly(actual), wanted)
+    (VThunk(CFun(xs, CRet(a, r))), VThunk(CFun(ys, CRet(b, s)))) =>
+      subsume_each(ys, xs)
+      unify_row(r, s)
+      subsume(a, b)
+    (VTuple(xs), VTuple(ys)) => subsume_each(xs, ys)
+    _ => unify_v(actual, wanted)
+
+fn subsume_each(
+  xs : List(VTy),
+  ys : List(VTy)
+) : Unit ! {Fresh, Solve(Sol), TcFail} =
+  match (xs, ys) of
+    ([], []) => ()
+    (x :: rest, y :: more) =>
+      subsume(x, y)
+      subsume_each(rest, more)
+    _ => tc_fail(Mismatch("type vector", "arity"))
+
+-- Older metavariables must never carry a local rigid variable out of scope.
+fn check_scoped(sp : Sp(Expr), tys, rows, scope) =
+  handle check_escape(tys, rows, scope) with
+    never tc_abort(err) =>
+      match err of
+        Mismatch(_, reason) if reason == "escaping type" =>
+          let at =
+            match sp.node of
+              ELam(_, body) => body.span
+              _ => sp.span
+          fail_at("E1022", at, reason)
+        _ => fail_at("E1998", sp.span, show(err))
+    return _ => ()
+
+fn open_poly(t : VTy) : VTy ! {Solve(Sol)} =
+  match zonk_head(t) of
+    VRowForall(b, body) =>
+      open_poly(instantiate(Scheme { tyvars = [], rowvars = [b], body = body }))
+    VForall(b, body) =>
+      open_poly(instantiate(Scheme { tyvars = [b], rowvars = [], body = body }))
+    other => other
+
+-- | Check an expression under an expected type and ambient effects.
+pub fn in_context(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match expected of
+    None => synth_expr(sp, ambient, scope)
+    Some(t) =>
+      check_expr(sp, t, ambient, scope)
+      t
+
+fn given_numeric(t : VTy, env : List(EnvEntry)) : Bool =
+  match env of
+    [] => false
+    BGiven(goals) :: _ =>
+      match position(\(g) -> g.cls == "Num" && g.arg == t, goals) of
+        Some(_) => true
+        None => false
+    _ :: rest => given_numeric(t, rest)
+
+fn integer_type(
+  at : Int,
+  target : String,
+  suffix : Suffix,
+  expected : Option(VTy),
+  env : List(EnvEntry)
+) : VTy ! {Writer(Evidence)} =
+  match suffix of
+    SufI64 => long_vty
+    SufU64 => word_vty
+    SufNone =>
+      match expected of
+        Some(VFloat) => VFloat
+        Some(VCon(name, [])) =>
+          if name == "I64" || name == "U64" then
+            VCon(name, [])
+          else
+            VInt
+        Some(VVar(v)) =>
+          if given_numeric(VVar(v), env) then
+            tell_use(
+                Use {
+                  at = at,
+                  name = target,
+                  local = None,
+                  goals = [Goal { cls = "Num", arg = VVar(v) }],
+                  chosen = []
+                },
+              )
+            VVar(v)
+          else
+            VInt
+        _ => VInt
+
+-- Synthetic calls have no source occurrence. Their operands retain their
+-- original spans, so dictionary evidence still points at the written use.
+fn generated(node : Expr) : Sp(Expr) =
+  Sp {
+    node = node,
+    span = Span { lo = 0, hi = 0 },
+    synth = true
+  }
+
+-- | Build a call introduced by desugaring.
+pub fn generated_call(name : String, args : List(Sp(Expr))) : Sp(Expr) =
+  generated(ECall(generated(EVar(name)), args))
+
+fn interpolation_parts(
+  args : List(Sp(Expr)),
+  display : String
+) : List(Sp(Expr)) =
+  match args of
+    [] => []
+    text :: rest =>
+      let more =
+        match rest of
+          [] => []
+          hole :: tail =>
+            Cons(
+                generated_call(display, [hole]),
+                interpolation_parts(tail, display),
+              )
+      match text.node of
+        EStr(literal) =>
+          if literal == "" then
+            more
+          else
+            Cons(text, more)
+        _ => Cons(text, more)
+
+fn join_parts(parts : List(Sp(Expr)), join : String) : Sp(Expr) ! {TcFail} =
+  match parts of
+    [] => tc_fail(Mismatch("interpolation", "empty"))
+    [part] => part
+    part :: rest => generated_call(join, [part, join_parts(rest, join)])
+
+-- Interpolation expands to pure display calls and a right-associated
+-- concatenation. Each hole accepts an independent type.
+fn infer_interpolation(
+  args : List(Sp(Expr)),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let display = gensym("@")
+  let join = gensym("@")
+  let result = c_ret(VString, row_closed([]))
+  let a = fresh_binder("a")
+  let printer = Scheme {
+    tyvars = [a],
+    rowvars = [],
+    body = v_fun([VVar(bound_name(a))], result)
+  }
+  let combine = mono(v_fun([VString, VString], result))
+  let local = env_put(display, printer, env_put(join, combine, scope.env))
+  let expanded = join_parts(interpolation_parts(args, display), join)
+  let inner = with_bindings(scope, local)
+  if scope.record_types then
+    let ty = VString
+    let events = checked_events(expanded, ty, ambient, inner)
+    tells(map(\(ev) -> interpolation_event(ev, display, join), events))
+    ty
+  else
+    synth_expr(expanded, ambient, inner)
+
+-- The private helpers exist only in the inference scope. Replace their
+-- checked occurrences with the resolved primitives, leaving holes alone.
+fn interpolation_event(ev : Evidence, display : String, join : String) =
+  match ev of
+    NodeType(sp, t) =>
+      match sp.node of
+        EVar(n) if n == display =>
+          NodeType({ sp | node = EMarker("interp") }, t)
+        EVar(n) if n == join => NodeType({ sp | node = EVar("concat") }, t)
+        _ => ev
+    _ => ev
+
+-- The solver owns the cell type. The declaration packet only identifies
+-- its private effect, which can also occur in an open callback argument.
+fn cell_label(name : String, env : List(EnvEntry)) : String ! {Fresh} =
+  match env of
+    [] => gensym("Var@{name}@")
+    BCells(cells) :: _ =>
+      match filter(\(pair) -> fst(pair) == name, cells) of
+        [(_, JStr(label))] => label
+        -- A fresh local label keeps distinct bindings disjoint. An
+        -- escaping label still has to pass the structural comparison.
+        _ => gensym("Var@{name}@")
+    _ :: rest => cell_label(name, rest)
+
+-- | Wrap a body in a lambda with one state parameter.
+pub fn state_lambda(state : String, body : Sp(Expr)) : Sp(Expr) =
+  let p =
+    Param {
+      name = state,
+      pat = None,
+      ty = None,
+      is_borrow = false,
+      dflt = None
+    }
+  generated(ELam([p], body))
+
+-- A mutable local is a private state handler. Reads and writes share one
+-- monomorphic cell type. The initializer runs in the enclosing environment.
+fn infer_cell(
+  name : String,
+  init : Sp(Expr),
+  body : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  -- Match the private operation ABI in prism-syntax. A cell clause
+  -- returns a transformer, so the backend must defer pending cleanup
+  -- until that transformer applies the continuation.
+  let id = gensym("@")
+  let get = "get@{name}{id}"
+  let put = "set@{name}{id}"
+  let owner = cell_label(name, scope.env)
+  let cell = fresh_ty_meta()
+  let cell_row = row_closed([Label { name = owner, args = [cell] }])
+  if scope.record_types then
+    tell(CellOps(CellInfo { owner = owner, read = get, write = put }))
+  let initial = checked_events(init, cell, ambient, scope)
+  let read = mono(v_fun([VUnit], c_ret(cell, cell_row)))
+  let write = mono(v_fun([cell], c_ret(VUnit, cell_row)))
+  let ops =
+    env_put_operation(get, read, env_put_operation(put, write, scope.env))
+  let local = Cons(BValue(name, mono(cell), Mutable(get, put), []), ops)
+  let state = gensym("@")
+  let k = gensym("@")
+  let value = gensym("@")
+  let x = generated(EVar(state))
+  let v = generated(EVar(value))
+  let read_body = generated(ECall(generated_call(k, [x]), [x]))
+  let write_body = generated(ECall(generated_call(k, [generated(EUnit)]), [v]))
+  let arms = [
+      HOp(get, [value], k, state_lambda(state, read_body)),
+      HOp(put, [value], k, state_lambda(state, write_body)),
+      HReturn(value, state_lambda(state, v)),
+    ]
+  tell(Applied("Let"))
+  -- A private cell is a fixed capability, outside the residual tail
+  -- shared with caller-supplied actions.
+  let inside = row_open(append(cell_row.labels, ambient.labels), ambient.tail)
+  let handled = infer_handle(
+      body,
+      arms,
+      (false, body.span),
+      inside,
+      with_bindings(scope, local),
+    )
+  tell(Applied("Call"))
+  tell(Applied("Var"))
+  if scope.record_types then
+    tell(NodeType(generated(EHandle(body, arms, false)), handled))
+  tells(initial)
+  let result = fresh_ty_meta()
+  let effects = row_open([], fresh_row_meta())
+  unify_v(handled, v_fun([cell], c_ret(result, effects)))
+  row_absorb(ambient, effects)
+  result
+
+-- | Whether the expression leaves (`breaking`) or restarts its enclosing
+-- loop. Control keywords bind to the innermost loop.
+pub fn uses_control(e : Sp(Expr), breaking : Bool) : Bool =
+  match e.node of
+    EBreak => breaking
+    EContinue => not(breaking)
+    ELoop(_) | EFor(_, _, _, _) | EWhile(_, _) => false
+    _ => control_in(expr_children(e), breaking)
+
+fn control_in(es : List(Sp(Expr)), breaking : Bool) : Bool =
+  match es of
+    [] => false
+    e :: rest => uses_control(e, breaking) || control_in(rest, breaking)
+
+fn control_open(used : Bool) : Unit ! {Writer(Evidence)} =
+  if used then
+    tell(Applied("Handle"))
+
+fn control_close(used : Bool) : Unit ! {Writer(Evidence)} =
+  if used then
+    tell(Applied("Unit"))
+    tell(Applied("Unit"))
+
+-- The iteration handler catches continue and the outer handler catches
+-- break. An unconditional driver without a break has a bottom result.
+fn infer_loop(
+  cond : Option(Sp(Expr)),
+  body : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let exits = uses_control(body, true)
+  let skips = uses_control(body, false)
+  control_open(exits)
+  tell(Applied("Call"))
+  tell(Applied("Var"))
+  match cond of
+    Some(test) =>
+      tell(Applied("Lam"))
+      check_expr(test, VBool, ambient, scope)
+    None =>
+      if exits then
+        tell(Applied("Lam"))
+        tell(Applied("Bool"))
+  tell(Applied("Lam"))
+  control_open(skips)
+  let inner =
+    if exits || skips then
+      row_open(ambient.labels, fresh_row_meta())
+    else
+      ambient
+  let _ignored = synth_expr(body, inner, scope)
+  if exits || skips then
+    let handled = append(
+        if exits then ["Break"] else [],
+        if skips then ["Continue"] else [],
+      )
+    row_absorb(ambient, discharge_layer(zonk_row(inner), handled))
+  control_close(skips)
+  control_close(exits)
+  match cond of
+    None if not(exits) => fresh_ty_meta()
+    _ => VUnit
+
+fn has_cell(env : List(EnvEntry)) : Bool @ {bounded_stack, noalloc} =
+  match env of
+    [] => false
+    BValue(_, _, Mutable(_, _), _) :: _ => true
+    _ :: rest => has_cell(rest)
+
+fn plain_bound(e : Sp(Expr)) : Bool =
+  match e.node of
+    EInt(_, _) | EVar(_) => true
+    EBin(op, a, b) =>
+      (op == "+" || op == "-") && plain_bound(a) && plain_bound(b)
+    _ => false
+
+fn counted_bounds(
+  seq : Sp(Expr),
+  quals : List(Qual),
+  body : Sp(Expr),
+  env : List(EnvEntry)
+) : Option((Sp(Expr), Sp(Expr))) =
+  match (seq.node, quals) of
+    (ECall(Sp { node = EVar(n), .. }, [lo, hi]), []) =>
+      if (n == "srange"
+          && has_cell(env)
+          && plain_bound(lo)
+          && plain_bound(hi)
+          && not(uses_control(body, false))) then
+        Some((lo, hi))
+      else
+        None
+    _ => None
+
+-- Evaluate both bounds before introducing the source binder, as in the
+-- counted range expansion. Only the original operands carry references.
+fn counted_loop(
+  name : String,
+  lo : Sp(Expr),
+  hi : Sp(Expr),
+  body : Sp(Expr)
+) : Sp(Expr) ! {Fresh} =
+  let index = gensym("@")
+  let limit = gensym("@")
+  let read = generated(EVar(index))
+  let cond = generated(EBin("<", read, generated(EVar(limit))))
+  let next = generated(EBin("+", read, generated(EInt("1", SufNone))))
+  let step = generated(EAssign(index, next))
+  let action = generated(ELet(gensym("@"), generated(EAnn(body, TyUnit)), step))
+  let driver = generated(EWhile(cond, generated(ELet(name, read, action))))
+  let bounded = generated(ELet(limit, generated(EAnn(hi, TyInt)), driver))
+  generated(EVarDecl(index, generated(EAnn(lo, TyInt)), bounded))
+
+fn qualify(
+  q : Qual,
+  body : Sp(Expr),
+  guard_fn : String,
+  test_fn : String
+) : Sp(Expr) =
+  match q of
+    QBind(n, v) => generated(ELet(n, v, body))
+    QGuard(g) =>
+      let test = generated_call(test_fn, [
+          generated(ELam([], generated_call(guard_fn, [g]))),
+        ])
+      generated(EIf(test, body, generated(EUnit)))
+
+-- lint: allow(L0103)
+fn infer_for(
+  name : String,
+  seq : Sp(Expr),
+  quals : List(Qual),
+  body : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let run = generated(ECall(seq, [generated(EUnit)]))
+  let binder = fresh_binder("a")
+  let elem = VVar(bound_name(binder))
+  let emit = gensym("@")
+  let op =
+    Scheme {
+      tyvars = [binder],
+      rowvars = [],
+      body = v_fun([elem], c_ret(VUnit, row_closed([
+          Label { name = "Emit", args = [elem] },
+        ])))
+    }
+  let guard_fn = gensym("@")
+  let test_fn = gensym("@")
+  let inner =
+    foldr(\(q, acc) -> qualify(q, acc, guard_fn, test_fn), body, quals)
+  let guard_ty =
+    mono(v_fun([VBool], c_ret(VUnit, row_closed([label0("Fail")]))))
+  let tail = fresh_binder("e")
+  let residual = TailVar(bound_name(tail))
+  let thunk = v_fun([], c_ret(VUnit, row_open([label0("Fail")], residual)))
+  let test_ty = Scheme {
+    tyvars = [],
+    rowvars = [tail],
+    body = v_fun([thunk], c_ret(VBool, row_open([], residual)))
+  }
+  let local = env_put(test_fn, test_ty, env_put(guard_fn, guard_ty, scope.env))
+  let exits = uses_control(inner, true)
+  let skips = uses_control(inner, false)
+  let skip = loop_continue_op
+  let skip_ty = mono(v_fun([], c_ret(VUnit, row_closed([label0("Continue")]))))
+  let scoped = env_put_operation(skip, skip_ty, local)
+  let action =
+    if skips then
+      generated(
+          EHandle(
+              inner,
+              [
+                  HNever(skip, [], generated(EUnit)),
+                  HReturn(gensym("@"), generated(EUnit)),
+                ],
+              false,
+            ),
+        )
+    else
+      inner
+  let done = HReturn(gensym("@"), generated(EUnit))
+  control_open(exits)
+  let driver_row =
+    if exits then
+      row_open(ambient.labels, fresh_row_meta())
+    else
+      ambient
+  let result = infer_handle(
+      run,
+      [HOnce(emit, [name], action), done],
+      (false, action.span),
+      driver_row,
+      with_bindings(scope, env_put_operation(emit, op, scoped)),
+    )
+  if exits then
+    row_absorb(ambient, remove_layer(zonk_row(driver_row), "Break"))
+  control_close(exits)
+  -- The loop is recorded as the handlers it stands for, over the stream
+  -- operation the source can also name.
+  if scope.record_types then
+    let driver =
+      generated(EHandle(run, [HOnce("emit", [name], action), done], false))
+    tell(NodeType(driver, result))
+    if exits then
+      let unit = generated(EUnit)
+      tells([NodeType(unit, VUnit), NodeType(unit, VUnit)])
+      tell(
+          NodeType(
+              generated(
+                  EHandle(
+                      driver,
+                      [HNever(loop_break_op, [], unit), done],
+                      false,
+                    ),
+                ),
+              result,
+            ),
+        )
+  result
+
+-- How a container answers the index sugar: its key and element types and
+-- the function an access calls. A container that takes a literal coordinate
+-- pair names a second function for it.
+type Indexed = Indexed {
+  key: VTy,
+  elem: VTy,
+  access: String,
+  planar: Option(String)
+}
+
+fn index_plain(key : VTy, elem : VTy, access : String) : Indexed =
+  Indexed { key = key, elem = elem, access = access, planar = None }
+
+fn index_planar(access : String, planar : String) : Indexed =
+  Indexed {
+    key = VCon("List", [VInt]),
+    elem = VFloat,
+    access = access,
+    planar = Some(planar)
+  }
+
+fn indexed(t : VTy, writing : Bool) : Indexed ! {TcFail} =
+  let pick = \(c : IndexCalls) -> if writing then c.write else c.read
+  let hidden = \(c : IndexCalls) -> index_spelling(index_grid_path, pick(c))
+  match t of
+    VCon(n, [elem]) if n == "List" => index_plain(VInt, elem, pick(index_list))
+    VCon(n, [elem]) if n == "Array" =>
+      index_plain(VInt, elem, pick(index_array))
+    VCon(n, [elem]) if n == "HashMap" =>
+      index_plain(VString, elem, pick(index_hashmap))
+    VCon(n, []) if n == "FloatBuf" =>
+      index_plain(VInt, VFloat, pick(index_float_buf))
+    VCon(n, []) if n == "IntBuf" =>
+      index_plain(VInt, long_vty, pick(index_int_buf))
+    VCon(n, []) if n == "Data.Matrix.Matrix" =>
+      index_planar(pick(index_matrix), pick(index_matrix_pair))
+    VCon(n, [VFloat, _]) if n == "{index_static_path}.Tensor" =>
+      index_plain(
+          VCon("List", [VInt]),
+          VFloat,
+          index_spelling(index_static_path, pick(index_static)),
+        )
+    VCon(n, []) if n == "Data.Tensor.Tensor" =>
+      index_plain(VCon("List", [VInt]), VFloat, pick(index_tensor))
+    VCon(n, _) if n == grid_type && not(length(grid_extents(t)) == 0) =>
+      index_planar(hidden(index_grid), hidden(index_grid_pair))
+    VString =>
+      if writing then
+        tc_fail(Mismatch("writable container", "String"))
+      else
+        index_plain(VInt, VInt, index_bytes)
+    _ => tc_fail(Mismatch("indexable container", show_vty(t)))
+
+fn infer_index(
+  base : Sp(Expr),
+  key : Sp(Expr),
+  value : Option(Sp(Expr)),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let writing =
+    match value of
+      Some(_) => true
+      None => false
+  tell(Applied(if writing then "IndexSet" else "Index"))
+  let receiver = zonk_v(synth_expr(base, ambient, scope))
+  let rule = indexed(receiver, writing)
+  if scope.record_types then
+    index_call((base, receiver, rule), key, value, ambient, scope)
+  else
+    check_expr(key, rule.key, ambient, scope)
+    match value of
+      None =>
+        row_absorb(ambient, row_closed([label0("Fail")]))
+        rule.elem
+      Some(v) =>
+        check_expr(v, rule.elem, ambient, scope)
+        receiver
+
+let grid_type : String = "Data.Grid.Tensor"
+
+let extent_type : String = "Data.Grid.Dim"
+
+-- A square of the largest extent still addresses its cells in a signed
+-- byte offset.
+let extent_limit : Int = 1073741823
+
+fn vector_literal(expected : Option(VTy)) : Bool =
+  match expected of
+    Some(VCon(n, [_, _])) => n == "Data.Vec.Vec"
+    _ => false
+
+fn check_extent(dim, size, span) =
+  handle unify_v(dim, VNat(size)) with
+    never tc_abort(err) => fail_at("E1998", span, show(err))
+    return _ => ()
+
+fn extent_wanted(t : VTy) : Bool =
+  match t of
+    VCon(n, [_]) => n == extent_type
+    _ => false
+
+-- A plain literal where an extent is wanted is that extent: the name of
+-- the constructor wrapping it, its size, and the dimension it fixes.
+fn extent_literal(
+  text : String,
+  suffix : Suffix,
+  expected : Option(VTy),
+  ctors : List(CtorInfo)
+) : Option((String, Int, VTy)) =
+  match (suffix, expected, parse_int(text)) of
+    (SufNone, Some(VCon(n, [dim])), Some(size)) if n == extent_type && size <= extent_limit =>
+      match (find(
+            \(c : CtorInfo) -> c.parent == extent_type && c.refusal == None,
+            ctors,
+          )) of
+        Some(c) => Some((c.name, size, dim))
+        None => None
+    _ => None
+
+fn grid_extent(labels : List(Label), axis : String) : List(Int) =
+  match labels of
+    [] => []
+    Label { name = n, args = [VNat(size)] } :: _ if n == axis => [size]
+    _ :: rest => grid_extent(rest, axis)
+
+-- The height and width a grid's shape fixes, or nothing when the shape
+-- leaves either open. Storage order is not the order of the labels.
+fn grid_extents(t : VTy) : List(Int) =
+  match t of
+    VCon(n, [VFloat, VRow(shape)]) if n == grid_type =>
+      match ((grid_extent(shape.labels, "y"), grid_extent(shape.labels, "x"))) of
+        ([h], [w]) => [h, w]
+        _ => []
+    _ => []
+
+-- An indexed access is a call of the container's accessor on the receiver,
+-- which is evaluated once and before the key. A literal coordinate pair of
+-- a matrix passes its two coordinates directly.
+fn index_call(
+  held : (Sp(Expr), VTy, Indexed),
+  key : Sp(Expr),
+  value : Option(Sp(Expr)),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let (base, receiver, rule) = held
+  let (name, coordinates) =
+    match (rule.planar, key.node) of
+      (Some(planar), EList([row, column])) => (planar, [row, column])
+      _ => (rule.access, [key])
+  let slot = gensym("@indexed")
+  let written =
+    match value of
+      Some(v) => [v]
+      None => []
+  let extents =
+    map(\(n) -> generated(EInt(show(n), SufNone)), grid_extents(receiver))
+  let call = generated_call(
+      name,
+      Cons(
+          generated(EVar(slot)),
+          append(coordinates, append(written, extents)),
+        ),
+    )
+  let inner = with_bindings(scope, local_put(slot, mono(receiver), scope.env))
+  let ty = synth_expr(call, ambient, inner)
+  tell(NodeType(generated(ELet(slot, base, call)), ty))
+  ty
+
+-- Installation expressions execute before the action and exactly once.
+-- Give each its own lexical binding before recording the typed children.
+fn installed_value(arm : HandlerArm) =
+  match arm of
+    HVal(_, _) => true
+    _ => false
+
+fn install_values(
+  body : Sp(Expr),
+  arms : List(HandlerArm),
+  partial : Bool
+) : Sp(Expr) ! {Fresh} =
+  match filter(installed_value, arms) of
+    HVal(name, init) :: _ =>
+      let key = gensym("@")
+      let rest = map(
+          \(a) -> match a of { HVal(op, _) if op == name => HOnce(op, [], generated(EVar(key))), _ => a },
+          arms,
+        )
+      generated(ELet(key, init, install_values(body, rest, partial)))
+    _ => generated(EHandle(body, arms, partial))
+
+fn infer_mode(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match sp.node of
+    EHandle(body, arms, partial) if scope.record_types && any(installed_value, arms) =>
+      infer_mode(install_values(body, arms, partial), expected, ambient, scope)
+    _ => record_node(sp, expected, ambient, scope)
+
+-- Each alternative is checked under its own pattern bindings.
+fn checked_arms(a : Arm) =
+  match a.pat.node of
+    POr(ps) => map(\(p) -> { a | pat = p }, ps)
+    _ => [a]
+
+fn record_node(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let ty = infer_node(sp, expected, ambient, scope)
+  if scope.record_types then
+    match sp.node of
+      EMatch(x, arms) =>
+        tell(
+            NodeType(
+                { sp | node = EMatch(x, concat_map(checked_arms, arms)) },
+                ty,
+              ),
+          )
+      ECall(
+        Sp { node = EMarker(_), .. },
+        _
+      ) | EPipe(_, _) | EIndexAssign(_, _, _) =>
+        ()
+      EVar(n) if not(cell_ops(n, scope.env) == None) => ()
+      EAssign(_, _) => ()
+      EFor(_, _, _, _) | ENamedHandle(_, _, _) | EInst(_, _) => ()
+      EIndex(_, _) | EIndexSet(_, _, _) => ()
+      EInt(_, _) if extent_wanted(zonk_head(ty)) => ()
+      EMask(name, body) =>
+        let nominal = EMask(nominal_name(name, scope.names), body)
+        tell(NodeType({ sp | node = nominal }, ty))
+      ECall(callee, args) =>
+        match directed_call(callee, args, scope.env) of
+          Some((op, info, rest)) =>
+            let private = generated(EVar(private_op(op, info)))
+            tell(NodeType({ sp | node = ECall(private, rest) }, ty))
+          None => tell(NodeType(sp, ty))
+      _ => tell(NodeType(sp, ty))
+  ty
+
+-- Negate the magnitude before checking the asymmetric signed boundary.
+fn check_magnitude(text, ty : VTy, negative, span : Span) : Unit ! {TcFail} =
+  match ty of
+    VCon(name, []) if name == "I64" || name == "U64" =>
+      match parse_int(text) of
+        Some(n) =>
+          let fits =
+            if name == "I64" then
+              fits_signed(if negative then 0 - n else n)
+            else
+              fits_unsigned(n)
+          if not(fits) then
+            fail_at("E1005", span, "integer literal out of range for {name}")
+        None => fail_at("E1005", span, "invalid integer literal")
+    _ => ()
+
+fn infer_neg(
+  sp : Sp(Expr),
+  value : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  tell(Applied("Neg"))
+  let operand =
+    match value.node of
+      EInt(text, suffix) =>
+        let t = integer_type(sp.span.lo, "<neg>", suffix, expected, scope.env)
+        check_magnitude(text, t, true, sp.span)
+        if scope.record_types then
+          tell(NodeType(value, t))
+        t
+      _ => zonk_v(synth_expr(value, ambient, scope))
+  match operand of
+    VInt | VFloat => operand
+    VCon(n, []) if n == "I64" => operand
+    VCon(n, []) if n == "U64" =>
+      fail_at("E1015", sp.span, "expected a signed operand, found {n}")
+    _ =>
+      tell(DefaultNeg(operand))
+      tell_use(
+          Use {
+            at = sp.span.lo,
+            name = "<neg>",
+            local = None,
+            goals = [Goal { cls = "Num", arg = operand }],
+            chosen = []
+          },
+        )
+      operand
+
+fn infer_let(
+  name : String,
+  pair : (Sp(Expr), Sp(Expr)),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let (value, body) = pair
+  tell(Applied("Let"))
+  let (value_ty, owed) = bound_value(value, ambient, scope)
+  let fixed = append(fixed_types(value, value_ty, scope.env), owed)
+  let value_scheme = generalize_with(
+      value_ty,
+      \() -> owing(fixed, held_metas(ambient, scope.env)),
+    )
+  if scope.record_types then
+    tell(LetScheme(name, value_scheme))
+  in_context(
+      body,
+      expected,
+      ambient,
+      with_bindings(scope, local_put(name, value_scheme, scope.env)),
+    )
+
+fn infer_lambda(
+  params : List(Param),
+  body : Sp(Expr),
+  expected : Option(VTy),
+  scope : InferScope
+) : VTy ! {Infer} =
+  tell(Applied("Lam"))
+  let seeds =
+    row_names_of_params(unique_strings(concat_map(param_rowvars, params)))
+  let (param_tys, local) =
+    infer_annot_params(params, scope.env, scope.names, seeds)
+  match expected of
+    Some(VThunk(CFun(domains, CRet(ret, effects)))) =>
+      unify_arg_vectors(domains, param_tys)
+      check_expr(body, ret, effects, with_bindings(scope, local))
+      v_fun(domains, c_ret(ret, effects))
+    _ =>
+      let inner = row_open([], fresh_row_meta())
+      let result = synth_expr(body, inner, with_bindings(scope, local))
+      v_fun(param_tys, c_ret(result, inner))
+
+fn infer_call(
+  sp : Sp(Expr),
+  pair : (Sp(Expr), List(Sp(Expr))),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let (callee, args) = pair
+  tell(Applied("Call"))
+  match directed_call(callee, args, scope.env) of
+    Some((op, info, rest)) =>
+      tell(Applied("Var"))
+      if callee.synth then
+        ()
+      else
+        tell_use(
+            Use {
+              at = callee.span.lo,
+              name = op,
+              local = None,
+              goals = [],
+              chosen = []
+            },
+          )
+      infer_directed(op, info, rest, ambient, scope)
+    None =>
+      let callee_ty = synth_expr(callee, ambient, scope)
+      if sp.synth then
+        ()
+      else
+        mobility_note(callee, callee_ty, args, scope.env)
+      apply_expr(callee_ty, (sp.span, args), expected, ambient, scope)
+
+fn infer_mask(
+  sp : Sp(Expr),
+  effect_name : String,
+  body : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  tell(Applied("Mask"))
+  let inner = row_open([], fresh_row_meta())
+  let result = synth_expr(body, inner, scope)
+  let body_row = zonk_row(inner)
+  let extra =
+    handle (mask_label(nominal_name(effect_name, scope.names), scope.env)) with
+      never tc_abort(_) =>
+        fail_at("E5007", sp.span, "unknown effect {effect_name}")
+      return value => value
+  row_absorb(ambient, row_open(Cons(extra, body_row.labels), body_row.tail))
+  result
+
+fn infer_node(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match sp.node of
+    EHole(name) =>
+      if (any(
+            \(binding) -> match binding of { BDeferredHoles => true, _ => false },
+            scope.env,
+          )) then
+        fresh_ty_meta()
+      else
+        fail_at("E1021", sp.span, "typed hole ?{name}")
+    EInt(text, suffix) =>
+      match (extent_literal(text, suffix, expected, scope.constructors.ordered)) of
+        Some((ctor, size, dim)) =>
+          check_extent(dim, size, sp.span)
+          synth_expr(generated_call(ctor, [sp]), ambient, scope)
+        None =>
+          tell(Applied("Int"))
+          let t = integer_type(sp.span.lo, "<int>", suffix, expected, scope.env)
+          check_magnitude(text, t, false, sp.span)
+          t
+    EChar(_) =>
+      tell(Applied("Char"))
+      char_vty
+    EField(base, field) =>
+      tell(Applied("FieldAccess"))
+      let obj = synth_expr(base, ambient, scope)
+      let receiver = zonk_v(obj)
+      match receiver of
+        VCon(owner, _) if sum_type(family(scope.constructors, owner)) =>
+          fail_at(
+              "E1023",
+              sp.span,
+              "field projection requires a single constructor",
+            )
+        _ =>
+          handle (field_type(receiver, field, receiver_ctors(scope, receiver))) with
+            never tc_abort(err) => fail_at("E4007", sp.span, show(err))
+            return t => t
+    EFloat(_) =>
+      tell(Applied("Float"))
+      VFloat
+    EBool(_) =>
+      tell(Applied("Bool"))
+      VBool
+    EUnit =>
+      tell(Applied("Unit"))
+      VUnit
+    EStr(_) =>
+      tell(Applied("Str"))
+      VString
+    EInst(Sp { node = EVar(name), span = at, .. }, chosen) =>
+      tell(Applied("Var"))
+      let picks = selected_heads(chosen, scope_items(scope.env), scope.names)
+      let ty = open_selected(name, (at.lo, picks), scope.env)
+      if scope.record_types then
+        tell(NodeType(Sp { node = EVar(name), span = at, synth = false }, ty))
+      ty
+    EVar(name) =>
+      if (sp.synth
+          && sp.span.lo == sp.span.hi
+          && cell_ops(name, scope.env) == None) then
+        tell(Applied("Var"))
+        match lookup_scheme(name, scope.env) of
+          Some(scheme) => instantiate(scheme)
+          None => tc_fail(Mismatch(want_t1_binding, name))
+      else
+        match cell_ops(name, scope.env) of
+          Some((get, _)) =>
+            synth_expr(generated_call(get, [generated(EUnit)]), ambient, scope)
+          None =>
+            tell(Applied("Var"))
+            open_use(name, sp.span.lo, scope.env)
+    _ => infer_control(sp, expected, ambient, scope)
+
+fn infer_control(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match sp.node of
+    EIndex(base, key) => infer_index(base, key, None, ambient, scope)
+    EIndexSet(base, key, value) =>
+      infer_index(base, key, Some(value), ambient, scope)
+    EIndexAssign(base, key, value) =>
+      match base.node of
+        EVar(name) =>
+          synth_expr(
+              generated(EAssign(name, generated(EIndexSet(base, key, value)))),
+              ambient,
+              scope,
+            )
+        _ => tc_fail(Mismatch("mutable indexed binding", "path"))
+    EWhile(cond, body) => infer_loop(Some(cond), body, ambient, scope)
+    ELoop(body) => infer_loop(None, body, ambient, scope)
+    EBreak | EContinue =>
+      let name =
+        match sp.node of
+          EBreak => "Break"
+          _ => "Continue"
+      row_absorb(ambient, row_closed([label0(name)]))
+      tell(Applied("Call"))
+      tell(Applied("Var"))
+      fresh_ty_meta()
+    EFor(name, seq, quals, body) =>
+      match counted_bounds(seq, quals, body, scope.env) of
+        Some((lo, hi)) =>
+          synth_expr(counted_loop(name, lo, hi, body), ambient, scope)
+        None => infer_for(name, seq, quals, body, ambient, scope)
+    EVarDecl(name, init, body) => infer_cell(name, init, body, ambient, scope)
+    EAssign(name, value) =>
+      match cell_ops(name, scope.env) of
+        Some((_, put)) =>
+          synth_expr(generated_call(put, [value]), ambient, scope)
+        None => tc_fail(Mismatch("mutable local", name))
+    EBin(op, left, right) =>
+      tell(Applied("Bin"))
+      infer_bin((op, sp.span), left, right, ambient, scope)
+    ENeg(value) => infer_neg(sp, value, expected, ambient, scope)
+    EIf(cond, yes, no) =>
+      tell(Applied("If"))
+      let ct = synth_expr(cond, ambient, scope)
+      unify_v(ct, VBool)
+      let yt = in_context(yes, expected, ambient, scope)
+      check_expr(no, yt, ambient, scope)
+      yt
+    ELet(name, value, body) =>
+      infer_let(name, (value, body), expected, ambient, scope)
+    ELam(params, body) => infer_lambda(params, body, expected, scope)
+    ECall(Sp { node = EMarker(marker), .. }, args) =>
+      if marker == "interp" then
+        infer_interpolation(args, ambient, scope)
+      else
+        tc_fail(Mismatch("interpolation", marker))
+    ECall(callee, args) =>
+      infer_call(sp, (callee, args), expected, ambient, scope)
+    EPipe(value, callee) =>
+      in_context(
+          Sp { node = ECall(callee, [value]), span = sp.span, synth = true },
+          expected,
+          ambient,
+          scope,
+        )
+    EMatch(scrutinee, arms) =>
+      tell(Applied("Match"))
+      let scrutinee_ty = synth_expr(scrutinee, ambient, scope)
+      let result =
+        match expected of
+          Some(t) => t
+          None => fresh_ty_meta()
+      infer_arms(arms, scrutinee_ty, result, ambient, scope)
+      result
+    EMask(effect_name, body) =>
+      infer_mask(sp, effect_name, body, ambient, scope)
+    EHandle(body, arms, partial) =>
+      infer_handle(body, arms, (partial, sp.span), ambient, scope)
+    ENamedHandle(instance_name, body, arms) =>
+      infer_named_handle((instance_name, sp.span), body, arms, ambient, scope)
+    _ => infer_aggregate(sp, expected, ambient, scope)
+
+fn infer_aggregate(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match sp.node of
+    EList(items) if vector_literal(expected) =>
+      let Some(VCon(_, [item, dim])) = expected
+      else
+        tc_fail(Mismatch("vector", "list"))
+      tell(Applied("List"))
+      check_extent(dim, length(items), sp.span)
+      check_vector(items, map(\(_) -> item, items), ambient, scope)
+      VCon("Data.Vec.Vec", [item, VNat(length(items))])
+    EList(items) =>
+      tell(Applied("List"))
+      let item = fresh_ty_meta()
+      match expected of
+        Some(t) => unify_v(list_type(item), t)
+        None => ()
+      check_vector(items, map(\(_) -> item, items), ambient, scope)
+      list_type(item)
+    ECons(first, rest) =>
+      tell(Applied("Call"))
+      tell(Applied("Var"))
+      let ty = list_type(synth_expr(first, ambient, scope))
+      unify_v(ty, synth_expr(rest, ambient, scope))
+      ty
+    ETuple(items) =>
+      tell(Applied("Tuple"))
+      match expected of
+        Some(VTuple(ts)) =>
+          check_vector(items, ts, ambient, scope)
+          VTuple(ts)
+        _ => VTuple(infer_exprs(items, ambient, scope))
+    EUnboxedTuple(items) =>
+      tell(Applied("UnboxedTuple"))
+      VCon(unboxed_tuple, infer_exprs(items, ambient, scope))
+    EUnboxedRecord(fields) =>
+      tell(Applied("UnboxedRecord"))
+      VCon(
+          unboxed_record(map(\(f : NamedExpr) -> f.name, fields)),
+          infer_exprs(map(\(f : NamedExpr) -> f.value, fields), ambient, scope),
+        )
+    EUnboxedField(base, field) =>
+      tell(Applied("UnboxedField"))
+      unboxed_field_type(zonk_v(synth_expr(base, ambient, scope)), field)
+    ERecord(name, fields) =>
+      tell(Applied("RecordCreate"))
+      match visible_ctor(name, scope.constructors) of
+        Some(info) if any(\(label) -> not(any(\(f) -> f.name == label, fields)), info.fields) =>
+          fail_at("E1008", sp.span, "missing field in {name}")
+        _ => infer_record(name, fields, ambient, scope)
+    ERecordUpdate(base, name, fields) =>
+      tell(Applied("RecordUpdate"))
+      match visible_ctor(name, scope.constructors) of
+        None => tc_fail(Mismatch(want_record_constructor, name))
+        Some(info) =>
+          if sum_type(family(scope.constructors, info.parent)) then
+            fail_at("E1024", sp.span, "spread requires a single constructor")
+          let (_, result) = split_ctor(instantiate(info.scheme))
+          check_expr(base, result, ambient, scope)
+          check_writes(fields, result, ambient, scope)
+          result
+    EPathUpdate(base, updates) =>
+      tell(Applied("RecordUpdatePath"))
+      let result = synth_expr(base, ambient, scope)
+      match field_writes(updates) of
+        None => tc_fail(Mismatch("field assignment", "optic path"))
+        Some(fields) =>
+          check_writes(fields, result, ambient, scope)
+          result
+    EAnn(value, ty) =>
+      tell(Applied("Ann"))
+      let seeds = row_names_of_params(unique_strings(rowvars_of(ty)))
+      let wanted = annot_ty_of(ty, scope.names, seeds)
+      check_expr(value, wanted, ambient, scope)
+      wanted
+    _ => tc_fail(Mismatch("T1 expression", kind_of_expr(sp.node)))
+
+-- Named-method syntax is exported in UFCS form: the operation is the callee
+-- and the instance is the first argument. A value binding of the same name
+-- stops instance lookup, so ordinary lexical shadowing falls through to the
+-- ordinary call rule.
+fn directed_call(
+  callee : Sp(Expr),
+  args : List(Sp(Expr)),
+  env : List(EnvEntry)
+) : Option((String, InstanceInfo, List(Sp(Expr)))) =
+  match (callee.node, args) of
+    (EVar(op), receiver :: rest) =>
+      match receiver.node of
+        EVar(name) =>
+          match instance_get(name, env) of
+            Some(info) => Some((op, info, rest))
+            None => None
+        _ => None
+    _ => None
+
+-- A directed operation instantiates through the vector stored at the named
+-- handler introduction. It performs the instance's private effect, not the
+-- source effect, so only that named handler can discharge it.
+fn infer_directed(
+  op : String,
+  info : InstanceInfo,
+  args : List(Sp(Expr)),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match assoc_get(info.ops, op) of
+    None => tc_fail(Mismatch(want_t1_operation, op))
+    Some(scheme) =>
+      match (op_parts_with(op, scheme, [(info.source_effect, info.args)])) of
+        (params, ret, _effect_name) =>
+          let performed =
+            row_closed([Label { name = info.private_effect, args = info.args }])
+          if scope.record_types then
+            let callee = generated(EVar(private_op(op, info)))
+            tell(NodeType(callee, v_fun(params, c_ret(ret, performed))))
+          let found = infer_exprs(args, ambient, scope)
+          handle unify_arg_vectors(params, found) with
+            never tc_abort(err) =>
+              match (args, err) of
+                ([arg], Mismatch(a, b)) =>
+                  tc_fail(MismatchAt(arg.span.lo, arg.span.hi, a, b))
+                _ => tc_fail(err)
+            return _ => ()
+          row_absorb(ambient, performed)
+          ret
+
+-- The operation a named instance performs in place of the source operation.
+fn private_op(op : String, info : InstanceInfo) : String =
+  "{op}{info.private_effect}"
+
+fn private_arm(a : HandlerArm, info : InstanceInfo) : HandlerArm =
+  match a of
+    HOp(op, ps, k, body) => HOp(private_op(op, info), ps, k, body)
+    HOnce(op, ps, body) => HOnce(private_op(op, info), ps, body)
+    HNever(op, ps, body) => HNever(private_op(op, info), ps, body)
+    _ => a
+
+fn private_alias(op : String, info : InstanceInfo) : Evidence =
+  Aliased(
+      Alias {
+        source = op,
+        source_owner = info.source_effect,
+        name = private_op(op, info),
+        owner = info.private_effect
+      },
+    )
+
+fn unify_arg_vectors(
+  wanted : List(VTy),
+  found : List(VTy)
+) : Unit ! {Solve(Sol), TcFail} =
+  match (wanted, found) of
+    ([], []) => ()
+    (w :: wrest, f :: frest) =>
+      unify_v(w, f)
+      unify_arg_vectors(wrest, frest)
+    _ => tc_fail(Mismatch("operation arity", "call arity"))
+
+-- Link an ordinary callee's latent applied labels to the innermost anonymous
+-- handler frame before the row is absorbed. This is deliberately on the call
+-- row rather than the callee syntax, so function values take the same path.
+fn link_call_row(
+  row : Solve.Row,
+  env : List(EnvEntry)
+) : Unit ! {Solve(Sol), TcFail} =
+  let zonked = zonk_row(row)
+  link_call_labels(zonked.labels, env)
+
+-- A call made directly in a declaration's body performs in the row the
+-- declaration wrote, so a label they share has the written arguments. The
+-- written row stays an upper bound: this settles arguments and adds no label.
+fn link_declared(
+  ambient : Solve.Row,
+  used : Solve.Row,
+  inputs : Inputs
+) : Unit ! {Solve(Sol), TcFail} =
+  if ambient.tail == inputs.ambient then
+    link_declared_labels(zonk_row(used).labels, inputs.declared)
+
+fn link_declared_labels(
+  labels : List(Label),
+  declared : List(Label)
+) : Unit ! {Solve(Sol), TcFail} =
+  match labels of
+    [] => ()
+    label :: rest =>
+      match filter(\(d : Label) -> d.name == label.name, declared) of
+        [only] => unify_arg_vectors(only.args, label.args)
+        _ => ()
+      link_declared_labels(rest, declared)
+
+fn link_call_labels(
+  labels : List(Label),
+  env : List(EnvEntry)
+) : Unit ! {Solve(Sol), TcFail} =
+  match labels of
+    [] => ()
+    label :: rest =>
+      match frame_args(label.name, env) of
+        Some(args) => unify_arg_vectors(args, label.args)
+        None => ()
+      link_call_labels(rest, env)
+
+-- The elementwise traversal is spelled out rather than routed through `map`.
+-- A shared combinator's function slot carries one calling convention for the
+-- whole program, so handing it a performing element rule would settle that
+-- slot for every pure caller of `map` as well. The shape mirrors `map` so the
+-- order the elements are visited in is unchanged.
+-- An unboxed record carries its field names in its spelling, so the
+-- projection is settled by the receiver alone.
+fn unboxed_field_type(receiver : VTy, field : String) : VTy ! {TcFail} =
+  let known =
+    match receiver of
+      VCon(name, types) =>
+        match unboxed_fields(name) of
+          Some(names) => zip(names, types)
+          None => []
+      _ => []
+  match find(\(p : (String, VTy)) -> fst(p) == field, known) of
+    Some((_, ty)) => ty
+    None =>
+      tc_fail(Mismatch("unboxed record with field {field}", show_vty(receiver)))
+
+fn infer_exprs(
+  items : List(Sp(Expr)),
+  ambient : Solve.Row,
+  scope : InferScope
+) : List(VTy) ! {Infer} =
+  match items of
+    [] => []
+    item :: rest =>
+      Cons(synth_expr(item, ambient, scope), infer_exprs(rest, ambient, scope))
+
+fn infer_bin(
+  operator : (String, Span),
+  left : Sp(Expr),
+  right : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let (op, range) = operator
+  let at = range.lo
+  let lt = synth_expr(left, ambient, scope)
+  -- A closed left operand commits arithmetic to its class before the
+  -- right literal can cause a misleading argument mismatch.
+  if elem(op, ["+", "-", "*", "/", "%"]) then
+    let ty = zonk_head(lt)
+    match ty of
+      VBool | VString | VUnit =>
+        let cls =
+          if op == "/" || op == "%" then
+            "Div"
+          else
+            "Num"
+        let goal = Goal { cls = cls, arg = ty }
+        if (is_nil(
+              candidates(class_items(scope_classes(scope.env), goal.cls), goal),
+            )) then
+          tc_fail(MissingOperator(at, range.hi, cls, show_vty(ty)))
+      _ => ()
+  check_expr(right, lt, ambient, scope)
+  if op == "&&" || op == "||" then
+    unify_v(lt, VBool)
+    VBool
+  else
+    let arg = zonk_v(lt)
+    let equality = op == "==" || op == "/=" || op == "!="
+    let ordering = op == "<" || op == "<=" || op == ">" || op == ">="
+    let cls =
+      if equality then
+        "Eq"
+      elif ordering then
+        "Ord"
+      elif op == "/" || op == "%" then
+        "Div"
+      else
+        "Num"
+    if op == "^" then
+      tell_use(
+          Use {
+            at = 0,
+            name = "",
+            local = None,
+            goals = [Goal { cls = "Pow", arg = arg }],
+            chosen = []
+          },
+        )
+    match arg of
+      VInt | VFloat => ()
+      -- An operand no use has fixed yet is defaulted once the whole
+      -- declaration is checked, so a later use can still choose its lane.
+      _ =>
+        match arg of
+          VMeta(_) => tell(DefaultInt(arg))
+          _ => ()
+        if (equality && (arg == VString || arg == VBool)
+            || arg == long_vty
+            || arg == word_vty) then
+          ()
+        else
+          tell_use(
+              Use {
+                at = at,
+                name = "<bin>",
+                local = None,
+                goals = [Goal { cls = cls, arg = arg }],
+                chosen = []
+              },
+            )
+    if equality || ordering then
+      VBool
+    else
+      lt
+
+-- | Introduce the parameters of an annotated function.
+pub fn infer_annot_params(
+  params : List(Param),
+  env : List(EnvEntry),
+  names : List((String, VTy)),
+  rows : List((String, Tail))
+) : (List(VTy), List(EnvEntry)) ! {Solve(Sol), TcFail, Fresh} =
+  infer_annot_params_go(params, env, names, rows, [])
+
+-- The top-level variant differs only at its conversion boundary: written row
+-- tails use the declaration's shared flexible seeds. The reversal keeps the
+-- accumulator tail-recursive over annotation lists of any length.
+-- lint: allow(L0105)
+fn infer_annot_params_go(
+  params : List(Param),
+  env : List(EnvEntry),
+  names : List((String, VTy)),
+  rows : List((String, Tail)),
+  rev : List(VTy)
+) : (List(VTy), List(EnvEntry)) ! {Solve(Sol), TcFail, Fresh} =
+  match params of
+    [] => (reverse(rev), env)
+    param :: rest =>
+      let ty =
+        match param.ty of
+          Some(t) => annot_ty_of(t, names, rows)
+          None => fresh_ty_meta()
+      infer_annot_params_go(
+          rest,
+          local_put(param.name, mono(ty), env),
+          names,
+          rows,
+          Cons(ty, rev),
+        )
+
+-- lint: allow(L0103)
+fn infer_alternatives(
+  alts : List(Sp(Pat)),
+  arm : Arm,
+  scrutinee : VTy,
+  result : VTy,
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Infer} =
+  match alts of
+    [] => ()
+    pat :: rest =>
+      let local = infer_pat(pat, scrutinee, scope)
+      match arm.guard of
+        Some(g) =>
+          tells(
+              filter(
+                  expanded_evidence,
+                  checked_events(
+                      g,
+                      VBool,
+                      ambient,
+                      with_bindings(scope, local),
+                    ),
+                ),
+            )
+        None => ()
+      let events =
+        checked_events(arm.body, result, ambient, with_bindings(scope, local))
+      -- Expansion duplicates judgments and dictionary applications. The
+      -- source resolver records each written identifier only once.
+      tells(filter(expanded_evidence, events))
+      infer_alternatives(rest, arm, scrutinee, result, ambient, scope)
+
+fn expanded_evidence(event : Evidence) : Bool =
+  match event of
+    Used(u) => length(u.goals) > 0
+    _ => true
+
+fn infer_arms(
+  arms : List(Arm),
+  scrutinee : VTy,
+  result : VTy,
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Infer} =
+  match arms of
+    [] => ()
+    arm :: rest =>
+      let (first, others) =
+        match arm.pat.node of
+          POr(pat :: more) => (pat, more)
+          _ => (arm.pat, [])
+      let local = infer_pat(first, scrutinee, scope)
+      match arm.guard of
+        Some(g) => check_expr(g, VBool, ambient, with_bindings(scope, local))
+        None => ()
+      check_expr(arm.body, result, ambient, with_bindings(scope, local))
+      infer_alternatives(others, arm, scrutinee, result, ambient, scope)
+      infer_arms(rest, scrutinee, result, ambient, scope)
+
+-- A handler's clauses name the operations it covers, so the effects it
+-- discharges are the effects those operations belong to. The handled body is
+-- checked against a row of its own and what survives subtracting the
+-- discharged effects is what the enclosing computation still performs, which
+-- is why installing a handler can only ever shrink a row. The clauses run
+-- where the handler is installed rather than inside the handled body, so what
+-- they perform is absorbed into the ambient row like any other call. An
+-- exhaustive handler discharges every effect its clauses name. A partial one
+-- discharges only what the body's operation-use evidence proves covered.
+fn infer_install(
+  arms : List(HandlerArm),
+  frame : List((String, List(VTy))),
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Infer} =
+  match arms of
+    [] => tell(Applied("Handle"))
+    arm :: rest =>
+      match arm of
+        HVal(op, init) =>
+          tell(Applied("Let"))
+          match op_parts_in(op, frame, scope.env) of
+            (_, ret, _) => unify_v(ret, synth_expr(init, ambient, scope))
+        _ => ()
+      infer_install(rest, frame, ambient, scope)
+
+-- An exhaustive handler can supply missing labels to an input action.
+-- A locally created open tail alone does not imply that the action uses them.
+fn open_input_tail(
+  row : Solve.Row,
+  effects : List(String),
+  frame : List((String, List(VTy))),
+  inputs : Inputs
+) : Unit ! {Solve(Sol), TcFail} =
+  match row.tail of
+    TailMeta(id) =>
+      let missing = filter(
+          \(n) -> not(string_member(n, map(\(l) -> l.name, row.labels))),
+          unique_strings(effects),
+        )
+      if (is_nil(missing)
+          || int_member(id, written_row_residuals(inputs.rows))
+          || int_member(id, free_row_metas_v(zonk_v(inputs.result)))
+          || not(
+              int_member(id, free_row_metas_v(zonk_v(VTuple(inputs.params)))),
+            )) then
+        ()
+      else
+        let labels = map(
+            \(n) -> Label { name = n, args = match assoc_get(frame, n) of { None => [], Some(args) => args } },
+            missing,
+          )
+        unify_row(row_open([], row.tail), row_open(labels, fresh_row_meta()))
+    _ => ()
+
+-- A forwarding clause may return a closure that performs the operation.
+-- Such latent calls do not belong in the immediate operation-use summary.
+fn clause_refs(arm : HandlerArm) : List(String) =
+  match arm of
+    HOp(_, ps, k, body) =>
+      filter(\(n) -> not(string_member(n, Cons(k, ps))), variable_names(body))
+    HOnce(_, ps, body) | HNever(_, ps, body) =>
+      filter(\(n) -> not(string_member(n, ps)), variable_names(body))
+    HReturn(x, body) => filter(\(n) -> not(n == x), variable_names(body))
+    HFinally(body) => variable_names(body)
+    HVal(_, _) => []
+
+-- Check declarations even when the handled thunk has an open input row.
+fn check_operations(
+  items : List(Item),
+  names : List(String),
+  arms : List(HandlerArm),
+  partial
+) : Unit ! {TcFail} =
+  match items of
+    [] => ()
+    IEffect { ops = ops, params = params, .. } :: rest =>
+      if any(\(op : EffOp) -> elem(op.name, names), ops) then
+        let _checked =
+          map(\(op) -> check_operation(op, params, arms, partial), ops)
+        ()
+      check_operations(rest, names, arms, partial)
+    _ :: rest => check_operations(rest, names, arms, partial)
+
+fn poly_result(op : EffOp, params) =
+  let bound = append(params, concat_map(tyvars_of, op.params))
+  any(\(n) -> not(elem(n, bound)), tyvars_of(op.ret))
+
+fn check_operation(op : EffOp, params, arms : List(HandlerArm), site) =
+  let (partial, span) = site
+  match find(\(a) -> elem(op.name, handler_ops([a])), arms) of
+    None if not(partial) =>
+      fail_at("E5011", span, "missing clause for {op.name}")
+    Some(HOp(_, _, _, body)) | Some(HOnce(_, _, body)) | Some(HVal(_, body)) if poly_result(op, params) =>
+      fail_at(
+          "E6029",
+          body.span,
+          "cannot resume a polymorphic result of {op.name}",
+        )
+    Some(HOp(_, _, k, body)) if op.grade == Some("once") =>
+      match resume_sites(k, true, body) of
+        [true] => ()
+        _ =>
+          fail_at(
+              "E6028",
+              body.span,
+              "expected one tail resumption for {op.name}",
+            )
+    Some(HNever(_, _, body)) if op.grade == Some("once") =>
+      fail_at("E6028", body.span, "expected a resumption for {op.name}")
+    Some(HOnce(_, _, body)) if op.grade == Some("never") =>
+      fail_at("E6028", body.span, "unexpected resumption for {op.name}")
+    _ => ()
+
+fn validate_clauses(arms, site, scope : InferScope) : Unit ! {TcFail} =
+  unique_clauses(arms, [], false)
+  left_once(arms)
+  check_operations(scope_items(scope.env), handler_ops(arms), arms, site)
+
+fn infer_handle(
+  body : Sp(Expr),
+  arms : List(HandlerArm),
+  site : (Bool, Span),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let (partial, _) = site
+  validate_clauses(arms, site, scope)
+  let frame = handler_frame(arms, scope.env)
+  infer_install(arms, frame, ambient, scope)
+  let inner = row_open(ambient.labels, fresh_row_meta())
+  let body_ty = synth_expr(
+      body,
+      inner,
+      with_bindings(scope, env_put_frame(frame, scope.env)),
+    )
+  let discharged =
+    if partial then
+      partial_discharged(arms, body_op_uses(body, scope.env), scope.env)
+    else
+      handled_effects(arms, scope.env)
+  let used = zonk_row(inner)
+  -- A clause that forwards an operation already puts the effect in the
+  -- residual. Opening the callback tail as well would count it twice.
+  let forwards = elem(
+      true,
+      map(
+          \(n) -> forwards_effect(n, discharged, scope.env),
+          concat_map(clause_refs, arms),
+        ),
+    )
+  let nested = all(
+      \(n) -> match frame_args(n, scope.env) of { Some(_) => true, None => false },
+      discharged,
+    )
+  if not(partial) && (not(forwards) || nested) then
+    open_input_tail(used, discharged, frame, scope.inputs)
+  row_absorb(ambient, discharge_layer(zonk_row(inner), discharged))
+  let result = fresh_ty_meta()
+  -- Without a return clause the handled body's own result is the answer.
+  if has_return_arm(arms) then
+    ()
+  else
+    unify_v(result, body_ty)
+  infer_handler_arms(
+      arms,
+      HandleSite {
+        handled = body_ty,
+        result = result,
+        ambient = ambient,
+        frame = frame
+      },
+      scope,
+    )
+  if forwards && not(nested) then
+    link_call_row(inner, env_put_frame(frame, scope.env))
+  result
+
+-- A named handler is checked as the private effect desugar gives to the Rust
+-- checker: directed calls accumulate in an inner row under one private label,
+-- then only that label is discharged. Source-effect calls remain residual.
+fn infer_named_handle(
+  site : (String, Span),
+  body : Sp(Expr),
+  arms : List(HandlerArm),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let (instance_name, span) = site
+  validate_clauses(arms, (false, span), scope)
+  let info = named_instance_info(arms, scope.env)
+  let frame = [(info.source_effect, info.args)]
+  infer_install(arms, frame, ambient, scope)
+  let private_label = Label { name = info.private_effect, args = info.args }
+  let inner = row_open(Cons(private_label, ambient.labels), fresh_row_meta())
+  let body_ty = synth_expr(
+      body,
+      inner,
+      with_bindings(scope, env_put_instance(instance_name, info, scope.env)),
+    )
+  row_absorb(ambient, discharge_layer(zonk_row(inner), [info.private_effect]))
+  let result = fresh_ty_meta()
+  if has_return_arm(arms) then
+    ()
+  else
+    unify_v(result, body_ty)
+  infer_handler_arms(
+      arms,
+      HandleSite {
+        handled = body_ty,
+        result = result,
+        ambient = ambient,
+        frame = frame
+      },
+      scope,
+    )
+  if scope.record_types then
+    tells(map(\(p) -> private_alias(fst(p), info), info.ops))
+    let private = map(\(a) -> private_arm(a, info), arms)
+    tell(NodeType(generated(EHandle(body, private, false)), result))
+  result
+
+-- A handler binds each operation once and has at most one return clause,
+-- so the order of its clauses is never observable.
+fn arm_body(a : HandlerArm) =
+  match a of
+    HOp(
+      _,
+      _,
+      _,
+      b
+    ) | HVal(
+      _,
+      b
+    ) | HOnce(_, _, b) | HNever(_, _, b) | HFinally(b) | HReturn(_, b) =>
+      b
+
+fn unique_clauses(
+  arms : List(HandlerArm),
+  seen : List(String),
+  returned : Bool
+) : Unit ! {TcFail} =
+  match arms of
+    [] => ()
+    HReturn(_, body) :: rest =>
+      if returned then
+        fail_at("E5009", body.span, "duplicate return clause")
+      else
+        unique_clauses(rest, seen, true)
+    HFinally(body) :: rest =>
+      if elem(cleanup_clause, seen) then
+        fail_at("E6090", body.span, "duplicate finally clause")
+      else
+        unique_clauses(rest, Cons(cleanup_clause, seen), returned)
+    arm :: rest =>
+      let ops = handler_ops([arm])
+      if any(\(op) -> elem(op, seen), ops) then
+        fail_at("E5008", arm_body(arm).span, "duplicate operation clause")
+      else
+        unique_clauses(rest, append(ops, seen), returned)
+
+-- No operation is spelled with a space, so this marks the cleanup clause
+-- among the operations already seen.
+let cleanup_clause : String = "finally clause"
+
+-- A handler with a cleanup clause is left exactly once, so none of its
+-- clauses may resume a second time.
+fn left_once(arms : List(HandlerArm)) : Unit ! {TcFail} =
+  if (any(\(arm) -> match arm of { HFinally(_) => true, _ => false }, arms)) then
+    match find(resumes_again, arms) of
+      Some(HOp(op, _, _, body)) =>
+        fail_at(
+            "E6088",
+            body.span,
+            "{op} may resume more than once beside finally",
+          )
+      _ => ()
+
+fn resumes_again(arm : HandlerArm) : Bool =
+  match arm of
+    HOp(_, _, k, body) =>
+      let sites = resume_sites(k, true, body)
+      not(all(\(tail : Bool) -> tail, sites)) || length(sites) > 1
+    _ => false
+
+-- Every mention of the resumption in a clause body, marked by whether it
+-- is a direct call in tail position. Only a single such call is known to
+-- resume once.
+fn resume_sites(k : String, tail : Bool, e : Sp(Expr)) : List(Bool) =
+  match e.node of
+    EVar(n) if n == k => [false]
+    ECall(head, args) if spelled(head, k) =>
+      Cons(tail, concat_map(\(a) -> resume_sites(k, false, a), args))
+    EPipe(arg, head) if spelled(head, k) =>
+      Cons(tail, resume_sites(k, false, arg))
+    EIf(c, t, f) =>
+      append(
+          resume_sites(k, false, c),
+          append(resume_sites(k, tail, t), resume_sites(k, tail, f)),
+        )
+    ELet(_, v, b) => append(resume_sites(k, false, v), resume_sites(k, tail, b))
+    EMatch(scrut, arms) =>
+      append(
+          resume_sites(k, false, scrut),
+          concat_map(\(arm) -> arm_sites(k, tail, arm), arms),
+        )
+    _ => concat_map(\(child) -> resume_sites(k, false, child), expr_children(e))
+
+fn spelled(e : Sp(Expr), name : String) : Bool =
+  match e.node of
+    EVar(n) => n == name
+    _ => false
+
+fn arm_sites(k : String, tail : Bool, arm : Arm) : List(Bool) =
+  match arm.guard of
+    Some(guard) =>
+      append(resume_sites(k, false, guard), resume_sites(k, tail, arm.body))
+    None => resume_sites(k, tail, arm.body)
+
+-- What every clause of one handler is checked against: the handled body's
+-- type, the handle's own, the row around it and the instantiated effects.
+type HandleSite = HandleSite {
+  handled: VTy,
+  result: VTy,
+  ambient: Solve.Row,
+  frame: List((String, List(VTy)))
+}
+
+fn infer_handler_arms(
+  arms : List(HandlerArm),
+  site : HandleSite,
+  scope : InferScope
+) : Unit ! {Infer} =
+  match arms of
+    [] => ()
+    arm :: rest =>
+      infer_handler_arm(arm, site, scope)
+      infer_handler_arms(rest, site, scope)
+
+-- A caller picks the operation's local types. Neither the handler answer
+-- nor a unification variable visible outside the clause may capture one.
+fn check_clause(
+  body : Sp(Expr),
+  expected,
+  ids : List(Int),
+  env,
+  context : (HandleSite, InferScope)
+) : Unit ! {Infer} =
+  let (site, scope) = context
+  let (tys, rows) =
+    match ids of
+      [] => ([], [])
+      _ => held_metas(site.ambient, scope.env)
+  unify_v(expected, synth_expr(body, site.ambient, with_bindings(scope, env)))
+  let _checked = map(
+      \(id) -> if v_has_name(zonk_v(site.result), id) then fail_at("E1022", body.span, "escaping type") else check_scoped(body, tys, rows, id),
+      ids,
+    )
+  ()
+
+-- The four operation clauses differ only in what their body answers with: a
+-- full clause and an abandoning one answer at the handle's own type, a
+-- tail-resumptive clause and an install-time constant answer at the
+-- operation's, because those two resume with what they compute.
+fn infer_handler_arm(
+  arm : HandlerArm,
+  site : HandleSite,
+  scope : InferScope
+) : Unit ! {Infer} =
+  let result = site.result
+  let ambient = site.ambient
+  let frame = site.frame
+  match arm of
+    HReturn(name, body) =>
+      let local = local_put(name, mono(site.handled), scope.env)
+      unify_v(result, synth_expr(body, ambient, with_bindings(scope, local)))
+    HOp(op, params, resume, body) =>
+      match op_parts_in(op, frame, scope.env) of
+        (param_tys, ret, ids) =>
+          let bound = arm_params(params, param_tys, scope.env, body.span)
+          -- The resumption takes what the operation answers with and finishes
+          -- the handled body, so it lands at the handle's own type.
+          -- Keep enclosing capabilities in stored resumptions. The current
+          -- handler discharges its own layer before the continuation returns.
+          let outside = discharge_layer(ambient, map(fst, frame))
+          let k = v_fun(
+              [ret],
+              c_ret(result, row_open(outside.labels, fresh_row_meta())),
+            )
+          let local = local_put(resume, mono(k), bound)
+          check_clause(body, result, ids, local, (site, scope))
+    HOnce(op, params, body) =>
+      tell(Applied("Call"))
+      tell(Applied("Var"))
+      match op_parts_in(op, frame, scope.env) of
+        (param_tys, ret, ids) =>
+          let bound = arm_params(params, param_tys, scope.env, body.span)
+          check_clause(body, ret, ids, bound, (site, scope))
+    HVal(_, _) =>
+      -- Resume with the value bound at installation.
+      tell(Applied("Call"))
+      tell(Applied("Var"))
+      tell(Applied("Var"))
+    HNever(op, params, body) =>
+      match op_parts_in(op, frame, scope.env) of
+        (param_tys, _ret, ids) =>
+          let bound = arm_params(params, param_tys, scope.env, body.span)
+          check_clause(body, result, ids, bound, (site, scope))
+    -- The cleanup runs after the handler is left: no clause binder is in scope
+    -- and its answer, discarded, is unit.
+    HFinally(body) => check_expr(body, VUnit, ambient, scope)
+
+fn arm_params(params, tys, env, span) =
+  if length(params) /= length(tys) then
+    fail_at("E5010", span, "operation and handler clause arities differ")
+  else
+    bind_op_params(params, tys, env)
+
+fn bind_op_params(
+  params : List(String),
+  tys : List(VTy),
+  env : List(EnvEntry)
+) : List(EnvEntry) ! {TcFail, Fresh} =
+  match (params, tys) of
+    ([], []) => env
+    (param :: prest, ty :: trest) =>
+      bind_op_params(prest, trest, local_put(param, mono(ty), env))
+    _ => tc_fail(Mismatch("operation arity", "clause arity"))
+
+-- Check assignments in source order, including effects in replaced fields.
+fn check_writes(
+  fields : List(NamedExpr),
+  receiver : VTy,
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Infer} =
+  match fields of
+    [] => ()
+    field :: rest =>
+      let obj = zonk_v(receiver)
+      let wanted = field_type(obj, field.name, receiver_ctors(scope, obj))
+      check_expr(field.value, wanted, ambient, scope)
+      check_writes(rest, receiver, ambient, scope)
+
+fn receiver_ctors(scope : InferScope, ty : VTy) =
+  match ty of
+    VCon(owner, _) => family(scope.constructors, owner)
+    _ => []
+
+fn sum_type(ctors : List(CtorInfo)) =
+  match ctors of
+    first :: rest => any(\(c) -> c.symbol /= first.symbol, rest)
+    [] => false
+
+fn infer_record(
+  name : String,
+  fields : List(NamedExpr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match visible_ctor(name, scope.constructors) of
+    None => tc_fail(Mismatch(want_record_constructor, name))
+    Some(info) =>
+      let instantiated = instantiate(info.scheme)
+      let (params, result) = split_ctor(instantiated)
+      infer_record_fields(info.fields, params, fields, ambient, scope)
+      result
+
+fn infer_record_fields(
+  labels : List(String),
+  tys : List(VTy),
+  fields : List(NamedExpr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Infer} =
+  -- The layout selects the type, but evaluation and rule order follow source.
+  match fields of
+    [] => ()
+    field :: rest =>
+      match position(\(key) -> key == field.name, labels) of
+        None => tc_fail(Mismatch("record field", field.name))
+        Some(i) =>
+          match nth(i, tys) of
+            None => tc_fail(Mismatch("record fields", "constructor layout"))
+            Some(ty) =>
+              check_expr(field.value, ty, ambient, scope)
+              infer_record_fields(labels, tys, rest, ambient, scope)
+
+-- The negative cannot enter the authority-report fixture because Rust rejects
+-- the source before exporting artifacts. Drive the real named-dispatch helper
+-- twice instead: both calls must reuse the one stored argument vector.
+test fn named_dispatch_reuses_effect_arguments() =
+  let outcome = run_fresh(
+      \() -> run_tc(\() -> fst(run_writer(\() -> contradictory_named_dispatch()))),
+    )
+  match outcome of
+    Err(MismatchAt(lo, hi, left, right)) =>
+      expect_equal((4, 7), (lo, hi))
+      expect_equal(("Int", "String"), (left, right))
+    _ => fail()
+
+fn contradictory_named_dispatch() : Unit ! {Infer} =
+  let binder = fresh_binder("a")
+  let arg = VVar(bound_name(binder))
+  let scheme =
+    Scheme {
+      tyvars = [binder],
+      rowvars = [],
+      body = v_fun([arg], c_ret(VUnit, row_closed([
+          Label { name = "Cell", args = [arg] },
+        ])))
+    }
+  let shared = fresh_ty_meta()
+  let info = InstanceInfo {
+    source_effect = "Cell",
+    private_effect = "@handler-test",
+    args = [shared],
+    ops = [("write", scheme)]
+  }
+  let scope =
+    InferScope {
+      record_types = false,
+      inputs = Inputs {
+        params = [],
+        result = VUnit,
+        rows = [],
+        ambient = TailClosed,
+        declared = []
+      },
+      env = [],
+      constructors = index_ctors([]),
+      names = []
+    }
+  let ambient = row_open([], fresh_row_meta())
+  let span = Span { lo = 0, hi = 0 }
+  let int_arg = Sp { node = EInt("1", SufNone), span = span, synth = false }
+  let string_start = 4
+  let string_end = 7
+  let str_arg =
+    Sp {
+      node = EStr("x"),
+      span = Span { lo = string_start, hi = string_end },
+      synth = false
+    }
+  let _first = infer_directed("write", info, [int_arg], ambient, scope)
+  let _second = infer_directed("write", info, [str_arg], ambient, scope)
+  ()

@@ -1,0 +1,383 @@
+-- | Structural checks every later stage relies on.
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Control.Validate (Validate, dispute, exec_validate)
+import Data.Graph (graph_reverse, graph_successors)
+import Data.Worklist (Worklist, work_empty, work_extend, work_pop)
+import Data.List (map, foldl, foldr, flatten, take, replicate)
+import Data.Foldable (length, elem)
+import Data.Map (
+  map_empty, map_from_list, map_insert, map_keys, map_lookup, map_member,
+  map_lookup_default
+)
+import Data.Set (
+  set_empty, set_insert, set_delete, set_member, set_from_list, set_to_list,
+  set_size, set_unions
+)
+
+-- A bound on how often a loop can grow the live set of one block.
+let visits_per_block = 64
+
+fn registers(vs : List(Value)) : List(Int) =
+  match vs of
+    [] => []
+    Reg(r) :: rest => r :: registers(rest)
+    _ :: rest => registers(rest)
+
+fn check_targets(
+  f : Function,
+  labels,
+  b : Block,
+  ls : List(String)
+) : Unit ! {Validate(String)} =
+  match ls of
+    [] => ()
+    l :: rest =>
+      if not(map_member(l, labels)) then
+        dispute("{f.name}: {b.label} branches to the missing block {l}")
+      check_targets(f, labels, b, rest)
+
+fn check_arity(
+  f : Function,
+  name : String,
+  takes : Int,
+  passed : Int
+) : Unit ! {Validate(String)} =
+  if not(takes == passed) then
+    dispute("{f.name}: {name} takes {takes} words but receives {passed}")
+
+fn classes(xs : List((Class, Value))) : List(Class) =
+  match xs of
+    [] => []
+    (k, _) :: rest => k :: classes(rest)
+
+fn all_words(ks : List(Class)) : Bool =
+  match ks of
+    [] => true
+    Word :: rest => all_words(rest)
+    _ => false
+
+-- A call reaches a function of the module, which passes and returns
+-- words, or a declared external with exactly the declared classes.
+fn check_call(
+  t : Table,
+  f : Function,
+  name : String,
+  passed : List(Class),
+  result : Class
+) : Unit ! {Validate(String)} =
+  match (map_lookup(name, t.sizes), map_lookup(name, t.externs)) of
+    (Some(m), _) =>
+      check_arity(f, name, m, length(passed))
+      if not(all_words(passed) && result == Word) then
+        dispute("{f.name}: {name} passes and returns only words")
+    (None, Some(e)) =>
+      if not(length(e.params) == length(passed)) then
+        dispute(
+            "{f.name}: {name} takes {length(e.params)} arguments but receives {length(passed)}",
+          )
+      elif not(e.params == passed) then
+        dispute("{f.name}: the arguments to {name} have the wrong classes")
+      if not(e.result == result) then
+        dispute("{f.name}: the result of {name} has the wrong class")
+    (None, None) => dispute("{f.name}: a call to the undeclared symbol {name}")
+
+-- A tail call hands over the frame, so the callee must share the word
+-- convention. A guaranteed one also needs the caller's arity, which is
+-- what lets every target reuse the incoming arguments in place.
+fn check_tail(
+  t : Table,
+  f : Function,
+  mode : Tail,
+  name : String,
+  passed : Int
+) : Unit ! {Validate(String)} =
+  match map_lookup(name, t.sizes) of
+    None =>
+      dispute(
+          "{f.name}: a tail call to {name}, which this module does not define",
+        )
+    Some(m) =>
+      check_arity(f, name, m, passed)
+      if mode == MustTail && not(passed == length(f.params)) then
+        dispute(
+            "{f.name}: a guaranteed tail call passes {passed} words to {name} from a function of {length(f.params)}",
+          )
+
+fn known(t : Table, name : String) : Bool =
+  map_member(name, t.sizes)
+    || map_member(name, t.externs)
+    || set_member(name, t.constants)
+
+fn check_symbols(
+  t : Table,
+  f : Function,
+  vs : List(Value)
+) : Unit ! {Validate(String)} =
+  match vs of
+    [] => ()
+    Symbol(s) :: rest =>
+      if not(known(t, s)) then
+        dispute("{f.name}: the undeclared symbol {s}")
+      check_symbols(t, f, rest)
+    _ :: rest => check_symbols(t, f, rest)
+
+fn check_internal(
+  t : Table,
+  f : Function,
+  name : String,
+  captures : Option(Int)
+) : Unit ! {Validate(String)} =
+  match map_lookup(name, t.conventions) of
+    None => dispute("{f.name}: {name} has no internal convention")
+    Some(c) =>
+      if captures /= None && captures /= c.captures then
+        dispute("{f.name}: wrong capture count for {name}")
+      if (f.convention.suspension == NoSuspend && c.suspension /= NoSuspend) then
+        dispute("{f.name}: unproved non-suspending call to {name}")
+
+let reuse_arity = 2
+
+fn check_callee(
+  t : Table,
+  f : Function,
+  callee : Callee,
+  xs : List((Class, Value)),
+  result : Class
+) : Unit ! {Validate(String)} =
+  let name = callee_name(callee)
+  match callee of
+    Internal(_) => check_internal(t, f, name, None)
+    KnownClosure(_, n) => check_internal(t, f, name, Some(n))
+    AllocateClosure(body) =>
+      -- The body runs later. Allocating it does not execute its effects.
+      match (map_lookup(body, t.conventions), xs) of
+        (Some(c), [(Word, Imm(n))]) if c.captures == Some(n) => ()
+        _ => dispute("{f.name}: invalid saved closure target {body}")
+    External(_) =>
+      if map_member(name, t.sizes) then
+        dispute("{f.name}: internal target {name} marked external")
+    TakeStorage | ReuseStorage =>
+      let arity =
+        if callee == TakeStorage then
+          1
+        else
+          reuse_arity
+      if (not(
+            map_member(name, t.externs)
+              && result == Word
+              && classes(xs) == replicate(arity, Word),
+          )) then
+        dispute("{f.name}: invalid storage convention for {name}")
+
+fn check_insts(
+  t : Table,
+  f : Function,
+  body : List(Inst)
+) : Unit ! {Validate(String)} =
+  match body of
+    [] => ()
+    i :: rest =>
+      check_symbols(t, f, inputs(i))
+      match i of
+        Call(d, callee, xs, result) =>
+          let name = callee_name(callee)
+          check_callee(t, f, callee, xs, result)
+          check_call(t, f, name, classes(xs), result)
+          match (d, result) of
+            (Some(_), Void) =>
+              dispute("{f.name}: a void call to {name} has a result")
+            _ => ()
+        Guard(name, _) => check_call(t, f, name, [Word], Void)
+        _ => ()
+      check_insts(t, f, rest)
+
+fn check_blocks(
+  t : Table,
+  labels,
+  f : Function,
+  bs : List(Block),
+  seen
+) : Unit ! {Validate(String)} =
+  match bs of
+    [] => ()
+    b :: rest =>
+      if b.label == "" then
+        dispute("{f.name}: empty block label reserved for parameter binding")
+      if set_member(b.label, seen) then
+        dispute("{f.name}: the label {b.label} names two blocks")
+      check_targets(f, labels, b, successors(b.term))
+      check_insts(t, f, b.body)
+      check_symbols(t, f, term_inputs(b.term))
+      match b.term of
+        Recur(xs) => check_arity(f, f.name, length(f.params), length(xs))
+        TailCall(mode, name, xs) =>
+          check_internal(t, f, name, None)
+          check_tail(t, f, mode, name, length(xs))
+        _ => ()
+      check_blocks(t, labels, f, rest, set_insert(b.label, seen))
+
+fn edges(b : Block) = (b.label, successors(b.term))
+
+fn block_entry(b : Block) = (b.label, b)
+
+fn read(live : Map(Int, Unit), vs : List(Value)) : Map(Int, Unit) =
+  foldl(\(s, r) -> set_insert(r, s), live, registers(vs))
+
+-- Walk one instruction backwards. Its result dies and its inputs live.
+fn step(i : Inst, live : Map(Int, Unit)) : Map(Int, Unit) =
+  match defined(i) of
+    Some(d) => read(set_delete(d, live), inputs(i))
+    None => read(live, inputs(i))
+
+fn live_in(
+  table : Map(String, Block),
+  l : String,
+  live_out : Map(Int, Unit)
+) : Map(Int, Unit) =
+  match map_lookup(l, table) of
+    Some(b) => foldr(step, read(live_out, term_inputs(b.term)), body_of(b))
+    None => live_out
+
+-- The pending FIFO deduplicates predecessors without copying the queue.
+-- A block can schedule itself again after it is popped. Starting at the
+-- empty set, the transfer only grows as successor sets grow, so size
+-- detects every change even across back edges.
+-- lint: allow(L0103)
+fn solve(
+  budget : Int,
+  graph : Map(String, List(String)),
+  preds : Map(String, List(String)),
+  table : Map(String, Block),
+  pending : Worklist(String),
+  live : Map(String, Map(Int, Unit))
+) : Option(Map(String, Map(Int, Unit))) =
+  match work_pop(pending) of
+    None => Some(live)
+    Some((label, rest)) =>
+      if budget <= 0 then
+        None
+      else
+        let outgoing = set_unions(
+            map(
+                \(dest) -> map_lookup_default(dest, set_empty, live),
+                graph_successors(graph, label),
+              ),
+          )
+        let next = live_in(table, label, outgoing)
+        let old = map_lookup_default(label, set_empty, live)
+        if set_size(next) == set_size(old) then
+          solve(budget - 1, graph, preds, table, rest, live)
+        else
+          let more = work_extend(rest, graph_successors(preds, label))
+          solve(
+              budget - 1,
+              graph,
+              preds,
+              table,
+              more,
+              map_insert(label, next, live),
+            )
+
+fn check_unassigned(f : Function, rs : List(Int)) : Unit ! {Validate(String)} =
+  match rs of
+    [] => ()
+    r :: rest =>
+      dispute("{f.name}: %{r} may be read before it is assigned")
+      check_unassigned(f, rest)
+
+-- A register that is live on entry is read on some path before any
+-- assignment reaches it. Only the parameters may be.
+fn check_flow(f : Function, entry : Block, table) : Unit ! {Validate(String)} =
+  let graph = map_from_list(map(edges, f.blocks))
+  let pending = work_extend(work_empty(), map_keys(table))
+  let budget = visits_per_block * (length(f.blocks) + 1)
+  match (solve(budget, graph, graph_reverse(graph), table, pending, map_empty)) of
+    None => dispute("{f.name}: the register analysis did not converge")
+    Some(live) =>
+      let entering = map_lookup_default(entry.label, set_empty, live)
+      let free = foldl(\(s, r) -> set_delete(r, s), entering, f.params)
+      check_unassigned(f, set_to_list(free))
+
+fn check_function(t : Table, f : Function) : Unit ! {Validate(String)} =
+  let modes = f.convention.passing
+  if length(modes) /= length(f.params) then
+    dispute("{f.name}: one ownership mode required per parameter")
+  match f.convention.captures of
+    Some(n) =>
+      if (n < 0 || n > length(modes) || take(n, modes) /= replicate(n, Loan)) then
+        dispute("{f.name}: captured parameters must be borrowed")
+    None => ()
+  if not(set_size(set_from_list(f.params)) == length(f.params)) then
+    dispute("{f.name}: a parameter register repeats")
+  match f.blocks of
+    [] => dispute("{f.name}: no blocks")
+    entry :: _ =>
+      let labels = map_from_list(map(block_entry, f.blocks))
+      check_blocks(t, labels, f, f.blocks, set_empty)
+      check_flow(f, entry, labels)
+
+fn check_functions(t : Table, fs : List(Function)) : Unit ! {Validate(String)} =
+  match fs of
+    [] => ()
+    f :: rest =>
+      check_function(t, f)
+      check_functions(t, rest)
+
+fn check_names(
+  names : List(String),
+  seen : Map(String, Unit)
+) : Unit ! {Validate(String)} =
+  match names of
+    [] => ()
+    n :: rest =>
+      if set_member(n, seen) then
+        dispute("the symbol {n} is declared twice")
+      check_names(rest, set_insert(n, seen))
+
+fn check_externs(es : List(Extern)) : Unit ! {Validate(String)} =
+  match es of
+    [] => ()
+    e :: rest =>
+      if elem(Void, e.params) then
+        dispute("the external {e.name} takes a void argument")
+      check_externs(rest)
+
+-- What each kind of symbol promises to its users.
+type Table = Table {
+  sizes: Map(String, Int),
+  conventions: Map(String, Convention),
+  externs: Map(String, Extern),
+  constants: Map(String, Unit)
+}
+
+fn size(f : Function) = (f.name, length(f.params))
+
+fn declared(e : Extern) = (e.name, e)
+
+fn data_name(d : Data) = d.name
+
+fn check_module(m : Module) : Unit ! {Validate(String)} =
+  let t = Table {
+    sizes = map_from_list(map(size, m.functions)),
+    conventions = map_from_list(map(\(f : Function) -> (f.name, f.convention), m.functions)),
+    externs = map_from_list(map(declared, m.externs)),
+    constants = set_from_list(map(data_name, m.constants))
+  }
+  let names = flatten([
+      map(\(f : Function) -> f.name, m.functions),
+      map(data_name, m.constants),
+      map(\(e : Extern) -> e.name, m.externs),
+    ])
+  check_names(names, set_empty)
+  check_externs(m.externs)
+  check_functions(t, m.functions)
+
+-- | Every problem found, in program order. An empty list means that
+-- every symbol is declared once, labels resolve, calls agree with the
+-- callee on arity and argument classes, guaranteed tail calls keep the
+-- caller's arity, and no register is read on a path that has not
+-- assigned it.
+pub fn verify(m : Module) : List(String) = exec_validate(\() -> check_module(m))
+
+fn body_of(b : Block) = b.body

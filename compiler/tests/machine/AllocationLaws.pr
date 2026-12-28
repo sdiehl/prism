@@ -1,0 +1,339 @@
+import Test (expect_equal)
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Machine.Arm64 as A
+import Machine.Arm64.Select (select_function)
+import Machine.Scan (Bank, allocate, home, Hardware, Spill)
+import Machine.Object (
+  Item, Plain, Linked, CallSite, JumpSite, AddressSite, PageOffset12,
+  LoadOffset64, Mark, TableEntry, assemble
+)
+import Machine.ELF (AArch64, object_file)
+import Common.Refusal (attempt)
+import Data.List (range, take, drop)
+
+let bank = Bank { first = 19, last = 28, temporaries = [] }
+
+fn sample(n : Int, body : List(Inst), term : Term) =
+  Function {
+    name = "sample",
+    params = range(0, n),
+    convention = ordinary(n),
+    blocks = [Block { label = "entry", body = body, term = term }]
+  }
+
+test fn overlapping_parameters_spill_after_ten_saved_registers() =
+  let p = allocate(sample(12, [], Return(Reg(0))), 12, bank)
+  expect_equal(p.saved, 10)
+  expect_equal(p.spills, 2)
+  expect_equal(home(p, 0), Hardware(19))
+  expect_equal(home(p, 9), Hardware(28))
+  expect_equal(home(p, 11), Spill(1))
+
+test fn a_call_result_can_reuse_the_last_input_but_not_a_live_word() =
+  let call = Call(Some(2), External("read"), [(Word, Reg(1))], Word)
+  let f = sample(2, [call, Binary(3, Add, Reg(0), Reg(2))], Return(Reg(3)))
+  let p = allocate(f, 4, bank)
+  expect_equal(home(p, 1), home(p, 2))
+  expect_equal(home(p, 0) /= home(p, 2), true)
+  expect_equal(p.spills, 0)
+
+test fn a_back_edge_keeps_the_reference_frame() =
+  let p = allocate(sample(1, [], Jump("entry")), 1, bank)
+  expect_equal(home(p, 0), Spill(0))
+  expect_equal(p.saved, 0)
+
+fn touches(items : List(Item)) =
+  match items of
+    Plain(a) :: Plain(b) :: rest if a == A.sub_imm_high(A.sp, A.sp, 1) && b == A.str(A.zr, A.sp, 0) =>
+      1 + touches(rest)
+    _ :: rest => touches(rest)
+    [] => 0
+
+test fn every_full_page_is_touched() =
+  let f = sample(0, [Copy(1024, Imm(1))], Return(Reg(1024)))
+  let count = attempt(\() -> touches(snd(select_function(f, false))))
+  expect_equal(count, Ok(2))
+
+fn little(buf : Buf, off : Int) =
+  buf_get(buf, off) + 256 * buf_get(buf, off + 1)
+
+test fn elf_uses_distinct_call_and_jump_relocations() =
+  let code = [
+      Linked(A.bl(0), CallSite, "callee"),
+      Linked(A.b(0), JumpSite, "callee"),
+      Linked(A.adrp(0), AddressSite, "table"),
+      Linked(A.add_imm(0, 0, 0), PageOffset12, "table"),
+      Linked(A.ldr(0, 0, 0), LoadOffset64, "table"),
+    ]
+  let data = Data { name = "table", items = [WordDatum(1)] }
+  let result = attempt(\() -> assemble([("main", code)], [data]))
+  let checks =
+    match result of
+      Err(_) => []
+      Ok(o) =>
+        let buf = object_file(AArch64, o)
+        let sections = little(buf, 40)
+        let rela = little(buf, sections + 3 * 64 + 24)
+        [
+            little(buf, 18),
+            little(buf, rela + 8),
+            little(buf, rela + 32),
+            little(buf, rela + 56),
+            little(buf, rela + 80),
+            little(buf, rela + 104),
+          ]
+  expect_equal(checks, [183, 283, 282, 275, 277, 286])
+
+fn selected(f : Function) =
+  let o = assemble([select_function(f, true)], [])
+  o.text
+
+fn words(buf, i) =
+  if i >= buf_len(buf) then
+    []
+  else
+    little(buf, i) + 65536 * little(buf, i + 2) :: words(buf, i + 4)
+
+fn code(f) = attempt(\() -> words(selected(f), 0))
+
+test fn a_leaf_operates_on_homes_without_a_frame() =
+  let f = sample(
+      2,
+      [
+          Binary(2, Add, Reg(0), Reg(1)),
+          Binary(3, Add, Reg(2), Imm(1)),
+          Binary(4, Sub, Reg(3), Imm(0 - 2)),
+        ],
+      Return(Reg(4)),
+    )
+  expect_equal(code(f), Ok([
+      A.mov(11, 0),
+      A.mov(12, 1),
+      A.add(11, 11, 12),
+      A.add_imm(11, 11, 1),
+      A.add_imm(11, 11, 2),
+      A.mov(0, 11),
+      A.ret,
+    ]))
+
+fn diamond(body, condition, guards, yes) =
+  let f = sample(1, [], Unreachable)
+  { f
+  | blocks = [
+        Block {
+          label = "entry",
+          body = body,
+          term = Branch(Reg(condition), "yes", "no")
+        },
+        Block { label = "yes", body = guards, term = Return(yes) },
+        Block { label = "no", body = guards, term = Return(Imm(0)) },
+      ]
+  }
+
+test fn a_single_use_compare_branches_directly_over_the_fallthrough() =
+  let f = diamond([Compare(1, Less, Reg(0), Imm(7))], 1, [], Imm(1))
+  expect_equal(code(f), Ok([
+      A.mov(11, 0),
+      A.compare_imm(11, 7),
+      A.b_cond(A.GreaterEqual, 3),
+      A.movz(0, 1, 0),
+      A.ret,
+      A.movz(0, 0, 0),
+      A.ret,
+    ]))
+
+test fn a_successor_can_still_read_the_comparison() =
+  let f = diamond([Compare(1, Less, Reg(0), Imm(7))], 1, [], Reg(1))
+  expect_equal(code(f), Ok([
+      A.mov(11, 0),
+      A.compare_imm(11, 7),
+      A.cset(11, A.Less),
+      A.cbz(11, 3),
+      A.mov(0, 11),
+      A.ret,
+      A.movz(0, 0, 0),
+      A.ret,
+    ]))
+
+test fn redundant_tag_and_guards_fold_to_the_original_branch() =
+  let cmp = Compare(1, Less, Reg(0), Imm(7))
+  let direct = diamond([cmp], 1, [], Imm(1))
+  let tagged = diamond(
+      [
+          cmp,
+          Binary(2, Add, Reg(1), Reg(1)),
+          Binary(3, Add, Reg(2), Imm(1)),
+          Compare(4, Equal, Reg(3), Imm(3)),
+        ],
+      4,
+      [Guard("prism_rc_dec", Reg(3))],
+      Imm(1),
+    )
+  expect_equal(code(tagged), code(direct))
+
+test fn only_values_live_across_calls_or_guards_need_saved_registers() =
+  let call = Call(Some(2), External("read"), [(Word, Reg(1))], Word)
+  let f = sample(2, [call, Guard("check", Reg(0))], Return(Reg(2)))
+  let p = allocate(f, 3, { bank | temporaries = [11, 12] })
+  expect_equal(home(p, 0), Hardware(19))
+  expect_equal(home(p, 1), Hardware(11))
+  expect_equal(home(p, 2), Hardware(20))
+
+test fn equality_against_zero_uses_a_single_test_branch() =
+  let f = diamond([Compare(1, Equal, Reg(0), Imm(0))], 1, [], Imm(1))
+  expect_equal(code(f), Ok([
+      A.mov(11, 0),
+      A.cbnz(11, 3),
+      A.movz(0, 1, 0),
+      A.ret,
+      A.movz(0, 0, 0),
+      A.ret,
+    ]))
+
+test fn repeated_symbol_arguments_share_an_address() =
+  let xs = [Symbol("text"), Imm(2), Symbol("text")]
+  let f = sample(0, [], TailCall(MustTail, "next", xs))
+  expect_equal(code(f), Ok([
+      A.adrp(0),
+      A.add_imm(0, 0, 0),
+      A.movz(1, 2, 0),
+      A.mov(2, 0),
+      A.b(0),
+    ]))
+
+fn dispatch_fixture(keys) =
+  let f = sample(1, [], Unreachable)
+  { f
+  | blocks = [
+        Block {
+          label = "entry",
+          body = [],
+          term = Switch(Reg(0), "invalid", keys)
+        },
+        Block { label = "a", body = [], term = Return(Imm(1)) },
+        Block { label = "b", body = [], term = Return(Imm(2)) },
+        Block { label = "invalid", body = [], term = Unreachable },
+      ]
+  }
+
+test fn contiguous_tags_have_one_unsigned_check_and_relative_entries() =
+  let f = dispatch_fixture([(9, "b"), (7, "a"), (11, "b"), (8, "b"), (10, "a")])
+  expect_equal(code(f), Ok([
+      A.mov(11, 0),
+      A.sub_imm(9, 11, 7),
+      A.compare_imm(9, 5),
+      A.b_cond(A.UnsignedAtLeast, 14),
+      A.adr_words(10, 4),
+      A.ldrsw_indexed(9, 10, 9),
+      A.add(10, 10, 9),
+      A.br(10),
+      20,
+      28,
+      28,
+      20,
+      28,
+      A.movz(0, 1, 0),
+      A.ret,
+      A.movz(0, 2, 0),
+      A.ret,
+      A.brk(1),
+    ]))
+
+fn table_size(items : List(Item), n : Int) =
+  match items of
+    [] => n
+    TableEntry(_, _) :: rest => table_size(rest, n + 1)
+    _ :: rest => table_size(rest, n)
+
+test fn sparse_tags_keep_the_search_tree() =
+  let f = dispatch_fixture([(1, "a"), (2, "b"), (3, "a"), (4, "b"), (6, "a")])
+  expect_equal(
+      attempt(\() -> table_size(snd(select_function(f, true)), 0)),
+      Ok(0),
+    )
+
+test fn offsets_to_earlier_arms_are_signed_and_share_one_base() =
+  let items = [
+      Mark("before"),
+      Plain(A.ret),
+      TableEntry(0, "before"),
+      TableEntry(1, "before"),
+    ]
+  let result = attempt(\() -> words(assemble([("f", items)], []).text, 0))
+  expect_equal(result, Ok([A.ret, 4294967292, 4294967292]))
+
+-- Skip the frame and the two argument moves. Verify every skip target
+-- in the guard, including the branch to the unmodified final release.
+fn guard_words(name, count) =
+  let f = sample(1, [Guard(name, Reg(0))], Return(Imm(42)))
+  attempt(\() -> take(count, drop(4, words(selected(f), 0))))
+
+test fn retain_skips_inert_cells_and_delegates_instrumentation() =
+  expect_equal(guard_words("prism_rc_inc", 12), Ok([
+      A.tbnz_low(0, 12),
+      A.cbz(0, 11),
+      A.adrp(10),
+      A.ldr(10, 10, 0),
+      A.ldr(9, 0, 0),
+      A.cbnz(10, 6),
+      A.tbnz_high(9, 60, 6),
+      A.tbnz_high(9, 62, 5),
+      A.add_imm(9, 9, 1),
+      A.str(9, 0, 0),
+      A.b(2),
+      A.bl(0),
+    ]))
+
+test fn release_only_stores_a_nonfinal_decrement() =
+  expect_equal(guard_words("prism_rc_dec", 13), Ok([
+      A.tbnz_low(0, 13),
+      A.cbz(0, 12),
+      A.adrp(10),
+      A.ldr(10, 10, 0),
+      A.ldr(9, 0, 0),
+      A.cbnz(10, 7),
+      A.tbnz_high(9, 60, 7),
+      A.tbnz_high(9, 62, 6),
+      A.sub_imm(9, 9, 1),
+      A.cbz(9, 3),
+      A.str(9, 0, 0),
+      A.b(2),
+      A.bl(0),
+    ]))
+
+test fn sparse_immediates_keep_halfword_order() =
+  let f = sample(0, [], Return(Imm(0x1234000056780000)))
+  expect_equal(code(f), Ok([A.movz(0, 0x5678, 1), A.movk(0, 0x1234, 3), A.ret]))
+
+test fn stack_slots_preserve_load_and_store_order() =
+  let f =
+    sample(0, [Copy(0, Imm(7)), Binary(1, Add, Reg(0), Imm(3))], Return(Reg(1)))
+  let emitted =
+    attempt(\() -> words(assemble([select_function(f, false)], []).text, 0))
+  expect_equal(emitted, Ok([
+      A.push_frame,
+      A.add_imm(A.frame_pointer, A.sp, 0),
+      A.sub_imm(A.sp, A.sp, 16),
+      A.movz(9, 7, 0),
+      A.str(9, A.sp, 0),
+      A.ldr(9, A.sp, 0),
+      A.add_imm(9, 9, 3),
+      A.str(9, A.sp, 1),
+      A.ldr(0, A.sp, 1),
+      A.add_imm(A.sp, A.frame_pointer, 0),
+      A.pop_frame,
+      A.ret,
+    ]))
+
+test fn selection_reports_the_first_error_after_valid_instructions() =
+  let f = sample(
+      1,
+      [Copy(1, Reg(0)), Load(2, Reg(1), 3)],
+      Return(Imm(18446744073709551616)),
+    )
+  expect_equal(code(f), Err("unsupported memory offset 3"))
+  expect_equal(
+      code(sample(0, [], Return(Imm(18446744073709551616)))),
+      Err("a constant wider than a word"),
+    )

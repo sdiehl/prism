@@ -1,0 +1,8 @@
+-- | Primitives shared by structural hashes and check receipts.
+import Data.Blake3 (hash_text, digest_hex)
+
+-- | Hexadecimal BLAKE3 of the exact UTF-8 bytes.
+pub fn digest(s : String) = digest_hex(hash_text(s))
+
+-- | Length-prefix a variable-width field before combining it with neighbours.
+pub fn framed(s : String) : String = "{byte_len(s)}:{s}"

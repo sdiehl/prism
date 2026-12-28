@@ -1,0 +1,729 @@
+-- | Write a stable family as the declarations it means: one record per rung,
+-- | a migration each way between neighbours, the routes the family promises,
+-- | and the frame helpers of its current rung.
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Syntax.Walk (expr_children, expr_rebuild)
+import Data.List (
+  map, filter, append, concat_map, zip, range, reverse, foldl, foldr, drop
+)
+import Data.Foldable (any, all, length)
+import Data.String (to_lower)
+import Desugar.Place (
+  minted, minted_pat, minted_var, minted_call, minted_stride, settled,
+  redeclared, rebodied
+)
+import Desugar.Shape (shape_digest)
+
+-- Generated nodes sit past the end of any source file and past the nodes
+-- of every other rewrite, one region for each family.
+let stable_origin : Int = 70368744177664
+
+-- The first positions of a region name the rungs and their derivations.
+let stable_bodies : Int = 8192
+
+let stable_rung_stride : Int = 8
+
+-- One rung with the fields it inherits written out: every field it holds,
+-- the defaults of the fields it adds, and the fields it gives a new type.
+type Tread = Tread {
+  ver: String,
+  held: List(CField),
+  fresh: List(NamedExpr),
+  retyped: List(String)
+}
+
+-- A family with its rungs resolved and the digest of each.
+type Flight = Flight {
+  name: String,
+  treads: List(Tread),
+  digests: List(String),
+  converters: List(Converter),
+  migrations: List(Migration)
+}
+
+-- A generated function before its nodes have positions.
+type Draft = Draft {
+  name: String,
+  param: String,
+  takes: Option(Ty),
+  gives: Option(Ty),
+  body: Sp(Expr)
+}
+
+-- How one direction of an edge is written.
+type Edge = EdgeDefault | EdgeAuto | EdgeGiven(Sp(Expr))
+
+fn tread_field(t : Tread, extends : Bool, f : RungField) : Option(Tread) =
+  let field = CField { name = f.name, ty = f.ty }
+  if any(\(c : CField) -> c.name == f.name, t.held) then
+    Some(
+        { t | held = map(\(c : CField) -> if c.name == f.name then field else c, t.held), retyped = append(t.retyped, [f.name]) },
+      )
+  else
+    match (extends, f.dflt) of
+      (true, None) => None
+      (true, Some(d)) =>
+        Some(
+            { t | held = append(t.held, [field]), fresh = append(t.fresh, [NamedExpr { name = f.name, value = d }]) },
+          )
+      (false, _) => Some({ t | held = append(t.held, [field]) })
+
+fn tread_fields(
+  t : Tread,
+  extends : Bool,
+  fs : List(RungField)
+) : Option(Tread) =
+  match fs of
+    [] => Some(t)
+    f :: rest =>
+      match tread_field(t, extends, f) of
+        Some(next) => tread_fields(next, extends, rest)
+        None => None
+
+-- A rung extends only the rung written just before it.
+fn tread_start(r : Rung, prev : Option(Tread)) : Option(List(CField)) =
+  match (r.base, prev) of
+    (None, _) => Some([])
+    (Some(b), Some(p)) if b == p.ver => Some(p.held)
+    _ => None
+
+fn treads_of(rungs : List(Rung), prev : Option(Tread)) : Option(List(Tread)) =
+  match rungs of
+    [] => Some([])
+    r :: rest =>
+      let extends =
+        match r.base of
+          Some(_) => true
+          None => false
+      match tread_start(r, prev) of
+        None => None
+        Some(inherited) =>
+          let empty =
+            Tread { ver = r.name, held = inherited, fresh = [], retyped = [] }
+          match tread_fields(empty, extends, r.fields) of
+            None => None
+            Some(t) =>
+              match treads_of(rest, Some(t)) of
+                Some(others) => Some(Cons(t, others))
+                None => None
+
+-- The newest rung is the family itself, and its predecessors are named
+-- under it.
+fn tread_type(family : String, vers : List(String), ver : String) : String =
+  match drop(length(vers) - 1, vers) of
+    [newest] if newest == ver => family
+    _ => "{family}.{ver}"
+
+fn flight_vers(f : Flight) : List(String) = map(\(t : Tread) -> t.ver, f.treads)
+
+fn flight_type(f : Flight, ver : String) : String =
+  tread_type(f.name, flight_vers(f), ver)
+
+fn flight_ty(f : Flight, ver : String) : Ty = TyCon(flight_type(f, ver), [])
+
+fn stable_at(lo : Int) : Span = Span { lo = lo, hi = lo + 1 }
+
+-- The classes every rung derives. The generator is derived where the file
+-- opens the property library.
+fn tread_classes(testing : Bool) : List(String) =
+  if testing then
+    ["Serialize", "Stable", "Eq", "Show", "Arbitrary"]
+  else
+    ["Serialize", "Stable", "Eq", "Show"]
+
+fn tread_data(
+  name : String,
+  t : Tread,
+  classes : List(String),
+  first : Int
+) : Item =
+  IData {
+    nt = false,
+    name = name,
+    params = [],
+    param_kinds = [],
+    ctors = [Ctor { name = name, shape = CRecord(t.held), span = stable_at(first) }],
+    derivs = map(
+        \(p : (Int, String)) -> Deriving { name = snd(p), span = stable_at(first + 1 + fst(p)) },
+        zip(range(0, length(classes)), classes),
+      ),
+    span = stable_at(first),
+    vis = None,
+    dep = None
+  }
+
+fn stable_read(from : Sp(Expr), field : String) : Sp(Expr) =
+  minted(EField(from, field))
+
+fn upgrade_name(family : String, lo : String, hi : String) : String =
+  "upgrade_{family}_{lo}_{hi}"
+
+fn downgrade_name(family : String, hi : String, lo : String) : String =
+  "downgrade_{family}_{hi}_{lo}"
+
+fn stable_loss(names : List(String)) : Sp(Expr) =
+  -- Bind each list cell explicitly, as in the published migration identities.
+  let cons = \(n, tail) -> minted_call("Cons", [minted(EStr(n)), tail])
+  minted_call("Wire.Loss", [foldr(cons, minted_var("Nil"), names)])
+
+fn fresh_value(t : Tread, name : String) : Option(Sp(Expr)) =
+  match filter(\(n : NamedExpr) -> n.name == name, t.fresh) of
+    n :: _ => Some(n.value)
+    [] => None
+
+-- A record of one rung, each field its default where the rung added it and
+-- the field of the same name otherwise.
+fn carried_record(
+  ctor : String,
+  t : Tread,
+  from : Sp(Expr),
+  defaults : Bool
+) : Sp(Expr) =
+  minted(
+      ERecord(
+          ctor,
+          map(
+              \(c : CField) -> NamedExpr { name = c.name, value = carried_field(t, c.name, from, defaults) },
+              t.held,
+            ),
+        ),
+    )
+
+fn carried_field(
+  t : Tread,
+  name : String,
+  from : Sp(Expr),
+  defaults : Bool
+) : Sp(Expr) =
+  match fresh_value(t, name) of
+    Some(d) if defaults => d
+    _ => stable_read(from, name)
+
+fn converter_for(
+  f : Flight,
+  dir : String,
+  from : String,
+  to : String
+) : Option(Converter) =
+  match (filter(
+        \(c : Converter) -> c.dir == dir && c.from == from && c.to == to,
+        f.converters,
+      )) of
+    c :: _ => Some(c)
+    [] => None
+
+-- A record of one rung, each field the override a converter gives it and
+-- the field of the converter's base otherwise.
+fn converted_record(ctor : String, t : Tread, c : Converter) : Sp(Expr) =
+  minted(
+      ERecord(
+          ctor,
+          map(
+              \(h : CField) -> NamedExpr { name = h.name, value = converted_field(c, h.name) },
+              t.held,
+            ),
+        ),
+    )
+
+fn converted_field(c : Converter, name : String) : Sp(Expr) =
+  match filter(\(n : NamedExpr) -> n.name == name, c.overrides) of
+    n :: _ => n.value
+    [] => stable_read(c.base, name)
+
+fn edge_of(d : MigrationDir) : Edge =
+  match d of
+    DAuto => EdgeAuto
+    DExpr(e) => EdgeGiven(e)
+
+fn edges_of(f : Flight, lo : String, hi : String) : (Edge, Edge) =
+  match (filter(\(m : Migration) -> m.from == lo && m.to == hi, f.migrations)) of
+    [] => (EdgeDefault, EdgeDefault)
+    m :: _ =>
+      match m.route of
+        MAuto => (EdgeAuto, EdgeAuto)
+        MVersion(up, down) => (edge_of(up), edge_of(down))
+
+-- A written direction as a function of one rung. A function of one
+-- parameter is written in place, so its parameter takes the rung's type.
+fn given_draft(
+  name : String,
+  param : String,
+  takes : Ty,
+  e : Sp(Expr)
+) : Draft =
+  match e.node of
+    ELam([only], body) =>
+      Draft {
+        name = name,
+        param = only.name,
+        takes = Some(takes),
+        gives = None,
+        body = body
+      }
+    _ =>
+      Draft {
+        name = name,
+        param = param,
+        takes = Some(takes),
+        gives = None,
+        body = minted(ECall(e, [minted_var(param)]))
+      }
+
+fn upgrade_draft(
+  f : Flight,
+  lo : Tread,
+  hi : Tread,
+  how : Edge
+) : Option(Draft) =
+  let name = upgrade_name(f.name, lo.ver, hi.ver)
+  let param = to_lower(lo.ver)
+  let ctor = flight_type(f, hi.ver)
+  let shell =
+    Draft {
+      name = name,
+      param = param,
+      takes = Some(flight_ty(f, lo.ver)),
+      gives = Some(flight_ty(f, hi.ver)),
+      body = minted(EUnit)
+    }
+  let plain = \(body : Sp(Expr)) -> { shell | body = body }
+  match how of
+    EdgeGiven(e) =>
+      let d = given_draft(name, param, flight_ty(f, lo.ver), e)
+      Some({ d | gives = Some(flight_ty(f, hi.ver)) })
+    _ if length(hi.retyped) == 0 =>
+      Some(plain(carried_record(ctor, hi, minted_var(param), true)))
+    EdgeDefault =>
+      match converter_for(f, "upgrade", lo.ver, hi.ver) of
+        Some(c) => Some(plain(converted_record(ctor, hi, c)))
+        None => None
+    _ => None
+
+fn downgrade_draft(
+  f : Flight,
+  lo : Tread,
+  hi : Tread,
+  how : Edge
+) : Option(Draft) =
+  let name = downgrade_name(f.name, hi.ver, lo.ver)
+  let param = to_lower(hi.ver)
+  let ctor = flight_type(f, lo.ver)
+  let plain = \(body : Sp(Expr)) -> Draft { name = name, param = param, takes = Some(flight_ty(f, hi.ver)), gives = None, body = body }
+  match how of
+    EdgeGiven(e) => Some(given_draft(name, param, flight_ty(f, hi.ver), e))
+    _ if length(hi.retyped) == 0 =>
+      let kept = carried_record(ctor, lo, minted_var(param), false)
+      let lost = stable_loss(map(\(n : NamedExpr) -> n.name, hi.fresh))
+      Some(plain(minted(ETuple([kept, lost]))))
+    EdgeDefault =>
+      match converter_for(f, "downgrade", hi.ver, lo.ver) of
+        Some(c) =>
+          Some(plain(minted(ETuple([
+              converted_record(ctor, lo, c),
+              stable_loss(c.drop_loss),
+            ]))))
+        None => None
+    _ => None
+
+fn edge_drafts(f : Flight, treads : List(Tread)) : Option(List(Draft)) =
+  match treads of
+    lo :: hi :: rest =>
+      let (up, down) = edges_of(f, lo.ver, hi.ver)
+      match ((
+            upgrade_draft(f, lo, hi, up),
+            downgrade_draft(f, lo, hi, down),
+            edge_drafts(f, Cons(hi, rest)),
+          )) of
+        (Some(u), Some(d), Some(others)) => Some(Cons(u, Cons(d, others)))
+        _ => None
+    _ => Some([])
+
+-- The upgrades from one rung to the newest, applied in order.
+fn lifted(f : Flight, vers : List(String), value : Sp(Expr)) : Sp(Expr) =
+  match vers of
+    lo :: hi :: rest =>
+      lifted(f, Cons(hi, rest), minted_call(upgrade_name(f.name, lo, hi), [
+          value,
+        ]))
+    _ => value
+
+fn lowered_step(f : Flight, chain : Sp(Expr), p : (String, String)) : Sp(Expr) =
+  let step = minted_var(downgrade_name(f.name, fst(p), snd(p)))
+  minted_call("Wire.compose_downgrade", [chain, step])
+
+-- The downgrades from the newest rung to one below it, composed newest
+-- first. The versions are given newest first.
+fn lowered(f : Flight, vers : List(String)) : Sp(Expr) =
+  match vers of
+    hi :: lo :: rest =>
+      foldl(
+          \(chain, p) -> lowered_step(f, chain, p),
+          minted_var(downgrade_name(f.name, hi, lo)),
+          zip(Cons(lo, rest), rest),
+        )
+    _ => minted(EUnit)
+
+fn promised(f : Flight, newest : String, ver : String) : Bool =
+  not(ver == newest)
+    && any(\(m : Migration) -> m.from == ver && m.to == newest, f.migrations)
+
+fn route_drafts(f : Flight, ver : String, newest : String) : List(Draft) =
+  let vers = flight_vers(f)
+  let above = drop_until(ver, vers)
+  let up_param = to_lower(ver)
+  let down_param = to_lower(newest)
+  [
+      Draft {
+        name = "upgrade_route_{f.name}_{ver}",
+        param = up_param,
+        takes = Some(flight_ty(f, ver)),
+        gives = Some(flight_ty(f, newest)),
+        body = lifted(f, above, minted_var(up_param))
+      },
+      Draft {
+        name = "downgrade_route_{f.name}_{ver}",
+        param = down_param,
+        takes = Some(flight_ty(f, newest)),
+        gives = None,
+        body = minted(ECall(lowered(f, reverse(above)), [minted_var(down_param)]))
+      },
+    ]
+
+fn drop_until(
+  ver : String,
+  vers : List(String)
+) : List(String) @ bounded_stack =
+  match vers of
+    [] => []
+    v :: rest =>
+      if v == ver then
+        vers
+      else
+        drop_until(ver, rest)
+
+fn stable_tuple_arm(first : String, second : String, body : Sp(Expr)) : Arm =
+  Arm {
+    pat = minted_pat(PTuple([minted_pat(PVar(first)), minted_pat(PVar(second))])),
+    guard = None,
+    body = body
+  }
+
+-- Read a body as one rung, refuse bytes left over, and lift it to the
+-- newest rung.
+fn ladder_arm(f : Flight, ver : String) : Sp(Expr) =
+  let lift = lifted(f, drop_until(ver, flight_vers(f)), minted_var("_v"))
+  let whole = minted_call("Wire.wire_is_empty", [minted_var("_rest")])
+  let checked = minted(EIf(whole, lift, minted_call("fail", [])))
+  minted(EMatch(minted_call("Wire.decode", [minted_var("_body")]), [
+      stable_tuple_arm("_v", "_rest", checked),
+    ]))
+
+fn ladder_chain(f : Flight, known : List((String, String))) : Sp(Expr) =
+  match known of
+    [] => minted_call("fail", [])
+    (ver, digest) :: rest =>
+      minted(
+          EIf(
+              minted(EBin("==", minted_var("_dig"), minted(EStr(digest)))),
+              ladder_arm(f, ver),
+              ladder_chain(f, rest),
+            ),
+        )
+
+fn frame_drafts(f : Flight, newest : String, digest : String) : List(Draft) =
+  let whole = flight_ty(f, newest)
+  let opened = minted_call("Wire.wire_open_value_any", [minted_var("_bs")])
+  let known = zip(flight_vers(f), f.digests)
+  [
+      Draft {
+        name = "wire_encode_{f.name}",
+        param = "_x",
+        takes = Some(whole),
+        gives = None,
+        body = minted_call("Wire.wire_encode_value_with_digest", [
+            minted(EStr(digest)),
+            minted_var("_x"),
+          ])
+      },
+      Draft {
+        name = "wire_decode_{f.name}",
+        param = "_bs",
+        takes = None,
+        gives = Some(whole),
+        body = minted_call("Wire.wire_decode_value_with_digest", [
+            minted_var("_bs"),
+            minted(EStr(digest)),
+          ])
+      },
+      Draft {
+        name = "decode_ladder_{f.name}",
+        param = "_bs",
+        takes = None,
+        gives = Some(whole),
+        body = minted(EMatch(opened, [
+            stable_tuple_arm("_dig", "_body", ladder_chain(f, known)),
+          ]))
+      },
+    ]
+
+fn draft_decl(d : Draft, body : Sp(Expr)) : Decl =
+  Decl {
+    name = d.name,
+    params = [
+        Param {
+          name = d.param,
+          pat = None,
+          ty = d.takes,
+          is_borrow = false,
+          dflt = None
+        },
+      ],
+    ret = d.gives,
+    eff = None,
+    constraints = [],
+    body = body,
+    wheres = [],
+    reqs = [],
+    enss = [],
+    measure = None,
+    is_test = false,
+    totality = None,
+    fip_word = None,
+    is_replayable = false,
+    is_no_alloc = false,
+    is_bounded_stack = false,
+    is_linear = false,
+    span = body.span
+  }
+
+fn drafts_placed(drafts : List(Draft), next : Int) : List(Item) =
+  match drafts of
+    [] => []
+    d :: rest =>
+      let (body, after) = settled(d.body, next)
+      Cons(
+          IDecl {
+            decl = draft_decl(d, body),
+            declkind = "fn",
+            vis = None,
+            dep = None
+          },
+          drafts_placed(rest, after),
+        )
+
+-- A migration row names two declared rungs in order, and a row written out
+-- by hand joins neighbours.
+fn row_sound(vers : List(String), m : Migration) : Bool =
+  match (version_index(m.from, vers, 0), version_index(m.to, vers, 0)) of
+    (Some(a), Some(b)) =>
+      match m.route of
+        MAuto => a < b
+        MVersion(_, _) => a + 1 == b
+    _ => false
+
+fn version_index(
+  ver : String,
+  vers : List(String),
+  i : Int
+) : Option(Int) @ bounded_stack =
+  match vers of
+    [] => None
+    v :: rest =>
+      if v == ver then
+        Some(i)
+      else
+        version_index(ver, rest, i + 1)
+
+-- A rung marked frozen has the digest it was frozen at.
+fn frozen_sound(r : Rung, digest : String) : Bool =
+  match r.frozen of
+    Some(golden) => golden == digest
+    None => true
+
+fn digests_of(datas : List(Item)) : Option(List(String)) =
+  match datas of
+    [] => Some([])
+    d :: rest =>
+      match (shape_digest(d), digests_of(rest)) of
+        (Some(h), Some(others)) => Some(Cons(h, others))
+        _ => None
+
+type Block = Block {
+  name: String,
+  rungs: List(Rung),
+  converters: List(Converter),
+  migrations: List(Migration),
+  first: Int,
+  testing: Bool
+}
+
+fn rung_data(name, testing, first, treads) =
+  let vers = map(\(t : Tread) -> t.ver, treads)
+  let classes = tread_classes(testing)
+  map(
+      \(p : (Int, Tread)) -> tread_data(tread_type(name, vers, snd(p).ver), snd(p), classes, first + fst(p) * stable_rung_stride),
+      zip(range(0, length(treads)), treads),
+    )
+
+-- | Structural facts shared with the migration manifest writer.
+pub type StepInfo = StepInfo { ver: String, shape: String, loss: List(String) }
+
+-- | Component names and structural rungs come from the same derivation.
+pub fn lock_steps(name, rungs) =
+  let Some(ts) = treads_of(rungs, None) else Err("invalid stable family {name}")
+  let Some(ds) = digests_of(rung_data(name, false, stable_origin, ts))
+  else
+    Err("unknown stable shape")
+  Ok(map(\((t, d)) -> step_info(t, d), zip(ts, ds)))
+
+fn step_info(t : Tread, d) =
+  let loss =
+    match t.retyped of
+      [] => map(\(n : NamedExpr) -> n.name, t.fresh)
+      _ => []
+  StepInfo { ver = t.ver, shape = d, loss = loss }
+
+-- | The generated adjacent converters in both directions.
+pub fn converter_names(name, lo, hi) =
+  (upgrade_name(name, lo, hi), downgrade_name(name, hi, lo))
+
+-- The declarations of one family, or nothing where the block is not one
+-- this rewrite can vouch for.
+fn block_items(b : Block) : Option(List(Item)) =
+  match treads_of(b.rungs, None) of
+    None => None
+    Some([]) => None
+    Some(treads) =>
+      let vers = map(\(t : Tread) -> t.ver, treads)
+      let datas = rung_data(b.name, b.testing, b.first, treads)
+      match digests_of(datas) of
+        None => None
+        Some(digests) =>
+          let f =
+            Flight {
+              name = b.name,
+              treads = treads,
+              digests = digests,
+              converters = b.converters,
+              migrations = b.migrations
+            }
+          let sound = all(
+              \(p : (Rung, String)) -> frozen_sound(fst(p), snd(p)),
+              zip(b.rungs, digests),
+            )
+            && all(\(m) -> row_sound(vers, m), b.migrations)
+            && length(treads) * stable_rung_stride < stable_bodies
+          match ((sound, edge_drafts(f, treads), reverse(zip(vers, digests)))) of
+            (true, Some(edges), (newest, digest) :: _) =>
+              let routes = concat_map(
+                  \(v) -> route_drafts(f, v, newest),
+                  filter(\(v) -> promised(f, newest, v), vers),
+                )
+              let drafts =
+                append(edges, append(routes, frame_drafts(f, newest, digest)))
+              let newest_name =
+                ISynonym {
+                  name = "{b.name}.{newest}",
+                  params = [],
+                  ty = TyCon(b.name, []),
+                  span = stable_at(b.first + stable_bodies - 1),
+                  vis = None,
+                  dep = None
+                }
+              Some(
+                  append(
+                      datas,
+                      Cons(
+                          newest_name,
+                          drafts_placed(drafts, b.first + stable_bodies),
+                        ),
+                    ),
+                )
+            _ => None
+
+fn stable_item(testing : Bool, item : Item) : List(Item) =
+  match item of
+    IStable {
+      name = name,
+      rungs = rungs,
+      converters = converters,
+      migrations = migrations,
+      span = span,
+      ..
+    } =>
+      let b =
+        Block {
+          name = name,
+          rungs = rungs,
+          converters = converters,
+          migrations = migrations,
+          first = stable_origin + span.lo * minted_stride,
+          testing = testing
+        }
+      match block_items(b) of
+        Some(items) => items
+        None => [item]
+    other => [other]
+
+-- A migration into the newest rung promises a route each way.
+fn migration_routes(
+  name : String,
+  newest : String,
+  m : Migration
+) : List((String, String)) =
+  if m.to == newest && not(m.from == newest) then
+    [
+        ("{name}.{m.from}.upgrade", "upgrade_route_{name}_{m.from}"),
+        ("{name}.{m.from}.downgrade", "downgrade_route_{name}_{m.from}"),
+      ]
+  else
+    []
+
+-- The routes a file's families promise, by the name a use site writes.
+fn member_routes(item : Item) : List((String, String)) =
+  match item of
+    IStable { name = name, rungs = rungs, migrations = migrations, .. } =>
+      match reverse(rungs) of
+        [] => []
+        newest :: _ =>
+          concat_map(\(m) -> migration_routes(name, newest.name, m), migrations)
+    _ => []
+
+fn routed(e : Sp(Expr), routes : List((String, String))) : Sp(Expr) =
+  match e.node of
+    EVar(name) =>
+      match filter(\(r) -> fst(r) == name, routes) of
+        r :: _ => Sp { node = EVar(snd(r)), span = e.span, synth = e.synth }
+        [] => e
+    _ =>
+      expr_rebuild(e, map(\(child) -> routed(child, routes), expr_children(e)))
+
+-- Whether the file opens the property library, which is what puts its
+-- generator class in reach of a rung.
+fn opens_properties(i : Item) : Bool =
+  match i of
+    IImport { path = path, .. } => path == ["Quickcheck"]
+    _ => false
+
+fn holds_stable(i : Item) : Bool @ noalloc =
+  match i of
+    IStable { .. } => true
+    _ => false
+
+-- | Replace each stable family by its rung records, migrations, routes and
+-- frame helpers, and each use of a promised route by the function behind it.
+-- A family this cannot vouch for is left as written.
+pub fn clear_stable(items : List(Item)) : List(Item) =
+  if not(any(holds_stable, items)) then
+    items
+  else
+    let routes = concat_map(member_routes, items)
+    let testing = any(opens_properties, items)
+    let named =
+      if length(routes) == 0 then
+        items
+      else
+        let rewrite = \(d) -> rebodied(\(e) -> routed(e, routes), d)
+        map(\(item) -> redeclared(rewrite, item), items)
+    concat_map(\(item) -> stable_item(testing, item), named)

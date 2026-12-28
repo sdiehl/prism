@@ -1,0 +1,6 @@
+import Common.Refusal (Refusal, attempt, reject)
+
+fn failing() : Int ! {Refusal} = reject("bad")
+
+fn main() =
+  println(match attempt(failing) of { Err(s) => str_len(s) + 39, Ok(x) => x })

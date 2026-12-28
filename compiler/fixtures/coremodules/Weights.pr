@@ -1,0 +1,31 @@
+pub type Box = Box(Int)
+
+pub class Base(a)
+  base : (a) -> Int
+
+pub class Sub(a) given Base(a)
+  sub : (a) -> Int
+
+class Scale(a)
+  scale : (a) -> Int
+
+pub class Tare(a)
+  tare : (a) -> Int
+
+instance intBase : Base(Int)
+  fn base(n) = n + 1
+
+instance intSub : Sub(Int)
+  fn sub(n) = n * 2
+
+instance intScale : Scale(Int)
+  fn scale(n) = n * 10
+
+instance intTare : Tare(Int)
+  fn tare(n) = n - 1
+
+pub fn both(x : a) : Int given Sub(a) = base(x) + sub(x)
+
+pub fn scaled(n : Int) : Int = scale(n)
+
+pub fn tared(n : Int) : Int = tare(n)

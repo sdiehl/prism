@@ -1,0 +1,106 @@
+-- | Human and machine output share the same checked source ranges.
+import Reports.Problem (Problem, Site)
+import Diagnostic (report_error, primary, secondary, plain_report, note, help)
+import Data.SourceMap (
+  source_file, line_column, span_of, span_source, source_path, span_start,
+  span_end
+)
+import Frontend.Lexer (tokenize)
+import Syntax.Token (Token, TFixed)
+import Data.List (filter, reverse)
+import Json (JStr, JInt, JObj, JArr, JNull, encode)
+
+fn label(files : List((String, String, String)), site : Option(Site)) =
+  let Some(at) = site else None
+  let found =
+    filter(\(p) -> match p of { (key, _, _) => key == at.owner }, files)
+  let (_, file, text) :: _ = found else None
+  let source = source_file(file, text)
+  span_of(source, at.range.lo, at.range.hi)
+
+-- A direct return annotation ends immediately before the body. Avoid
+-- pointing at a parameter, or at an unrelated type in a nested expression.
+fn annotation(tokens : List(Token), source) =
+  match tokens of
+    equals :: ty :: colon :: close :: _ if equals.kind == TFixed("=") && colon.kind == TFixed(":") && close.kind == TFixed(")") =>
+      span_of(source, ty.span.lo, ty.span.hi)
+    _ => None
+
+fn expected_type(files, primary_site : Option(Site)) =
+  let Some(at) = primary_site else None
+  let (_, file, text) :: _ =
+    filter(\(p) -> match p of { (key, _, _) => key == at.owner }, files)
+  else
+    None
+  let Ok(ts) = tokenize(text) else None
+  let before = filter(\(t) -> t.span.hi <= at.range.lo, ts)
+  annotation(reverse(before), source_file(file, text))
+
+-- | Project a checked span into the public diagnostic format.
+pub fn position_json(site) =
+  match site of
+    None => JNull
+    Some(span) =>
+      let source = span_source(span)
+      let (line, column) = line_column(source, span_start(span))
+      JObj([
+          ("file", JStr(source_path(source))),
+          ("start", JInt(span_start(span))),
+          ("end", JInt(span_end(span))),
+          ("line", JInt(line)),
+          ("column", JInt(column)),
+        ])
+
+-- | Resolve ranges once. JSON retains its independent public schema.
+pub fn render_problem(p : Problem, files, json) =
+  let here = label(files, p.primary)
+  let annotation_site =
+    p.code == "E1022" && (match p.secondary of { None => true, _ => false })
+  let there =
+    if annotation_site then
+      expected_type(files, p.primary)
+    else
+      label(files, p.secondary)
+  if json then
+    encode(JArr([
+        JObj([
+            ("schema", JStr("prism.diagnostic/1")),
+            ("code", JStr(p.code)),
+            ("message", JStr(p.message)),
+            ("primary", position_json(here)),
+            ("secondary", position_json(there)),
+          ]),
+      ]))
+  elif p.code == "check" then
+    p.message
+  else
+    let heading = report_error(p.code, p.message)
+    let marked =
+      match here of
+        None => heading
+        Some(span) => primary(span, "here", heading)
+    let labeled =
+      match there of
+        None => marked
+        Some(span) =>
+          secondary(
+              span,
+              if annotation_site then "expected here" else "defined here",
+              marked,
+            )
+    let detailed =
+      match there of
+        Some(_) if annotation_site =>
+          help(
+              "Change the expression or update the return type.",
+              note(
+                  "The return annotation fixes the type of this expression.",
+                  labeled,
+                ),
+            )
+        _ if p.code == "E3012" =>
+          help("Check that the type implements the required class.", labeled)
+        _ if p.code == "E2000" =>
+          help("Check the spelling and imports for this name.", labeled)
+        _ => labeled
+    plain_report(detailed)

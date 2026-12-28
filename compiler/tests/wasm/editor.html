@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Prism editor worker test</title>
+<body>
+<script type="module">
+import {createRunner, createSnippetRunner} from "./pkg/runner.mjs";
+const report = body => fetch("/", {method: "POST", body: JSON.stringify(body)});
+const runner = createRunner(30000);
+try {
+  for (const [name, source, modules] of [
+    ["first", "fn main() = println(41 + 1)"],
+    ["edit", 'fn main() = println("edited 漢")'],
+    ["expression", "40 + 2"],
+    ["error", "fn main() : Int = true"],
+    ["import", "import Leaf (answer)\nfn main() = println(answer())", {Leaf: "pub fn answer() = 17"}],
+    ["repeat", "import Leaf (answer)\nfn main() = println(answer())", {Leaf: "pub fn answer() = 17"}],
+    ["dependency", "import Leaf (answer)\nfn main() = println(answer())", {Leaf: "pub fn answer() = 18"}],
+    ["pure", "fn main() = 40 + 2"],
+    ["recursion", "fn down(n : Int) : Int = if n == 0 then 0 else down(n - 1)\nfn main() = println(down(1000))"],
+  ]) {
+    await report({name, ...await runner.run(source, modules)});
+  }
+  const preview = 'fn main() = println("prepared")';
+  const building = runner.precompile(preview);
+  const clicked = runner.run(preview);
+  await report({name: "precompile", ...await building});
+  await report({name: "joined", ...await clicked});
+  await report({name: "never-run", ...await runner.precompile("fn spin(n : Int) : Int = spin(n + 1)\nfn main() = println(spin(0))")});
+  const interrupted = runner.run("fn spin(n : Int) : Int = spin(n + 1)\nfn main() = println(spin(0))");
+  runner.stop();
+  await report({name: "cancel", ...await interrupted});
+  const limited = createRunner(10);
+  await report({name: "timeout", ...await limited.run("fn spin(n : Int) : Int = spin(n + 1)\nfn main() = println(spin(0))")});
+  limited.stop();
+  await report({name: "restart", ...await runner.run('fn main() = println("ok")')});
+  const execute = createSnippetRunner(null);
+  const inline = await execute("fn main() = println(43)");
+  await report({name: "inline", code: 0, stdout: inline, stderr: ""});
+  const frame = document.createElement("iframe");
+  const loaded = new Promise(resolve => { frame.onload = resolve; });
+  frame.src = "play/index.html";
+  document.body.appendChild(frame);
+  await loaded;
+  const get = id => frame.contentDocument.getElementById(id);
+  const editor = get("src") || get("source");
+  const output = get("out") || get("output");
+  const busy = () => get("stop") ? !get("stop").disabled : get("run").disabled;
+  const wait = async () => {
+    const end = performance.now() + 25000;
+    while (busy()) {
+      if (performance.now() > end) throw new Error(output.textContent);
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+  };
+  await wait();
+  editor.value = 'fn main() = println("changed")';
+  editor.dispatchEvent(new Event("input"));
+  get("run").click();
+  await wait();
+  const text = output.textContent;
+  await report({name: "editor", code: 0, stdout: text, stderr: ""});
+} finally {
+  runner.stop();
+  await report(null);
+}
+</script>

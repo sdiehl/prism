@@ -1,0 +1,15 @@
+type Box = Empty | Full(Int)
+
+fn choose(flag : Bool, n : Int) =
+  let box =
+    if flag then
+      Full(n)
+    else
+      Empty
+  match box of
+    Empty => 0
+    Full(x) => x + 1
+
+fn main() =
+  println(choose(true, 41))
+  println(choose(false, 41))

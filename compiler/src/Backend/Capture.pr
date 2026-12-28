@@ -1,0 +1,46 @@
+import Data.String (str_slice)
+import Backend.Pipeline (emit_native_ir)
+import Data.Bytes (string_to_bytes, write_bytes)
+
+let newline = 10
+
+fn boundary(s : String, i : Int) : Int @ bounded_stack =
+  if i == byte_len(s) || byte_at(s, i) == newline then
+    i
+  else
+    boundary(s, i + 1)
+
+-- | Separate the header and body at the first newline.
+fn split_report(s : String, trim_newline : Bool) =
+  let n = byte_len(s)
+  let i = boundary(s, 0)
+  if i == 0 || i + 1 >= n then
+    Err("invalid frontend report")
+  else
+    let end =
+      if trim_newline && byte_at(s, n - 1) == newline then
+        n - 1
+      else
+        n
+    Ok((str_slice(s, 0, i), str_slice(s, i + 1, end)))
+
+-- | The capture protocol terminates its last JSON record with a newline.
+pub fn unpack_report(s : String) = split_report(s, true)
+
+fn save(path, s) = write_bytes(path, string_to_bytes(s))
+
+-- | Leave each phase of the program beside the output it will link into.
+pub fn capture(mode, report, out : String) =
+  let (core, lowered) = unpack_report(report)?
+  save("{out}.core", core)?
+  save("{out}.lowered", lowered)?
+  let ir = emit_native_ir(mode, lowered)?
+  save("{out}.ll", ir)
+
+-- | Preserve the emitted LLVM verbatim, including its final newline.
+pub fn save_machine(report, out : String) =
+  let (core, rest) = split_report(report, false)?
+  let (lowered, ir) = split_report(rest, false)?
+  save("{out}.core", core)?
+  save("{out}.lowered", lowered)?
+  save("{out}.ll", ir)

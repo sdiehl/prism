@@ -1,0 +1,24 @@
+type Box(a) = Box(a)
+
+instance eqBox : Eq(Box(a)) given Eq(a)
+  fn eq(x, y) =
+    match (x, y) of
+      (Box(a), Box(b)) => a == b
+
+class Weight(a)
+  weight : (a) -> Int
+
+instance weightBox : Weight(Box(a))
+  fn weight(x) =
+    match x of
+      Box(_) => twice(1)
+
+fn twice(x : Int) = x + x
+
+fn weigh(x : Box(Int)) = weight(x)
+
+fn same_box(x : Box(Int), y : Box(Int)) = x == y
+
+fn negate_float(x : Float) = -x
+
+fn negate_i64(x : I64) = -x

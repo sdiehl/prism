@@ -1,0 +1,4 @@
+fn main() =
+  var n := 20
+  n := n + 22
+  println(n)

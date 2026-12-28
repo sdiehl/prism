@@ -1,0 +1,305 @@
+-- | Compile ordered pattern rows into shallow Core cases. A column is
+-- destructured only when at least one remaining row inspects its value.
+import Control.Fresh (Fresh)
+import Core (..)
+import Data.List (..)
+import Data.Foldable (length, all, any)
+import Elaborate.Coverage (coverage_shadowed)
+import Infer.HIR (Term)
+import Common.Refusal (Refusal, reject)
+import Syntax.Ast (..)
+
+type Clause = Clause {
+  patterns: List(Pat),
+  bindings: List((String, Local)),
+  condition: Option(Term),
+  body: Term
+}
+
+-- | What a match needs from its surroundings: the layouts of the data
+-- types in scope, how to lower an arm under its bindings, and how to
+-- test a value against a literal pattern.
+pub type Matrix = Matrix {
+  data: List(DataDef),
+  emit: (List((String, Local)), Term) -> Comp ! {Fresh, Refusal},
+  test: (Local, Pat) -> Comp ! {Fresh, Refusal}
+}
+
+fn first_pat(row : Clause) : Pat ! {Refusal} =
+  match row.patterns of
+    p :: _ => p
+    [] => reject("missing pattern column")
+
+fn plain(p : Pat) =
+  match p of
+    PVar(_) | PWild => true
+    _ => false
+
+fn consume(x : Local, row : Clause, more : List(Pat)) : Clause ! {Refusal} =
+  let p :: rest = row.patterns else reject("empty pattern row")
+  let bindings =
+    match p of
+      PVar(key) => Cons((key, x), row.bindings)
+      _ => row.bindings
+  { row | patterns = append(more, rest), bindings = bindings }
+
+fn field_pattern(
+  fs : List(PatField),
+  partial : Bool,
+  label : String
+) : Pat ! {Refusal} =
+  match filter(\(f) -> f.name == label, fs) of
+    [f] => f.pat.node
+    [] if partial => PWild
+    _ => reject("missing record field {label}")
+
+fn tuple_row(x : Local, n : Int, row : Clause) : Clause ! {Refusal} =
+  match first_pat(row) of
+    PTuple(ps) if length(ps) == n => consume(x, row, map(node_of, ps))
+    PVar(_) | PWild => consume(x, row, replicate(n, PWild))
+    _ => reject("invalid tuple pattern")
+
+fn specialize(x : Local, v : Variant, row : Clause) : List(Clause) ! {Refusal} =
+  match first_pat(row) of
+    PRecord(name, fs, partial) =>
+      if name == v.name || name == v.symbol then
+        [
+            consume(
+                x,
+                row,
+                map(\(label) -> field_pattern(fs, partial, label), v.labels),
+              ),
+          ]
+      else
+        []
+    PCtor(name, fields) =>
+      if name == v.name || name == v.symbol then
+        [consume(x, row, map(node_of, fields))]
+      else
+        []
+    PVar(_) | PWild => [consume(x, row, replicate(length(v.fields), PWild))]
+    _ => reject("unsupported constructor pattern")
+
+fn case_arm(
+  m : Matrix,
+  columns : List(Local),
+  args : List(CoreType),
+  rows : List(Clause),
+  v : Variant
+) : (Branch, Comp) ! {Fresh, Refusal} =
+  let x :: rest = columns else reject("missing pattern column")
+  let fields = map(\(t) -> local("field", t), field_types(v, args))
+  let next = concat_map(\(row) -> specialize(x, v, row), rows)
+  let body = decide(m, append(fields, rest), next)
+  (Unpack(v, args, map(Some, fields)), body)
+
+-- The constructor a row asks its first column for, if it asks for one.
+fn inspected(row : Clause) : List(String) ! {Refusal} =
+  match first_pat(row) of
+    PRecord(name, _, _) | PCtor(name, _) => [name]
+    PVar(_) | PWild => []
+    _ => reject("unsupported constructor pattern")
+
+fn default_rows(x : Local, rows : List(Clause)) : List(Clause) ! {Refusal} =
+  concat_map(
+      \(row) -> if plain(first_pat(row)) then [consume(x, row, [])] else [],
+      rows,
+    )
+
+-- One arm for each constructor some row asks for. The constructors no row
+-- names are all decided by the rows that take any value, so they share one
+-- arm rather than repeating its body once apiece.
+fn case_arms(
+  m : Matrix,
+  columns : List(Local),
+  args : List(CoreType),
+  rows : List(Clause),
+  variants : List(Variant)
+) : List((Branch, Comp)) ! {Fresh, Refusal} =
+  let x :: rest = columns else reject("missing pattern column")
+  let asked = concat_map(inspected, rows)
+  let (named, others) = partition(
+      \(v : Variant) -> any(\(n) -> n == v.name || n == v.symbol, asked),
+      variants,
+    )
+  match others of
+    _ :: _ :: _ =>
+      let arms = map(\(v) -> case_arm(m, columns, args, rows, v), named)
+      append(arms, [(Otherwise, decide(m, rest, default_rows(x, rows)))])
+    _ => map(\(v) -> case_arm(m, columns, args, rows, v), variants)
+
+fn boolean_row(
+  x : Local,
+  flag : Bool,
+  row : Clause
+) : List(Clause) ! {Refusal} =
+  match first_pat(row) of
+    PBool(b) =>
+      if b == flag then
+        [consume(x, row, [])]
+      else
+        []
+    PWild | PVar(_) => [consume(x, row, [])]
+    _ => reject("unsupported boolean pattern")
+
+fn boolean_rows(
+  x : Local,
+  rows : List(Clause),
+  flag : Bool
+) : List(Clause) ! {Refusal} =
+  concat_map(\(row) -> boolean_row(x, flag, row), rows)
+
+fn same_literal(p : Pat, q : Pat) =
+  match (p, q) of
+    (PInt(a, _), PInt(b, _)) | (PFloat(a), PFloat(b)) | (PChar(a), PChar(b)) =>
+      a == b
+    _ => false
+
+-- The rows that remain once the column is known to equal the literal,
+-- or known to differ from it. A row that names another literal can still
+-- match a value that differs from this one.
+fn literal_rows(
+  x : Local,
+  p : Pat,
+  equal : Bool,
+  rows : List(Clause)
+) : List(Clause) ! {Refusal} =
+  concat_map(\(row) -> literal_row(x, p, equal, row), rows)
+
+fn literal_row(
+  x : Local,
+  p : Pat,
+  equal : Bool,
+  row : Clause
+) : List(Clause) ! {Refusal} =
+  let q = first_pat(row)
+  let covered = plain(q) || same_literal(p, q)
+  if equal && covered then
+    [consume(x, row, [])]
+  elif equal || same_literal(p, q) then
+    []
+  else
+    [row]
+
+-- An alternative pattern stands for one row per alternative.
+fn alternatives(row : Clause) : List(Clause) =
+  match row.patterns of
+    POr(ps) :: rest =>
+      concat_map(
+          \(p) -> alternatives({ row | patterns = Cons(p.node, rest) }),
+          ps,
+        )
+    _ => [row]
+
+fn literal_case(
+  m : Matrix,
+  columns : List(Local),
+  rows : List(Clause)
+) : Comp ! {Fresh, Refusal} =
+  let x :: rest = columns else reject("missing pattern column")
+  let p :: _ = filter(\(q) -> not(plain(q)), map(first_pat, rows))
+  else
+    reject("missing pattern column")
+  let test = m.test
+  let same = test(x, p)
+  let flag = local("same", TBool)
+  let yes = decide(m, rest, literal_rows(x, p, true, rows))
+  let no = decide(m, columns, literal_rows(x, p, false, rows))
+  let branch =
+    Comp { result = yes.result, node = IfThenElse(use_local(flag), yes, no) }
+  Comp { result = yes.result, node = Bind(same, flag, branch) }
+
+fn decide(
+  m : Matrix,
+  columns : List(Local),
+  written : List(Clause)
+) : Comp ! {Fresh, Refusal} =
+  let rows = concat_map(alternatives, written)
+  let first :: more = rows else reject("non-exhaustive Core match")
+  match columns of
+    [] =>
+      let emit_body = m.emit
+      match first.condition of
+        None => emit_body(first.bindings, first.body)
+        Some(test) =>
+          let guard_value = emit_body(first.bindings, test)
+          let flag = local("guard", TBool)
+          let yes = emit_body(first.bindings, first.body)
+          let no = decide(m, [], more)
+          let branch = Comp {
+            result = yes.result,
+            node = IfThenElse(use_local(flag), yes, no)
+          }
+          Comp { result = yes.result, node = Bind(guard_value, flag, branch) }
+    x :: rest =>
+      if all(plain, map(first_pat, rows)) then
+        decide(m, rest, map(\(row) -> consume(x, row, []), rows))
+      else
+        match x.ty of
+          TData(name, args) if any(\(d) -> d.name == name, m.data) =>
+            let [d] = filter(\(d) -> d.name == name, m.data)
+            else
+              reject("missing match layout {name}")
+            let arms = case_arms(m, columns, args, rows, d.variants)
+            let (_, body) :: _ = arms else reject("empty datatype")
+            Comp { result = body.result, node = Switch(use_local(x), arms) }
+          TTuple(ts) =>
+            let xs = map(\(t) -> local("item", t), ts)
+            let next = map(\(r) -> tuple_row(x, length(ts), r), rows)
+            let body = decide(m, append(xs, rest), next)
+            Comp {
+              result = body.result,
+              node = Switch(use_local(x), [(Split(xs), body)])
+            }
+          TBool =>
+            let yes = decide(m, rest, boolean_rows(x, rows, true))
+            let no = decide(m, rest, boolean_rows(x, rows, false))
+            Comp {
+              result = yes.result,
+              node = IfThenElse(use_local(x), yes, no)
+            }
+          _ => literal_case(m, columns, rows)
+
+-- A guard spelled `true` cannot fail, so its arm falls through to nothing.
+fn always(guard : Sp(Expr)) : Bool @ noalloc =
+  match guard.node of
+    EBool(true) => true
+    _ => false
+
+-- Inference records a guard immediately before its body. They share
+-- bindings, but only the body is evaluated when the guard succeeds.
+fn clauses(arms : List(Arm), terms : List(Term)) : List(Clause) ! {Refusal} =
+  match (arms, terms) of
+    ([], []) => []
+    (a :: rest, t :: ts) =>
+      let (condition, body, remaining) =
+        match a.guard of
+          None => (None, t, ts)
+          Some(g) =>
+            let b :: tail = ts else reject("missing guarded body")
+            if always(g) then
+              (None, b, tail)
+            else
+              (Some(t), b, tail)
+      Cons(
+          Clause {
+            patterns = [a.pat.node],
+            bindings = [],
+            condition = condition,
+            body = body
+          },
+          clauses(rest, remaining),
+        )
+    _ => reject("missing match evidence")
+
+-- | Compile alternatives in source order, including guard fallthrough.
+pub fn compile_match(
+  m : Matrix,
+  x : Local,
+  arms : List(Arm),
+  bodies : List(Term)
+) : Comp ! {Fresh, Refusal} =
+  if coverage_shadowed(m.data, x.ty, arms) then
+    reject("unreachable match arm")
+  else
+    decide(m, [x], clauses(arms, bodies))

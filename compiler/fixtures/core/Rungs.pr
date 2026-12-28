@@ -1,0 +1,31 @@
+import Wire (..)
+
+stable Order {
+  V1 = { id: Int, qty: Int, sym: String } frozen "a50f56d8b33fd611",
+  V2 = { ..V1, tif: Int = 0 },
+  V3 = { ..V2, venue: Int = 5 },
+  migrations {
+    V1 -> V2 = auto
+    V2 -> V3 = version(upgrade = \(o) -> Order { id = o.id, qty = o.qty, sym = o.sym, tif = o.tif, venue = 7 }, downgrade = auto)
+    V1 -> V3 = auto
+  }
+}
+
+fn body() =
+  let o =
+    Order {
+      id = 7,
+      qty = 3,
+      sym = "ABC",
+      tif = 9,
+      venue = 2
+    }
+  match Order.V1.downgrade(o) of
+    (old, lost) =>
+      println(show(old))
+      println(show(loss_names(lost)))
+      println(show(Order.V1.upgrade(old)))
+      println(show(wire_decode_Order(wire_encode_Order(o)) == o))
+      println(shape_digest_of(old))
+
+fn main() = default(body, ())

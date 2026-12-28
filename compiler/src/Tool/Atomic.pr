@@ -1,0 +1,36 @@
+-- | A closed host write avoids enabling pending cleanup in every builder
+-- continuation. Use Temp for open producers that may abandon their scope.
+import Path (path, Path, parent, file_name, join, relative)
+import Filesystem (
+  run_filesystem, explain, Fs, FsError, Refused, fresh_dir, write_at, move_over,
+  remove_all
+)
+
+fn install(file, target, text) =
+  write_at(file, text)?
+  move_over(file, target)
+
+-- | This closed sequence runs under the host filesystem handler. Each
+-- operation returns its failure, so both outcomes reach the cleanup.
+fn write_atomic(target : Path, text : Buf) : Result(Unit, FsError) ! {Fs} =
+  match (parent(target), file_name(target)) of
+    (Some(dir), Some(name)) =>
+      let stage = fresh_dir(dir, ".{name}")?
+      let result = install(join(stage, relative([name])), target, text)
+      match remove_all(stage) of
+        _ => result
+    _ => Err(Refused(target, "not the path of a file"))
+
+-- | Write a text projection atomically.
+pub fn write_text_atomic(target, text) = write_atomic(target, buf_of_string(text))
+
+-- | Install text through a private sibling, including for relative filenames.
+pub fn publish_text(file : String, content : String) =
+  publish_bytes(file, buf_of_string(content))
+
+-- | Install an encoded artifact with the same replacement discipline.
+pub fn publish_bytes(file : String, content : Buf) =
+  let Ok(dest) = path(file) else Err("invalid path {file}")
+  match run_filesystem(\() -> write_atomic(dest, content)) of
+    Err(e) => Err(explain(e))
+    Ok(_) => Ok(())

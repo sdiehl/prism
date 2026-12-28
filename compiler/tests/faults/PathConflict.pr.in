@@ -1,0 +1,7 @@
+type Pos = Pos { x: Int, y: Int }
+type Box = Box { pos: Pos }
+fn main() =
+  let q = Box { pos = Pos { x = 0, y = 0 } }
+  let p = Pos { x = 9, y = 9 }
+  let r = { q | pos = p, pos.x = 1 }
+  println(r.pos.y)

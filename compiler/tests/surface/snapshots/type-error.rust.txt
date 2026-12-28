@@ -1,0 +1,12 @@
+$ reference check Mismatch.pr
+status Proc.Exited(1)
+stdout:
+
+stderr:
+[E1022] Type Error: in `main`: type mismatch: expected Int, got Bool
+   ╭─[ Mismatch.pr:1:19 ]
+   │
+ 1 │ fn main() : Int = true
+   │                   ──┬─  
+   │                     ╰─── in `main`: type mismatch: expected Int, got Bool
+───╯

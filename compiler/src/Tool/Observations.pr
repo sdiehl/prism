@@ -1,0 +1,41 @@
+-- | The driver supplies observations for live interpretation, checkpoints
+-- and the step ruler. Pinned replay never requests new host input.
+import Data.Bytes (read_bytes, write_bytes, hex_encode, hex_decode)
+import Json (JArr, JStr)
+
+fn outcome(result : Result(Unit, String)) =
+  match result of
+    Ok(_) => ""
+    Err(why) => why
+
+-- | Guest argument lists are empty for the execution control commands.
+pub fn observe_host(request) =
+  let JArr([JStr(op), JArr(values)]) = request else Err("invalid host request")
+  match values of
+    [] if op == "Env.args_count" => Ok("0")
+    [_] if op == "Env.arg" => Ok("")
+    [JStr(key)] if op == "Env.getenv" => Ok(getenv(key))
+    [] if op == "Random.rand" => Ok(show(prim_rand()))
+    [] if op == "Entropy.read" => Ok(show(prim_entropy()))
+    [] if op == "Clock.wall_now" => Ok(show(prim_wall_now()))
+    [] if op == "Clock.mono_now" => Ok(show(prim_mono_now()))
+    _ => observe_file(op, values)
+
+fn observe_file(op, values) =
+  match values of
+    [JStr(file)] if op == "FileSystem.file_exists" =>
+      Ok(show(file_exists(file)))
+    [JStr(file)] if op == "FileSystem.read_file" => Ok(read_file(file))
+    [JStr(file)] if op == "FileSystem.read_file_bytes" =>
+      Ok(hex_encode(read_bytes(file)))
+    [JStr(file), JStr(s)] if op == "FileSystem.write_file" =>
+      Ok(outcome(write_file(file, s)))
+    [JStr(file), JStr(s)] if op == "FileSystem.append_file" =>
+      Ok(outcome(append_file(file, s)))
+    [JStr(file), JStr(s)] if op == "FileSystem.write_bytes" =>
+      let Some(bs) = hex_decode(s) else Err("invalid bytes")
+      Ok(outcome(write_bytes(file, bs)))
+    [JStr(file)] if op == "FileSystem.remove_file" =>
+      remove_file(file)
+      Ok("")
+    _ => Err("unsupported host request")

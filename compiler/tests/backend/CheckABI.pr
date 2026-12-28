@@ -1,0 +1,45 @@
+import Runtime.Layout (runtime_layout)
+import Lowered (InputMode, PassWord, Untag, Unbox, Builtin)
+import Json (JInt, JStr, JBool, JArr, JObj, encode)
+import Data.List (map)
+import Data.Map (map_to_list)
+
+fn prototype(row) =
+  let (name, result, args) = row
+  (name, JObj([("params", JArr(map(JStr, args))), ("result", JStr(result))]))
+
+fn mode(m : InputMode) =
+  match m of
+    PassWord => JStr("word")
+    Untag => JStr("immediate")
+    Unbox => JStr("float")
+
+fn convention(p : (String, Builtin)) =
+  let (op, b) = p
+  (
+      op,
+      JObj([
+          ("symbol", JStr(b.symbol)),
+          ("inputs", JArr(map(mode, b.inputs))),
+          ("retag", JBool(b.retag)),
+          ("consumes", JBool(b.consumes)),
+        ]),
+    )
+
+fn main() =
+  let a = runtime_layout()
+  let abi = JObj([
+      ("word", JInt(a.word)),
+      ("tag", JInt(a.tag)),
+      ("arity", JInt(a.tag + a.word)),
+      ("header", JInt(a.header)),
+      ("static_cell", JInt(a.static_cell)),
+      ("string_tag", JInt(a.string_tag)),
+      ("runtime", JObj(map(prototype, a.runtime))),
+    ])
+  let math = map(\(p) -> (fst(p), JStr(snd(p))), map_to_list(a.math))
+  println(encode(JObj([
+      ("abi", abi),
+      ("builtins", JObj(map(convention, map_to_list(a.builtins)))),
+      ("math", JObj(math)),
+    ])))

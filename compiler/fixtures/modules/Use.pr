@@ -1,0 +1,5 @@
+import Box (Box, boxed)
+
+fn unwrap(x : Int) =
+  match boxed(x) of
+    Box(n) => n

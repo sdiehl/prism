@@ -1,0 +1,3 @@
+fn answer() = 41
+
+fn main() = println(answer() + 1)

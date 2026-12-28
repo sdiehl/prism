@@ -1,0 +1,5 @@
+fn main() =
+  let n = 18446744073709551615
+  let some = Some(n)
+  let ok = ord('A') == 65 && chr(65) == 'A' && 1.5 - 0.5 == 1.0
+  println(if ok && some == Some(n) then n else 0)

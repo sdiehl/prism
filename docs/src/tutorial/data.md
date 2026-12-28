@@ -19,7 +19,7 @@ fn main() =
 
 ```output
 violet: 42
-[red, green, blue]
+["red", "green", "blue"]
 ```
 
 The pattern `(name, value)` destructures the tuple. It does not index into an unknown object. The type establishes that the pair has exactly two positions.

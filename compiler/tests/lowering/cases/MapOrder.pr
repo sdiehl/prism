@@ -1,0 +1,42 @@
+import Data.Map (map_insert, map_lookup, map_empty)
+
+instance backwards : Ord(String)
+  fn cmp(a, b) = str_cmp(b, a)
+
+canonical Ord(String) = ordStr
+
+let left_value = 7
+
+let right_value = 8
+
+fn descending() =
+  let xs = map_insert("a", left_value, map_empty, using backwards)
+  let ys = map_insert("b", right_value, xs, using backwards)
+  map_lookup("b", ys, using backwards)
+
+fn numbers(key : String, xs : Map(String, Int)) = map_lookup(key, xs)
+
+fn texts(key : String, xs : Map(String, String)) = map_lookup(key, xs)
+
+fn integers(key : Int, xs : Map(Int, Int)) = map_lookup(key, xs)
+
+fn insert(key : String, x : Int, xs : Map(String, Int)) = map_insert(key, x, xs)
+
+fn main() =
+  println(show(descending()))
+  let original = 9
+  let replacement = 11
+  let key = 3
+  let payload = 42
+  let xs = insert(
+      "b",
+      original,
+      insert("a", left_value, insert("λ", right_value, map_empty)),
+    )
+  let ys = insert("b", replacement, xs)
+  println(show(numbers("b", xs)))
+  println(show(numbers("b", ys)))
+  println(show(numbers("λ", ys)))
+  println(show(numbers("x", ys)))
+  println(show(texts("x", map_insert("x", "right", map_empty))))
+  println(show(integers(key, map_insert(key, payload, map_empty))))

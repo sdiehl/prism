@@ -1,0 +1,6 @@
+fn twice(x : Int) =
+  let a = x + 1
+  let b = x + 1
+  a * b
+
+fn main() = println(twice(6))

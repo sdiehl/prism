@@ -1,0 +1,16 @@
+type Tagged(a, brand) = Tagged(a)
+
+fn tagged(x : a, body : forall brand. (Tagged(a, brand)) -> b) : b =
+  body(Tagged(x))
+
+fn untag(t : Tagged(Int, brand)) : Int =
+  match t of
+    Tagged(n) => n
+
+fn twice(t : Tagged(Int, brand)) : Int = untag(t) + untag(t)
+
+fn main() : Unit ! {IO} =
+  println(show(tagged(4, twice)))
+  println(show(tagged(5, \(t) -> untag(t) + 1)))
+  let k = 10
+  println(show(tagged(6, \(t) -> untag(t) + k)))

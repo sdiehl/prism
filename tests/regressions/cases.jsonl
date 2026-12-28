@@ -1,0 +1,80 @@
+{"file": "tests/fixtures/tier_cross/abort_after_resume.pr", "stdout": "5\nfailed\n"}
+{"file": "tests/fixtures/tier_cross/abort_crowded_state.pr", "stdout": "11\n22\n-1\n4\n"}
+{"file": "tests/fixtures/tier_cross/abort_nested_payloads.pr", "stdout": "11\n200\n-1\n31\n"}
+{"file": "tests/fixtures/tier_cross/abort_skips_effects.pr", "stdout": "before 1\n4\nbefore 3\n3000\nbefore 2\n4\nbefore 4\n4000\n"}
+{"file": "tests/fixtures/tier_cross/abort_split_handlers.pr", "stdout": "10\n-95\n14\n-93\n"}
+{"file": "tests/fixtures/tier_cross/adapter_island.pr", "stdout": "23\n23\n47\n78\n"}
+{"file": "tests/fixtures/tier_cross/arena_resume.pr", "stdout": "7\n"}
+{"file": "tests/fixtures/tier_cross/arena_scratch.pr", "stdout": "128\n3\n"}
+{"file": "tests/fixtures/tier_cross/arena_throw.pr", "stdout": "7\n9\n"}
+{"file": "tests/fixtures/tier_cross/branch_forwarded_resume.pr", "stdout": "1020\n"}
+{"file": "tests/fixtures/tier_cross/byte_seams.pr", "stdout": "[2, 2, 2]\n6\n"}
+{"file": "tests/fixtures/tier_cross/callback_pipeline.pr", "stdout": "9\n9\nSome(9)\n"}
+{"file": "tests/fixtures/tier_cross/captured_callback.pr", "stdout": "true\ntrue\ntrue\ntrue\n"}
+{"file": "tests/fixtures/tier_cross/cleanup_callback.pr", "stdout": "0\n1\n"}
+{"file": "tests/fixtures/tier_cross/cleanup_cell.pr", "stdout": "0\n"}
+{"file": "tests/fixtures/tier_cross/cleanup_driver.pr", "stdout": "0\n"}
+{"file": "tests/fixtures/tier_cross/cleanup_resume_argument.pr", "stdout": "1\n42\n"}
+{"file": "tests/fixtures/tier_cross/cleanup_resume_bridge.pr", "stdout": "1\n42\n"}
+{"file": "tests/fixtures/tier_cross/cleanup_resume_stored.pr", "stdout": "0\n1\n42\n"}
+{"file": "tests/fixtures/tier_cross/cleanup_resume_tuple.pr", "stdout": "0\n1\n42\n"}
+{"file": "tests/fixtures/tier_cross/compound_key.pr", "stdout": "next called\n110\n"}
+{"file": "tests/fixtures/tier_cross/convention_split_map.pr", "stdout": "[2, 3, 4][8, 10]"}
+{"file": "tests/fixtures/tier_cross/convention_split_map_pure.pr", "stdout": "[2, 3, 4]"}
+{"file": "tests/fixtures/tier_cross/convention_split_map_unrolled.pr", "stdout": "[2, 3, 4][8, 10]"}
+{"file": "tests/fixtures/tier_cross/deep_forwarded_resume.pr", "stdout": "7\n"}
+{"file": "tests/fixtures/tier_cross/deep_mixed_arms.pr", "stdout": "2\n"}
+{"file": "tests/fixtures/tier_cross/derive_traverse.pr", "stdout": "(Block([Arm { tag = 8, body = Lit(11) }, Arm { tag = 9, body = Pair(Lit(2), Lit(3)) }], Some((Lit(14), Lit(15)))), [1, 4, 5])\n(Block([Arm { tag = 8, body = Lit(11) }, Arm { tag = 9, body = Pair(Lit(12), Lit(13)) }], Some((Lit(14), Lit(15)))), [1, 2, 3, 4, 5])\nRose(0, [Rose(2, [])])\nLeaf(7)\n"}
+{"file": "tests/fixtures/tier_cross/direct_callback_alias.pr", "stdout": "[12]\n[2]\n"}
+{"file": "tests/fixtures/tier_cross/effect_param_forwarder.pr", "stdout": "(7, 7)\n(14, 10)\n(22, 132)\n(6, \"136\")\n"}
+{"file": "tests/fixtures/tier_cross/entropy_range.pr", "stdout": "0\n"}
+{"file": "tests/fixtures/tier_cross/field_key.pr", "stdout": "next\n13\n"}
+{"file": "tests/fixtures/tier_cross/foreign_choice.pr", "stdout": "3020\n"}
+{"file": "tests/fixtures/tier_cross/foreign_pair.pr", "stdout": "3020\n"}
+{"file": "tests/fixtures/tier_cross/generic_match.pr", "stdout": "ok\n"}
+{"file": "tests/fixtures/tier_cross/grid.pr", "stdout": "7\n-1\n-1\n0\n-1\n-1\n-1\n7\n7\n0\n"}
+{"file": "tests/fixtures/tier_cross/hoisted_handler_return.pr", "stdout": "0\n(4, [9, 3])\n"}
+{"file": "tests/fixtures/tier_cross/instance_scope.pr", "stdout": "42\n"}
+{"file": "tests/fixtures/tier_cross/masked_ask.pr", "stdout": "1001\n1100\n1101\n3\n"}
+{"file": "tests/fixtures/tier_cross/masked_resume.pr", "stdout": "586\n"}
+{"file": "tests/fixtures/tier_cross/masked_state.pr", "stdout": "21\n"}
+{"file": "tests/fixtures/tier_cross/mixed_arity_effect_cycle.pr", "stdout": "15\n"}
+{"file": "tests/fixtures/tier_cross/mixed_stores.pr", "stdout": "8\n"}
+{"file": "tests/fixtures/tier_cross/nested_key.pr", "stdout": "first\nsecond\n13\n"}
+{"file": "tests/fixtures/tier_cross/nested_newtype.pr", "stdout": "42\n0\n0\n4\n5\n-6\n7\n9\n"}
+{"file": "tests/fixtures/tier_cross/newtype_callable_instantiations.pr", "stdout": "7\n8\n"}
+{"file": "tests/fixtures/tier_cross/non_ascii.pr", "stdout": "«héllo wörld»|«日本語のテキスト»|«𝔘𝔫𝔦𝔠𝔬𝔡𝔢»\n34\n"}
+{"file": "tests/fixtures/tier_cross/nul_byte.pr", "stdout": "a\u0000b\u0000tail\u00003\n10\n"}
+{"file": "tests/fixtures/tier_cross/opaque_choice.pr", "stdout": "[2, 1]\n"}
+{"file": "tests/fixtures/tier_cross/operation_carrier.pr", "stdout": "25\n"}
+{"file": "tests/fixtures/tier_cross/paired_fold_take.pr", "stdout": "24\n4\n35\n"}
+{"file": "tests/fixtures/tier_cross/payload_forcing_threaded_row.pr", "stdout": "7\n3\n"}
+{"file": "tests/fixtures/tier_cross/payload_forwarder_generic_clause.pr", "stdout": "7\n3\n"}
+{"file": "tests/fixtures/tier_cross/private_loop.pr", "stdout": "3\n"}
+{"file": "tests/fixtures/tier_cross/producer_residual_io.pr", "stdout": "10\n2\n3\n4\n4\n11\n"}
+{"file": "tests/fixtures/tier_cross/recursive_callback_row.pr", "stdout": "2\n1\n0\nSome(0)\n"}
+{"file": "tests/fixtures/tier_cross/recursive_mapper_handlers.pr", "stdout": "7\n3\n3\n"}
+{"file": "tests/fixtures/tier_cross/reified_after_handle.pr", "stdout": "305\n"}
+{"file": "tests/fixtures/tier_cross/reified_alias_foreign_row.pr", "stdout": "605\n"}
+{"file": "tests/fixtures/tier_cross/reified_branch_answers.pr", "stdout": "110\n"}
+{"file": "tests/fixtures/tier_cross/reified_forwarded_resume.pr", "stdout": "15\n"}
+{"file": "tests/fixtures/tier_cross/reified_inside_handle.pr", "stdout": "310\n"}
+{"file": "tests/fixtures/tier_cross/reified_mixed_instantiations.pr", "stdout": "317\n"}
+{"file": "tests/fixtures/tier_cross/reified_separate_handlers.pr", "stdout": "317\n"}
+{"file": "tests/fixtures/tier_cross/reified_stream_consumer.pr", "stdout": "true\nfalse\n"}
+{"file": "tests/fixtures/tier_cross/returned_io_thunk.pr", "stdout": "", "value": 0}
+{"file": "tests/fixtures/tier_cross/scalar_edges.pr", "stdout": "true\n0\nfalse\ntrue\nfalse\nfalse\n-9223372036854775808\n"}
+{"file": "tests/fixtures/tier_cross/scoped_callbacks.pr", "stdout": "(25, 12, Ok(8))\n"}
+{"file": "tests/fixtures/tier_cross/solver_snapshots.pr", "stdout": "true\n"}
+{"file": "tests/fixtures/tier_cross/stored_cells_thunk.pr", "stdout": "6\n"}
+{"file": "tests/fixtures/tier_cross/stored_generic_carrier.pr", "stdout": "6\n104\n107\n131\n"}
+{"file": "tests/fixtures/tier_cross/stored_resume_consumer.pr", "stdout": "13\n"}
+{"file": "tests/fixtures/tier_cross/stream_guard_consumer.pr", "stdout": "1\n4\n9\n16\n25\n10\n30\n0\n2\n0\n"}
+{"file": "tests/fixtures/tier_cross/string_map_boundaries.pr", "stdout": "true\ntrue\n"}
+{"file": "tests/fixtures/tier_cross/tensor_chain.pr", "stdout": "5e-324\n0\n1\n1e+16\n1e-16\n42\n1e+16\n0\n0\n0\n-0\n-inf\n42\n-0\nnan\nnan\nnan\nnan\nnan\n42\nnan\n0\n0\n0\n0\ninf\n42\n0\n114\n0\n0\n-1\n-2\n-3\n-4\n"}
+{"file": "tests/fixtures/tier_cross/tensor_matmul.pr", "stdout": "58\n64\n139\n154\n0\n0\n0\n0\n0\n3\n3\n0\n"}
+{"file": "tests/fixtures/tier_cross/thunk_param.pr", "stdout": "66\n"}
+{"file": "tests/fixtures/tier_cross/tuple_callbacks.pr", "stdout": "985050\n9\n"}
+{"file": "tests/fixtures/tier_cross/tuple_choice.pr", "stdout": "[12, 11]\n"}
+{"file": "tests/regressions/ShadowCse.pr", "stdout": "910\n"}
+{"file": "tests/regressions/ShadowFacts.pr", "stdout": "7002\n"}

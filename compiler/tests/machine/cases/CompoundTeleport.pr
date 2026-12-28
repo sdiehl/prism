@@ -1,0 +1,69 @@
+-- The same payload is exercised over loopback in teleport_tcp.py.
+import Teleport (run_here, teleport, Placement, MoveError)
+
+type Priority = Normal | Urgent
+
+type Failure = Missing | Retry(Int, String)
+
+type Message(a) = Empty | Send(a, Priority) | Stop
+
+type Payload = Payload {
+  start: Option(Option(Int)),
+  result: Result(String, Failure),
+  coord: (Int, Bool),
+  numbers: (Float, I64, U64),
+  large: (Int, Int)
+}
+
+opaque newtype Job = Job(Message(Payload)) deriving (Portable)
+
+let sample = 42
+
+let min_signed = -9223372036854775808
+
+let max_unsigned = 18446744073709551615
+
+let huge = 340282366920938463463374607431768211457
+
+fn job(i : Int) : Job =
+  Job(
+      Send(
+          Payload {
+            start = Some(Some(i)),
+            result = Err(Retry(i, "héllo")),
+            coord = (i, true),
+            numbers = (-1.0 * 0.0, to_i64(min_signed), to_u64(max_unsigned)),
+            large = (huge, -huge)
+          },
+          Urgent,
+        ),
+    )
+
+fn step(j : Job) : Int =
+  let Job(message) = j
+  match message of
+    Send(p, Urgent) =>
+      let (z, signed, unsigned) = p.numbers
+      let (positive, negative) = p.large
+      match (p.start, p.result, p.coord) of
+        (Some(Some(i)), Err(Retry(n, msg)), (x, true)) =>
+          if (msg == "héllo"
+              && i == n
+              && n == x
+              && 1.0 / z < 0.0
+              && int_of_i64(signed) == min_signed
+              && int_of_u64(unsigned) == max_unsigned
+              && positive == huge
+              && negative == -huge) then
+            i
+          else
+            0
+        _ => 0
+    _ => 0
+
+fn resume_job(j : Job) : Unit ! {IO} = println(step(j))
+
+fn move_job(j : Job) : Result(Unit, MoveError) ! {Placement, IO | e} =
+  teleport(\() -> resume_job(j))
+
+fn main() : Unit ! {IO} = println(show(run_here(\() -> move_job(job(sample)))))

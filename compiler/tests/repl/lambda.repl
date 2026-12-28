@@ -1,0 +1,6 @@
+let x = 5
+let g = \(n) -> n + x
+g(2)
+let h = let m = x + 1 in \(n) -> n + m
+h(3)
+:q

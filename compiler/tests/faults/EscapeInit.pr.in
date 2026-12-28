@@ -1,0 +1,10 @@
+type Token = Token(Int)
+
+fn scoped(f : (Token @ noescape) -> Token) = f(Token(42))
+
+fn main() =
+  let saved = scoped() fn (token)
+    var cell := token
+    cell
+  match saved of
+    Token(x) => println(x)

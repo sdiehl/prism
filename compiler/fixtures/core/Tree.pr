@@ -1,0 +1,9 @@
+type Tree = Leaf(Int) | Fork(Tree, Tree)
+
+fn tree_sum(t : Tree) : Int =
+  match t of
+    Leaf(n) => n
+    Fork(Leaf(x), right) => x + tree_sum(right)
+    Fork(left, right) => tree_sum(left) + tree_sum(right)
+
+fn main() = println(tree_sum(Fork(Fork(Leaf(10), Leaf(12)), Leaf(20))))

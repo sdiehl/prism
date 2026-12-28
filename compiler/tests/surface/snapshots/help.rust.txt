@@ -1,0 +1,76 @@
+$ reference --help
+status Proc.Exited(0)
+stdout:
+A modern typed functional language with a call-by-push-value core that lowers to LLVM
+
+Usage: prism [OPTIONS] [FILE]
+       prism <COMMAND>
+
+Commands:
+  run         Type-check and run in the interpreter
+  build       Compile the enclosing project to a native binary
+  clean       Remove the build-artifact directory (`target/`)
+  check       Type-check a file, or the enclosing project when FILE is omitted
+  search      Search checked project, package, and standard-library interfaces by type
+  synth       Synthesize bounded, rechecked expressions for one typed hole
+  bootstrap   Run the Prism-written bootstrap checker as shadow evidence
+  explain     Explain a diagnostic code: what it means, a minimal example, and the fix
+  verify      Discharge a file's function contracts through an external SMT solver
+  why-alloc   Explain constructor reuse for one surviving function, without running the program
+  why-slower  Compare whole-workload timings and per-site decisions in two allocation profiles
+  dump        Print one pipeline phase artifact
+  diff        Behavior or lineage diff by content hash
+  report      Print every pipeline phase for a program
+  repl        Start the interactive shell
+  fmt         Format source files in place
+  lint        Judge source files against the house style rules
+  docs        Generate Markdown API docs from doc comments
+  index       Write the code index a program viewer reads
+  config      Check and evaluate deterministic configuration
+  exec        Execution control over recorded runs and snapshots
+  lineage     Inspect and verify lineage sidecars
+  why-output  Explain an artifact from its lineage sidecar, without reading source
+  pkg         Package manager and store-publishing verbs
+  test        Discover and run `test fn` declarations
+  store       Content-addressed store verbs
+  patch       Digest-pinned semantic patch verbs
+  help        Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [FILE]  A `.pr` file or project to compile; no path starts the REPL
+
+Options:
+  -o, --out <OUT>                       Output path for the compiled binary
+      --mlir                            Use the MLIR backend instead of LLVM
+  -O, --opt [<LEVEL>]                   Core optimizer level (0-2; bare -O is highest)
+      --passes <SPEC>                   Explicit pass list, overriding -O (see docs)
+      --backend-opt <LEVEL>             Native-backend optimization level for emitted code (0-3, s, z)
+      --direct-object                   Emit native objects through LLVM in-process and skip `ThinLTO`
+      --scheduler <POLICY>              Default cooperative scheduler policy (cooperative or lifo)
+      --no-erase-newtypes               Disable the newtype-erasure pass
+      --no-specialize                   Disable the dictionary-specialization pass
+      --no-ho-spec                      Disable the higher-order-specialization pass
+      --no-simplify                     Disable the simplifier pass
+      --no-inline                       Disable the inliner pass
+      --no-cse                          Disable the scalar-CSE pass
+      --fuse                            Force stream fusion of pull-Sequence pipelines below -O2 (on at -O2)
+      --no-fuse                         Disable the stream-fusion pass
+      --core-lint                       Run Core Lint between optimization passes
+      --verify-opt                      Compare supported definitions before and after every late optimization pass
+      --opt-stats                       Print per-pass rewrite counts to stderr
+      --compiler-stats                  Print compiler-query hit, miss, and write counts
+      --explain-cache                   Explain native artifact cache decisions after a build
+      --query-threads <N>               Worker count for independent compiler queries
+      --time-compile                    Emit one timing row per compiler phase to stderr
+      --verbose                         Print detailed diagnostics; watch builds include impact and timing
+      --deny-warnings                   Fail a compile that reports any warning
+      --no-warn-shadowing               Silence warnings for bindings that hide other names in scope
+      --no-compiler-cache               Disable the persistent compiler artifact cache
+      --dump-core <SINK>                Dump Core after each pass to SINK (stdout, stderr, or a directory)
+      --warn-dupes[=<LEVEL>]            Flag your own definitions sharing a behavior hash: `warn` reports them, `strict` fails the build (bare `--warn-dupes` is `warn`; off by default)
+      --warn-stdlib-dupes[=<LEVEL>]     Flag a definition that reimplements a standard-library function: `warn` (default) reports it, `strict` fails the build, `off` silences it
+      --warn-prelude-capture[=<LEVEL>]  Flag a definition taking a name the prelude already opened: `warn` (default) reports it, `strict` fails the build, `off` silences it
+  -h, --help                            Print help
+  -V, --version                         Print version
+
+stderr:

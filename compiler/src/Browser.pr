@@ -1,0 +1,86 @@
+-- | Check and compile an edited program against an in-memory source tree.
+import Frontend.Parser (parse_checked, parse_source_items)
+import Frontend.Resolve (Search, read_sources_for)
+import Frontend.Highlight (highlight)
+import Syntax.Format (format)
+import Reports.Render (render_problem)
+import Infer (infer_sources)
+import Infer.Coverage (EmitBrowser, CheckJson, ShowTypes, EmitHir, EmitCore)
+import Data.Map (map_insert, map_empty, map_lookup, map_member)
+import Data.Maybe (unwrap_or)
+import Data.List (take_while, drop_while, map)
+import Data.String (trim, split, str_join, starts_with)
+
+fn files(entries : List(String), acc : Map(String, String)) =
+  match entries of
+    [] => Ok(acc)
+    path :: raw :: rest => files(rest, map_insert(path, raw, acc))
+    _ => Err("missing module text")
+
+fn preamble(line) =
+  let s = trim(line)
+  s == "" || starts_with("import ", s) || starts_with("--", s)
+
+-- Try the author's program first, so declarations and error spans keep
+-- their original source. Only wrap a fragment the parser accepts as a body.
+fn program(text : String, json : Bool) =
+  match parse_checked(text) of
+    Ok(items) => Ok((text, items))
+    Err(fault) =>
+      let lines = split(ord('\n'), text)
+      let imports = str_join("\n", take_while(preamble, lines))
+      let body =
+        str_join("\n", map(\(line) -> "  {line}", drop_while(preamble, lines)))
+      let wrapped = "{imports}\nfn main() =\n{body}\n"
+      match parse_checked(wrapped) of
+        Ok(items) => Ok((wrapped, items))
+        Err(_) => Err(render_problem(fault, [("", "Main.pr", text)], json))
+
+fn compile_source(
+  mode,
+  source : String,
+  prelude : String,
+  entries : List(String)
+) : Result(String, String) =
+  let json = mode == CheckJson
+  let (text, parsed) = program(source, json)?
+  let base = parse_source_items("{prelude}\ntype OrNull(a) = Null | This(a)\n")?
+  let tree = files(entries, map_empty)?
+  let search = Search { library = "lib", packages = [] }
+  let loaded =
+    handle (read_sources_for(("Main.pr", text), search, parsed, base, json)) with
+      fs_file_exists(p) resume k => k(map_member(p, tree))
+      fs_read_file(p) resume k => k(unwrap_or("", map_lookup(p, tree)))
+      fs_read_bytes(p) resume k =>
+        k(buf_of_string(unwrap_or("", map_lookup(p, tree))))
+      return r => r
+  let deps = loaded?
+  let report = infer_sources(parsed, deps, base, mode)?
+  if report.complete then
+    Ok(report.text)
+  else
+    Err(report.text)
+
+fn request(action : String, text, prelude, entries) =
+  match action of
+    a if a == "tokens" => Ok(highlight(text))
+    a if a == "format" =>
+      match format(text) of
+        Ok(formatted) => Ok(formatted)
+        Err(_) => Err("error: cannot format invalid Prism source")
+    a if a == "check" => compile_source(CheckJson, text, prelude, entries)
+    a if a == "types" => compile_source(ShowTypes, text, prelude, entries)
+    a if a == "hir" => compile_source(EmitHir, text, prelude, entries)
+    a if a == "core" => compile_source(EmitCore, text, prelude, entries)
+    a if a == "compile" => compile_source(EmitBrowser, text, prelude, entries)
+    _ => Err("unknown browser request")
+
+fn main() =
+  match args() of
+    action :: text :: prelude :: entries =>
+      match request(action, text, prelude, entries) of
+        Ok(s) => print(s)
+        Err(e) =>
+          eprintln(e)
+          exit(1)
+    _ => eprintln("expected operation, source and prelude")

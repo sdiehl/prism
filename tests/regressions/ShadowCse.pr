@@ -1,0 +1,7 @@
+-- A common subexpression mentioning the old a cannot survive rebinding.
+fn calculate(a : Int) =
+  let a = a + 1
+  let q = a + 1
+  a * 100 + q
+
+fn main() = println(calculate(8))

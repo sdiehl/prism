@@ -1,0 +1,6 @@
+fn main() =
+  println(-7 / 3)
+  println(-7 % 3)
+  println(byte_len("λ"))
+  println(byte_at("λ", 1))
+  println(byte_at("λ", 2))

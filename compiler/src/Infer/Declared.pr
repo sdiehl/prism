@@ -1,0 +1,125 @@
+-- | The names a whole program shares. A class or an effect is known by one
+-- symbol, an operation belongs to one effect, and class methods, instance
+-- names and the entry file's functions live in a single namespace across
+-- every loaded module. The program is indexed once by namespace and name,
+-- and a second declaration is reported together with the place of the first.
+import Reports.Problem (Problem, problem)
+import Data.Index (Duplicate, index_by)
+import Data.List (..)
+import Syntax.Ast (..)
+import Frontend.Resolve (ModuleSource)
+import Infer.Annotation (unique_strings)
+
+type Space
+  = Classes
+  | Effects
+  | Operations
+  | Values
+  deriving (Eq, Ord)
+
+type Declared = Declared {
+  space: Space,
+  method: Bool,
+  name: String,
+  label: String,
+  home: String
+}
+
+-- A file's declarations, where it lives, and whether it keeps the names it
+-- writes. The prelude and the entry file do, and a module qualifies them.
+type Loaded = Loaded { home: String, root: Bool, items: List(Item) }
+
+fn homed(u : Loaded, name : String) : String =
+  if u.root then
+    name
+  else
+    "{u.home}.{name}"
+
+fn names_of(u : Loaded, item : Item) : List(Declared) =
+  let named = \(space, name, label) -> Declared { method = false, space = space, name = name, label = label, home = u.home }
+  match item of
+    IClass { name = n, methods = ms, .. } =>
+      Cons(
+          named(Classes, homed(u, n), "class {n}"),
+          map(
+              \(m : Method) -> { named(Values, m.name, "method {m.name} of class {n}") | method = true },
+              ms,
+            ),
+        )
+    IInstance { name = n, .. } => [named(Values, n, "instance {n}")]
+    IEffect { name = n, ops = ops, .. } =>
+      Cons(
+          named(Effects, homed(u, n), "effect {n}"),
+          map(
+              \(o : EffOp) -> named(Operations, homed(u, o.name), "operation {o.name} of effect {n}"),
+              ops,
+            ),
+        )
+    _ => []
+
+fn names_in(u : Loaded) : List(Declared) =
+  concat_map(\(i) -> names_of(u, i), u.items)
+
+-- A program may redeclare an effect or an operation of the prelude, which it
+-- then shadows. Nothing else in the prelude gives way.
+fn fixed(d : Declared) : Bool = d.space == Classes || d.space == Values
+
+-- | A program as the index reads it: the prelude, the operations the
+-- compiler supplies as (effect, operation) pairs, the loaded modules, and
+-- the entry file with its functions.
+pub type Program = Program {
+  prelude: List(Item),
+  native: List((String, String)),
+  modules: List(ModuleSource),
+  entry: String,
+  functions: List(String)
+}
+
+fn supplied(native : List((String, String))) : List(Declared) =
+  let home = "the compiler"
+  append(
+      map(
+          \(e) -> Declared { method = false, space = Effects, name = e, label = "effect {e}", home = home },
+          unique_strings(map(fst, native)),
+        ),
+      map(
+          \(op) -> Declared { method = false, space = Operations, name = snd(op), label = "operation {snd(op)} of effect {fst(op)}", home = home },
+          native,
+        ),
+    )
+
+fn first_clash(names : List(Declared)) : List(Problem) =
+  match index_by(\(d : Declared) -> (d.space, d.name), names) of
+    Ok(_) => []
+    Err(Duplicate(_, first, next)) =>
+      let code =
+        if next.method || first.method then
+          "E3020"
+        else
+          "check"
+      [
+          problem(
+              code,
+              "{next.label} in {next.home} clashes with {first.label} in {first.home}",
+            ),
+        ]
+
+-- | The first clash among the classes, effects, operations, class methods
+-- and instance names of the prelude, the loaded modules and the entry file,
+-- whose functions share the namespace of methods and instances.
+pub fn shared_faults(p : Program) : List(Problem) =
+  let core = Loaded { home = "the prelude", root = true, items = p.prelude }
+  let loaded = map(
+      \(m : ModuleSource) -> Loaded { home = m.path, root = m.path == p.entry, items = m.items },
+      p.modules,
+    )
+  let own = map(
+      \(n) -> Declared { method = false, space = Values, name = n, label = "function {n}", home = p.entry },
+      p.functions,
+    )
+  first_clash(flatten([
+      filter(fixed, names_in(core)),
+      supplied(p.native),
+      concat_map(names_in, loaded),
+      own,
+    ]))

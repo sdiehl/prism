@@ -1,0 +1,122 @@
+-- | A persistent lexical substitution. All replacements are already in
+-- output scope, so a lookup never chases them through the input map.
+import Core (..)
+import Control.Fresh (Fresh)
+import Data.Map (map_lookup, map_insert, map_empty)
+import Data.Set (set_insert, set_empty)
+import Data.Name (Name, bound_name)
+import Data.List (..)
+import Optimize.CSE (Available, remember)
+import Optimize.Facts (Facts)
+import Optimize.Specialize (Definition, Worker)
+
+-- | A round expands calls, discovers no new workers and never copies a
+-- callee using the caller's local environment.
+pub type Pass
+  = Simplify
+  | Share
+  | Specialize
+  | Inline
+  deriving (Eq)
+
+type Replacement = Renamed(Local) | Known(Value)
+
+-- | The type substitution belongs to the definition being copied.
+pub type Scope = Scope {
+  pass: Pass,
+  facts: Facts,
+  index: Map(String, Definition),
+  workers: List(Worker),
+  locals: Map(Name(LocalSpace), Replacement),
+  types: List((Int, CoreType)),
+  rows: List((Int, List(CoreEffect))),
+  methods: Map(Name(LocalSpace), (String, List(CoreType), Bool)),
+  callbacks: Map(Name(LocalSpace), Unit),
+  available: List(Available)
+}
+
+-- | Entering a definition clears all local assumptions.
+pub fn scope(
+  pass : Pass,
+  d : Definition,
+  index : Map(String, Definition),
+  ws : List(Worker)
+) =
+  Scope {
+    pass = pass,
+    facts = d.facts,
+    index = index,
+    workers = ws,
+    locals = map_empty,
+    types = [],
+    rows = [],
+    callbacks = set_empty,
+    methods = map_empty,
+    available = []
+  }
+
+-- | Apply the type and row substitution in one traversal.
+pub fn inst(s : Scope, t : CoreType) =
+  if is_nil(s.types) && is_nil(s.rows) then
+    t
+  else
+    specialize_type(s.types, s.rows, t)
+
+-- | Instantiate a list of types.
+pub fn types_in(s : Scope, ts : List(CoreType)) = map(\(t) -> inst(s, t), ts)
+
+-- | Keep row arguments in canonical order.
+pub fn row_in(s : Scope, row : List(CoreEffect)) =
+  if is_nil(s.types) && is_nil(s.rows) then
+    row
+  else
+    substitute_row(s.types, s.rows, row)
+
+-- | Bind a fresh identity. Never reuse the spelling as the key.
+pub fn introduce(s : Scope, x : Local) : (Scope, Local) ! {Fresh} =
+  let y = local(x.binder.hint, inst(s, x.ty))
+  ({ s | locals = map_insert(bound_name(x.binder), Renamed(y), s.locals) }, y)
+
+-- | Extend in parameter order.
+pub fn introduce_all(s : Scope, xs : List(Local)) : (Scope, List(Local)) ! {Fresh} =
+  match xs of
+    [] => (s, [])
+    x :: rest =>
+      let (inner, y) = introduce(s, x)
+      let (after, ys) = introduce_all(inner, rest)
+      (after, Cons(y, ys))
+
+-- | A propagated operand has no evaluation left to perform.
+pub fn replace(s : Scope, x : Local, v : Value) =
+  { s | locals = map_insert(bound_name(x.binder), Known(v), s.locals) }
+
+-- | A Boolean branch proves its input variable along exactly one edge.
+pub fn assume(s : Scope, key, truth) =
+  { s | locals = map_insert(key, Known(BoolVal(truth)), s.locals) }
+
+-- | The right-hand side dominates only its continuation.
+pub fn record_rhs(s : Scope, x : Local, rhs : Comp) =
+  if s.pass == Share then
+    { s | available = remember(s.available, rhs, x) }
+  elif s.pass == Inline then
+    match rhs.node of
+      Return(Thunk(c)) =>
+        match c.node of
+          Lam([], _, _) =>
+            { s | callbacks = set_insert(bound_name(x.binder), s.callbacks) }
+          _ => s
+      _ => s
+  else
+    s
+
+-- | Type applications on a polymorphic local survive renaming.
+pub fn reference(
+  s : Scope,
+  key : Name(LocalSpace),
+  t : CoreType,
+  ts : List(CoreType)
+) =
+  match map_lookup(key, s.locals) of
+    Some(Known(v)) => v
+    Some(Renamed(x)) => Var(bound_name(x.binder), inst(s, t), types_in(s, ts))
+    None => Var(key, inst(s, t), types_in(s, ts))

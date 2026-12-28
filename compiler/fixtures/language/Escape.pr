@@ -1,0 +1,9 @@
+effect Echo
+  echo(a) : a
+
+fn leak() =
+  handle echo(1) with
+    echo(x) resume k => x
+    return _ => true
+
+fn main() = println(leak())

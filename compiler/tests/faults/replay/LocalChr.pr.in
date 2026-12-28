@@ -1,0 +1,3 @@
+import Data.String (chars)
+fn chr(x : Int) = x + 1
+fn main() = println(chr(41))

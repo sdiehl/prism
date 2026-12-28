@@ -1,0 +1,1528 @@
+import Json (encode, JArr, JStr, JInt)
+-- | Import and export interfaces, derive instances and check module bodies.
+import Reports.Problem (located)
+import Syntax.Walk (expr_universe)
+import Common.Refusal (Refusal, attempt, reject, or_reject)
+import Infer.Coverage (
+  Verdict, Checked, Rejected, Located, Skipped, MissingBinding, Finding,
+  ReportMode, ShowTypes, ShowSchemes, Interfaces, Reference, Audit, finding,
+  audit
+)
+import Frontend.Deriving (ctor_field_types)
+import Frontend.Desugar (desugar_decl, lower_helpers)
+import Frontend.Resolve (ModuleSource, Names, resolve_one)
+import Control.Fresh (Fresh)
+import Control.Solve (Solve)
+import Data.Map (map_from_list, map_lookup)
+import Data.Set (set_from_list, set_size, set_member)
+import Data.Foldable (length, elem, any)
+import Data.List (..)
+import Data.Name (fresh_binder, bound_name)
+import Data.String (str_join, to_lower)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (
+  CtorInfo, index_ctors, Global, EnvEntry, BValue, BScope, ClassScope,
+  class_items, scoped, index_classes, BTypes, BOperation, mono, env_put,
+  scope_items, env_put_operation, operation_get, ctor_get, string_member, Goal,
+  type_scope
+)
+import Infer.Annotation (
+  AnnotationNames, annotation_scope, item_decls, item_data, names_of_params,
+  nominal_name, ty_of, annot_ty_of, FieldScope, ctor_infos, ctor_env, op_env,
+  operation_table, row_names_of_params, tyvars_of, rowvars_of, unique_strings
+)
+import Infer.Eligibility (
+  unsupported_tc_error, refusal, index_private, index_spelling
+)
+import Infer.Instance (Inferred, goal_of, candidates, solve_goal)
+import Infer.Declaration (
+  annotated_seed, check_body, finish_body, wire_scheme, SourceDecl,
+  support_nodes, publish_solution
+)
+
+type ExportKind
+  = ValueExport
+  | ConstructorExport(CtorInfo)
+  | OperationExport
+  | MethodExport(String)
+
+-- | The names and type information a module makes available.
+pub type Export = Export {
+  kind: ExportKind,
+  via: String,
+  path: String,
+  name: String,
+  scheme: Scheme,
+  goals: List(Goal)
+}
+
+-- | Collect the nominal types declared by this module.
+pub fn nominal_names(items : List(Item)) : List(String) =
+  match items of
+    [] => []
+    IData { name = name, .. } :: rest => Cons(name, nominal_names(rest))
+    IEffect { name = name, .. } :: rest => Cons(name, nominal_names(rest))
+    IClass { name = name, .. } :: rest => Cons(name, nominal_names(rest))
+    _ :: rest => nominal_names(rest)
+
+-- | Build the type namespace independently of value exports. A local data
+-- declaration hides the short spelling but leaves qualified access intact.
+pub fn imported_names(
+  items : List(Item),
+  modules : List(ModuleSource)
+) : List((String, VTy)) =
+  let local = nominal_names(items)
+  concat_map(\(item) -> opened_types(item, modules, local), items)
+
+fn public_nominal(item : Item) : List(String) =
+  match item of
+    IData { name = n, vis = Some(_), .. } => [n]
+    IEffect { name = n, vis = Some(_), .. } => [n]
+    IClass { name = n, vis = Some(_), .. } => [n]
+    _ => []
+
+-- | Collect the value names exported by one item.
+pub fn public_value(item : Item) : List(String) =
+  match item of
+    IDecl { decl = d, vis = Some(_), .. } => [d.name]
+    _ => []
+
+fn opens_name(names : Option(List(String)), glob : Bool, n : String) : Bool =
+  match names of
+    Some(selected) => string_member(n, selected)
+    None => glob
+
+-- Re-exports retain the identity of the declaring module.
+fn exported_types(
+  m : ModuleSource,
+  modules : List(ModuleSource)
+) : List((String, VTy)) =
+  let local = map(
+      \(n) -> (n, VCon("{m.path}.{n}", [])),
+      concat_map(public_nominal, m.items),
+    )
+  let public = filter(is_reexport, m.items)
+  let rest = filter(\(other) -> not(other.path == m.path), modules)
+  append(local, concat_map(\(item) -> opened_types(item, rest, []), public))
+
+fn is_reexport(item : Item) : Bool @ noalloc =
+  match item of
+    IImport { reexport = yes, .. } => yes
+    _ => false
+
+fn opened_types(
+  item : Item,
+  modules : List(ModuleSource),
+  local : List(String)
+) : List((String, VTy)) =
+  match item of
+    IImport {
+      path = path,
+      names = names,
+      glob = glob,
+      mod_alias = qualifier_opt,
+      ..
+    } =>
+      let key = str_join(".", path)
+      let qualifier =
+        match (qualifier_opt, last(path)) of
+          (Some(q), _) => q
+          (_, Some(q)) => q
+          _ => key
+      let selected = filter(\(m) -> m.path == key, modules)
+      let available = concat_map(\(m) -> exported_types(m, modules), selected)
+      let opened = filter(
+          \(p) -> opens_name(names, glob, fst(p)) && not(string_member(fst(p), local)),
+          available,
+        )
+      let relative = map(\(p) -> ("{qualifier}.{fst(p)}", snd(p)), available)
+      let absolute =
+        if key == qualifier then
+          []
+        else
+          map(\(p) -> ("{key}.{fst(p)}", snd(p)), available)
+      append(opened, append(relative, absolute))
+    _ => []
+
+fn open_export(item : Item, export : Export) : List((String, Export)) =
+  if index_private(export.path, export.name) then
+    [(index_spelling(export.path, export.name), export)]
+  else
+    opened_export(item, export)
+
+fn opened_export(item : Item, export : Export) : List((String, Export)) =
+  let selector =
+    match export.kind of
+      MethodExport(cls) => cls
+      _ => export.name
+  map(
+      \(n) -> (n, export),
+      import_spellings(item, export.via, export.name, selector),
+    )
+
+-- | Names under which an imported symbol is visible.
+pub fn import_spellings(
+  item : Item,
+  owner : String,
+  name : String,
+  selector : String
+) : List(String) =
+  match item of
+    IImport {
+      path = parts,
+      mod_alias = nickname,
+      names = names,
+      glob = glob,
+      ..
+    } =>
+      let qualifier =
+        match (nickname, last(parts)) of
+          (Some(a), _) => a
+          (_, Some(q)) => q
+          _ => owner
+      let qualified = ["{qualifier}.{name}", "{owner}.{name}"]
+      if opens_name(names, glob, selector) then
+        Cons(name, qualified)
+      else
+        qualified
+    _ => []
+
+-- | Collect the module’s import declarations.
+pub fn imports_of(
+  items : List(Item),
+  exports : List(Export)
+) : List((String, Export)) =
+  concat_map(\(i) -> imported_exports(i, exports), items)
+
+-- Select the owner once per import, before expanding aliases and methods.
+fn imported_exports(
+  item : Item,
+  exports : List(Export)
+) : List((String, Export)) =
+  match item of
+    IImport { path = parts, .. } =>
+      let owner = str_join(".", parts)
+      let selected = filter(\(e) -> e.via == owner, exports)
+      concat_map(\(e) -> open_export(item, e), selected)
+    _ => []
+
+-- | Public imports provide another route to the original symbol. Only
+-- opened names cross the boundary. Qualified aliases stay local.
+pub fn forwarded(m : ModuleSource, exports : List(Export)) =
+  let opened = imports_of(filter(is_reexport, m.items), exports)
+  let visible = filter(\(p) -> fst(p) == snd(p).name, opened)
+  map(\(p) -> { snd(p) | via = m.path }, visible)
+
+-- | Imported records and patterns use the same qualified result type as
+-- positional constructor calls. Opaque exports expose only the type.
+pub fn imported_scope(
+  items : List(Item),
+  exports : List(Export)
+) : (List(EnvEntry), List(CtorInfo)) =
+  let opened = imports_of(items, exports)
+  -- A helper may return a record declared in another module. Keep its
+  -- public layout under the canonical name without opening new bindings.
+  let layouts = concat_map(
+      \(e) -> import_ctor(("{e.path}.{e.name}", e)),
+      filter(\(e) -> not(index_private(e.path, e.name)), exports),
+    )
+  -- Resolved references use the declaring path even through a public import.
+  let original_bindings = map(
+      \(p) -> import_value((snd(canonical_import(p)), snd(p))),
+      filter(\(p) -> snd(p).via /= snd(p).path, opened),
+    )
+  (
+      append(map(import_value, opened), original_bindings),
+      append(concat_map(import_ctor, opened), layouts),
+    )
+
+fn import_value(entry : (String, Export)) : EnvEntry =
+  let (spelling, e) = entry
+  let symbol = "{e.path}.{e.name}"
+  match e.kind of
+    MethodExport(_) => BValue(spelling, e.scheme, Global(e.name), e.goals)
+    OperationExport => BOperation(spelling, symbol, e.scheme)
+    _ => BValue(spelling, e.scheme, Global(symbol), e.goals)
+
+fn import_ctor(entry : (String, Export)) : List(CtorInfo) =
+  let (spelling, e) = entry
+  match e.kind of
+    ConstructorExport(info) => [{ info | name = spelling }]
+    _ => []
+
+fn public_ctors(item : Item) : List(String) =
+  match item of
+    IData { vis = Some(vis), ctors = ctors, .. } =>
+      if vis == "pub" then
+        map(\(c) -> c.name, ctors)
+      else
+        []
+    _ => []
+
+fn ctor_visible(path : String, public : List(String), info : CtorInfo) : Bool =
+  string_member(info.name, public) || index_private(path, info.name)
+
+-- | Select constructors visible to importers.
+pub fn exported_ctors(m : ModuleSource, local : List(CtorInfo)) : List(Export) =
+  let public = concat_map(public_ctors, m.items)
+  let visible = filter(
+      \(info) -> ctor_visible(m.path, public, info) && info.refusal == None,
+      local,
+    )
+  map(\(info) -> export_ctor(m.path, info), visible)
+
+fn export_ctor(owner : String, info : CtorInfo) : Export =
+  Export {
+    via = owner,
+    path = owner,
+    name = info.name,
+    scheme = info.scheme,
+    goals = [],
+    kind = ConstructorExport(info)
+  }
+
+fn public_operations(item : Item) : List(String) =
+  match item of
+    IEffect { vis = Some(vis), ops = ops, .. } =>
+      if vis == "pub" then
+        map(\(op) -> op.name, ops)
+      else
+        []
+    _ => []
+
+-- | Select operations visible to importers.
+pub fn exported_operations(
+  m : ModuleSource,
+  scope : List(EnvEntry)
+) : List(Export) =
+  concat_map(
+      \(name) -> export_operation(m.path, name, scope),
+      concat_map(public_operations, m.items),
+    )
+
+fn export_operation(
+  path : String,
+  name : String,
+  scope : List(EnvEntry)
+) : List(Export) =
+  match operation_get(name, scope) of
+    None => []
+    Some(scheme) =>
+      [
+          Export {
+            via = path,
+            path = path,
+            name = name,
+            kind = OperationExport,
+            scheme = scheme,
+            goals = []
+          },
+        ]
+
+fn exported_entries(path : String, entries : List(EnvEntry)) : List(Export) =
+  match entries of
+    BValue(name, scheme, _, goals) :: rest =>
+      Cons(
+          Export {
+            via = path,
+            path = path,
+            name = name,
+            scheme = scheme,
+            goals = goals,
+            kind = ValueExport
+          },
+          exported_entries(path, rest),
+        )
+    _ => []
+
+-- | Module-local type names refer to the declaring module even when the
+-- constructor itself is private. Only opened names enter the caller's scope.
+pub fn method_exports(
+  path : String,
+  scope : List((String, VTy)),
+  item : Item
+) : List(Export) ! {Fresh} =
+  match item of
+    IClass { name = cls, param = param, methods = methods, .. } =>
+      map(
+          \(e) -> { e | kind = MethodExport(cls) },
+          exported_entries(
+              path,
+              fst(method_entries(scope, cls, param, methods)),
+            ),
+        )
+    _ => []
+
+-- | Build the name tables for a module.
+pub fn module_names(
+  m : ModuleSource,
+  dependencies : List(ModuleSource)
+) : List((String, VTy)) =
+  append(local_nominals(m), imported_names(m.items, dependencies))
+
+-- Types and their instance heads share the resolver's visibility boundary.
+fn local_nominals(m : ModuleSource) : List((String, VTy)) =
+  let exposed = concat_map(public_nominal, m.items)
+  map(
+      \(n) -> (n, VCon(if string_member(n, exposed) then "{m.path}.{n}" else "{m.path}@{n}", [])),
+      nominal_names(m.items),
+    )
+
+-- | Collect instance declarations for the module.
+pub fn module_instances(
+  m : ModuleSource,
+  dependencies : List(ModuleSource)
+) : List(Item) =
+  let local = module_names(m, dependencies)
+  concat_map(\(item) -> imported_instance(local, item), m.items)
+
+-- | Translate an instance into the importing scope.
+pub fn imported_instance(local : List((String, VTy)), item : Item) : List(Item) =
+  match item of
+    IInstance { head = TyCon(n, _), .. } if not(nominal_name(n, local) == n) =>
+      instance_items(local, item)
+    IInstance { .. } => [resolved_header(local, item)]
+    _ => instance_items(local, item)
+
+-- | A class is one declaration however a module spells it. The names
+-- table of the module that writes a class, an instance or a constraint
+-- gives the symbol every other module knows that class by.
+pub fn resolved_header(names : List((String, VTy)), item : Item) : Item =
+  match item of
+    IClass {
+      name = n,
+      param = p,
+      supers = ss,
+      methods = ms,
+      span = at,
+      vis = v,
+      dep = d,
+    } =>
+      IClass {
+        name = nominal_name(n, names),
+        param = p,
+        supers = map(\(s) -> nominal_name(s, names), ss),
+        methods = ms,
+        span = at,
+        vis = v,
+        dep = d
+      }
+    IInstance {
+      name = n,
+      cls = cls,
+      head = head,
+      context = ctx,
+      decls = ds,
+      span = at,
+    } =>
+      IInstance {
+        name = n,
+        cls = nominal_name(cls, names),
+        head = head,
+        context = resolved_context(names, ctx),
+        decls = ds,
+        span = at
+      }
+    ICanonical { cls = cls, head = head, name = n, span = at } =>
+      ICanonical {
+        cls = nominal_name(cls, names),
+        head = resolved_head(names, head),
+        name = n,
+        span = at
+      }
+    _ => item
+
+fn resolved_context(
+  names : List((String, VTy)),
+  ctx : List(Constraint)
+) : List(Constraint) =
+  map(\(c : Constraint) -> { c | cls = nominal_name(c.cls, names) }, ctx)
+
+fn resolved_head(names : List((String, VTy)), head : Ty) : Ty =
+  match head of
+    TyCon(n, args) => TyCon(nominal_name(n, names), args)
+    _ => head
+
+-- | Expand the instances contributed by a data declaration.
+pub fn instance_items(local : List((String, VTy)), item : Item) : List(Item) =
+  match item of
+    IInstance {
+      name = name,
+      cls = cls,
+      head = TyCon(head, args),
+      context = ctx,
+      span = span,
+      ..
+    } =>
+      [
+          IInstance {
+            name = name,
+            cls = nominal_name(cls, local),
+            head = TyCon(nominal_name(head, local), args),
+            context = resolved_context(local, ctx),
+            decls = [],
+            span = span
+          },
+        ]
+    IData { name = name, params = params, ctors = ctors, derivs = derivs, .. } =>
+      let head = nominal_name(name, local)
+      let fields = concat_map(ctor_field_types, ctors)
+      let used =
+        append(concat_map(tyvars_of, fields), concat_map(rowvars_of, fields))
+      let required = filter(\(param) -> string_member(param, used), params)
+      concat_map(
+          \(d) -> derived_instance(head, params, required, (d, nominal_name(d.name, local))),
+          derive_classes(derivs),
+        )
+    _ => []
+
+-- | Identifiable is the identity bundle. An explicit member and the bundle
+-- must produce just one dictionary for the class.
+pub fn derive_classes(derivs : List(Deriving)) : List(Deriving) =
+  foldr(add_class, [], concat_map(expand_derive, derivs))
+
+fn add_class(d : Deriving, rest : List(Deriving)) : List(Deriving) =
+  Cons(d, filter(\(other) -> not(other.name == d.name), rest))
+
+fn expand_derive(d : Deriving) : List(Deriving) =
+  if d.name == "Identifiable" then
+    map(\(n) -> { d | name = n }, ["Eq", "Ord", "Hash", "Show"])
+  elif d.name == "Portable" then
+    []
+  else
+    [d]
+
+-- | Classes for which a datatype supplies a structural instance.
+pub fn structural_class(cls : String) =
+  traversal_class(cls) || field_class(cls) || cls == "Identifiable"
+
+fn traversal_class(cls : String) : Bool = cls == "Plate" || cls == "Traverse"
+
+fn field_class(cls : String) : Bool =
+  string_member(cls, [
+      "Eq",
+      "Ord",
+      "Show",
+      "Hash",
+      "Serialize",
+      "ToJson",
+      "FromJson",
+      "Arbitrary",
+    ])
+
+-- | Register recursive headers first, then check the dictionary calls that
+-- generated methods would make on their fields. A well-formed instance head
+-- alone says nothing about a concrete field's ability to implement Eq.
+pub fn instance_issues(
+  items : List(Item),
+  local : List(CtorInfo),
+  scope : List(EnvEntry),
+  dependencies : List(ModuleSource)
+) : List(String) ! {Fresh} =
+  let evidence = index_classes(class_scope(scope, dependencies))
+  let names = type_scope(scope)
+  concat_map(\(i) -> data_issues(i, local, (names, evidence)), items)
+
+fn class_scope(
+  scope : List(EnvEntry),
+  dependencies : List(ModuleSource)
+) : List(Item) =
+  append(scope_items(scope), module_classes(dependencies))
+
+-- | The public classes of a set of modules, each under its own symbol.
+pub fn module_classes(modules : List(ModuleSource)) : List(Item) =
+  concat_map(\(m) -> homed_classes(m, modules), modules)
+
+fn homed_class(
+  m : ModuleSource,
+  own : List(String),
+  names : List((String, VTy)),
+  i : Item
+) : List(Item) =
+  match i of
+    IClass {
+      name = n,
+      param = p,
+      supers = ss,
+      methods = ms,
+      span = at,
+      vis = Some(v),
+      dep = d,
+    } =>
+      let homed =
+        map(\(x : Method) -> { x | ty = homed_type(x.ty, m.path, own) }, ms)
+      [
+          IClass {
+            name = nominal_name(n, names),
+            param = p,
+            supers = map(\(s) -> nominal_name(s, names), ss),
+            methods = homed,
+            span = at,
+            vis = Some(v),
+            dep = d
+          },
+        ]
+    _ => []
+
+-- A class read from another module names that module's types by their
+-- short spelling. The file that writes an instance may not open them, so
+-- they are spelled in full before a method is checked there.
+fn homed_classes(m : ModuleSource, modules : List(ModuleSource)) : List(Item) =
+  if any(\(i) -> not(is_nil(public_class(i))), m.items) then
+    let own = nominal_names(m.items)
+    let names = module_names(m, modules)
+    concat_map(\(i) -> homed_class(m, own, names, i), m.items)
+  else
+    []
+
+fn public_class(item : Item) : List(String) =
+  match item of
+    IClass { name = n, vis = Some(_), .. } => [n]
+    _ => []
+
+fn homed_name(n : String, path : String, own : List(String)) : String =
+  if string_member(n, own) then
+    "{path}.{n}"
+  else
+    n
+
+fn homed_type(t : Ty, path : String, own : List(String)) : Ty =
+  let visit = \(a) -> homed_type(a, path, own)
+  match t of
+    TyCon(n, args) => TyCon(homed_name(n, path, own), map(visit, args))
+    TyApp(n, args) => TyApp(n, map(visit, args))
+    TyTuple(ts) => TyTuple(map(visit, ts))
+    TyUnboxedTuple(ts) => TyUnboxedTuple(map(visit, ts))
+    TyUnboxedRecord(fs) =>
+      TyUnboxedRecord(map(\(f : CField) -> { f | ty = visit(f.ty) }, fs))
+    TyUsage(body, facts) => TyUsage(visit(body), facts)
+    TyFun(ps, r, ret) =>
+      TyFun(map(visit, ps), homed_row(r, path, own), visit(ret))
+    TyForall(vs, body) => TyForall(vs, visit(body))
+    TyRowLit(r) => TyRowLit(homed_row(r, path, own))
+    TyShape(r) => TyShape(homed_row(r, path, own))
+    _ => t
+
+fn homed_row(
+  r : Syntax.Ast.Row,
+  path : String,
+  own : List(String)
+) : Syntax.Ast.Row =
+  { r
+  | labels = map(
+        \(l : EffLabel) -> EffLabel { name = homed_name(l.name, path, own), args = map(\(a) -> homed_type(a, path, own), l.args) },
+        r.labels,
+      )
+  }
+
+fn declares_class(cls : String, item : Item) : Bool =
+  match item of
+    IClass { name = n, .. } => cls == n
+    _ => false
+
+fn data_issues(
+  i : Item,
+  local : List(CtorInfo),
+  known : (List((String, VTy)), ClassScope)
+) : List(String) ! {Fresh} =
+  let (names, evidence) = known
+  match i of
+    IData { name = name, ctors = cs, derivs = ds, .. } =>
+      concat_map(
+          \(d) -> class_issues((d.name, nominal_name(d.name, names)), name, cs, local, evidence),
+          derive_classes(ds),
+        )
+    IInstance { name = name, cls = cls, decls = ds, head = head, .. } =>
+      let key = nominal_name(cls, names)
+      match (filter(\(c) -> declares_class(key, c), class_items(evidence, key))) of
+        IClass { methods = ms, .. } :: _ =>
+          let method_names = map(\(d) -> d.name, ds)
+          let missing =
+            filter(\(m) -> not(string_member(m.name, method_names)), ms)
+          let errors = map(\(m) -> "missing method {name}.{m.name}", missing)
+          if (not(length(method_names) == length(unique_strings(method_names)))) then
+            Cons("duplicate method in {name}", errors)
+          elif not(valid_head(head)) then
+            Cons("invalid instance head for {name}", errors)
+          else
+            errors
+        _ => ["unknown instance class {cls}"]
+    _ => []
+
+fn valid_head(head : Ty) : Bool =
+  match head of
+    TyCon(_, args) | TyTuple(args) =>
+      let vars =
+        concat_map(\(arg) -> match arg of { TyVar(n) => [n], _ => [] }, args)
+      length(args) == length(unique_strings(vars))
+    TyVar(_) | TyApp(_, _) => false
+    _ => true
+
+fn class_issues(
+  derived : (String, String),
+  name : String,
+  cs : List(Ctor),
+  local : List(CtorInfo),
+  evidence : ClassScope
+) : List(String) ! {Fresh} =
+  let (cls, symbol) = derived
+  if (not(any(\(i) -> declares_class(symbol, i), class_items(evidence, symbol)))) then
+    ["unknown class in deriving: {cls}"]
+  elif traversal_class(cls) then
+    []
+  elif not(field_class(cls)) then
+    ["unsupported deriving {cls} for {name}"]
+  else
+    concat_map(\(c) -> check_derived_ctor(symbol, c.name, local, evidence), cs)
+
+fn check_derived_ctor(
+  cls : String,
+  name : String,
+  local : List(CtorInfo),
+  evidence : ClassScope
+) : List(String) ! {Fresh} =
+  match ctor_get(name, local) of
+    None => ["missing constructor {name} for derived {cls}"]
+    Some(info) =>
+      match info.refusal of
+        Some((_, msg)) => ["cannot derive {cls} for {name}: {msg}"]
+        None =>
+          let scheme = info.scheme
+          let assumptions = map(
+              \(b) -> Goal { cls = cls, arg = VVar(bound_name(b)) },
+              scheme.tyvars,
+            )
+          match scheme.body of
+            VThunk(CFun(fields, _)) =>
+              concat_map(
+                  \(ty) -> field_issues(cls, name, ty, assumptions, evidence),
+                  fields,
+                )
+            _ => []
+
+fn field_issues(
+  cls : String,
+  name : String,
+  ty : VTy,
+  assumptions : List(Goal),
+  evidence : ClassScope
+) : List(String) ! {Fresh} =
+  handle (solve_goal(evidence, assumptions, Goal { cls = cls, arg = ty }, [])) with
+    never tc_abort(err) =>
+      ["cannot derive {cls} for {name}: {show_vty(ty)}: {show(err)}"]
+    return _ => []
+
+-- A structural dictionary requires evidence for the parameters that
+-- actually occur in stored fields. Phantom parameters have no obligations.
+fn derived_instance(
+  head : String,
+  params : List(String),
+  required : List(String),
+  derived : (Deriving, String)
+) : List(Item) =
+  let (d, cls) = derived
+  let structural = traversal_class(d.name)
+  if structural_class(d.name) then
+    let context = map(
+        \(p) -> Constraint { cls = cls, ty = TyVar(p), span = d.span },
+        if structural then [] else required,
+      )
+    [
+        IInstance {
+          name = concat(to_lower(d.name), head),
+          cls = cls,
+          head = TyCon(head, map(TyVar, params)),
+          context = context,
+          decls = [],
+          span = d.span
+        },
+      ]
+  else
+    []
+
+-- Raw instance heads still have source-local type names. Only their
+-- resolved headers may participate in dictionary search across modules.
+fn scope_header(item : Item) : Bool @ noalloc =
+  match item of
+    IData { .. } | IEffect { .. } | IClass { .. } | ICanonical { .. } => true
+    _ => false
+
+-- | Extend the scope with available class instances.
+pub fn with_instances(
+  env : List(EnvEntry),
+  evidence : List(Item)
+) : List(EnvEntry) =
+  match env of
+    [] => [scoped(evidence)]
+    BScope(index) :: rest =>
+      Cons(scoped(append(evidence, index.declarations)), rest)
+    entry :: rest => Cons(entry, with_instances(rest, evidence))
+
+-- | A prelude declaration shadows an open import, while qualified calls
+-- still reach the imported definition.
+pub fn prelude_values(base : List(EnvEntry)) : List(EnvEntry) =
+  match base of
+    entry :: rest =>
+      match entry of
+        BValue(_, _, _, _) => Cons(entry, prelude_values(rest))
+        _ => []
+    [] => []
+
+-- | Dependencies precede their importers. A scope marker separates the
+-- module's own declarations from the bindings it received.
+pub fn infer_modules(
+  modules : List(ModuleSource),
+  wired : List(CtorInfo),
+  base : List(EnvEntry)
+) : List(Export) ! {Fresh} =
+  fst(library_pass(modules, wired, base, None))
+
+type LibraryScope = LibraryScope {
+  wired: List(CtorInfo),
+  base: List(EnvEntry),
+  mode: ReportMode
+}
+
+-- | Optionally collect per-module reports while checking dependencies.
+pub fn library_pass(
+  modules : List(ModuleSource),
+  wired : List(CtorInfo),
+  base : List(EnvEntry),
+  mode : Option(ReportMode)
+) : (List(Export), List(Audit)) ! {Fresh} =
+  let (report, initial) =
+    match mode of
+      None => (ShowTypes, None)
+      Some(kind) => (kind, Some([]))
+  let scope = LibraryScope { wired = wired, base = base, mode = report }
+  let (exports, reports) = check_library(scope, modules, [], [], initial)
+  match reports of
+    None => (exports, [])
+    Some(done) => (exports, reverse(done))
+
+fn check_library(
+  scope : LibraryScope,
+  modules : List(ModuleSource),
+  exports : List(Export),
+  dependencies : List(ModuleSource),
+  reports : Option(List(Audit))
+) : (List(Export), Option(List(Audit))) ! {Fresh} =
+  let wired = scope.wired
+  let base = scope.base
+  let mode = scope.mode
+  match modules of
+    [] => (exports, reports)
+    m :: rest =>
+      let context = prepare_module(m, dependencies, wired, base, exports)
+      let decls = item_decls(append(m.items, context.synonyms))
+      let solutions =
+        support_nodes(decls, context.ctors, context.scope, mode == Reference)
+      let checked = foldl(publish_solution, context.scope, solutions)
+      let next =
+        match reports of
+          None => None
+          Some(done) =>
+            let errors = concat_map(
+                \(i) -> import_errors(i, dependencies, exports, []),
+                m.items,
+              )
+            Some(
+                Cons(
+                    library_audit(
+                        mode,
+                        m,
+                        (decls, solutions),
+                        append(
+                            append(errors, context.faults),
+                            instance_issues(
+                                m.items,
+                                context.local,
+                                context.scope,
+                                dependencies,
+                              ),
+                          ),
+                        MethodScope {
+                          env = checked,
+                          ctors = context.ctors,
+                          globals = None,
+                          dependencies = dependencies
+                        },
+                      ),
+                    done,
+                  ),
+              )
+      check_library(
+          scope,
+          rest,
+          publish_module(m, context, checked, exports),
+          Cons(m, dependencies),
+          next,
+        )
+
+-- | Render a checking error for the source report.
+pub fn diagnostic(err : TcError) : String =
+  match err of
+    MismatchAt(_, _, a, b) | Mismatch(a, b) =>
+      "type mismatch: expected {b}, got {a}"
+    FaultAt(_, _, _, detail) => detail
+    MissingOperator(_, _, cls, ty) => "no instance for {cls}({ty})"
+    GoalAt(_, _, cls) => "no instance for {cls}"
+    DimensionMismatch(a, b) => "dimensions {a} and {b} do not match"
+    RowMismatch(a, b) | RowMismatchAt(_, _, a, b) =>
+      "incompatible rows {a} and {b}"
+    OccursV(_, ty) => "infinite type involving {ty}"
+    OccursRow(_, row) => "infinite row involving {row}"
+    DuplicateLabel(label) => "duplicate label `{label}`"
+
+-- | Classify a failed declaration for coverage.
+pub fn failure_status(
+  err : TcError,
+  ctors : List(CtorInfo),
+  ops : List((String, String))
+) : Verdict =
+  match (err, unsupported_tc_error(err, ctors, ops)) of
+    (Mismatch(_, name), Some((kind, _))) if kind == "external-binding" =>
+      MissingBinding(name)
+    (_, Some((kind, reason))) => Skipped(kind, reason)
+    (_, None) => Rejected(diagnostic(err))
+
+-- | Keep the instance head and method quantifiers in distinct scopes. In
+-- Functor(Res(a)), the method's a is independent of the error payload.
+pub type MethodScope = MethodScope {
+  env: List(EnvEntry),
+  ctors: List(CtorInfo),
+  globals: Option(Names),
+  dependencies: List(ModuleSource)
+}
+
+-- Library inventory needs signatures only. Project checks pass the same
+-- typed-body validator used by ordinary functions, without a second solve.
+alias MethodCheck = Option((SourceDecl, Inferred) -> Verdict)
+
+-- | Check instance methods against their class signatures.
+pub fn check_methods(
+  items : List(Item),
+  scope : MethodScope,
+  validate : MethodCheck
+) : List(Finding) ! {Fresh} =
+  let classes = class_scope(scope.env, scope.dependencies)
+  concat_map(\(i) -> instance_findings(i, classes, scope, validate), items)
+
+fn instance_findings(
+  i : Item,
+  classes : List(Item),
+  scope : MethodScope,
+  validate : MethodCheck
+) : List(Finding) ! {Fresh} =
+  match i of
+    IInstance { name = n, cls = cls, decls = ds, .. } =>
+      let symbol = nominal_name(cls, type_scope(scope.env))
+      let candidates = filter(\(c) -> declares_class(symbol, c), classes)
+      map(
+          \(d) -> Finding { name = "{n}.{d.name}", offset = d.span.lo, verdict = method_verdict(i, d, candidates, scope, validate) },
+          ds,
+        )
+    _ => []
+
+fn method_verdict(
+  i : Item,
+  d : Decl,
+  classes : List(Item),
+  scope : MethodScope,
+  validate : MethodCheck
+) : Verdict ! {Fresh} =
+  match (i, classes) of
+    (
+      IInstance { head = head, context = ctx, .. },
+      IClass { param = param, methods = ms, .. } :: _
+    ) =>
+      match filter(\(m) -> m.name == d.name, ms) of
+        [m] =>
+          match resolve_method(d, scope.globals) of
+            Err(msg) => Rejected(msg)
+            Ok(decl) =>
+              let record =
+                match validate of
+                  None => false
+                  Some(_) => true
+              let checked = run_tc(
+                  \() -> check_method(decl, (head, ctx), (param, m.ty), scope, record),
+                )
+              match (checked, validate) of
+                (Ok(info), Some(check)) =>
+                  check(method_source(decl, scope), info)
+                _ => method_result(checked, d)
+        _ => Rejected("unknown class method {d.name}")
+    _ => Rejected("unknown instance class")
+
+fn method_source(decl : Decl, scope : MethodScope) =
+  SourceDecl {
+    decl = decl,
+    constant = false,
+    scope = scope.env,
+    ctors = index_ctors(scope.ctors),
+    display = Some(decl.name)
+  }
+
+-- | Use the same resolved method body for checking and verification.
+pub fn resolve_method(
+  d : Decl,
+  globals : Option(Names)
+) : Result(Decl, String) ! {Fresh} =
+  let body = lower_helpers(d)
+  match globals of
+    None => Ok(desugar_decl(body))
+    Some(names) =>
+      match resolve_one((body, false), names) of
+        Err(msg) => Err(msg.message)
+        Ok((decl, _)) => Ok(desugar_decl(decl))
+
+-- | Use the callee range for a class obligation created at a call.
+pub fn goal_site(d : Decl, pos) =
+  match filter(\(e) -> e.span.lo == pos, expr_universe(d.body)) of
+    e :: _ =>
+      match e.node of
+        ECall(callee, _) => callee.span
+        _ => e.span
+    [] => d.body.span
+
+fn method_result(result : Result(Inferred, TcError), d : Decl) : Verdict =
+  match result of
+    Err(GoalAt(code, pos, cls)) =>
+      Located(located(code, "no instance for {cls}", "", goal_site(d, pos)))
+    Err(RowMismatch(a, b)) | Err(RowMismatchAt(_, _, a, b)) =>
+      Located(
+          located("E3006", "method effects {b} exceed {a}", "", d.body.span),
+        )
+    Err(MismatchAt(lo, hi, a, b)) =>
+      let site = { d.body.span | lo = lo, hi = hi }
+      Located(
+          located("E1022", "type mismatch: expected {b}, got {a}", "", site),
+        )
+    Err(Mismatch(a, b)) =>
+      Located(located("E1022", diagnostic(Mismatch(a, b)), "", d.body.span))
+    Err(FaultAt(code, lo, hi, message)) =>
+      Located(located(code, message, "", { d.body.span | lo = lo, hi = hi }))
+    Err(err) => Rejected(diagnostic(err))
+    Ok(_) => Checked
+
+fn check_method(
+  d : Decl,
+  instance_head : (Ty, List(Constraint)),
+  method : (String, Ty),
+  scope : MethodScope,
+  record : Bool
+) : Inferred ! {Fresh, Solve(Sol), TcFail} =
+  let (head, ctx) = instance_head
+  let (param, signature) = method
+  match signature of
+    TyFun(args, row, ret) =>
+      if not(length(args) == length(d.params)) then
+        tc_fail(Mismatch("method arity", d.name))
+      else
+        let (outer, bs) = names_of_params(unique_strings(tyvars_of(head)))
+        let names = append(outer, type_scope(scope.env))
+        let receiver = ty_of(head, names)
+        let vars =
+          filter(\(v) -> not(v == param), unique_strings(tyvars_of(signature)))
+        let (inner, quantifiers) = names_of_params(vars)
+        let ann = AnnotationNames {
+          tys = Cons((param, receiver), append(inner, type_scope(scope.env))),
+          tyvars = append(bs, quantifiers),
+          rows = row_names_of_params(unique_strings(rowvars_of(signature)))
+        }
+        let params = map(
+            \(pair) -> { fst(pair) | ty = Some(snd(pair)) },
+            zip(d.params, args),
+          )
+        let decl = { d | params = params, ret = Some(ret), eff = Some(row) }
+        let goals = map(\(c) -> goal_of(c, names), ctx)
+        let seed = annotated_seed(decl, false, ann, goals)
+        finish_body(
+            seed,
+            check_body(seed, scope.env, index_ctors(scope.ctors), record),
+            scope.env,
+            record,
+            scope.ctors,
+          )
+    _ => tc_fail(Mismatch("method signature", d.name))
+
+-- | Bind each predicate argument under the very same quantifiers as the
+-- body. The reference compares the tuple structurally, including row tails.
+pub fn scheme_line(name : String, scheme : Scheme, goals : List(Goal)) : String =
+  let constraints = map(\(g) -> VCon(g.cls, [g.arg]), goals)
+  let packet =
+    wire_scheme({ scheme | body = VTuple(Cons(scheme.body, constraints)) })
+  "{name}\t{packet}"
+
+fn library_scheme(
+  owner : String,
+  p : (String, Result(Inferred, TcError))
+) : List(String) =
+  match p of
+    (name, Ok(info)) =>
+      [scheme_line("{owner}.{name}", info.scheme, info.qualified)]
+    _ => []
+
+-- | Account for checked and unsupported library declarations.
+pub fn library_audit(
+  mode : ReportMode,
+  m : ModuleSource,
+  bodies : (List((Decl, Bool)), List((String, Result(Inferred, TcError)))),
+  errors : List(String),
+  scope : MethodScope
+) : Audit ! {Fresh} =
+  let (decls, solutions) = bodies
+  let ctors = scope.ctors
+  let methods = check_methods(m.items, scope, None)
+  let index = map_from_list(solutions)
+  let names = map(\(p) -> fst(p).name, decls)
+  let issues =
+    if set_size(set_from_list(names)) == length(names) then
+      errors
+    else
+      Cons("duplicate declaration", errors)
+  let ops = operation_table(m.items)
+  let findings = map(\(p) -> library_finding(fst(p), index, ctors, ops), decls)
+  let result = audit(m.path, m.items, append(findings, methods), issues)
+  if mode == Reference then
+    let functions = concat_map(\(p) -> reference_row(m.path, p), solutions)
+    let bodies = attempt(\() -> method_bodies(m.items, scope))
+    let implementations =
+      match bodies of
+        Err(reason) => [encode(JArr([JStr(m.path), JStr(reason)]))]
+        Ok(ds) =>
+          concat_map(
+              \(impl) -> reference_row(m.path, ("{impl.owner}.{impl.method}", Ok(impl.info))),
+              ds,
+            )
+    { result | schemes = append(functions, implementations) }
+  elif mode == Interfaces then
+    let exposed = set_from_list(concat_map(public_name, m.items))
+    let lines = concat_map(\(p) -> interface_row(m.path, exposed, p), solutions)
+    { result | schemes = lines }
+  elif mode == ShowSchemes then
+    let lines = concat_map(\(p) -> library_scheme(m.path, p), solutions)
+    { result | schemes = lines }
+  else
+    result
+
+-- Keep each typed occurrence in its defining file's byte coordinates.
+fn reference_row(owner, p : (String, Result(Inferred, TcError))) =
+  match p of
+    (name, Ok(info)) =>
+      let home =
+        if owner == "<prelude>" then
+          "Base"
+        else
+          owner
+      let nodes = map(
+          \(node) -> let span = fst(node).span in JArr([JInt(span.lo), JInt(span.hi), JStr(show_vty(snd(node)))]),
+          info.nodes,
+        )
+      let goals = map(\(g) -> (g.cls, g.arg), info.predicates)
+      let signature = show_signature(info.scheme, goals)
+      [encode(JArr([JStr(home), JStr(name), JStr(signature), JArr(nodes)]))]
+    _ => []
+
+fn public_name(item : Item) =
+  match item of
+    IDecl { decl = d, vis = Some(_), .. } => [d.name]
+    _ => []
+
+fn interface_row(owner, exposed, p : (String, Result(Inferred, TcError))) =
+  match p of
+    (name, Ok(info)) if owner == "<prelude>" || set_member(name, exposed) =>
+      let home =
+        if owner == "<prelude>" then
+          "Base"
+        else
+          owner
+      ["{home}\t{name} : {show_scheme(info.scheme)}"]
+    _ => []
+
+fn library_finding(
+  d : Decl,
+  index : Map(String, Result(Inferred, TcError)),
+  ctors : List(CtorInfo),
+  ops : List((String, String))
+) : Finding =
+  match refusal(d) of
+    Some((kind, _, reason)) => finding(d, Skipped(kind, reason))
+    None =>
+      match map_lookup(d.name, index) of
+        Some(Ok(_)) => finding(d, Checked)
+        Some(Err(err)) => finding(d, failure_status(err, ctors, ops))
+        None =>
+          finding(d, Skipped("missing-result", "solver returned no result"))
+
+-- | The resolved imports and local declarations used to check a module.
+pub type ModuleContext = ModuleContext {
+  synonyms: List(Item),
+  scope: List(EnvEntry),
+  ctors: List(CtorInfo),
+  local: List(CtorInfo),
+  names: List((String, VTy)),
+  faults: List(String)
+}
+
+-- A synonym expands in annotations. Giving it a nominal identity would
+-- instead make the synonym and its underlying type incompatible.
+fn open_synonyms(i : Item, dependencies : List(ModuleSource)) : List(Item) =
+  match i of
+    IImport { path = parts, .. } =>
+      let key = str_join(".", parts)
+      let sources = filter(\(m) -> m.path == key, dependencies)
+      concat_map(
+          \(m) -> concat_map(\(a) -> synonym_spellings(i, key, a), m.items),
+          sources,
+        )
+    _ => []
+
+fn synonym_spellings(i : Item, key : String, a : Item) : List(Item) =
+  match a of
+    ISynonym {
+      name = n,
+      vis = Some(_),
+      params = ps,
+      ty = ty,
+      span = span,
+      dep = dep,
+    } =>
+      map(
+          \(name) -> ISynonym { name = name, params = ps, ty = ty, span = span, vis = None, dep = dep },
+          unique_strings(import_spellings(i, key, n, n)),
+        )
+    _ => []
+
+fn exported_synonym(i : Item) : List(String) =
+  match i of
+    ISynonym { name = name, vis = Some(_), .. } => [name]
+    _ => []
+
+-- | Assemble the inference context for a source module.
+pub fn prepare_module(
+  m : ModuleSource,
+  dependencies : List(ModuleSource),
+  wired : List(CtorInfo),
+  base : List(EnvEntry),
+  exports : List(Export)
+) : ModuleContext ! {Fresh} =
+  let names =
+    if m.path == "" then
+      imported_names(m.items, dependencies)
+    else
+      module_names(m, dependencies)
+  let synonyms = concat_map(\(i) -> open_synonyms(i, dependencies), m.items)
+  let local = ctor_infos(
+      m.items,
+      FieldScope {
+        annotations = annotation_scope(append(m.items, synonyms)),
+        declarations = item_data(append(m.items, scope_items(base)))
+      },
+      names,
+    )
+  let (values, imported) = imported_scope(m.items, exports)
+  let public_classes = set_from_list(
+      concat_map(
+          \(dep) -> map(\(name) -> (dep.path, name), concat_map(public_class, dep.items)),
+          dependencies,
+        ),
+    )
+  let inherited = filter_map(
+      \(e) -> match e.kind of { MethodExport(cls) if e.path == e.via && e.path /= m.path && set_member((e.path, cls), public_classes) => Some(import_value((e.name, e))), _ => None },
+      exports,
+    )
+  let outer =
+    append(prelude_values(base), append(values, append(base, inherited)))
+  let (methods, faults) =
+    class_signatures(m.items, Cons(BTypes(names), ctor_env(local, outer)))
+  let scope = op_env(
+      m.items,
+      Cons(
+          scoped(
+              append(
+                  map(
+                      \(i) -> resolved_header(names, i),
+                      filter(scope_header, m.items),
+                    ),
+                  append(module_classes(dependencies), scope_items(base)),
+                ),
+            ),
+          methods,
+        ),
+    )
+  ModuleContext {
+    synonyms = synonyms,
+    scope = scope,
+    ctors = append(local, append(imported, wired)),
+    local = local,
+    names = names,
+    faults = faults
+  }
+
+fn publish_module(
+  m : ModuleSource,
+  context : ModuleContext,
+  checked : List(EnvEntry),
+  exports : List(Export)
+) : List(Export) ! {Fresh} =
+  let names = context.names
+  let methods =
+    concat_map(\(item) -> method_exports(m.path, names, item), m.items)
+  let exposed = concat_map(public_value, m.items)
+  let published = filter(
+      \(e) -> string_member(e.name, exposed) || index_private(m.path, e.name),
+      exported_entries(m.path, checked),
+    )
+  append(
+      exported_ctors(m, context.local),
+      append(
+          exported_operations(m, context.scope),
+          append(
+              methods,
+              append(published, append(forwarded(m, exports), exports)),
+            ),
+        ),
+    )
+
+-- | Check whether the frontend accepts this kind of module item.
+pub fn source_item(item : Item) : Bool =
+  match item of
+    IInstance { .. } | IClass { .. } | ISynonym { .. } | ICanonical { .. } =>
+      true
+    IDecl {
+      ..
+    } | IEffect {
+      ..
+    } | IEffAlias { vis = None, .. } | IData { .. } | IImport { .. } =>
+      true
+    _ => false
+
+fn visible_names(i : Item) : List(String) =
+  append(
+      public_value(i),
+      append(public_nominal(i), append(public_operations(i), public_ctors(i))),
+    )
+
+-- | Collect unresolved or inaccessible imports.
+pub fn import_errors(
+  i : Item,
+  done : List(ModuleSource),
+  exports : List(Export),
+  files : List(ModuleSource)
+) : List(String) =
+  match i of
+    IImport { path = parts, names = Some(selected), .. } =>
+      let key = str_join(".", parts)
+      let source = filter(\(m) -> m.path == key, done)
+      let public =
+        concat_map(visible_names, concat_map(\(m) -> m.items, source))
+      let types = append(
+          concat_map(\(m) -> concat_map(exported_synonym, m.items), source),
+          map(fst, concat_map(\(m) -> exported_types(m, done), source)),
+        )
+      -- A method is reached through its class, never named in an import.
+      let exported = map(
+          \(e : Export) -> e.name,
+          filter(
+              \(e : Export) -> e.via == key && not(carried(("", e))),
+              exports,
+            ),
+        )
+      let available =
+        if elem(key, map(\(m) -> m.path, files)) then
+          append(public, append(types, exported))
+        else
+          append(types, exported)
+      map(
+          \(n) -> if elem(n, public) then "unsupported import {key}.{n}" else "no public export {key}.{n}",
+          filter(\(n) -> not(elem(n, available)), selected),
+        )
+    _ => []
+
+-- | A method comes into scope with its class and is never imported by name.
+pub fn carried(pair : (String, Export)) : Bool =
+  match snd(pair).kind of
+    MethodExport(_) => true
+    _ => false
+
+-- | Resolve an imported spelling to its defining name.
+pub fn canonical_import(pair : (String, Export)) : (String, String) =
+  let (name, e) = pair
+  (name, "{e.path}.{e.name}")
+
+-- The methods of a class as environment entries, beside the reasons a
+-- signature has no scheme.
+fn method_entries(
+  scope : List((String, VTy)),
+  cls : String,
+  param : String,
+  methods : List(Method)
+) : (List(EnvEntry), List(String)) ! {Fresh} =
+  match methods of
+    [] => ([], [])
+    m :: rest =>
+      let (names, binders) =
+        names_of_params(unique_strings(Cons(param, tyvars_of(m.ty))))
+      let arg = ty_of(TyVar(param), names)
+      let (more, faults) = method_entries(scope, cls, param, rest)
+      match run_tc(\() -> method_scheme(m.ty, append(names, scope))) of
+        Err(e) =>
+          (
+              more,
+              Cons("method {m.name} of class {cls}: {diagnostic(e)}", faults),
+            )
+        Ok(scheme) =>
+          let goal = Goal { cls = nominal_name(cls, scope), arg = arg }
+          let entry = BValue(m.name, { scheme | tyvars = append(binders, scheme.tyvars) }, Global(m.name), [
+              goal,
+            ])
+          (Cons(entry, more), faults)
+
+fn method_scheme(
+  ty : Ty,
+  names : List((String, VTy))
+) : Scheme ! {Solve(Sol), TcFail, Fresh} =
+  let rows = row_names_of_params(unique_strings(rowvars_of(ty)))
+  generalize([], [], annot_ty_of(ty, names, rows))
+
+-- | The class method schemes of `items` over `base`, beside the methods
+-- whose signatures have none.
+pub fn class_signatures(
+  items : List(Item),
+  base : List(EnvEntry)
+) : (List(EnvEntry), List(String)) ! {Fresh} =
+  match items of
+    [] => (base, [])
+    IClass { name = cls, param = param, methods = methods, .. } :: rest =>
+      let (entries, faults) =
+        method_entries(type_scope(base), cls, param, methods)
+      let (more, others) = class_signatures(rest, base)
+      (append(entries, more), append(faults, others))
+    _ :: rest => class_signatures(rest, base)
+
+-- | Extend the environment with class method schemes.
+pub fn class_methods(
+  items : List(Item),
+  base : List(EnvEntry)
+) : List(EnvEntry) ! {Fresh} =
+  fst(class_signatures(items, base))
+
+-- | Build the initial environment from primitive signatures.
+pub fn primitive_env(
+  entries : List((String, Ty)),
+  env : List(EnvEntry)
+) : List(EnvEntry) ! {Fresh} =
+  match entries of
+    [] => env
+    (name, ty) :: rest =>
+      let scheme =
+        match ty of
+          TyForall(vars, body) =>
+            let (names, binders) = names_of_params(vars)
+            Scheme { tyvars = binders, rowvars = [], body = ty_of(body, names) }
+          _ => mono(ty_of(ty, []))
+      primitive_env(rest, env_put(name, scheme, env))
+
+-- | The anonymous failure operation is injected before checking. Its answer
+-- is chosen independently at every perform, including under a handler.
+pub fn with_failure(env : List(EnvEntry)) : List(EnvEntry) ! {Fresh} =
+  let answer = fresh_binder("a")
+  let result = c_ret(VVar(bound_name(answer)), row_closed([label0("Fail")]))
+  let scheme =
+    Scheme { tyvars = [answer], rowvars = [], body = v_fun([], result) }
+  env_put_operation("fail", scheme, env)
+
+-- | The executable method uses the same rigid instance head and class
+-- signature as the ordinary check. Only Core emission retains witnesses.
+pub type Implementation = Implementation {
+  owner: String,
+  standby: Bool,
+  cls: String,
+  method: String,
+  param: String,
+  signature: Ty,
+  input: SourceDecl,
+  info: Inferred
+}
+
+-- | Check and collect instance implementations for elaboration.
+pub fn method_bodies(
+  items : List(Item),
+  scope : MethodScope
+) : List(Implementation) ! {Fresh, Refusal} =
+  let classes = class_scope(scope.env, scope.dependencies)
+  concat_map(
+      \(i) -> instance_bodies((i, outranked(i, items)), classes, scope),
+      items,
+    )
+
+-- A canonical declaration that names another instance of the same class
+-- and type leaves this one reachable only by name.
+fn outranked(i : Item, items : List(Item)) : Bool =
+  match i of
+    IInstance { name = n, cls = cls, head = head, .. } =>
+      any(\(x) -> prefers_other(x, (n, cls, head)), items)
+    _ => false
+
+fn prefers_other(x : Item, named : (String, String, Ty)) : Bool =
+  let (n, cls, head) = named
+  match x of
+    ICanonical { cls = c, head = h, name = chosen, .. } =>
+      c == cls && h == head && not(chosen == n)
+    _ => false
+
+fn instance_bodies(
+  found : (Item, Bool),
+  classes : List(Item),
+  scope : MethodScope
+) : List(Implementation) ! {Fresh, Refusal} =
+  let (i, standby) = found
+  match i of
+    IInstance { cls = cls, decls = ds, .. } =>
+      let symbol = nominal_name(cls, type_scope(scope.env))
+      let c :: _ = filter(\(x) -> declares_class(symbol, x), classes)
+      else
+        reject("missing class {cls}")
+      map(\(d) -> standing(method_body(i, c, d, scope), standby), ds)
+    _ => []
+
+fn standing(m : Implementation, standby : Bool) : Implementation =
+  { m | standby = standby }
+
+fn method_body(
+  i : Item,
+  c : Item,
+  d : Decl,
+  scope : MethodScope
+) : Implementation ! {Fresh, Refusal} =
+  match (i, c) of
+    (
+      IInstance { name = n, cls = cls, head = head, context = ctx, .. },
+      IClass { param = param, methods = ms, .. }
+    ) =>
+      let [m] = filter(\(m) -> m.name == d.name, ms)
+      else
+        reject("unknown method {d.name}")
+      let decl = or_reject(resolve_method(d, scope.globals))
+      let checked = run_tc(
+          \() -> check_method(decl, (head, ctx), (param, m.ty), scope, true),
+        )
+      match checked of
+        Err(e) => reject(diagnostic(e))
+        Ok(info) =>
+          let key = "$instance.{n}.{d.name}"
+          let input = method_source({ decl | name = key }, scope)
+          Implementation {
+            owner = n,
+            standby = false,
+            cls = nominal_name(cls, type_scope(scope.env)),
+            method = d.name,
+            param = param,
+            signature = m.ty,
+            input = input,
+            info = info
+          }
+    _ => reject("missing class or instance")

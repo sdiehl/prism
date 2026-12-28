@@ -1,0 +1,47 @@
+$ reference check --help
+status Proc.Exited(0)
+stdout:
+Type-check a file, or the enclosing project when FILE is omitted
+
+Usage: prism check [OPTIONS] [FILE]
+
+Arguments:
+  [FILE]  A `.pr` file or project to type-check; omitted checks the enclosing project
+
+Options:
+      --licenses                        List the licenses of every transitive dependency
+      --at-hole                         Report each typed hole: expected type, effect row, in-scope candidates
+      --fill                            Fill each hole with exactly one exact-type in-scope candidate, in place
+      --json                            Emit hole reports as JSON (with --at-hole or --fill)
+      --watch                           Keep the compiler session alive and re-check when sources change
+  -O, --opt [<LEVEL>]                   Core optimizer level (0-2; bare -O is highest)
+      --passes <SPEC>                   Explicit pass list, overriding -O (see docs)
+      --backend-opt <LEVEL>             Native-backend optimization level for emitted code (0-3, s, z)
+      --direct-object                   Emit native objects through LLVM in-process and skip `ThinLTO`
+      --scheduler <POLICY>              Default cooperative scheduler policy (cooperative or lifo)
+      --no-erase-newtypes               Disable the newtype-erasure pass
+      --no-specialize                   Disable the dictionary-specialization pass
+      --no-ho-spec                      Disable the higher-order-specialization pass
+      --no-simplify                     Disable the simplifier pass
+      --no-inline                       Disable the inliner pass
+      --no-cse                          Disable the scalar-CSE pass
+      --fuse                            Force stream fusion of pull-Sequence pipelines below -O2 (on at -O2)
+      --no-fuse                         Disable the stream-fusion pass
+      --core-lint                       Run Core Lint between optimization passes
+      --verify-opt                      Compare supported definitions before and after every late optimization pass
+      --opt-stats                       Print per-pass rewrite counts to stderr
+      --compiler-stats                  Print compiler-query hit, miss, and write counts
+      --explain-cache                   Explain native artifact cache decisions after a build
+      --query-threads <N>               Worker count for independent compiler queries
+      --time-compile                    Emit one timing row per compiler phase to stderr
+      --verbose                         Print detailed diagnostics; watch builds include impact and timing
+      --deny-warnings                   Fail a compile that reports any warning
+      --no-warn-shadowing               Silence warnings for bindings that hide other names in scope
+      --no-compiler-cache               Disable the persistent compiler artifact cache
+      --dump-core <SINK>                Dump Core after each pass to SINK (stdout, stderr, or a directory)
+      --warn-dupes[=<LEVEL>]            Flag your own definitions sharing a behavior hash: `warn` reports them, `strict` fails the build (bare `--warn-dupes` is `warn`; off by default)
+      --warn-stdlib-dupes[=<LEVEL>]     Flag a definition that reimplements a standard-library function: `warn` (default) reports it, `strict` fails the build, `off` silences it
+      --warn-prelude-capture[=<LEVEL>]  Flag a definition taking a name the prelude already opened: `warn` (default) reports it, `strict` fails the build, `off` silences it
+  -h, --help                            Print help
+
+stderr:

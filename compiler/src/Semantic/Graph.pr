@@ -1,0 +1,83 @@
+-- | Recompute the linked identities both at elaboration and on disk reads.
+import Common.Content (digest, framed)
+import Data.List (..)
+import Data.Map (
+  map_lookup, map_lookup_default, map_from_list, map_insert, map_empty,
+  map_to_list
+)
+import Data.Foldable (length)
+import Data.Graph (graph_scc, graph_from_edges)
+import Data.Index (index_by)
+import Semantic.Group (GroupMember, addresses)
+import Common.Refusal (reject)
+
+-- | Worker transport with normalized bodies.
+pub let object_schema = "prism.core-objects/1"
+
+-- | Linked definition and index root domain.
+pub let schema = "prism.core-index/1"
+
+-- | A normalized body digest and its ordered, distinct reference slots.
+pub type Subject = Subject { key: String, body: String, links: List(String) }
+
+type Edge = Peer(Int) | External(String)
+
+fn resolve_edge(done, peers, key : String) =
+  match map_lookup(key, peers) of
+    Some(i) => Peer(i)
+    None =>
+      let Some(h) = map_lookup(key, done)
+      else
+        reject("unresolved index edge {key}")
+      External(h)
+
+fn render_edge(ranks, link : Edge) =
+  match link of
+    Peer(i) => "p{map_lookup_default(i, -1, ranks)};"
+    External(h) => "x{h}"
+
+fn member(
+  subjects : Map(String, Subject),
+  done : Map(String, String),
+  peers : Map(String, Int),
+  pair : (String, Int)
+) =
+  let (name, slot) = pair
+  let Some(s) = map_lookup(name, subjects)
+  else
+    reject("missing index subject {name}")
+  let links = map(\(key) -> resolve_edge(done, peers, key), s.links)
+  GroupMember {
+    slot = slot,
+    meta = schema,
+    encode_body = \(ranks) -> concat(s.body, concat_all(map(\(link) -> render_edge(ranks, link), links)))
+  }
+
+fn publish(subjects, done : Map(String, String), names : List(String)) =
+  let slots = zip(names, range(0, length(names)))
+  let peers = map_from_list(slots)
+  let members = map(\(p) -> member(subjects, done, peers, p), slots)
+  foldl(
+      \(m, p) -> map_insert(fst(p), snd(p), m),
+      done,
+      zip(names, addresses(members)),
+    )
+
+fn edges(s : Subject) = map(\(n) -> (s.key, n), Cons(s.key, s.links))
+
+-- | Reject duplicate or unresolved subjects before issuing a root.
+pub fn link_subjects(all : List(Subject)) =
+  let Ok(table) = index_by(\(s : Subject) -> s.key, all)
+  else
+    reject("duplicate index subject")
+  let groups = graph_scc(graph_from_edges(concat_map(edges, all)))
+  let hashes =
+    foldl(\(done, names) -> publish(table, done, names), map_empty, groups)
+  let pairs = map_to_list(hashes)
+  let root = digest(
+      concat(
+          schema,
+          concat_all(map(\(p) -> concat(framed(fst(p)), snd(p)), pairs)),
+        ),
+    )
+  (root, pairs)

@@ -1,0 +1,6 @@
+fn total(args : List(Int)) : Int =
+  match args of
+    rand :: rest => rand + total(rest)
+    [] => 0
+
+fn main() = println(total([40, 2]))

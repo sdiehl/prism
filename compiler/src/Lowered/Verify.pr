@@ -1,0 +1,147 @@
+-- | Structural checks for a closed word program before backend emission.
+-- A word of unknown provenance carries no callable or nominal type proof.
+import Lowered (..)
+import Ownership.Names (bindings)
+import Common.Refusal (Refusal, reject, attempt)
+import Data.Foldable (length, elem)
+import Data.Index (index_by)
+import Data.List (append, foldl, map)
+import Data.Map (map_empty, map_insert, map_lookup)
+
+type Shape = Unknown | Callable(Int) | Block(Int, Int)
+
+type Tables = Tables {
+  entries: Map(String, Entry),
+  lifted: Map(Int, Lifted),
+  literals: Map(Int, (String, Int)),
+  arities: List(Int)
+}
+
+fn distinct(xs : List(String)) =
+  match index_by(\(x) -> x, xs) of
+    Err(_) => reject("duplicate binder")
+    Ok(_) => ()
+
+fn introduce(env, xs) =
+  distinct(xs)
+  foldl(\(s, x) -> map_insert(x, Unknown, s), env, xs)
+
+fn lookup(env, x : String) =
+  match map_lookup(x, env) of
+    None => reject("unbound local {x}")
+    Some(shape) => shape
+
+fn count(label : String, want : Int, got : Int) =
+  if not(want == got) then
+    reject("{label} expected {want} words, got {got}")
+
+fn atom(t : Tables, env : Map(String, Shape), a : Atom) : Shape ! {Refusal} =
+  match a of
+    NamedLocal(x) => lookup(env, x)
+    Immediate(_) | BoxedWord(_) => Unknown
+    TextLiteral(id) =>
+      match map_lookup(id, t.literals) of
+        None => reject("unknown literal {id}")
+        Some(_) => Unknown
+    Product(tag, _, xs) =>
+      let _fields = map(\(v) -> atom(t, env, v), xs)
+      Block(tag, length(xs))
+    Closure(id, names) =>
+      match map_lookup(id, t.lifted) of
+        None => reject("unknown closure {id}")
+        Some(f) =>
+          count("closure {id} captures", length(f.captures), length(names))
+          let _values = map(\(x) -> lookup(env, x), names)
+          Callable(length(f.params))
+
+fn slots(shape, pat) =
+  match (shape, pat) of
+    (Block(_, n), Fields(None, xs)) => count("tuple", n, length(xs))
+    (Block(tag, n), Fields(Some(k), xs)) if tag == k =>
+      count("constructor {tag}", n, length(xs))
+    _ => ()
+
+fn action(
+  t : Tables,
+  env : Map(String, Shape),
+  body : Action
+) : Shape ! {Refusal} =
+  let read = \(v) -> atom(t, env, v)
+  match body of
+    Yield(a) => read(a)
+    Bind(first, x, rest) =>
+      let shape = action(t, env, first)
+      action(t, map_insert(x, shape, env), rest)
+    Direct(name, xs) =>
+      match map_lookup(name, t.entries) of
+        None => reject("unknown entry {name}")
+        Some(f) => count(name, length(f.params), length(xs))
+      let _args = map(read, xs)
+      Unknown
+    Apply(f, xs) =>
+      let n = length(xs)
+      match action(t, env, f) of
+        Callable(m) => count("application", m, n)
+        Block(_, _) => reject("applied a product")
+        Unknown => ()
+      if not(elem(n, t.arities)) then
+        reject("missing application dispatcher {n}")
+      let _args = map(read, xs)
+      Unknown
+    Choose(a, y, n) =>
+      let _cond = read(a)
+      let _yes = action(t, env, y)
+      let _no = action(t, env, n)
+      Unknown
+    Inspect(a, arms) =>
+      let shape = read(a)
+      let check = \(arm) -> check_arm(t, env, shape, arm)
+      let _arms = map(check, arms)
+      Unknown
+    BinaryOp(_, a, b) =>
+      let _left = read(operand_atom(a))
+      let _right = read(operand_atom(b))
+      Unknown
+    Primitive(_, xs) | BuiltinCall(_, xs) =>
+      let _args = map(read, xs)
+      Unknown
+    Initialize(a, b) =>
+      let _cell = read(a)
+      let _value = read(b)
+      Unknown
+    Recycle(x, a, rest) =>
+      let _source = read(a)
+      action(t, map_insert(x, Unknown, env), rest)
+    Rebuild(x, a) =>
+      let _token = lookup(env, x)
+      read(a)
+
+fn check(p : Program) : Unit ! {Refusal} =
+  let entries = index_by(\(f : Entry) -> f.name, p.entries)
+  let lifted = index_by(\(f : Lifted) -> f.id, p.lambdas)
+  match (entries, lifted, index_by(snd, p.strings)) of
+    (Err(_), _, _) => reject("duplicate entry")
+    (_, Err(_), _) => reject("duplicate closure")
+    (_, _, Err(_)) => reject("duplicate literal")
+    (Ok(es), Ok(ls), Ok(ss)) =>
+      let t = Tables {
+        entries = es,
+        lifted = ls,
+        literals = ss,
+        arities = p.applications
+      }
+      let visit = \(xs, b) -> action(t, introduce(map_empty, xs), b)
+      let _entries = map(\(f : Entry) -> visit(f.params, f.body), p.entries)
+      let _lifted = map(
+          \(f : Lifted) -> visit(append(f.captures, f.params), f.body),
+          p.lambdas,
+        )
+      ()
+
+-- | Validate references, lexical scope and statically known word counts.
+pub fn verify(p : Program) : Result(Unit, String) = attempt(\() -> check(p))
+
+fn check_arm(t, env, shape, arm) : Shape ! {Refusal} =
+  let (pat, b) = arm
+  slots(shape, pat)
+  action(t, introduce(env, bindings(pat)), b)

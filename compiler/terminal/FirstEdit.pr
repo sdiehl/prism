@@ -1,0 +1,19 @@
+-- | Start editing while the REPL prepares the prelude. Only linenoise
+-- runs on the editor thread. A pipe or a basic terminal reads synchronously.
+import System.Terminal (Line, EndOfInput, Interrupted, InputError, read_input)
+import Data.String (str_join)
+
+-- | Call the returned action once to collect the first command.
+pub fn start_edit(prompt, completions) =
+  let ticket = prim_terminal_begin(prompt, str_join("\n", completions))
+  if ticket == 0 then
+    \() -> read_input(prompt, completions)
+  else
+    \() -> finish(ticket)
+
+fn finish(ticket) =
+  match prim_terminal_finish(ticket) of
+    Ok(line) => Line(line)
+    Err(0) => EndOfInput
+    Err(1) => Interrupted
+    Err(_) => InputError

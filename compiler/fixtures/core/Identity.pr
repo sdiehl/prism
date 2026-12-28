@@ -1,0 +1,5 @@
+fn identity_value(x) = x
+
+fn main() =
+  let flag = identity_value(true)
+  println(if flag then identity_value(17) else 0)

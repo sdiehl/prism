@@ -1,0 +1,135 @@
+-- | Word ABI. Byte offsets and physical runtime signatures come from the program layout.
+
+-- The emitter is written in the vocabulary of the IR builder.
+-- lint: allow-file(L0106)
+import LLVM.IR (..)
+import LLVM.Builder (..)
+import Lowered (Layout, Program, Entry, Lifted)
+import Backend.Mangle (number_closure, native_symbol)
+import Data.Map (map_lookup, map_from_list, map_values, map_size)
+import Data.List (map, replicate, range, zip, append, flatten, map_accum)
+import Data.Foldable (length)
+import Common.Refusal (reject)
+
+-- | Physical function declarations, including forward references.
+pub type Context = Context {
+  layout: Layout,
+  functions: Map(String, Signature),
+  tags: Map(Int, Int)
+}
+
+fn physical(s) =
+  if s == "Word" then
+    i64
+  elif s == "Pointer" || s == "CString" then
+    Ptr
+  elif s == "Double" then
+    F64
+  elif s == "Void" then
+    Void
+  else
+    reject("unknown ABI type {s}")
+
+fn prototype(row) =
+  let (name, result, params) = row
+  (name, signature(physical(result), map(physical, params)))
+
+-- | Portable direct entry point.
+pub fn words(n) = signature(i64, replicate(n, i64))
+
+fn entry(f : Entry) = (native_symbol(f.name), words(length(f.params)))
+
+-- Keep symbolic IDs stable. Each arity gets a disjoint, contiguous range
+-- so a wrong-arity application still reaches the invalid switch arm.
+-- | Bind the same signatures and closure tags at definitions and uses.
+pub fn context(p : Program, groups : Map(Int, List(Lifted))) =
+  let (next, pairs) = map_accum(number_closure, 1, flatten(map_values(groups)))
+  let tags = map_from_list(pairs)
+  if not(map_size(tags) == next - 1) then
+    reject("duplicate lifted function")
+  let declarations = map(prototype, p.layout.runtime)
+  let all = append(map(entry, p.entries), declarations)
+  Context { layout = p.layout, functions = map_from_list(all), tags = tags }
+
+-- | Runtime discriminant shared by closure construction and application.
+pub fn closure_tag(c : Context, id) =
+  match map_lookup(id, c.tags) of
+    Some(tag) => tag
+    None => invalid_ir("unknown lifted function {id}")
+
+-- | External runtime declarations.
+pub fn externals(c : Context) =
+  let names = map(runtime_name, c.layout.runtime)
+  map(\(name) -> Declare(name, required(c, name), []), names)
+
+fn required(c : Context, name : String) =
+  match map_lookup(name, c.functions) of
+    Some(sig) => sig
+    None => reject("missing ABI for {name}")
+
+-- | Literal machine word.
+pub fn word(n) = Integer(i64, n)
+
+-- | Invoke a registered function, including void calls with a unit result.
+pub fn invoke_name(c : Context, name : String, xs : List(Value)) : Value ! {Build} =
+  invoke_mode(c, name, xs, Normal)
+
+-- | Only ABI-identical tail calls receive the musttail guarantee.
+pub fn invoke_mode(c : Context, name : String, xs, mode) : Value ! {Build} =
+  match map_lookup(name, c.functions) of
+    None => invalid_ir("missing ABI for {name}")
+    Some(sig) =>
+      if sig.result == Void then
+        call_void(
+            Call { mode = Normal, sig = sig, callee = Global(name), args = xs },
+          )
+        word(0)
+      else
+        build(
+            CallExpr(
+                Call {
+                  mode = mode,
+                  sig = sig,
+                  callee = Global(name),
+                  args = xs
+                },
+              ),
+          )
+
+-- | Invoke a generated helper with one word per argument.
+pub fn helper(name, xs) = call(words(length(xs)), Global(name), xs)
+
+-- | Load the argument registers for a function.
+pub fn parameters(n) = map(\(i) -> param(i), range(0, n))
+
+fn address(p, offset) = build(Gep(i8, p, [word(offset)]))
+
+fn load_word(x, offset) =
+  build(Load(i64, address(build(Convert(IntToPtr, x, Ptr)), offset)))
+
+-- | Read the tag without changing ownership.
+pub fn cell_tag(c : Context, x) = load_word(x, c.layout.tag)
+
+fn offset(c : Context, i) = c.layout.header + c.layout.word * i
+
+-- | Read a field without retaining it.
+pub fn cell_field(c, x, i) = load_word(x, offset(c, i))
+
+-- | Store fields in the order they occur in Core.
+pub fn allocate(c : Context, allocator, args, tag, xs) =
+  let p = invoke_name(c, allocator, append(args, [word(length(xs))]))
+  fill(c, p, tag, xs)
+
+-- | Initialize a cell supplied by either the allocator or an arena.
+pub fn fill(c : Context, p, tag, xs) =
+  store(word(tag), address(p, c.layout.tag))
+  map(\(pair) -> store_slot(c, p, pair), zip(range(0, length(xs)), xs))
+  build(Convert(PtrToInt, p, i64))
+
+fn store_slot(c, p, pair) =
+  let (i, x) = pair
+  store(x, address(p, offset(c, i)))
+
+fn runtime_name(row) =
+  let (name, _, _) = row
+  name

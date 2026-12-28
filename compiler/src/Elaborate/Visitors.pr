@@ -1,0 +1,65 @@
+-- | Resolve closed traversal dictionaries before handing Core to either
+-- backend. The visitor's row determines the callback calling convention.
+import Control.Fresh (Fresh)
+import Core (..)
+import Data.List (..)
+import Data.Map (map_empty, map_from_list, map_lookup)
+import Data.Maybe (unwrap_or)
+import Data.Name (bound_name)
+import Elaborate.Dictionary (Need, Custom)
+import Elaborate.Traverse (Traversal, active, traversal_for)
+import Optimize (describe, definition_index)
+import Optimize.Specialize (Definition, Worker, resolve_instances)
+import Optimize.Substitute (Specialize, scope)
+import Optimize.Traverse (rewrite_fn)
+import Syntax.Source (Span)
+
+fn visitor(n : Need) =
+  match n of
+    Need(Custom(cls, key, _, _, _), _) =>
+      cls == "Traverse" && key == "traverse_children"
+    _ => false
+
+fn method(plans : List(Traversal), sub, pair : (Need, Local)) =
+  let (need, x) = pair
+  let Need(_, base) = need
+  let TData(owner, ts) = replace_types(sub, base) else []
+  if visitor(need) then
+    let [p] = traversal_for(plans, owner) else []
+    [(bound_name(x.binder), (p.name, ts, active(p)))]
+  else
+    []
+
+fn worker(plans, needs, ws, w : Worker) =
+  let f = w.source.fn_body
+  let sub = zip(f.variables, w.key.types)
+  let pairs = zip(unwrap_or([], map_lookup(f.name, needs)), f.params)
+  let methods = map_from_list(concat_map(\(p) -> method(plans, sub, p), pairs))
+  let s = scope(Specialize, w.source, map_empty, ws)
+  let copy = rewrite_fn(
+      { s | types = sub, rows = zip(f.rows, w.key.rows), methods = methods },
+      f,
+    )
+  ({ copy | name = w.name, variables = [], rows = [] }, w.source.span)
+
+-- | Reuse the optimizer's closed instance discovery and capture-free rewrite.
+pub fn resolve_visitors(
+  program : List((CoreFn, Span)),
+  obligations : List((String, List(Need))),
+  plans : List(Traversal)
+) : List((CoreFn, Span)) ! {Fresh} =
+  let required =
+    filter(\(p) -> not(is_nil(filter(visitor, snd(p)))), obligations)
+  if is_nil(required) || is_nil(plans) then
+    program
+  else
+    let needs = map_from_list(required)
+    let ds = map(describe, program)
+    let targets = filter(
+        \(d) -> not(is_nil(unwrap_or([], map_lookup(d.fn_body.name, needs)))),
+        ds,
+      )
+    let index = definition_index(targets)
+    let ws = resolve_instances(ds, index)
+    let rewrite = \(d : Definition) -> (rewrite_fn(scope(Specialize, d, index, ws), d.fn_body), d.span)
+    append(map(rewrite, ds), map(\(w) -> worker(plans, needs, ws, w), ws))

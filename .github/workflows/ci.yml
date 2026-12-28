@@ -1,68 +1,656 @@
 name: CI
 
 on:
-  # Gated once per change: pull requests run the full parity/perf ratchet before
-  # work lands, and pushes to main re-run it post-merge. Release branches are
-  # gated by their pull request alone; a push trigger for them would run every
-  # push twice (refs/heads/vX.Y.Z and refs/pull/N/merge are different refs, so
-  # the concurrency group cannot dedupe them). Branches without an open PR get
-  # no automatic run; use workflow_dispatch for those.
-  pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 3 * * *'
   workflow_dispatch:
-
-# A newer commit on the same ref supersedes an in-flight run, so rapid pushes do
-# not pile up runners; the latest commit on each branch always gets a full run.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+    inputs:
+      prism_ref:
+        description: Optional Prism branch or SHA for the differential reference
+        type: string
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  # sccache caches per-crate rustc output and the direct Clang `-c` commands routed
-  # through scripts/clang-sccache in the GHA cache, shared across jobs. The
-  # LLVM-linked crate and byte-identical generated/runtime objects are therefore
-  # reusable by the parallel test / sanitizer / corpus-shard jobs. Incremental
-  # must be off for rustc sccache hits.
-  # RUSTC_WRAPPER is set per-job (only where sccache-action installed the binary).
-  SCCACHE_GHA_ENABLED: "true"
-  CARGO_INCREMENTAL: "0"
-
 jobs:
-  # README install commands hardcode the version; fail if it drifts from Cargo.toml.
-  readme-version:
-    name: README version matches Cargo.toml
-    runs-on: ubuntu-latest
+  pin:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
-      - run: python3 scripts/check-readme-version.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: echo "version=$(cat compiler/prism-version)" >> "$GITHUB_OUTPUT"
 
-  # The size half of the scoreboard is a pure function of the tree; fail if the
-  # committed board drifts from what the script derives.
-  scoreboard:
-    name: Scoreboard matches the tree
-    runs-on: ubuntu-latest
+  stable:
+    needs: pin
+    env:
+      PRISM_VERSION: ${{ needs.pin.outputs.version }}
+    name: Stable Prism / ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Run expensive reference tests and namespace scans independently overnight.
+        suite: ${{ fromJSON(github.event_name == 'schedule' && '["quality","tests","duplicates"]' || '["quality"]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v7
-      - run: python3 scripts/scoreboard.py --check
-      - run: python3 scripts/test_shard_assignment.py
-      - run: python3 scripts/test_line_budget.py
-      - run: python3 scripts/line_budget.py
-      - run: python3 scripts/check_stack.py
-      - run: python3 -m unittest scripts/test_bisect_passes.py
-      - run: python3 scripts/test_check_test_programs.py
-      - run: python3 scripts/check_test_programs.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-  # The toolchain installer is excluded from the workspace (its HTTP/TLS tree
-  # must never burden the compiler build), so nothing else in CI compiles it; a
-  # broken prismup would otherwise surface only when a release tag runs the
-  # matrix. Build it the way release.yml does on Linux: static musl, clippy
-  # clean, format clean. No LLVM needed, so this stays a fast job.
+      - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14 # v1.0.0
+        id: prism
+        with:
+          version: ${{ env.PRISM_VERSION }}
+
+      - name: Select the installed compiler
+        run: |
+          echo "PRISM=${{ steps.prism.outputs.path }}" >> "$GITHUB_ENV"
+
+      - name: Fetch matching library sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: sdiehl/prism
+          ref: refs/tags/v${{ env.PRISM_VERSION }}
+          path: prism
+          persist-credentials: false
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+
+      # Building the project for test peaks near 14 GiB; the runner has 16.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 16G /mnt/ci-swap
+          sudo chmod 600 /mnt/ci-swap
+          sudo mkswap /mnt/ci-swap
+          sudo swapon /mnt/ci-swap
+          free -h
+
+      - name: Check offline input validation and scoreboard arithmetic
+        if: matrix.suite == 'quality'
+        working-directory: compiler
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Check source formatting
+        if: matrix.suite == 'quality'
+        working-directory: compiler
+        run: |
+          just fmt-check
+          "$PRISM" fmt --check scripts/Ambient.pr scripts/BootstrapInputs.pr
+
+      - name: Lint compiler sources
+        if: matrix.suite == 'quality'
+        working-directory: compiler
+        run: |
+          just lint
+          "$PRISM" lint scripts/Ambient.pr scripts/BootstrapInputs.pr
+
+      - name: Check cross-module duplicates
+        if: matrix.suite == 'duplicates'
+        working-directory: compiler
+        run: just dupes
+
+      - name: Check machine IR and native code generation
+        if: matrix.suite == 'quality'
+        working-directory: compiler
+        run: just machine-test
+
+      - name: Run Prism tests
+        if: matrix.suite == 'tests'
+        working-directory: compiler
+        run: |
+          just stage0
+          for case in Declarations TypedLowering ExecutionOracle OptimizerMetamorphic; do
+            "$PRISM" test "tests/verification/$case.pr"
+          done
+          "$PRISM" test --fail-if-no-tests
+
+  image:
+    name: Successor on ${{ matrix.runner }}
+    needs: pin
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      PREVIOUS: 019720076cfa943537aab9a1662f7eb2549e6d92
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+
+      - &llvm-macos
+        name: Install LLVM on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # Use the keg directly, even when another LLVM is linked.
+          prefix="$(brew --prefix llvm@22)"
+          if [[ ! -x "$prefix/bin/clang" ]]; then
+            brew install --quiet --skip-link llvm@22
+          fi
+          "$prefix/bin/clang" --version
+          [[ "$("$prefix/bin/llvm-config" --version)" == 22.* ]]
+          echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "PRISM_CC=$prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - &llvm-linux
+        name: Install LLVM on Linux
+        if: runner.os == 'Linux'
+        working-directory: compiler
+        run: |
+          bash scripts/llvm-apt.sh
+          sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
+          echo "$LLVM_SYS_221_PREFIX/bin" >> "$GITHUB_PATH"
+
+      # The first self-hosted image predates binary distribution. Only a
+      # cold cache needs the published reference and the frozen source.
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: previous
+        with:
+          path: predecessor.tar
+          key: predecessor-${{ matrix.runner }}-${{ env.PREVIOUS }}-llvm22-v1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.previous.outputs.cache-hit != 'true'
+        with:
+          repository: sdiehl/prism-in-prism
+          ref: ${{ env.PREVIOUS }}
+          path: frozen
+          persist-credentials: false
+
+      - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14
+        if: steps.previous.outputs.cache-hit != 'true'
+        id: stage0
+        with:
+          version: "0.38.0"  # Match the frozen predecessor checkout.
+
+      - name: Provision the frozen predecessor
+        if: steps.previous.outputs.cache-hit != 'true'
+        working-directory: frozen
+        env:
+          PRISM: ${{ steps.stage0.outputs.path }}
+        run: |
+          PRISM_TIME_COMPILE=1 just standalone "$RUNNER_TEMP/previous"
+          tar -cf "$GITHUB_WORKSPACE/predecessor.tar" -C "$RUNNER_TEMP" previous
+
+      - name: Fetch the published library inputs for migration
+        id: migration
+        if: github.event_name == 'schedule' || (runner.os == 'Linux' && !inputs.prism_ref)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: sdiehl/prism
+          ref: v${{ needs.pin.outputs.version }}
+          path: library-inputs
+          persist-credentials: false
+          sparse-checkout: |
+            lib
+            runtime
+            packages
+
+      - name: Assemble the successor and independently reproduce changed libraries
+        working-directory: compiler
+        run: |
+          if [[ ! -d "$RUNNER_TEMP/previous" ]]; then
+            tar -xf ../predecessor.tar -C "$RUNNER_TEMP"
+          fi
+          scripts/release-source.sh "$RUNNER_TEMP/compiler.tar.gz"
+          # Each build works in its own temporary copy of the inputs.
+          if [[ "${{ steps.migration.outcome }}" == success ]]; then
+            python3 tests/independent_seed.py "$RUNNER_TEMP/previous" ../library-inputs &
+            migration_pid=$!
+          fi
+          result=0
+          scripts/offline-build.sh "$RUNNER_TEMP/compiler.tar.gz" "$RUNNER_TEMP/previous" target/standalone || result=$?
+          if [[ -n "${migration_pid:-}" ]]; then
+            wait "$migration_pid" || result=$?
+          fi
+          exit "$result"
+
+      - name: Upgrade and recover a relocated installation
+        working-directory: compiler
+        run: python3 tests/host_upgrade.py "$RUNNER_TEMP/previous" target/standalone
+
+      - name: Record and replay compiled programs offline
+        working-directory: compiler
+        run: python3 tests/native_replay.py target/standalone
+
+      - name: Preserve executable modes for qualification
+        working-directory: compiler
+        run: tar -cf image.tar -C target standalone
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: image-${{ matrix.runner }}
+          path: compiler/image.tar
+          retention-days: 2
+          if-no-files-found: error
+
+  native:
+    name: Native bootstrap on ${{ matrix.runner }}
+    needs: image
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - *llvm-macos
+      - *llvm-linux
+
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ matrix.runner }}
+
+      - &restore
+        id: restored
+        name: Restore the successor
+        working-directory: compiler
+        run: |
+          mkdir -p target
+          tar -xf ../image.tar -C target
+          cp target/standalone/bin/frontend target/prism-in-prism
+          python3 scripts/successor.py stamp src/Stage0.pr
+
+      - name: Relocate and exercise the installed compiler
+        working-directory: compiler
+        run: |
+          python3 tests/standalone.py target/standalone
+          python3 tests/incremental.py target/standalone
+          python3 tests/diagnostics.py target/standalone
+          python3 tests/console.py target/standalone
+          python3 tests/execution_control.py target/standalone
+          python3 tests/cli_parity.py target/standalone
+          python3 tests/doc_examples.py target/standalone
+          python3 tests/commands.py target/standalone
+          python3 tests/daily.py target/standalone
+          python3 tests/maintenance.py target/standalone
+          python3 tests/handover_cli.py target/standalone
+          python3 tests/explanations.py target/standalone
+          python3 tests/store.py target/standalone
+          python3 tests/differential/recovery.py target/standalone
+
+      - name: Test offline edits, clean rebuilds and all optimization levels
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' }}
+        working-directory: compiler
+        run: |
+          scripts/release-source.sh "$RUNNER_TEMP/compiler.tar.gz"
+          # The offline trials and optimization matrix each copy the read-only image
+          # or use it in a separate temporary project. Require both results.
+          python3 scripts/qualify_successor.py target/standalone target/qualification &
+          levels_pid=$!
+          result=0
+          python3 tests/offline.py "$RUNNER_TEMP/compiler.tar.gz" target/standalone || result=$?
+          wait "$levels_pid" || result=$?
+          exit "$result"
+
+      - name: Qualify the release link and stripped fixed point
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        working-directory: compiler
+        run: |
+          python3 scripts/qualify_successor.py target/standalone target/llvm-o2 --levels 2 --backend-opt 2
+          python3 scripts/release_image.py target/llvm-o2 target/release-image
+          python3 tests/relocation.py target/release-image/image/bin/prism
+          python3 tests/batched.py target/release-image/image/bin/prism
+          python3 tests/incremental.py target/release-image/image
+          python3 tests/diagnostics.py target/release-image/image
+          python3 tests/store.py target/release-image/image
+          python3 tests/differential/recovery.py target/release-image/image target/standalone
+          python3 tests/commands.py target/release-image/image
+
+      - name: Package the qualified executable
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        working-directory: compiler
+        run: |
+          python3 scripts/archive.py target/release-image/image target/release-image/dist
+          cp target/release-image/image/build.json target/release-image/dist/
+          python3 scripts/verify_archive.py target/release-image/dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          name: qualified-${{ matrix.runner }}
+          path: compiler/target/release-image/dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          name: symbols-${{ matrix.runner }}
+          path: compiler/target/release-image/symbols/prism
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: fixed-points-${{ matrix.runner }}
+          path: |
+            compiler/target/qualification/qualification.json
+            compiler/target/llvm-o2/qualification.json
+            compiler/target/release-image/image/build.json
+
+  faults:
+    name: Compiler regressions on ${{ matrix.runner }}
+    needs: [pin, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *llvm-macos
+      - *llvm-linux
+      - *download
+      - *restore
+      - name: Check evaluator and native regressions
+        working-directory: compiler
+        run: python3 tests/faults.py target/standalone
+
+      - name: Check pinned outcomes on four routes
+        if: >-
+          matrix.runner == 'ubuntu-24.04-arm' ||
+          (matrix.runner == 'ubuntu-24.04' &&
+           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'))
+        run: |
+          if [ "${{ matrix.runner }}" = ubuntu-24.04-arm ]; then
+            python3 scripts/behavior.py --opt 0
+          fi
+          python3 scripts/behavior.py --group execution --opt 2 --general
+          if [ "${{ github.event_name }}" = schedule ] || [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            python3 scripts/behavior.py --group execution --opt 2 --full
+          fi
+          if [ "${{ github.event_name }}" = schedule ] && [ "${{ matrix.runner }}" = ubuntu-24.04-arm ]; then
+            python3 scripts/behavior.py --full
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure() && matrix.runner == 'ubuntu-24.04-arm'
+        with:
+          name: reduced-disagreements
+          path: target/behavior/
+          if-no-files-found: ignore
+
+  successor-tests:
+    name: Self-hosted tests / ${{ matrix.shard }}
+    needs: image
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04]
+        shard: [1, 2, 3, 4, 5, 6]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *llvm-linux
+      - *download
+      - *restore
+      - name: Run a multishot program with the installed compiler
+        if: matrix.shard == 1
+        working-directory: compiler
+        run: |
+          python3 tests/batched.py target/standalone/bin/prism
+          result=$(target/standalone/bin/prism run tests/lowering/cases/BoxedChoice.pr)
+          echo "$result"
+          test "$result" = '[2, 1]'
+      - name: Run native tests and verify case coverage
+        working-directory: compiler
+        run: python3 scripts/successor_tests.py target/standalone/bin/prism ${{ matrix.shard }} ${{ strategy.job-total }} --batch-size 12
+
+  differential:
+    name: ${{ matrix.suite }} on ${{ matrix.runner }}
+    needs: [pin, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        suite: [routes]
+        include:
+          - runner: ubuntu-24.04
+            suite: corpus
+          - runner: ubuntu-24.04
+            suite: differential
+          - runner: ubuntu-24.04
+            suite: frontend
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+      PRISM: ${{ github.workspace }}/prism/target/release/prism
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: sdiehl/prism
+          ref: ${{ inputs.prism_ref || format('refs/tags/v{0}', needs.pin.outputs.version) }}
+          path: prism
+          persist-credentials: false
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+
+      - *llvm-macos
+
+      - *llvm-linux
+
+      - name: Build the reference compiler
+        working-directory: prism
+        run: cargo build --release --locked --features native --bin prism --example core-native
+
+      - *download
+
+      - *restore
+
+      - name: Compare small callback and shadowing programs
+        if: matrix.suite == 'frontend'
+        working-directory: compiler
+        run: python3 tests/differential/small.py ../prism/target/release/prism target/standalone
+
+      - name: Replay paired historical faults
+        if: matrix.suite == 'frontend' && (inputs.prism_ref != '' || needs.pin.outputs.version != '0.39.0')
+        working-directory: prism
+        run: |
+          python3 scripts/reference_corpus.py "$PRISM" target/reference-corpus.json
+          python3 scripts/fault_parity.py "$PRISM" ../compiler/target/standalone/bin/prism target/faults.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && matrix.suite == 'frontend' && (inputs.prism_ref != '' || needs.pin.outputs.version != '0.39.0')
+        with:
+          name: reference-observations-${{ matrix.runner }}
+          path: |
+            prism/target/reference-corpus.json
+            prism/target/faults.json
+
+      - name: Compare frontend with the reference
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'frontend' }}
+        working-directory: compiler
+        run: python3 -u tests/differential/compare.py "$PRISM"
+
+      - name: Compare structured schemes and store encodings
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'frontend' }}
+        working-directory: compiler
+        env:
+          PRISM_HOST: ${{ github.workspace }}/compiler/target/standalone/bin/prism
+        run: just schemes
+
+      - name: Audit diagnostic codes and spans
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'frontend' }}
+        working-directory: compiler
+        run: just diagnostic-audit
+
+      - name: Exchange semantic patches and reopen both stores
+        if: matrix.suite == 'routes' && runner.os == 'Linux'
+        working-directory: prism
+        run: |
+          mkdir -p "$RUNNER_TEMP/reader"
+          cat > "$RUNNER_TEMP/reader/Cargo.toml" <<EOF
+          [package]
+          name = "reopen"
+          edition = "2024"
+          version = "0.0.0"
+          [[bin]]
+          name = "reopen"
+          path = "$GITHUB_WORKSPACE/compiler/tests/differential/reopen.rs"
+          [dependencies]
+          prism = { path = "$PWD", default-features = false }
+          [workspace]
+          EOF
+          cp Cargo.lock "$RUNNER_TEMP/reader/Cargo.lock"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --offline --manifest-path "$RUNNER_TEMP/reader/Cargo.toml"
+          cd ../compiler
+          for suite in graph_roundtrip semantic_store; do
+            python3 "tests/differential/$suite.py" "$PRISM" target/standalone/bin/prism --reader "$RUNNER_TEMP/reader/target/debug/reopen"
+          done
+
+      - name: Compare contract and termination verdicts with Z3
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04' }}
+        working-directory: compiler
+        run: |
+          sudo apt-get install -y z3
+          python3 tests/verify.py target/standalone "$PRISM" ../prism/tests/fixtures/programs/unformatted/verify
+
+      - name: Compare installed daily workflows and the explanation catalog
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04' }}
+        working-directory: compiler
+        run: |
+          python3 tests/differential/workflows.py "$PRISM" target/standalone/bin/prism target/workflows.json --gate
+          python3 tests/differential/cli_pages.py "$PRISM" target/standalone/bin/prism ../prism
+          python3 tests/differential/retirement.py "$PRISM" target/standalone/bin/prism target/retirement.json --gate
+          python3 tests/differential/refusals.py "$PRISM" target/standalone/bin/prism ../prism target/refusals.json
+
+      - name: Preserve installed CLI comparisons
+        if: always() && matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installed-cli-comparisons
+          path: |
+            compiler/target/workflows.json
+            compiler/target/retirement.json
+            compiler/target/refusals.json
+          if-no-files-found: ignore
+
+      - name: Qualify optimization, ownership and both code generators
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04' && github.event_name == 'schedule' }}
+        working-directory: compiler
+        run: |
+          python3 tests/semantic_index.py target/standalone
+          just optimizer-check
+          just backend-check
+          just native-check ownership-check
+
+      - name: Check two-process TCP placement on all compiled routes
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'routes' }}
+        working-directory: compiler
+        run: just teleport-tcp
+
+      - name: Reproduce native objects and executables
+        if: matrix.suite == 'routes' && github.event_name == 'schedule'
+        working-directory: compiler
+        run: |
+          just backends
+          target/standalone/bin/prism bootstrap --backend native
+
+      - name: Replay repaired cases and run scheduled mutations
+        if: matrix.suite == 'differential'
+        working-directory: compiler
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python3 tests/differential/core.py "$PRISM" ../prism/target/release/examples/core-native --focus --cold --installed target/standalone --mutation-seed "$GITHUB_RUN_ID" mutations
+          fi
+          just surface target/standalone
+          just replay
+          just optimizer-lab target/resumptions --resumptions --budget 4
+          just sweep
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            just dogfood
+            just matrix target/native-matrix
+            just llvm-audit target/native-matrix
+            just campaign "$GITHUB_RUN_ID"
+          fi
+
+      - name: Retain minimized disagreements
+        if: failure() && matrix.suite == 'differential'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: regression-cases
+          path: |
+            compiler/target/regressions/*.case
+            compiler/target/resumptions/regressions/*.case
+            compiler/target/resumptions/failures/*.json
+          if-no-files-found: ignore
+
+      - name: Reproduce offline inputs from the pinned source distribution
+        if: matrix.suite == 'corpus' && !inputs.prism_ref
+        working-directory: compiler
+        run: |
+          mkdir "$RUNNER_TEMP/inputs"
+          # The runtime and library belong to the predecessor. Package pins
+          # follow the compiler being built, including its diagnostic renderer.
+          git -C ../prism archive HEAD LICENSE lib runtime | tar -xf - -C "$RUNNER_TEMP/inputs"
+          git -C .. archive HEAD packages | tar -xf - -C "$RUNNER_TEMP/inputs"
+          python3 scripts/inputs.py target/standalone/bin/prism "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/rebuilt" --check
+          python3 scripts/semantic_prelude.py target/standalone --check
+
+      - name: Check the pinned reference corpus and rejection boundary
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'corpus' }}
+        working-directory: compiler
+        run: |
+          python3 tests/differential/rejection.py "$PRISM"
+          python3 tests/differential/corpus.py "$PRISM" ../prism/target/release/examples/core-native
+
+      - name: Compare the bridge and both native lowering routes
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'routes' }}
+        working-directory: compiler
+        run: |
+          python3 tests/differential/core.py "$PRISM" ../prism/target/release/examples/core-native --focus --cold --installed target/standalone
+
+      - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14
+        if: github.event_name == 'workflow_dispatch' && matrix.suite == 'routes'
+        id: stage0
+        with:
+          version: ${{ needs.pin.outputs.version }}
+
+      - name: Repeat the independent Python comparison on request
+        if: github.event_name == 'workflow_dispatch' && matrix.suite == 'routes'
+        working-directory: compiler
+        env:
+          PRISM: ${{ steps.stage0.outputs.path }}
+        run: python3 scripts/native_bootstrap.py --build --repeat
+
   prismup:
     name: prismup builds (static musl)
     runs-on: ubuntu-latest
@@ -94,1039 +682,10 @@ jobs:
             *) echo "prismup is not statically linked: $linkage"; exit 1 ;;
           esac
           "$bin" --version
+          PRISMUP_BIN="$PWD/$bin" python3 test_policy.py
 
   # docs/src cross-references anchors and {{#include}}s by hand; mdbook never
   # validates either, so a rename or a moved example silently rots a link. Every
   # other committed Markdown file is checked too, and those are the worse case:
   # nothing builds them at all, so an index of the tree can point at files that
   # were renamed away a release ago and still read as current.
-  doc-links:
-    name: Doc links resolve
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: python3 scripts/check-doc-links.py
-
-  # Fast, no-compile gates: formatting, stub markers, and the C runtime static
-  # checks. Fails in a couple of minutes without waiting on the LLVM-linked build.
-  # Jobs using setup-llvm must match the Noble (24.04) package repository.
-  lint:
-    name: Lint
-    runs-on: ubuntu-24.04
-    env:
-      PRISM_CC: /usr/lib/llvm-22/bin/clang
-    steps:
-      - uses: actions/checkout@v7
-      - name: Setup Rust toolchain
-        run: rustup show
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-        with:
-          packages: clang-tidy-22
-      - name: Check formatting
-        run: cargo fmt --all --check
-      - name: No stub markers
-        run: |
-          if grep -rEn 'todo!|unimplemented!|FIXME|XXX|allow\(dead_code\)' src bin; then
-            echo "stub markers found (see above)"; exit 1
-          fi
-      - name: C runtime warnings (-Werror)
-        run: |
-          for f in runtime/*.c; do
-            echo "checking $f"
-            ${PRISM_CC:-clang} -std=c11 -O2 -Werror -Wall -Wextra -Wpedantic -Wshadow \
-              -Wstrict-prototypes -Wconversion -Wsign-conversion -Wcast-qual -Wcast-align \
-              -Wpointer-arith -Wwrite-strings -Wfloat-equal -Wundef -Wredundant-decls \
-              -Wvla -Wdouble-promotion -Wformat=2 -Iruntime -fsyntax-only "$f"
-          done
-      - name: C runtime clang-tidy
-        run: |
-          for f in runtime/*.c; do
-            echo "tidy $f"
-            clang-tidy-22 "$f" --quiet -- -std=c11 -O2 -D_GNU_SOURCE=1 -Iruntime
-          done
-      # The arena allocator links into the runtime (build.rs RUNTIME_SOURCES) and
-      # is exercised end-to-end by the native parity/leak gates and the hostile
-      # harness. This extra standalone self-test compiles it in isolation to cover
-      # the create/alloc/reset/destroy paths directly.
-      - name: C runtime arena self-test
-        run: |
-          ${PRISM_CC:-clang} -std=c11 -O2 -DPRISM_ARENA_TEST -Iruntime \
-            runtime/prism_arena.c -o /tmp/prism_arena_test
-          /tmp/prism_arena_test
-          clang -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -DPRISM_ARENA_REPLAY -Iruntime tests/fixtures/fuzz_arena.c -o /tmp/fuzz_arena
-          /tmp/fuzz_arena
-
-  # Compile-only feature matrix. The heavier behavior checks stay in their
-  # dedicated jobs below (web bundle, MLIR parity, mimalloc parity smoke); this
-  # job exists to make feature compatibility explicit and fail fast when a
-  # feature graph stops compiling.
-  feature-matrix:
-    name: Feature matrix (${{ matrix.name }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: default
-            command: cargo check --all-targets -p prism -p prism-compiler -p prism-cli
-            wasm: false
-          # Lint the browser feature on its real target. A native
-          # `--all-features` run combines the wasm and MLIR/native backends into
-          # a configuration no shipped compiler uses.
-          - name: wasm
-            command: cargo clippy --no-default-features --features wasm -p prism -p prism-compiler --target wasm32-unknown-unknown --lib -- -D warnings
-            wasm: true
-          # The language server's configuration: manifests and the package
-          # layout without the native backend.
-          - name: project
-            command: cargo clippy --no-default-features --features project -p prism -p prism-compiler -p prism-cli --lib -- -D warnings
-            wasm: false
-          - name: mlir
-            command: cargo check --features mlir
-            wasm: false
-          - name: mimalloc
-            command: cargo check --features mimalloc
-            wasm: false
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      MLIR_SYS_220_PREFIX: /usr/lib/llvm-22
-      TABLEGEN_220_PREFIX: /usr/lib/llvm-22
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: Install wasm target
-        if: ${{ matrix.wasm }}
-        run: rustup target add wasm32-unknown-unknown
-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Bump when a build-script output (the vendored libm archive) changes
-          # shape in a way cargo's incremental can miss on a warm cache: forces a
-          # cold rebuild so `libprism_libm.a` is regenerated from current sources.
-          prefix-key: "v1-libm"
-
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-        with:
-          packages: libmlir-22-dev mlir-22-tools
-
-      - name: Check feature set
-        run: ${{ matrix.command }}
-
-      # A cargo check compiles the wasm build but never runs it; the playground
-      # does. Execute wasm.rs's entry point on the wasm target under node so a
-      # default-path host syscall (the durable store's filesystem calls) fails
-      # CI here instead of every example in the shipped playground.
-      - name: Install wasm-bindgen test runner
-        if: ${{ matrix.wasm }}
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
-      - name: Run playground smoke on wasm
-        if: ${{ matrix.wasm }}
-        env:
-          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-        run: cargo test --no-default-features --features wasm --target wasm32-unknown-unknown --lib wasm_smoke
-
-  # The C-runtime sanitizer + structural-backstop parity re-runs, split off `test`
-  # so they run in parallel instead of tailing it (free runners: wall-clock, not cost).
-  # The two instrumented runtimes are independent whole-corpus runs, so each
-  # gets its own machine.
-  sanitizers:
-    name: Sanitizers (${{ matrix.name }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: ASan + UBSan runtime
-            cc-flags: "-fsanitize=address,undefined -fno-sanitize-recover=all"
-          - name: runtime structural backstop
-            cc-flags: "-DPRISM_RT_DEBUG"
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@v7
-      - name: Setup Rust toolchain
-        run: rustup show
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Bump when a build-script output (the vendored libm archive) changes
-          # shape in a way cargo's incremental can miss on a warm cache: forces a
-          # cold rebuild so `libprism_libm.a` is regenerated from current sources.
-          prefix-key: "v1-libm"
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-      - name: Native parity under the ${{ matrix.name }}
-        env:
-          PRISM_CC_FLAGS: ${{ matrix.cc-flags }}
-          ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1"
-        run: cargo test --test native native_matches_interpreter
-
-  bootstrap-compatibility:
-    name: Previous-release compiler compatibility
-    runs-on: ubuntu-24.04
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          # The compatibility build verifies the tag against a pinned commit.
-          fetch-depth: 0
-      - uses: ./.github/actions/setup-llvm
-      - name: Build compiler components with the previous release
-        run: |
-          export PATH="$LLVM_SYS_221_PREFIX/bin:$PATH"
-          python3 scripts/bootstrap_check.py
-
-  # The Rust-side verification steps, split out of the sharded `test` job below so
-  # they run once instead of being duplicated across every shard.
-  checks:
-    name: Checks
-    runs-on: ubuntu-24.04
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@v7
-
-      # Toolchain version + components come from rust-toolchain.toml, so CI and
-      # local fmt/clippy always run the identical rustc/rustfmt/clippy.
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Bump when a build-script output (the vendored libm archive) changes
-          # shape in a way cargo's incremental can miss on a warm cache: forces a
-          # cold rebuild so `libprism_libm.a` is regenerated from current sources.
-          prefix-key: "v1-libm"
-
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      # `--workspace` is required because the root is itself a package and there is no
-      # `default-members`, so without it cargo selects only `prism` and the member
-      # crates are linted as path dependencies, where `-D warnings` does not reach
-      # them. That let a permanently-false `cfg` silently drop three tests.
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      # rustdoc held to the same zero-warning bar as clippy and the C runtime:
-      # a broken intra-doc link or a public doc pointing at a private item fails
-      # CI rather than silently shipping degraded API docs. `--workspace` for the
-      # same selection reason as clippy above.
-      - name: Build docs (-D warnings)
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --workspace
-
-      # nextest does not run Rust doctests (the `--test` in `-- | ... --test`
-      # doc examples and rustdoc code blocks); cover them with a plain run.
-      - name: Run doctests
-        run: cargo test --workspace --doc
-
-  # The checks that run the release compiler over the tree. They are independent
-  # of each other, so each runs on its own machine. All of them restore the same
-  # dependency cache, and only the one that builds the most saves it, so the
-  # release build is compiled once and reused.
-  compiler-checks:
-    name: ${{ matrix.name }}
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # PRISM_CORE_LINT runs Core Lint between every optimization pass, so the
-          # whole example corpus is the lint's gate: a pass that produces ill-formed
-          # Core (an escaped binder, a reuse token spent twice) aborts the compile.
-          - name: Formatting, late passes and examples
-            run: |
-              ./target/release/prism fmt --check
-              python3 scripts/verify-opt.py
-              PRISM_CORE_LINT=1 ./target/release/prism run --examples
-              ./target/release/prism lint --advisory examples | tail -n 1
-          - name: Effect lowering inventory
-            run: python3 scripts/effect_inventory.py
-          # The stdlib and the package world are held to the house style rules;
-          # exceptions are carried as counted allow pragmas, never silently. The
-          # examples are reported, not gated: their findings count is visible in
-          # the log while the corpus is brought under the rules.
-          - name: Package world and lint
-            run: |
-              ./target/release/prism pkg check-world packages --strict --strict-usage
-              ./target/release/prism lint lib/std packages
-          # The committed Standard Library Reference is generated from the stdlib
-          # sources; fail if it drifts, and run the doctests in its `-- |` comments.
-          #
-          # The book's prose blocks and the `docs/examples/*.pr` files pulled in via
-          # `{{#include}}` are live-checked only by the `prism mdbook` preprocessor,
-          # which runs solely under `mdbook build`. That build lived only in pages.yml
-          # (main-only), so a doc block that stopped type-checking (e.g. an example
-          # instance missing a newly-required class method) surfaced on the post-merge
-          # Pages deploy instead of on the PR. Run the same strict build here so a stale
-          # doc block is a red PR check, not a red main deploy.
-          # `PRISM_MDBOOK_STRICT=1` turns a non-type-checking block fatal.
-          - name: Stdlib docs and book
-            run: |
-              ./target/release/prism docs --stdlib --check --out docs/src/stdlib
-              PRISM_DENY_WARNINGS=1 ./target/release/prism docs --stdlib --test
-              cargo install mdbook mdbook-tabs
-              PRISM_MDBOOK_STRICT=1 mdbook build docs
-          # The committed generated artifacts whose currency no ordinary test
-          # asserts. Several of them (the frozen parser corpus, the production
-          # manifest, the generated Type parser, the book figures) had no CI gate at
-          # all, so one could be deleted or go stale and still pass every job here
-          # while the local run failed. `just` exists only inside the nix shell, so
-          # this calls the script the recipe wraps. It builds the binaries it needs.
-          - name: Generated artifacts
-            run: ./scripts/artifacts-check.sh
-            saves-cache: true
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "v1-libm"
-          shared-key: compiler-checks
-          save-if: ${{ matrix.saves-cache == true }}
-
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Build the release compiler
-        run: cargo build --all --release 2>/dev/null
-
-      - name: ${{ matrix.name }}
-        shell: bash
-        run: ${{ matrix.run }}
-
-      # Ordinary tests/checks must not rewrite committed generated artifacts. The
-      # accept/regeneration recipes (`just snap`, `just docs-gen`, `just hash`,
-      # `just bless`) remain explicit review points.
-      - name: No surprise generated drift
-        run: git diff --exit-code
-
-  # The test runner, sharded across machines. scripts/test_shards.py deals the
-  # listed tests into shards of equal measured time, test binary by test binary,
-  # because a few tests carry most of the time and some binaries run one test
-  # at a time. The shards cover every listed test whatever the weights say. Heavy whole-corpus relations are
-  # delegated to input-sharded jobs below; this matrix retains their focused
-  # engagement tests plus the ordinary and snapshot suite. Native parity remains
-  # delegated to its own input-sharded job (PRISM_CORPUS_SHARDED).
-  test:
-    name: Test (shard ${{ matrix.partition }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        partition: [1, 2, 3, 4, 5]
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      RUSTC_WRAPPER: sccache
-      # Source-fingerprinted gate cache: only genuinely unchanged programs are
-      # skipped, so a stale cache can never mask a regression.
-      PRISM_GATE_CACHE: "1"
-      PRISM_GATE_FINGERPRINT: source
-      # Names the solver installed below, so a workflow that stops installing it
-      # fails the solver-accept gate instead of silently skipping it. cvc5 is not
-      # listed: it is not packaged for this runner, so the two-solver agreement
-      # gate stays opt-in for a developer who has one.
-      PRISM_REQUIRE_SOLVERS: z3
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "v1-libm"
-
-      # Per-shard gate-verdict cache: each partition owns a distinct key so the
-      # parallel runs do not overwrite each other's snapshots.
-      - name: Cache gate verdicts
-        uses: actions/cache@v6
-        with:
-          path: target/gate-cache
-          key: gate-verdicts-test-${{ matrix.partition }}-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            gate-verdicts-test-${{ matrix.partition }}-${{ runner.os }}-
-
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-
-      # The certificate subsystem mints `prism-smt-certificate-v1` receipts by
-      # discharging obligations through an external solver, so without one
-      # installed its end-to-end path has no CI evidence behind it.
-      - name: Install z3
-        run: sudo apt-get install -y z3
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Run tests (shard ${{ matrix.partition }} of ${{ strategy.job-total }})
-        env:
-          PRISM_CORPUS_SHARDED: "1"
-          PRISM_HEAVY_CORPUS_SHARDED: "1"
-        shell: bash
-        run: |
-          cargo nextest list --workspace --message-format json > "$RUNNER_TEMP/tests.json"
-          python3 scripts/test_shards.py select ${{ matrix.partition }} ${{ strategy.job-total }} < "$RUNNER_TEMP/tests.json" > "$RUNNER_TEMP/shard.txt"
-          mapfile -t shard < "$RUNNER_TEMP/shard.txt"
-          cargo nextest run --profile ci --workspace "${shard[@]}"
-
-      # `scripts/test_shards.py fold` turns these reports into
-      # tests/test_weights.txt.
-      - name: Upload test timings
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-timings-${{ matrix.partition }}
-          path: target/nextest/ci/junit.xml
-          if-no-files-found: ignore
-
-  # Whole-corpus relational gates are individually too large for hash partitioning:
-  # one test id still lands on one runner. Partition their sorted inputs instead,
-  # then fan the independent relations out as a second matrix axis. For every
-  # oracle the shard jobs are an exact cover, balanced by measured per-program
-  # cost (tests/shard_weights.txt); release latency is the slowest shard rather
-  # than the sum of all the relations.
-  corpus-oracles:
-    name: Corpus ${{ matrix.oracle }} (shard ${{ matrix.shard }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        oracle: [fusion, tier, optimizer, tier-equiv, typed-spine]
-        shard: [0, 1, 2, 3]
-        # The tier relations are the long pole, so they get eight shards.
-        include:
-          - { oracle: tier, shard: 4 }
-          - { oracle: tier, shard: 5 }
-          - { oracle: tier, shard: 6 }
-          - { oracle: tier, shard: 7 }
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      RUSTC_WRAPPER: sccache
-      PRISM_GATE_CACHE: "1"
-      PRISM_GATE_FINGERPRINT: source
-      PRISM_SHARD_TOTAL: ${{ matrix.oracle == 'tier' && '8' || '4' }}
-      PRISM_SHARD_INDEX: ${{ matrix.shard }}
-      # Per-case wall time, uploaded below; `scripts/shard_weights.py` folds
-      # these logs into tests/shard_weights.txt.
-      PRISM_CASE_TIMINGS: ${{ github.workspace }}/target/case-timings.tsv
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "v1-libm"
-
-      - name: Cache gate verdicts
-        uses: actions/cache@v6
-        with:
-          path: target/gate-cache
-          key: gate-verdicts-corpus-${{ matrix.oracle }}-${{ matrix.shard }}-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            gate-verdicts-corpus-${{ matrix.oracle }}-${{ matrix.shard }}-${{ runner.os }}-
-
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Fusion relation (shard ${{ matrix.shard }} of 4)
-        if: ${{ matrix.oracle == 'fusion' }}
-        run: cargo nextest run --profile ci --test native -E 'test(fuse_on_matches_interpreter_llvm)'
-
-      - name: Effect-tier relations (shard ${{ matrix.shard }} of 8)
-        if: ${{ matrix.oracle == 'tier' }}
-        env:
-          PRISM_TIER_REPORT: ${{ github.workspace }}/target/tier-report.json
-        run: |
-          cargo nextest run --profile ci --test native -E 'test(/tier_parity::(disabled_erasures)/) | test(tier_cross::tiers_match_each_other_on_the_corpus)'
-          test -s "$PRISM_TIER_REPORT"
-
-      - name: Optimizer relation (shard ${{ matrix.shard }} of 4)
-        if: ${{ matrix.oracle == 'optimizer' }}
-        run: cargo nextest run --profile ci --test differential -E 'test(optimizer_configurations_have_identical_observation_traces)'
-
-      - name: Tier-equivalence relation (shard ${{ matrix.shard }} of 4)
-        if: ${{ matrix.oracle == 'tier-equiv' }}
-        run: cargo nextest run --profile ci --test differential -E 'test(tier_configurations_have_identical_observation_traces)'
-
-      - name: Typed-spine relations (shard ${{ matrix.shard }} of 4)
-        if: ${{ matrix.oracle == 'typed-spine' }}
-        run: cargo nextest run --profile ci --test differential -E 'test(typed_erasure_preserves_corpus_core_identity) | test(full_front_crosses_typed_newtype_prefix_across_corpus)'
-
-      - name: Upload case timings
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: case-timings-${{ matrix.oracle }}-${{ matrix.shard }}
-          path: |
-            target/case-timings.tsv
-            target/tier-report.json
-          if-no-files-found: ignore
-
-  # Branch-protection anchor: one "Test" check that is green only when Checks and
-  # every test shard passed, so the required-status-check config need not
-  # enumerate the matrix and the split does not weaken enforcement.
-  test-complete:
-    name: Test
-    needs: [checks, compiler-checks, test, corpus-oracles]
-    permissions:
-      actions: read
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checks and all test shards passed
-        run: |
-          if [ "${{ needs.checks.result }}" != "success" ] || [ "${{ needs.compiler-checks.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.corpus-oracles.result }}" != "success" ]; then
-            echo "checks, a test shard, or a corpus-oracle shard failed"
-            exit 1
-          fi
-
-      - name: Check whole-corpus tier coverage
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'case-timings-tier-[0-9]*'
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          reports = []
-          for shard in range(8):
-              path = Path(f"case-timings-tier-{shard}/tier-report.json")
-              reports.append(json.loads(path.read_text()))
-          expected, floor = reports[0]["expected"], reports[0]["floor"]
-          if any((r["expected"], r["floor"]) != (expected, floor) for r in reports):
-              raise SystemExit("Tier shards disagree on golden count or engagement floor")
-          labels = [name for r in reports for name in r["cases"]]
-          moved = sum(r["moved"] for r in reports)
-          if len(set(labels)) != len(labels) or len(labels) != expected:
-              raise SystemExit(f"Missing or duplicate tier cases, or stale traces ({len(set(labels))}/{expected})")
-          if moved < floor:
-              raise SystemExit(f"Only {moved} programs changed lowering (floor {floor})")
-          print(f"{moved}/{expected} programs changed lowering")
-          PY
-
-  web:
-    name: Web playground
-    runs-on: ubuntu-24.04
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: rustup target add wasm32-unknown-unknown
-
-      # This job now builds the native binary as well as the wasm one, so it wants
-      # the shared compilation cache the other compiling jobs use.
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.10
-
-      # The viewer page reads a generated artifact (`prism index`), so the native
-      # binary is needed here, and with it LLVM. The other compiling jobs use the
-      # same installation.
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Bump when a build-script output (the vendored libm archive) changes
-          # shape in a way cargo's incremental can miss on a warm cache: forces a
-          # cold rebuild so `libprism_libm.a` is regenerated from current sources.
-          prefix-key: "v1-libm"
-
-      # cdylib is not in Cargo.toml (rlib-only, so native builds skip the dead
-      # dylib); we ask for it here via `cargo rustc --crate-type cdylib` and drive
-      # wasm-bindgen directly, since wasm-pack requires cdylib in the manifest. The
-      # CLI version must match the wasm-bindgen crate; bump both together.
-      - name: Install wasm-bindgen-cli
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
-
-      - name: Build wasm bundle
-        run: |
-          cargo rustc --lib --crate-type cdylib --target wasm32-unknown-unknown \
-            --profile wasm-release --no-default-features --features wasm
-          wasm-bindgen target/wasm32-unknown-unknown/wasm-release/prism.wasm \
-            --target web --out-dir web/pkg --out-name prism
-
-      - uses: pnpm/action-setup@v6
-        with:
-          # Pinned to web/package.json's packageManager: a floating "11" once
-          # pulled a just-published pnpm whose self-installer crashed.
-          version: 11.6.0
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-
-      # The code index the viewer page loads: generated, never committed, exactly
-      # like the wasm bundle above.
-      - name: Build the code index
-        run: |
-          cargo build --release
-          ./target/release/prism index --stdlib --out web/public/stdlib-index.json
-
-      - name: Install, check, build
-        working-directory: web
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm lint
-          pnpm typecheck
-          pnpm check:runner
-          pnpm check:viewer
-          pnpm build
-
-      # A preview a reviewer can open without a toolchain: download, unzip, serve
-      # the directory, open `/viewer.html`. `web/dist` already carries the index,
-      # since vite copies `public/` into the build.
-      - name: Assemble the preview
-        run: |
-          cp -R web/dist preview
-          cat > preview/README.txt <<'EOF'
-          Serve this directory over HTTP and open http://localhost:8000/viewer.html:
-
-              python3 -m http.server
-
-          Opening the file directly will not work. The page is a pure consumer of
-          the index and fetches stdlib-index.json at load; a file:// origin cannot.
-          EOF
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: viewer-preview
-          path: preview
-          retention-days: 14
-
-  lean:
-    name: Lean model
-    runs-on: ubuntu-24.04
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-    steps:
-      - uses: actions/checkout@v7
-
-      # Toolchain pinned by rust-toolchain.toml.
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Bump when a build-script output (the vendored libm archive) changes
-          # shape in a way cargo's incremental can miss on a warm cache: forces a
-          # cold rebuild so `libprism_libm.a` is regenerated from current sources.
-          prefix-key: "v1-libm"
-
-      # The `prism` binary links libLLVM (inkwell), so it needs the dev libs to
-      # build even though the interpreter and `dump core-json` paths never touch
-      # codegen. Same LLVM 22 install as the Test/MLIR jobs.
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-
-      # The differential oracle feeds the live compiler core through the verified
-      # CEK model, so it needs the compiler built alongside the model.
-      - name: Build prism
-        run: cargo build
-
-      # Kernel-checks every theorem in the core model (CEK adequacy, determinism,
-      # progress, effect-safety) and the differential `Certificates` whose `rfl`
-      # proofs pin model output to live `prism run` output, and builds the `oracle`
-      # executable the differential harness runs. The toolchain is read from
-      # models/lean-toolchain; no mathlib, so the build is
-      # self-contained and fast. This is the one formal-methods gate that used to be
-      # able to silently break (Lean was outside CI).
-      - name: Build Lean model
-        uses: leanprover/lean-action@v1
-        with:
-          lake-package-directory: models
-          build-args: --wfail
-          # The package sets `builtinLint`, so the action also runs a
-          # `lake lint` stage over the default-target libraries. With the tree
-          # sorry-free (Tc included), the sweep replays the modules already
-          # built above and finishes in seconds, making it a cheap second
-          # assertion on top of `lake build --wfail`.
-          lint: "true"
-
-      # Runs the whole fixture corpus through both the verified CEK machine (via
-      # `dump core-json` piped to the `oracle` exe) and `prism run`, and fails on
-      # any divergence. This couples the proven model to the live compiler on every
-      # push; before this it passed only when run by hand.
-      - name: Differential oracle vs interpreter
-        run: models/diff_against_rust.sh
-
-      # The committed fixture manifest is a `just hash`-style artifact:
-      # regenerate it and fail if source, core-json, Core hashes, or expected
-      # outputs drift from what the compiler now emits.
-      - name: Certificate fixtures drift check
-        run: |
-          models/gen_fixtures.sh
-          git diff --exit-code -- models/fixtures/core-hashes.tsv \
-            || { echo "models/fixtures/core-hashes.tsv drifted; run 'just fixtures' and commit"; exit 1; }
-
-  # The generated Lean differential fuzz, split from the model job because it is
-  # the long pole: each case costs two full prelude compiles (an in-process
-  # interpret plus `dump core-json` and `oracle eval -` subprocesses), 7-18s on
-  # this runner. Cases run on the corpus worker pool and are split by index
-  # across the matrix, which together is an exact cover of the fixed-seed
-  # corpus; trimming PRISM_LEAN_FUZZ_CASES instead would buy time by shrinking
-  # the corpus this job exists to sweep.
-  lean-fuzz:
-    name: Lean fuzz (shard ${{ matrix.shard }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1]
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_SHARD_TOTAL: "2"
-      PRISM_SHARD_INDEX: ${{ matrix.shard }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "v1-libm"
-
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-
-      - name: Build prism
-        run: cargo build
-
-      - name: Build Lean model
-        uses: leanprover/lean-action@v1
-        with:
-          lake-package-directory: models
-          build-args: --wfail
-          lint: "false"
-
-      - name: Generated Lean differential fuzz (shard ${{ matrix.shard }} of 2)
-        timeout-minutes: 60
-        run: cargo test --test differential lean_fuzz::generated_programs_match_lean_final_values -- --ignored --exact --nocapture
-
-  mlir:
-    name: MLIR backend
-    runs-on: ubuntu-24.04
-    env:
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@v7
-
-      # Toolchain pinned by rust-toolchain.toml.
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Bump when a build-script output (the vendored libm archive) changes
-          # shape in a way cargo's incremental can miss on a warm cache: forces a
-          # cold rebuild so `libprism_libm.a` is regenerated from current sources.
-          prefix-key: "v1-libm"
-
-      # Same gate verdict cache as the Test job, on its own key so the two jobs
-      # do not overwrite each other's snapshots. The `mlir` tag makes these
-      # markers distinct from the LLVM ones even were the dirs ever shared.
-      - name: Cache gate verdicts
-        uses: actions/cache@v6
-        with:
-          path: target/gate-cache
-          key: gate-verdicts-mlir-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            gate-verdicts-mlir-${{ runner.os }}-
-
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-        with:
-          packages: libmlir-22-dev mlir-22-tools
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Build with mlir backend
-        run: cargo build --features mlir
-        env:
-          LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-          MLIR_SYS_220_PREFIX: /usr/lib/llvm-22
-          TABLEGEN_220_PREFIX: /usr/lib/llvm-22
-
-      - name: Test shared ABI plans with mlir
-        run: cargo test -p prism-native --features mlir codegen::abi::tests
-        env:
-          LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-          MLIR_SYS_220_PREFIX: /usr/lib/llvm-22
-          TABLEGEN_220_PREFIX: /usr/lib/llvm-22
-
-      - name: Run mlir parity test
-        run: PATH=/usr/lib/llvm-22/bin:$PATH cargo nextest run --profile ci --features mlir --test native mlir_matches_interpreter
-        env:
-          LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-          MLIR_SYS_220_PREFIX: /usr/lib/llvm-22
-          TABLEGEN_220_PREFIX: /usr/lib/llvm-22
-          PRISM_GATE_CACHE: "1"
-          PRISM_GATE_FINGERPRINT: source
-
-  # The opt-in `mimalloc` feature routes the C runtime's allocation through mi_*
-  # (build.rs compiles the embedded runtime with -DPRISM_MIMALLOC; src/lib.rs links
-  # libmimalloc-sys so the shim resolves). It compiled clean but had no CI leg, so a
-  # change that broke the feature-gated code, or an mi_* symbol that stopped resolving
-  # at link, would only surface for whoever next ran `--features mimalloc` by hand.
-  # This job gates it two ways: a `cargo check` catches feature-gated code that stops
-  # compiling, and a bounded native-parity smoke builds+links the feature (proving the
-  # mi_* shim resolves, which check alone cannot) and diffs native output against the
-  # interpreter. The feature only swaps the compiler process's own allocator; generated
-  # native binaries go through the same link path regardless, so one corpus shard is a
-  # sufficient behavior smoke rather than the whole set.
-  mimalloc:
-    name: mimalloc feature
-    runs-on: ubuntu-24.04
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      RUSTC_WRAPPER: sccache
-      # The parity smoke's verdict cache fingerprints the feature set, so these
-      # markers never collide with the plain-build (default-feature) ones.
-      PRISM_GATE_CACHE: "1"
-      PRISM_GATE_FINGERPRINT: source
-      # A high shard total keeps the smoke to a handful of the corpus's programs;
-      # index 0 pins which ones so the cache key is stable across runs.
-      PRISM_SHARD_TOTAL: "8"
-      PRISM_SHARD_INDEX: "0"
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Bump when a build-script output (the vendored libm archive) changes
-          # shape in a way cargo's incremental can miss on a warm cache: forces a
-          # cold rebuild so `libprism_libm.a` is regenerated from current sources.
-          prefix-key: "v1-libm"
-
-      # Own gate-verdict cache key so this job's markers do not overwrite the
-      # Test/MLIR/parity snapshots. The feature fingerprint already keeps the
-      # marker contents distinct; the tag just separates the saved snapshots.
-      - name: Cache gate verdicts
-        uses: actions/cache@v6
-        with:
-          path: target/gate-cache
-          key: gate-verdicts-mimalloc-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            gate-verdicts-mimalloc-${{ runner.os }}-
-
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-
-      # Fast fail: catches feature-gated code that stops compiling before paying
-      # for the full build+link of the parity smoke below.
-      - name: Check mimalloc feature compiles
-        run: cargo check --features mimalloc
-
-      # Builds+links the feature (mi_* must resolve) and diffs native output against
-      # the interpreter over one corpus shard, proving output stays byte-identical.
-      - name: Native parity smoke (mimalloc)
-        run: cargo test --features mimalloc --test native native_matches_interpreter
-
-  # The heavy native-parity corpus, split across N shards that run in parallel so
-  # wall-clock is corpus/N rather than the whole thing serially in the Test job
-  # (which delegates it here via PRISM_CORPUS_SHARDED). Each shard takes its
-  # cost-balanced slice of the sorted candidate list before its runnable check;
-  # together the filtered partitions cover every runnable case exactly once.
-  parity:
-    name: Native parity (shard ${{ matrix.shard }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
-      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
-      PRISM_GATE_CACHE: "1"
-      PRISM_GATE_FINGERPRINT: source
-      PRISM_SHARD_TOTAL: "4"
-      PRISM_SHARD_INDEX: ${{ matrix.shard }}
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: rustup show
-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Bump when a build-script output (the vendored libm archive) changes
-          # shape in a way cargo's incremental can miss on a warm cache: forces a
-          # cold rebuild so `libprism_libm.a` is regenerated from current sources.
-          prefix-key: "v1-libm"
-
-      # Per-shard gate-verdict cache: each shard owns a distinct key so the four
-      # runs do not overwrite each other's snapshots.
-      - name: Cache gate verdicts
-        uses: actions/cache@v6
-        with:
-          path: target/gate-cache
-          key: gate-verdicts-parity-${{ matrix.shard }}-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            gate-verdicts-parity-${{ matrix.shard }}-${{ runner.os }}-
-
-      - name: Install LLVM 22
-        uses: ./.github/actions/setup-llvm
-
-      - name: Native parity (shard ${{ matrix.shard }} of 4)
-        run: cargo test --test native native_matches_interpreter
-
-  nix:
-    name: Nix dev shell + package
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@v32
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-
-      # Substitutes the LLVM/rust-overlay/package closure from Cachix and pushes
-      # anything newly built. A cache miss or Cachix outage only makes this job
-      # slower (falls back to cache.nixos.org + local build), never wrong.
-      - name: Cachix
-        uses: cachix/cachix-action@v18
-        with:
-          name: prism-lang
-          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
-
-      - name: Lock flake inputs
-        run: nix flake lock
-
-      - name: Build dev shell
-        run: nix develop --command bash -c "rustc --version && clang --version && just --version"
-
-      # Build the reproducible `prism` binary itself. This keeps the Nix build path
-      # from drifting from the cargo/setup-llvm path (loud failure on any LLVM-version
-      # or source-filter skew) and seeds the package closure into Cachix. The smoke
-      # asserts the artifact loads the embedded stdlib and runs.
-      - name: Build package
-        run: nix build .#default --print-build-logs
-
-      - name: Smoke the built binary
-        run: |
-          ./result/bin/prism --version
-          ./result/bin/prism check examples/accum.pr
-
-      # Drift guard: the nix build path must embed the exact stdlib the cargo path
-      # pins. Assert the nix-built binary's stdlib Merkle root equals the committed
-      # golden that `just hash` regenerates from the cargo build (and that CI checks
-      # elsewhere via `prism docs --stdlib --check`). A mismatch means the crane
-      # source filter dropped/staled a stdlib source or the two paths' LLVM skewed.
-      # The `.pr` file arg is an ignored placeholder; dump reads the embedded stdlib.
-      - name: Stdlib Merkle root parity (nix vs committed golden)
-        run: |
-          set -euo pipefail
-          golden="$(grep -oE '[0-9a-f]{64}' docs/src/stdlib/index.md | head -1)"
-          got="$(./result/bin/prism dump stdlib-hash examples/accum.pr | awk '/^root/{print $2}')"
-          echo "committed golden: $golden"
-          echo "nix-built binary: $got"
-          [ -n "$golden" ] || { echo "no golden root found in docs/src/stdlib/index.md"; exit 1; }
-          [ "$golden" = "$got" ] || { echo "stdlib Merkle root drift between nix and cargo build paths"; exit 1; }
-
-      # Keep the wasm bundle output building (interpreter-only, no LLVM); it feeds
-      # the web/docs build and would otherwise bit-rot until someone ran it. Also
-      # seeds the wasm closure into Cachix.
-      - name: Build wasm bundle
-        run: nix build .#wasm --print-build-logs
-
-      # Uploaded even if the build step fails, so the resolved lockfile is always
-      # retrievable from the run.
-      - name: Upload flake.lock
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: flake-lock
-          path: flake.lock

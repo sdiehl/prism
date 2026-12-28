@@ -1,0 +1,63 @@
+-- | Bounded call-site specialization. A known callback gets a larger
+-- budget because substituting it can eliminate indirect calls entirely.
+import Core (..)
+import Data.Foldable (any)
+import Data.List (..)
+import Data.Name (Name, bound_name)
+import Data.Set (set_member)
+import Optimize.Facts (uses, inspect)
+import Optimize.Specialize (Definition)
+
+let small_body = 12
+
+let callback_body = 48
+
+fn static_argument(
+  d : Definition,
+  p : (Local, Value),
+  known : Map(Name(LocalSpace), Unit)
+) =
+  match snd(p) of
+    Var(key, _, []) =>
+      set_member(key, known) && uses(d.facts, bound_name(fst(p).binder)) == 1
+    Thunk(c) =>
+      match c.node of
+        Lam([], _, _) => uses(d.facts, bound_name(fst(p).binder)) == 1
+        _ => false
+    _ => false
+
+-- Charge only the live arm of a statically decided entry test. Bound
+-- the unsimplified copy too, since it exists until the next pass.
+fn eliminates_branch(d : Definition, p : (Local, Value)) =
+  let f = d.fn_body
+  match (f.body.node, snd(p)) of
+    (IfThenElse(Var(k, _, []), a, b), BoolVal(flag)) if k == bound_name(fst(p).binder) =>
+      inspect(if flag then a else b).cost <= small_body
+    _ => false
+
+-- A polymorphic dictionary field must stay at the call boundary.
+-- Turning its parameter into a local bind loses its instantiation
+-- when effect lowering assigns a single representation to the local.
+fn polymorphic(x : Local) =
+  match x.ty of
+    TThunk(TFunction(_ :: _, _, _, _)) => true
+    _ => false
+
+-- | An inlined body is freshened once without recursively expanding calls.
+pub fn affordable(
+  d : Definition,
+  vs : List(Value),
+  known : Map(Name(LocalSpace), Unit)
+) =
+  let f = d.fn_body
+  let facts = d.facts
+  is_nil(f.variables)
+    && is_nil(f.rows)
+    && not(any(polymorphic, f.params))
+    && not(any(\(call) -> call.target == f.name, facts.calls))
+    && (facts.cost <= small_body
+      || facts.cost <= callback_body
+        && any(
+            \(p) -> static_argument(d, p, known) || eliminates_branch(d, p),
+            zip(f.params, vs),
+          ))

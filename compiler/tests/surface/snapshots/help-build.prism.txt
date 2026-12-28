@@ -1,0 +1,54 @@
+$ compiler build --help
+status Proc.Exited(0)
+balance clean
+stdout:
+Usage: prism build [--out PATH] [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--save-temps] [--json] [--backend NAME] [--target TRIPLE] [--sysroot DIR] [--watch] [<FILE>] [--help]
+
+Build a native executable
+
+Arguments:
+  FILE                  Prism entry file or package directory (default the package here, else src/Main.pr)
+
+Options:
+      --out PATH        Executable path
+  -o, --output PATH     Executable path
+  -O, --opt LEVEL       Core optimization (0 raw, 1 simplify, 2 full)
+      --general         Use the general effect convention
+      --backend-opt N   Clang optimization (0/1/2/3/s/z)
+      --save-temps      Retain LLVM intermediates or the native object
+      --json            Emit build diagnostics as JSON
+      --backend NAME    Code generator (llvm, native or native-scan for linear scan, native-stack for stack slots, wasm for a 64-bit WebAssembly module, partial)
+      --target TRIPLE   Cross-compile with LLVM (x86_64-linux-gnu, aarch64-linux-gnu or x86_64-apple-macosx13)
+      --sysroot DIR     Target C library and headers (default zig for Linux, the SDK for macOS)
+      --watch           Repeat when project sources change
+  -h, --help            show this help and exit
+
+Inherited options (where applicable):
+      --no-erase-newtypes  Keep wrappers (no separate erasure pass)
+      --no-specialize
+      --no-ho-spec
+      --no-simplify
+      --no-inline
+      --no-cse
+      --fuse
+      --no-fuse
+      --core-lint      Recheck Core after every pass (always enabled)
+      --direct-object  Direct host object compilation (already the default, no ThinLTO)
+      --verify-opt     Compare bounded Core observations after each pass
+      --opt-stats
+      --compiler-stats
+      --explain-cache
+      --time-compile
+      --verbose
+      --deny-warnings
+      --no-warn-shadowing
+      --no-compiler-cache
+      --passes SPEC  Select simplify,specialize,inline,cse,callbacks,fusion
+      --dump-core VALUE
+      --scheduler POLICY  Cooperative scheduling only
+      --query-threads N  Upper bound on query workers (currently serial)
+      --warn-dupes[=warn|strict|off]
+      --warn-stdlib-dupes[=warn|strict|off]
+      --warn-prelude-capture[=warn|strict|off]
+
+stderr:

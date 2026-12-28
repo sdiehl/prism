@@ -1,0 +1,54 @@
+-- | Prove that an action cannot deliver a suspension with a pending
+-- finalizer. This says nothing about whether the action can suspend.
+import Core (..)
+import Optimize.Graph (Summary, Proof, graph, solve_graph, decision, Allowed)
+import Optimize.Facts (immediate_node)
+import Data.List (map, foldl)
+import Data.Foldable (all)
+
+opaque type Cleanup = NoFinalizers | Unrestricted | Checked(Proof)
+
+-- A new request carries no debt. An enclosing ensure attaches its
+-- finalizer only when the packet crosses that boundary. Unknown calls
+-- and resumptions can reintroduce obligations captured elsewhere.
+fn scan(s : Summary, c : Comp) : Summary =
+  if not(s.local) then
+    s
+  else
+    match c.node of
+      Direct(name, _, _, _, _) => { s | calls = name :: s.calls }
+      Perform(_, _) => s
+      Bind(a, _, b) => scan(scan(s, a), b)
+      IfThenElse(_, y, n) => scan(scan(s, y), n)
+      Switch(_, arms) => foldl(\(acc, arm) -> scan(acc, snd(arm)), s, arms)
+      Mask(_, body) => scan(s, body)
+      Handle(action, _, ret, None, arms, _, _) =>
+        foldl(
+            \(acc, arm) -> scan(acc, arm.body),
+            scan(scan(s, action), ret),
+            arms,
+          )
+      _ => { s | local = immediate_node(c.node) }
+
+fn summary(body) = scan(Summary { local = true, calls = [] }, body)
+
+-- | The general route retains every guard. The module-wide absence of
+-- finalizers already covers every closure and needs no second graph.
+pub fn analyze_cleanup(fs : List(CoreFn), fast : Bool, finalizers : Bool) =
+  if not(fast) then
+    Unrestricted
+  elif not(finalizers) then
+    NoFinalizers
+  else
+    let rows = map(\(f) -> (f.name, summary(f.body)), fs)
+    Checked(solve_graph(graph(rows)))
+
+-- | Inspect only the protected action. The return clause and handler's
+-- own finally run outside the delimiter that receives this packet.
+pub fn needs_guard(policy : Cleanup, action : Comp) =
+  match policy of
+    Unrestricted => true
+    NoFinalizers => false
+    Checked(proof) =>
+      let s = summary(action)
+      not(s.local && all(\(n) -> decision(proof, n) == Allowed, s.calls))

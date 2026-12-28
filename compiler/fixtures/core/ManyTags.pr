@@ -1,0 +1,39 @@
+type Many
+  = First(Int)
+  | Tag0
+  | Tag1
+  | Tag2
+  | Tag3
+  | Tag4
+  | Tag5
+  | Tag6
+  | Tag7
+  | Tag8
+  | Tag9
+  | Tag10
+  | Tag11
+  | Tag12
+  | Tag13
+  | Tag14
+  | Tag15
+  | Tag16
+  | Tag17
+  | Tag18
+  | Tag19
+  | Tag20
+  | Tag21
+  | Tag22
+  | Tag23
+  | Tag24
+  | Tag25
+  | Tag26
+  | Tag27
+  | Last(Int)
+  deriving (Eq, Ord)
+
+fn main() =
+  let a = First(99)
+  let b = Last(0)
+  println(
+      if a < b && b > a && not(a == b) && a == First(99) && Last(1) > b then 42 else 0,
+    )

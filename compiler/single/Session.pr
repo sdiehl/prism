@@ -1,0 +1,6 @@
+-- | Both bare prism and the repl subcommand enter the same session.
+import Interactive (session_entry)
+
+pub fn interactive(quiet) =
+  session_entry(quiet)
+  Ok(())

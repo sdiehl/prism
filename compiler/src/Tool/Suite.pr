@@ -1,0 +1,84 @@
+-- | A test entry point is assembled from parsed declarations. Keep private
+-- helpers in scope and replace an existing entry point only in the test build.
+import Syntax.Ast (Item, IDecl, TyUnit)
+import Data.List (concat_map, filter, append, map)
+import Data.String (str_join)
+import Frontend.Parser (parse_source_items, parse_file_items)
+import Frontend.Resolve (ModuleSource)
+import Json (JStr)
+
+fn test_name(item : Item) =
+  match item of
+    IDecl { decl = d, .. } if d.is_test => [d.name]
+    _ => []
+
+fn refusal(item : Item) =
+  match item of
+    IDecl { decl = d, .. } if d.is_test =>
+      match d.params of
+        _ :: _ => ["test function `{d.name}` must take no parameters"]
+        [] if d.name == "main" =>
+          [
+              "test function `main` may not be named `main` (the reserved entry point)",
+            ]
+        [] => []
+    _ => []
+
+-- The entry point discards what a case returns. Hold every case to Unit, or a
+-- false condition and an unapplied function would both look like a pass.
+fn returns_unit(item : Item) =
+  match item of
+    IDecl { decl = d, declkind = kind, vis = vis, dep = dep } if d.is_test =>
+      IDecl {
+        decl = { d | ret = Some(TyUnit) },
+        declkind = kind,
+        vis = vis,
+        dep = dep
+      }
+    _ => item
+
+fn keep(item : Item) =
+  match item of
+    IDecl { decl = d, .. } => d.name /= "main"
+    _ => true
+
+fn arm(name : String) = "    [which] if which == \"{name}\" => {name}()"
+
+-- | Return the case names and a dispatching main for this module.
+pub fn suite(items) =
+  let names = concat_map(test_name, items)
+  match (names, concat_map(refusal, items)) of
+    ([], _) => Ok((names, []))
+    (_, message :: _) => Err(message)
+    _ =>
+      let cases = str_join("\n", map(arm, names))
+      let body = "fn main() =\n  match [getenv(\"PRISM_TEST_NAME\")] of\n{cases}\n    _ => exit(1)\n  println(\"prism-test-complete\")\n"
+      let entry = parse_source_items(body)?
+      Ok((names, append(map(returns_unit, filter(keep, items)), entry)))
+
+-- | Keep each module's private helpers in its own scope. The driver numbers
+-- the modules in discovery order, so equal test names remain independent.
+pub fn batch_units(paths, index : Int) =
+  match paths of
+    [] => Ok(([], [], [], [], []))
+    JStr(file) :: rest =>
+      let raw = read_file(file)
+      let items = parse_file_items(file, raw, false)?
+      let (names, _) = suite(items)?
+      let label = "PrismTestGroup{index}"
+      let call = "prism_test_group_{index}"
+      let cases = str_join("\n", map(arm, names))
+      let code = "pub fn {call}() =\n  match [getenv(\"PRISM_TEST_NAME\")] of\n{cases}\n    _ => exit(1)\n"
+      let dispatcher = parse_source_items(code)?
+      let body = append(map(returns_unit, filter(keep, items)), dispatcher)
+      let unit = ModuleSource { path = label, items = body }
+      let (mods, files, imports, arms, keys) = batch_units(rest, index + 1)?
+      let branch = "    [which] if which == \"{index}\" => {call}()"
+      Ok((
+          unit :: mods,
+          (label, file, raw) :: files,
+          "import {label} ({call})" :: imports,
+          branch :: arms,
+          append(map(\(n) -> "{index}:{n}", names), keys),
+        ))
+    _ => Err("invalid test module list")

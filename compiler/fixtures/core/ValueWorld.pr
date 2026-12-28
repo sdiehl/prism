@@ -1,0 +1,7 @@
+-- A value clause answers a prelude operation its handled body never names.
+fn fixed(f : () -> Int ! {Random}) : Int =
+  handle f() with
+    val rng_rand = 21
+    return r => r
+
+fn main() = println(fixed(\() -> 4) + 38)

@@ -1,0 +1,14 @@
+-- | Stable removal of repeated elements.
+import Data.List (foldl, reverse)
+import Data.Foldable (elem)
+
+-- | Each element once, at its first position. The library's `dedup_by` drops
+-- only adjacent repeats.
+pub fn distinct(xs : List(a)) : List(a) given Eq(a) =
+  reverse(
+      foldl(
+          \(seen, x) -> if elem(x, seen) then seen else Cons(x, seen),
+          [],
+          xs,
+        ),
+    )

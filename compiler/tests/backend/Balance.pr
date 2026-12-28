@@ -1,0 +1,82 @@
+-- Exercise unreachable paths and malformed ownership without executing them.
+import Lowered (..)
+import Ownership.Reuse (reuse)
+import Ownership.Borrow (Loans)
+import Ownership.Balance (balanced)
+import Common.Refusal (attempt)
+import Data.Map (map_empty)
+import Data.Set (set_from_list)
+
+fn accepts(loans, b) =
+  let info = Loans { formals = map_empty, borrowed = set_from_list(loans) }
+  match attempt(\() -> balanced(info, ["x"], [], b)) of
+    Ok(_) => true
+    Err(_) => false
+
+fn matched(b) = Inspect(NamedLocal("x"), [(Fields(Some(0), [None, None]), b)])
+
+fn recycles(b) =
+  let drop = Primitive("Drop", [NamedLocal("x")])
+  let result = reuse(matched(Bind(drop, "_", b)))
+  match result of
+    Inspect(_, [(_, Recycle(_, _, _))]) => accepts([], result)
+    _ => false
+
+fn check_reuse() =
+  let c = Immediate(true_word)
+  let small = Product(0, None, [c])
+  let big = Product(1, None, [c, c, c])
+  let yes = Yield(small)
+  let no = Direct("finish", [Product(1, None, [c, c])])
+  let select = Inspect(c, [(DefaultArm, yes), (DefaultArm, no)])
+  let consume = Rebuild("t", small)
+  let grow = Rebuild("t", big)
+  let shell = \(body) -> matched(Recycle("t", NamedLocal("x"), body))
+  let queued = Bind(BuiltinCall("TaqSnoc", [c, c]), "q", Yield(Product(0, None, [
+      NamedLocal("q"),
+    ])))
+  recycles(yes)
+    && recycles(queued)
+    && recycles(Choose(c, yes, no))
+    && recycles(select)
+    && not(recycles(Choose(c, yes, Yield(c))))
+    && not(recycles(Choose(c, yes, Yield(big))))
+    && not(recycles(Yield(big)))
+    && not(accepts([], shell(grow)))
+    && not(accepts([], shell(Choose(c, consume, grow))))
+    && not(accepts([], shell(Choose(c, consume, Yield(c)))))
+    && not(accepts([], shell(Bind(consume, "v", consume))))
+
+fn check_arithmetic() =
+  let x = NamedLocal("x")
+  let read = Borrowed("x")
+  let both = BinaryOp("Add", read, read)
+  let last = BinaryOp("Add", read, Owned(x))
+  let stale = Bind(Primitive("Drop", [x]), "_", both)
+  accepts(["x"], both)
+    && accepts([], last)
+    && not(accepts([], both))
+    && not(accepts(["x"], last))
+    && not(accepts([], stale))
+    && not(accepts([], BinaryOp("Add", Owned(x), Owned(x))))
+
+fn main() =
+  let x = NamedLocal("x")
+  let unit = Yield(Immediate(0))
+  let give = Yield(x)
+  let release = Primitive("Drop", [x])
+  let twice = Bind(release, "_", give)
+  let leak = Choose(Immediate(true_word), give, unit)
+  let shell = Recycle("shell", x, unit)
+  let copy = Bind(Primitive("Dup", [x]), "_", give)
+  if (check_reuse()
+      && check_arithmetic()
+      && accepts([], give)
+      && accepts(["x"], copy)
+      && not(accepts(["x"], give))
+      && not(accepts([], twice))
+      && not(accepts([], leak))
+      && not(accepts([], shell))) then
+    println("balanced")
+  else
+    exit(1)

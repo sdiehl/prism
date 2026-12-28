@@ -1,0 +1,9 @@
+$ compiler nosuch
+status Proc.Exited(2)
+balance leaked
+stdout:
+
+stderr:
+error: unknown command 'nosuch'
+
+Usage: prism <command> [args]

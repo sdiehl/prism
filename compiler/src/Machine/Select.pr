@@ -1,0 +1,105 @@
+-- | Frame planning shared by the 64-bit selectors.
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Machine.Object (Item)
+import Machine.Scan (Plan, Bank, allocate, stack)
+import Data.List (foldl, reverse)
+import Data.Foldable (length, any)
+
+let word_bytes = 8
+
+-- | Number of scalar SSE or FP arguments before overflowing to the stack.
+pub let float_registers = 8
+
+let stack_alignment = 16
+
+-- | A stream of instructions and labels for the object assembler.
+pub effect Asm
+  issue_item(Item) : Unit
+
+-- | Collect one function in emission order.
+pub fn collect(action : () -> Unit ! {Asm | e}) : List(Item) ! { | e} =
+  var items := []
+  handle action() with
+    issue_item(i) resume k =>
+      items := i :: items
+      k(())
+    return _ => reverse(items)
+
+-- | The outgoing area precedes spill slots and preserved registers.
+pub type Frame = Frame { outgoing: Int, incoming: Int, plan: Plan, frameless: Bool }
+
+fn stack_words(
+  registers : Int,
+  xs : List((Class, Value)),
+  general : Int,
+  float : Int,
+  stack : Int
+) : Int =
+  match xs of
+    [] => stack
+    (Word, _) :: rest if general < registers =>
+      stack_words(registers, rest, general + 1, float, stack)
+    (Double, _) :: rest if float < float_registers =>
+      stack_words(registers, rest, general, float + 1, stack)
+    _ :: rest => stack_words(registers, rest, general, float, stack + 1)
+
+fn highest(acc : Int, vs : List(Value)) : Int =
+  match vs of
+    [] => acc
+    Reg(r) :: rest => highest(max(acc, r), rest)
+    _ :: rest => highest(acc, rest)
+
+fn inst_extent(registers : Int, acc : (Int, Int), i : Inst) : (Int, Int) =
+  let (top, out) = acc
+  let used = highest(top, inputs(i))
+  let top2 =
+    match defined(i) of
+      Some(d) => max(used, d)
+      None => used
+  match i of
+    Call(_, _, xs, _) => (top2, max(out, stack_words(registers, xs, 0, 0, 0)))
+    _ => (top2, out)
+
+fn block_extent(registers : Int, acc : (Int, Int), b : Block) : (Int, Int) =
+  let (top, out) = foldl(\(a, i) -> inst_extent(registers, a, i), acc, b.body)
+  let used = highest(top, term_inputs(b.term))
+  match b.term of
+    TailCall(_, _, xs) => (used, max(out, length(xs) - registers))
+    _ => (used, out)
+
+-- | Internal tail transfers always pass words.
+pub fn word_arguments(xs : List(Value)) : List((Class, Value)) =
+  match xs of
+    [] => []
+    v :: rest => (Word, v) :: word_arguments(rest)
+
+fn calls(i : Inst) =
+  match i of
+    Call(_, _, _, _) | Guard(_, _) => true
+    _ => false
+
+-- | Both ABIs pass eight doubles in registers and align calls to 16 bytes.
+pub fn layout(f : Function, scan : Bool, registers : Int, bank : Bank) =
+  let top = foldl(max, 0 - 1, f.params)
+  let (last, outgoing) =
+    foldl(\(a, b) -> block_extent(registers, a, b), (top, 0), f.blocks)
+  let plan =
+    if scan then
+      allocate(f, last + 1, bank)
+    else
+      stack(last + 1)
+  let slots = outgoing + plan.spills + plan.saved
+  let frameless = slots == 0
+    && length(f.params) <= registers
+    && not(any(\(b) -> any(calls, b.body), f.blocks))
+  let frame = Frame {
+    frameless = frameless,
+    plan = plan,
+    outgoing = outgoing,
+    incoming = max(0, length(f.params) - registers)
+  }
+  let bytes = (slots * word_bytes + stack_alignment - 1)
+    / stack_alignment
+    * stack_alignment
+  (frame, bytes)

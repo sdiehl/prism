@@ -1,0 +1,321 @@
+-- | Runtime prototypes for the native word ABI.
+import Data.List (flatten, replicate)
+
+let nullary = 0
+
+let unary = 1
+
+let binary = 2
+
+let ternary = 3
+
+let quaternary = 4
+
+let five_args = 5
+
+let six_args = 6
+
+fn words(name, count) = (name, "Word", replicate(count, "Word"))
+
+fn declarations0() : List((String, String, List(String))) =
+  [
+      ("prism_alloc", "Pointer", ["Word"]),
+      ("prism_alloc_closure", "Pointer", ["Word"]),
+      words("prism_append_file", binary),
+      ("prism_apply_error", "Void", []),
+      words("prism_arena_enter", nullary),
+      words("prism_arena_exit", binary),
+      words("prism_arena_exit_clean", binary),
+      words("prism_array_empty", nullary),
+      words("prism_array_get", binary),
+      words("prism_array_len", unary),
+      words("prism_array_new", binary),
+      words("prism_array_pop", unary),
+      words("prism_array_push", binary),
+      words("prism_array_scratch", binary),
+      words("prism_array_set", ternary),
+      words("prism_atan2", binary),
+      words("prism_big_lit", unary),
+      words("prism_blake3", unary),
+    ]
+
+fn declarations1() : List((String, String, List(String))) =
+  [
+      words("prism_box", unary),
+      words("prism_buf_append_str", binary),
+      words("prism_buf_cat", binary),
+      words("prism_buf_cmp", binary),
+      words("prism_buf_empty", nullary),
+      words("prism_buf_eq", binary),
+      words("prism_buf_get", binary),
+      words("prism_buf_hash", unary),
+      words("prism_buf_len", unary),
+      words("prism_buf_load_u32_le", binary),
+      words("prism_buf_new", binary),
+      words("prism_buf_of_string", unary),
+      words("prism_buf_push", binary),
+      words("prism_buf_set", ternary),
+      words("prism_buf_slice", ternary),
+      words("prism_buf_utf8_valid", unary),
+      words("prism_bump", unary),
+      words("prism_byte_at", binary),
+    ]
+
+fn declarations2() : List((String, String, List(String))) =
+  [
+      words("prism_byte_len", unary),
+      words("prism_char_at", binary),
+      words("prism_drive_enter", nullary),
+      words("prism_drive_leave", binary),
+      ("prism_drive_step", "Void", []),
+      ("prism_effop_alloc", "Void", ["Word"]),
+      words("prism_eprint", unary),
+      ("prism_error_int", "Void", ["Word"]),
+      words("prism_exit", unary),
+      ("prism_fatal", "Void", ["Word"]),
+      words("prism_fmod", binary),
+      words("prism_hypot", binary),
+      words("prism_i64_add", binary),
+      words("prism_i64_and", binary),
+      words("prism_i64_cmp", binary),
+      words("prism_i64_div", binary),
+      words("prism_i64_mul", binary),
+      words("prism_i64_or", binary),
+    ]
+
+fn declarations3() : List((String, String, List(String))) =
+  [
+      words("prism_i64_rem", binary),
+      words("prism_i64_shl", binary),
+      words("prism_i64_shr", binary),
+      words("prism_i64_sub", binary),
+      words("prism_i64_xor", binary),
+      words("prism_int_of_i64", unary),
+      words("prism_int_of_long", unary),
+      words("prism_int_to_float", unary),
+      words("prism_int_of_u64", unary),
+      ("prism_m_acos", "Double", ["Double"]),
+      ("prism_m_asin", "Double", ["Double"]),
+      ("prism_m_atan", "Double", ["Double"]),
+      ("prism_m_cbrt", "Double", ["Double"]),
+      ("prism_m_cos", "Double", ["Double"]),
+      ("prism_m_cosh", "Double", ["Double"]),
+      ("prism_m_exp", "Double", ["Double"]),
+      ("prism_m_exp2", "Double", ["Double"]),
+      ("prism_m_expm1", "Double", ["Double"]),
+      ("prism_m_log", "Double", ["Double"]),
+    ]
+
+fn declarations4() : List((String, String, List(String))) =
+  [
+      ("prism_m_log10", "Double", ["Double"]),
+      ("prism_m_log1p", "Double", ["Double"]),
+      ("prism_m_log2", "Double", ["Double"]),
+      ("prism_m_sin", "Double", ["Double"]),
+      ("prism_m_sinh", "Double", ["Double"]),
+      ("prism_m_tan", "Double", ["Double"]),
+      ("prism_m_tanh", "Double", ["Double"]),
+      ("prism_match_error", "Void", []),
+      ("prism_native_kont_arg", "Void", ["Word", "Word"]),
+      ("prism_native_kont_enter", "Void", ["CString", "Word"]),
+      ("prism_native_kont_leave", "Void", []),
+      ("prism_native_kont_tailcall", "Void", ["CString", "Word"]),
+      words("prism_parse_float", unary),
+      words("prism_parse_int", unary),
+      words("prism_pow_float", binary),
+      words("prism_prim_arg", unary),
+      words("prism_prim_args_count", nullary),
+      words("prism_prim_entropy", nullary),
+    ]
+
+fn declarations5() : List((String, String, List(String))) =
+  [
+      words("prism_prim_file_exists", unary),
+      words("prism_prim_fs_call", unary),
+      words("prism_prim_getenv", unary),
+      words("prism_prim_kont_encode", unary),
+      words("prism_prim_kont_resume", unary),
+      words("prism_prim_mono_now", nullary),
+      words("prism_prim_net_accept", unary),
+      words("prism_prim_net_close", unary),
+      words("prism_prim_net_connect", binary),
+      words("prism_prim_net_listen", ternary),
+      words("prism_prim_net_local_addr", unary),
+      words("prism_prim_net_peer_addr", unary),
+      words("prism_prim_net_poll", binary),
+      words("prism_prim_net_recv", binary),
+      words("prism_prim_net_send", ternary),
+      words("prism_prim_proc_collect", unary),
+      words("prism_prim_proc_pipeline", unary),
+      words("prism_prim_rand", nullary),
+      words("prism_prim_read_bytes", unary),
+    ]
+
+fn declarations6() : List((String, String, List(String))) =
+  [
+      words("prism_prim_read_file", unary),
+      words("prism_prim_read_int", nullary),
+      words("prism_prim_read_line", nullary),
+      words("prism_prim_str_slice", ternary),
+      words("prism_terminal_begin", binary),
+      words("prism_terminal_finish", unary),
+      words("prism_terminal_read", binary),
+      words("prism_prim_wall_now", nullary),
+      words("prism_prim_write_bytes", binary),
+      ("prism_print_float", "Void", ["Word"]),
+      ("prism_print_int", "Void", ["Word"]),
+      ("prism_print_nl", "Void", []),
+      words("prism_probe_enabled", unary),
+      ("prism_rc_dec", "Void", ["Word"]),
+      ("prism_rc_inc", "Void", ["Word"]),
+      words("prism_ref_get", unary),
+      words("prism_ref_new", unary),
+      ("prism_ref_set", "Void", ["Word", "Word"]),
+      words("prism_remove_file", unary),
+      ("prism_reuse_alloc", "Pointer", ["Word", "Word"]),
+      words("prism_reuse_token", unary),
+    ]
+
+fn declarations7() : List((String, String, List(String))) =
+  [
+      words("prism_rt_int_add", binary),
+      words("prism_rt_int_cmp", binary),
+      words("prism_rt_int_div", binary),
+      words("prism_rt_int_mul", binary),
+      words("prism_rt_int_rem", binary),
+      words("prism_rt_int_sub", binary),
+      words("prism_show_bool", unary),
+      words("prism_show_char", unary),
+      words("prism_show_float", unary),
+      words("prism_show_float_prec", binary),
+      words("prism_show_i64", unary),
+      words("prism_show_int", unary),
+      words("prism_show_u64", unary),
+      words("prism_simd_fadd", binary),
+      words("prism_simd_fadd4", binary),
+      words("prism_simd_fextract", binary),
+      words("prism_simd_fextract4", binary),
+      words("prism_simd_fmax", binary),
+    ]
+
+fn declarations8() : List((String, String, List(String))) =
+  [
+      words("prism_simd_fmax4", binary),
+      words("prism_simd_fmin", binary),
+      words("prism_simd_fmin4", binary),
+      words("prism_simd_fmul", binary),
+      words("prism_simd_fmul4", binary),
+      words("prism_simd_fsplat", unary),
+      words("prism_simd_fsplat4", unary),
+      words("prism_simd_fsub", binary),
+      words("prism_simd_fsub4", binary),
+      words("prism_simd_iadd", binary),
+      words("prism_simd_iadd4", binary),
+      words("prism_simd_iand", binary),
+      words("prism_simd_iand4", binary),
+      words("prism_simd_iextract", binary),
+      words("prism_simd_iextract4", binary),
+      words("prism_simd_ior", binary),
+      words("prism_simd_ior4", binary),
+      words("prism_simd_isplat", unary),
+    ]
+
+fn declarations9() : List((String, String, List(String))) =
+  [
+      words("prism_simd_isplat4", unary),
+      words("prism_simd_isub", binary),
+      words("prism_simd_isub4", binary),
+      words("prism_simd_ixor", binary),
+      words("prism_simd_ixor4", binary),
+      words("prism_sort_prim", binary),
+      ("prism_srand", "Void", ["Word"]),
+      words("prism_str_cmp", binary),
+      words("prism_str_concat", binary),
+      words("prism_str_eq", binary),
+      words("prism_str_len", unary),
+      words("prism_string_of_array", unary),
+      words("prism_string_of_buf", unary),
+      words("prism_string_of_bytes", unary),
+      words("prism_substring", ternary),
+      words("prism_system", unary),
+      words("prism_taq_concat", binary),
+      words("prism_taq_snoc", binary),
+    ]
+
+fn declarations10() : List((String, String, List(String))) =
+  [
+      words("prism_taq_uncons", unary),
+      words("prism_tbuf_blit", five_args),
+      words("prism_tbuf_get", binary),
+      words("prism_tbuf_len", unary),
+      words("prism_tbuf_load2", binary),
+      words("prism_tbuf_matmul", five_args),
+      words("prism_tbuf_max_abs_diff", binary),
+      words("prism_tbuf_new", binary),
+      words("prism_tbuf_prefix_sum", unary),
+      words("prism_tbuf_read_pair", binary),
+      words("prism_tbuf_scratch", binary),
+      words("prism_tbuf_set", ternary),
+      words("prism_tbuf_store2", ternary),
+      words("prism_tbuf_sum", unary),
+      words("prism_tbuf_sum_mul_add", six_args),
+      words("prism_tbuf_write_pair", quaternary),
+      words("prism_to_i64", unary),
+      words("prism_to_u64", unary),
+    ]
+
+fn declarations11() : List((String, String, List(String))) =
+  [
+      words("prism_u64_add", binary),
+      words("prism_u64_and", binary),
+      words("prism_u64_cmp", binary),
+      words("prism_u64_div", binary),
+      words("prism_u64_mul", binary),
+      words("prism_u64_or", binary),
+      words("prism_u64_rem", binary),
+      words("prism_u64_shl", binary),
+      words("prism_u64_shr", binary),
+      words("prism_u64_sub", binary),
+      words("prism_u64_xor", binary),
+      words("prism_unbox", unary),
+      words("prism_write_file", binary),
+    ]
+
+-- | All entries in stable declaration order.
+pub fn declarations() =
+  flatten([
+      declarations0(),
+      declarations1(),
+      declarations2(),
+      declarations3(),
+      declarations4(),
+      declarations5(),
+      declarations6(),
+      declarations7(),
+      declarations8(),
+      declarations9(),
+      declarations10(),
+      declarations11(),
+    ])
+
+-- | Unary libm symbols.
+pub fn math_symbols() =
+  [
+      ("Acos", "prism_m_acos"),
+      ("Asin", "prism_m_asin"),
+      ("Atan", "prism_m_atan"),
+      ("Cbrt", "prism_m_cbrt"),
+      ("Cos", "prism_m_cos"),
+      ("Cosh", "prism_m_cosh"),
+      ("Exp", "prism_m_exp"),
+      ("Exp2", "prism_m_exp2"),
+      ("Expm1", "prism_m_expm1"),
+      ("Ln", "prism_m_log"),
+      ("Log10", "prism_m_log10"),
+      ("Log1p", "prism_m_log1p"),
+      ("Log2", "prism_m_log2"),
+      ("Sin", "prism_m_sin"),
+      ("Sinh", "prism_m_sinh"),
+      ("Tan", "prism_m_tan"),
+      ("Tanh", "prism_m_tanh"),
+    ]

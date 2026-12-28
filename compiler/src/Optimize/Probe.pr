@@ -1,0 +1,72 @@
+-- | Compare bounded observations at a verified pass boundary. Never run a
+-- guest host request. Unsupported arguments and exhaustion count as skips.
+import Core (CoreFn, Local, TInt, TFloat, TString, TBool, TUnit)
+import Core.Wire (verified_entries)
+import Core.Evaluate (
+  run_pinned, function_table, MInt, MText, MUnit, MBool, MFloat, Exited,
+  Trapped, TraceMismatch
+)
+import Data.Foldable (length)
+import Data.List (filter_map, map, foldl)
+import Data.Map (map_lookup)
+import Common.Refusal (reject)
+
+let budget = 4096
+
+fn sample(p : Local, n : Int) =
+  match p.ty of
+    TInt => Some(MInt(n))
+    TBool => Some(MBool(n > 0))
+    TString => Some(MText(if n < 0 then "é" elif n == 0 then "" else "text"))
+    TFloat => Some(MFloat(if n < 0 then -0.0 else to_float(n)))
+    TUnit => Some(MUnit)
+    _ => None
+
+fn answer(result) =
+  match result of
+    Ok((MInt(x), _)) => Some("int {x}")
+    Ok((MText(x), _)) => Some("text {x}")
+    Ok((MBool(x), _)) => Some("bool {x}")
+    Ok((MFloat(x), _)) => Some("float {x}")
+    Ok((MUnit, _)) => Some("unit")
+    Err(Exited(code, _)) => Some("exit {code}")
+    Err(Trapped(reason)) => Some("trap {reason}")
+    Err(TraceMismatch(why)) => Some("input {show(why)}")
+    _ => None
+
+fn compare_one(tables, f : CoreFn, n : Int) =
+  let inputs = filter_map(\(p) -> sample(p, n), f.params)
+  if length(inputs) /= length(f.params) then
+    None
+  else
+    let (a, b) = tables
+    let left = run_pinned(a, f.name, inputs, budget, [])
+    let right = run_pinned(b, f.name, inputs, budget, [])
+    let Some(x) = answer(left.result) else None
+    let Some(y) = answer(right.result) else None
+    Some(x == y && left.events == right.events)
+
+fn check_one(tables, label : String, counts, f : CoreFn) =
+  let (seen, skips) = counts
+  let Some(_) = map_lookup(f.name, snd(tables)) else (seen, skips + 1)
+  let probes =
+    if length(f.params) == 0 then
+      [0]
+    else
+      [0, 1, -1]
+  let results = filter_map(\(n) -> compare_one(tables, f, n), probes)
+  if (length(filter_map(\(b) -> if b then None else Some(()), results)) > 0) then
+    reject("optimizer mismatch after {label} in {f.name}")
+  elif length(results) == length(probes) then
+    (seen + 1, skips)
+  else
+    (seen, skips + 1)
+
+-- | Compare the observations before and after a rewrite.
+pub fn compare_transition(before, after, label : String) =
+  let fs = map(fst, verified_entries(before))
+  let tables =
+    (function_table(fs), function_table(map(fst, verified_entries(after))))
+  let (seen, skips) =
+    foldl(\(counts, f) -> check_one(tables, label, counts, f), (0, 0), fs)
+  "verify-opt {label} bounded={seen} skipped={skips}"

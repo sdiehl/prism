@@ -1,0 +1,269 @@
+-- | Reconstruct the Core stack at a step by replaying only pinned inputs.
+-- No guest output is released until the corresponding prefix agrees.
+import Execution.Trace (capability_label)
+import Driver.Worker (timeline_artifact)
+import Tool.Evidence (field, packet)
+import Tool.Host (fresh, remove_tree, utility)
+import Data.String (split, starts_with, trim, str_join)
+import Data.List (map, append, drop, take)
+import Data.Foldable (length)
+import Json (JObj, JInt, JArr, JStr, encode, decode)
+import Common.Content (digest)
+import Tool.Console (emit)
+import Tool.Observations (observe_host)
+
+let version = "prism.kont/1"
+
+let colon = 58
+
+let maximum = 1000000
+
+-- | A call or operation counts occurrences starting at one.
+pub type Target = Target(String, String, Int)
+
+fn named(kind, spec) =
+  let (label, seen) =
+    match split(colon, spec) of
+      [s] => (s, Some(1))
+      [s, k] => (s, parse_int(k))
+      _ => ("", None)
+  match seen of
+    Some(_) if kind == "op" && not(capability_label(label)) =>
+      Err("unknown capability op {label}")
+    Some(n) if n > 0 && label /= "" => Ok(Target(kind, label, n))
+    _ => Err("expected NAME or NAME:K with K positive")
+
+-- | Validate all flags before starting guest execution.
+pub fn cut_target(step, entry, op) =
+  match (step, entry, op) of
+    (s, a, b) if s /= "" && a == "" && b == "" =>
+      match parse_int(s) of
+        Some(n) if n >= 0 && n <= maximum => Ok(Target("step", "", n))
+        _ => Err("expected a step between 0 and {maximum}")
+    (a, s, b) if s /= "" && a == "" && b == "" => named("call", s)
+    (a, b, s) if s /= "" && a == "" && b == "" => named("op", s)
+    _ => Err("supply exactly one of --at, --at-call, --at-op")
+
+-- | Private request workspace, worker and package search path.
+pub type Session = Session(String, String, (String, String, List(String)))
+
+-- | The worker is pure with respect to guest IO.
+pub fn inspect_run(session, target, inputs) =
+  inspect_pinned(session, target, inputs, "")
+
+fn inspect_pinned(session, target, inputs, expected) =
+  let Session(dir, worker, context) = session
+  let Target(kind, label, n) = target
+  let file = "{dir}/request"
+  let query = [JStr(kind), JStr(label), JInt(n), JArr(inputs)]
+  let body = encode(
+      JArr(if expected == "" then query else append(query, [JStr(expected)])),
+    )
+  let _wrote = write_file(file, body)?
+  let response = timeline_artifact(worker, context, file)?
+  packet(response)
+
+fn signed(payload) =
+  let body = encode(payload)
+  encode(JArr([JStr(digest(body)), payload]))
+
+-- Publish with a hard link from a private sibling. A competing creator wins
+-- without having its file truncated, including at a symlink destination.
+fn save_at(dir : String, path : String, text : String) =
+  let file = "{dir}/checkpoint"
+  let _wrote = write_file(file, text)?
+  let _mode = utility("/bin/chmod", ["600", file])?
+  let _linked = utility("/bin/ln", [file, path])?
+  Ok(())
+
+fn save(file : String, doc, inputs) =
+  let path =
+    if starts_with("/", file) then
+      file
+    else
+      "./{file}"
+  let dir = fresh("{path}.stage.")?
+  let payload = JArr([
+      JStr(version),
+      field(doc, "program"),
+      field(doc, "total_steps"),
+      JArr(inputs),
+      JStr(digest(encode(field(doc, "rows")))),
+    ])
+  let status = save_at(dir, path, signed(payload))
+  remove_tree(dir)?
+  status
+
+fn validate(previous, rows, pin) =
+  let (program, seen, checksum) = previous
+  if (program /= ""
+      && (program /= pin
+        || seen > length(rows)
+        || digest(encode(JArr(take(seen, rows)))) /= checksum)) then
+    Err("checkpoint program or observation mismatch")
+  else
+    Ok(())
+
+let entropy_batch_size = 1024
+
+-- Keep expensive frontend reconstruction off the per-draw path. Only
+-- live interpretation batches entropy, never a persisted checkpoint.
+fn entropy_batch(n, values) =
+  if n == 0 then
+    str_join(",", values)
+  else
+    entropy_batch(n - 1, show(prim_entropy()) :: values)
+
+fn read_reply(state, doc, target) =
+  if state == "host" then
+    let request = field(doc, "request")
+    let result =
+      match (target, request) of
+        (Target(kind, _, _), JArr([JStr(op), JArr([])])) if kind == "interpret" && op == "Entropy.read" =>
+          Ok(entropy_batch(entropy_batch_size, []))
+        _ => observe_host(request)
+    let value = result?
+    Ok(JArr([JStr(value)]))
+  elif state == "line" then
+    Ok(JStr(read_line()))
+  else
+    match parse_int(trim(read_line())) of
+      Some(value) => Ok(JInt(value))
+      None => Err("read_int requires an integer")
+
+fn public_row(row) =
+  match field(row, "arguments") of
+    JArr(_) =>
+      JObj([
+          ("step", field(row, "step")),
+          ("op", field(row, "op")),
+          ("preview", JStr("<recorded>")),
+        ])
+    _ => row
+
+fn finish(doc, rows, ruler, json, n : Int) =
+  let visible = map(public_row, rows)
+  if json then
+    println(encode(JObj([
+        ("format", field(doc, "format")),
+        ("total_steps", JInt(n)),
+        ("exit", field(doc, "exit")),
+        ("rows", JArr(visible)),
+      ])))
+    Ok(())
+  elif ruler then
+    emit(visible, true)?
+    println("total {n} steps, {length(visible)} observations")
+    Ok(())
+  else
+    Ok(())
+
+fn read_progress(doc) =
+  let JStr(pin) = field(doc, "program") else Err("missing program")
+  let JArr(rows) = field(doc, "rows") else Err("missing observations")
+  let JStr(state) = field(doc, "state") else Err("missing state")
+  let JInt(n) = field(doc, "total_steps") else Err("missing step")
+  Ok((state, pin, rows, n))
+
+type Mode = Mode(Target, String, Bool, Bool)
+
+fn drive(session, mode, inputs, previous) =
+  let Mode(target, _, _, json) = mode
+  let (expected, seen, _) = previous
+  let doc = inspect_pinned(session, target, inputs, expected)?
+  let (state, pin, rows, n) = read_progress(doc)?
+  validate(previous, rows, pin)?
+  let sent =
+    if json then
+      Ok(())
+    else
+      emit(drop(seen, rows), false)
+  sent?
+  advance(session, mode, inputs, doc, (state, pin, rows, n))
+
+fn exit_status(doc) =
+  match field(doc, "exit") of
+    JInt(code) => code
+    _ => 0
+
+fn advance(session, mode, inputs, doc, result) =
+  let Mode(target, file, ruler, json) = mode
+  let (state, pin, rows, n) = result
+  if state == "line" || state == "integer" || state == "host" then
+    let reply = read_reply(state, doc, target)?
+    drive(session, mode, append(inputs, [reply]), (
+        pin,
+        length(rows),
+        digest(encode(JArr(rows))),
+      ))
+  elif state == "paused" then
+    save(file, doc, inputs)?
+    eprintln(
+        "suspended after {n} steps to {file} at {encode(field(doc, "stack"))}",
+      )
+    eprintln("  reproduce with --at {n}")
+    Ok(0)
+  elif state == "done" then
+    if file /= "" then
+      eprintln("program completed before the cut, nothing suspended")
+    finish(doc, rows, ruler, json, n)?
+    Ok(exit_status(doc))
+  else
+    Err("invalid execution state")
+
+let empty_prefix = ("", 0, "")
+
+-- | Interpret with explicit permission to service guest operations.
+pub fn live_run(session) =
+  drive(
+      session,
+      Mode(Target("interpret", "", 0), "", false, false),
+      [],
+      empty_prefix,
+    )
+
+-- | Only request live input for an operation actually reached.
+pub fn show_ruler(session, json) =
+  drive(session, Mode(Target("end", "", 0), "", true, json), [], empty_prefix)
+
+-- | Publish nothing if the program completes before the cut.
+pub fn suspend_run(session, target, file) =
+  if file == "" || file_exists(file) then
+    Err("expected a new checkpoint path with --out")
+  else
+    drive(session, Mode(target, file, false, false), [], empty_prefix)
+
+fn open_checkpoint(file) =
+  let invalid = Err("invalid checkpoint")
+  if not(file_exists(file)) then
+    invalid
+  else
+    let text = read_file(file)
+    let Ok(JArr([_, payload])) = decode(text) else invalid
+    let JArr([JStr(tag), JStr(pin), JInt(n), JArr(inputs), JStr(checksum)]) =
+      payload
+    else
+      invalid
+    if (tag /= version
+        || pin == ""
+        || n < 0
+        || n > maximum
+        || signed(payload) /= text) then
+      invalid
+    else
+      Ok((pin, n, inputs, checksum))
+
+-- | Validate the cut before resuming. A damaged checkpoint can never
+-- turn an earlier recorded read into a live read.
+pub fn resume_run(session, file) =
+  let (pin, n, inputs, checksum) = open_checkpoint(file)?
+  let check = inspect_pinned(session, Target("step", "", n), inputs, pin)?
+  let JArr(rows) = field(check, "rows")
+  else
+    Err("missing checkpoint observations")
+  let JStr(state) = field(check, "state") else Err("missing checkpoint state")
+  if state /= "paused" || digest(encode(JArr(rows))) /= checksum then
+    Err("checkpoint program or observation mismatch")
+  else
+    let mode = Mode(Target("end", "", 0), "", false, false)
+    drive(session, mode, inputs, (pin, length(rows), checksum))

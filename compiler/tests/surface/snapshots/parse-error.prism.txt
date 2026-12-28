@@ -1,0 +1,12 @@
+$ compiler check Broken.pr
+status Proc.Exited(1)
+balance leaked
+stdout:
+
+stderr:
+Broken.pr: error[E7100]: expected one of ident, uid, qual, int, float, char, true, false, -, [, (, ), borrow, found =
+  ╭─[ Broken.pr:1:10 ]
+1 │ fn main( = 1
+  │          ┬
+  │          ╰─ here
+──╯

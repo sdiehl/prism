@@ -1,0 +1,228 @@
+-- | A traversal visits immediate children in declaration order. A carrier
+-- can contain itself, so discover the graph before generating workers.
+import Control.Fresh (Fresh, fresh)
+import Core (..)
+import Data.Foldable (any, elem, length)
+import Data.List (..)
+import Elaborate.Build (comp, operands)
+import Common.Refusal (Refusal, reject)
+import Syntax.Source (Span)
+
+-- Same bound as the reference derivation for expanding type arguments.
+let shape_limit = 512
+
+type Shape = Shape {
+  ty: CoreType,
+  fields: List(CoreType),
+  variants: List(Variant)
+}
+
+-- | The recursive fields and method used by a derived visitor.
+pub type Traversal = Traversal {
+  target: CoreType,
+  name: String,
+  params: List(Int),
+  root: Shape,
+  workers: List((Shape, String)),
+  span: Span
+}
+
+fn mentions(t : CoreType, name : String) : Bool =
+  match t of
+    TData(n, args) => n == name || any(\(a) -> mentions(a, name), args)
+    TTuple(ts) => any(\(a) -> mentions(a, name), ts)
+    TThunk(b) => mentions(b, name)
+    TFunction(_, args, x, _) => any(\(a) -> mentions(a, name), Cons(x, args))
+    _ => false
+
+fn describe(
+  t : CoreType,
+  data : List(DataDef),
+  owner : String
+) : Option(Shape) ! {Refusal} =
+  match t of
+    TTuple(ts) => Some(Shape { ty = t, fields = ts, variants = [] })
+    TData(n, args) =>
+      if n == owner then
+        reject("nonuniform recursive Traverse field")
+      match filter(\(d) -> d.name == n, data) of
+        [d] =>
+          let fields = concat_map(\(v) -> field_types(v, args), d.variants)
+          Some(Shape { ty = t, fields = fields, variants = d.variants })
+        _ =>
+          if mentions(t, owner) then
+            reject("opaque Traverse field")
+          else
+            None
+    _ =>
+      if mentions(t, owner) then
+        reject("unsupported Traverse field")
+      else
+        None
+
+fn discover(
+  data : List(DataDef),
+  owner : String,
+  target : CoreType,
+  pending : List(CoreType),
+  seen : List(Shape)
+) : List(Shape) ! {Refusal} =
+  match pending of
+    [] => seen
+    t :: rest =>
+      if t == target || any(\(s) -> s.ty == t, seen) then
+        discover(data, owner, target, rest, seen)
+      else
+        match describe(t, data, owner) of
+          None => discover(data, owner, target, rest, seen)
+          Some(s) =>
+            if length(seen) >= shape_limit then
+              reject("too many Traverse carrier types")
+            discover(data, owner, target, append(s.fields, rest), Cons(s, seen))
+
+-- Only rebuild carriers that lead to a child. A cycle by itself is inert.
+fn reaching(shapes : List(Shape), known : List(CoreType)) : List(CoreType) =
+  let (live, rest) =
+    partition(\(s) -> any(\(t) -> elem(t, known), s.fields), shapes)
+  if is_nil(live) then
+    known
+  else
+    reaching(rest, append(map(\(s) -> s.ty, live), known))
+
+-- | Plan the traversal of immediate recursive children.
+pub fn traversal(
+  d : DataDef,
+  data : List(DataDef),
+  span : Span
+) : Traversal ! {Refusal} =
+  let target = TData(d.name, map(TParam, d.params))
+  let root = Shape {
+    ty = target,
+    fields = concat_map(\(v) -> v.fields, d.variants),
+    variants = d.variants
+  }
+  let shapes = reverse(discover(data, d.name, target, root.fields, []))
+  let live = reaching(shapes, [target])
+  let carriers = filter(\(s) -> elem(s.ty, live), shapes)
+  let name = "$derive.Traverse.{d.name}"
+  let workers =
+    zip_with(\(s, i) -> (s, "{name}.{i}"), carriers, range(0, length(carriers)))
+  Traversal {
+    target = target,
+    name = name,
+    params = d.params,
+    root = root,
+    workers = workers,
+    span = span
+  }
+
+-- | Whether the visitor can be called for this datatype.
+pub fn active(plan : Traversal) =
+  not(is_nil(plan.workers)) || elem(plan.target, plan.root.fields)
+
+-- | Look up a derived traversal by its nominal receiver.
+pub fn traversal_for(plans : List(Traversal), owner : String) =
+  filter(\(p) -> p.target == TData(owner, map(TParam, p.params)), plans)
+
+-- | Invoke a visitor at a recursive field.
+pub fn visit_call(
+  plans : List(Traversal),
+  node : Comp,
+  visitor : Comp
+) : Comp ! {Fresh, Refusal} =
+  let TData(owner, args) = node.result else reject("expected Traverse receiver")
+  let [plan] = traversal_for(plans, owner)
+  else
+    reject("missing Traverse for {owner}")
+  let TThunk(TFunction([], [input], result, row)) = visitor.result
+  else
+    reject("expected Traverse visitor")
+  if not(input == node.result && result == node.result) then
+    reject("invalid Traverse visitor")
+  let effects =
+    if active(plan) then
+      row
+    else
+      []
+  operands([node, visitor]) fn(vs)
+    comp(node.result, Direct(plan.name, args, [row], vs, effects))
+
+type Worker = Worker { plan: Traversal, callback: Local, row: List(CoreEffect) }
+
+fn visit(w : Worker, x : Local) =
+  if x.ty == w.plan.target then
+    let f = TFunction([], [x.ty], x.ty, w.row)
+    comp(x.ty, App(comp(f, Force(use_local(w.callback))), [use_local(x)]))
+  else
+    match filter(\(p) -> fst(p).ty == x.ty, w.plan.workers) of
+      [(_, name)] =>
+        comp(
+            x.ty,
+            Direct(
+                name,
+                map(TParam, w.plan.params),
+                [w.row],
+                [use_local(x), use_local(w.callback)],
+                w.row,
+              ),
+          )
+      _ => comp(x.ty, Return(use_local(x)))
+
+fn rebuild_variant(
+  w : Worker,
+  ty : CoreType,
+  args : List(CoreType),
+  v : Variant
+) : (Branch, Comp) ! {Fresh, Refusal} =
+  let xs = map(\(t) -> local("field", t), field_types(v, args))
+  let body = operands(
+      map(\(x) -> visit(w, x), xs),
+      \(vs) -> comp(ty, Return(Packed(v, args, vs))),
+    )
+  (Unpack(v, args, map(Some, xs)), body)
+
+fn worker_body(w : Worker, s : Shape, x : Local) : Comp ! {Fresh, Refusal} =
+  match s.ty of
+    TData(_, args) =>
+      let arms = map(\(v) -> rebuild_variant(w, s.ty, args, v), s.variants)
+      comp(s.ty, Switch(use_local(x), arms))
+    TTuple(ts) =>
+      let xs = map(\(t) -> local("item", t), ts)
+      let body = operands(
+          map(\(a) -> visit(w, a), xs),
+          \(vs) -> comp(s.ty, Return(Product(ts, vs))),
+        )
+      comp(s.ty, Switch(use_local(x), [(Split(xs), body)]))
+    _ => reject("invalid Traverse carrier")
+
+fn worker(
+  plan : Traversal,
+  pair : (Shape, String)
+) : (CoreFn, Span) ! {Fresh, Refusal} =
+  let (s, name) = pair
+  let id = fresh()
+  let row = [OpenTail(id)]
+  let x = local("value", s.ty)
+  let f =
+    local("visitor", TThunk(TFunction([], [plan.target], plan.target, row)))
+  let w = Worker { plan = plan, callback = f, row = row }
+  let body =
+    if active(plan) then
+      worker_body(w, s, x)
+    else
+      comp(s.ty, Return(use_local(x)))
+  (
+      CoreFn {
+        name = name,
+        variables = plan.params,
+        rows = [id],
+        params = [x, f],
+        row = effects_of(body),
+        body = body
+      },
+      plan.span,
+    )
+
+-- | Generate the worker functions for a derived traversal.
+pub fn traversal_functions(plan : Traversal) : List((CoreFn, Span)) ! {Fresh, Refusal} =
+  map(\(p) -> worker(plan, p), Cons((plan.root, plan.name), plan.workers))

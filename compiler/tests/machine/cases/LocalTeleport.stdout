@@ -1,0 +1,11 @@
+Teleport.Unsupported
+1
+Ok(())
+sealed
+Err(Teleport.Malformed)
+Err(Teleport.Malformed)
+héllo -17 65
+Ok(())
+Err(Teleport.Uncertified)
+plain
+Ok(())

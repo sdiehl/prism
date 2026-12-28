@@ -1,0 +1,74 @@
+-- | Reject locally consistent forgeries against independent declarations.
+import Core (..)
+import Data.Map (map_from_list)
+import Test (expect_equal)
+
+fn variant(name, tag) =
+  Variant {
+    name = name,
+    symbol = name,
+    parent = "Choice",
+    origin = None,
+    fields = [],
+    params = [],
+    labels = [],
+    tag = tag
+  }
+
+let left = variant("A", 0)
+
+let right = variant("B", 1)
+
+fn valid(body : Comp) =
+  let d = DataDef {
+    name = "Choice",
+    variants = [left, right],
+    params = [],
+    rows = []
+  }
+  let f =
+    CoreFn {
+      name = "main",
+      variables = [],
+      params = [],
+      rows = [],
+      row = [],
+      body = body
+    }
+  let Ok(index) = function_index([f]) else false
+  let table = Contracts {
+    data = map_from_list([(d.name, d)]),
+    builtins = map_from_list([("ParseFloat", parse_float())])
+  }
+  match verify_against(Some(table), index, f) of
+    Ok(_) => true
+    Err(_) => false
+
+fn choose(v, arms) =
+  Comp { result = TInt, node = Switch(Packed(v, [], []), arms) }
+
+fn arm(v) =
+  (Unpack(v, [], []), Comp { result = TInt, node = Return(IntVal(0)) })
+
+test fn constructors_and_coverage() =
+  let both = [arm(left), arm(right)]
+  expect_equal(true, valid(choose(left, both)))
+  expect_equal(false, valid(choose({ left | tag = 1 }, both)))
+  expect_equal(false, valid(choose(left, [arm(left)])))
+  expect_equal(false, valid(choose(left, [arm(left), arm(left), arm(right)])))
+  expect_equal(false, valid(choose(left, [
+      arm(left),
+      arm({ right | symbol = "A" }),
+    ])))
+
+test fn primitive_contracts() =
+  let real = parse_float()
+  let forged = { real | result = TInt }
+  expect_equal(
+      true,
+      valid(Comp { result = TFloat, node = BuiltinCall(real, [TextVal("1")]) }),
+    )
+  expect_equal(
+      false,
+      valid(Comp { result = TInt, node = BuiltinCall(forged, [TextVal("1")]) }),
+    )

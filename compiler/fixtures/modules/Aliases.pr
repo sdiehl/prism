@@ -1,0 +1,3 @@
+import Trees as T
+
+fn print_tree(x : T.Tree(String)) = show(x)

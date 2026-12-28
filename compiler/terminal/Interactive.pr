@@ -1,0 +1,815 @@
+-- | The interpreter owns checked definitions, executable Core and runtime values.
+import FirstEdit (start_edit)
+import System.Terminal (
+  Input, read_input, Line, EndOfInput, Interrupted, InputError
+)
+import Syntax.Parse (parse_source, parse_expr_source)
+import Syntax.Ast (
+  IDecl, IImport, IData, Item, EVar, ISynonym, IClass, Expr, Sp, Ctor,
+  CPositional, CRecord
+)
+import Syntax.Format (unparse_expr, unparse_ty, unparse_item)
+import Syntax.Walk (expr_universe)
+import Syntax.Format.Text (escape_str)
+import Stage0 (compiler_version)
+import Tool.Diagnostics (diagnostic_page)
+import Data.List (append, filter, filter_map, map, is_nil, replicate, zip)
+import Data.String (
+  split, trim, starts_with, str_slice, ends_with, index_of, contains, str_join,
+  chars, str_of_char
+)
+import Data.Foldable (any, all, length, elem)
+import Path (path)
+import Filesystem (read_text, run_filesystem)
+import Tool.Execution (scratch, launch)
+import Tool.Host (setting, c_compiler)
+import Tool.Package (on_disk, sources_near, folder)
+import Main (prepare_session)
+import Infer.Coverage (
+  Report, LiveBinding, LiveContext, SessionValue, EmitMachine, SessionCore,
+  CheckOnly, Interfaces
+)
+import Solve (show_signature, VThunk, VVar, VMeta)
+import Core.Evaluate (
+  Datum, MText, MTuple, Exited, run_session, stuck_message, function_table
+)
+import Core (CoreFn, core_signature)
+import Execution.Trace (
+  HostRequest, NextLine, NextInteger, Stdout, Stderr, BreakLine, LineInput,
+  IntegerInput, HostInput
+)
+import Tool.Observations (observe_host)
+import Json (JArr, JStr)
+import Data.Map (map_lookup, map_insert, map_empty, map_member, map_to_list)
+import Driver.Policy (Standard, Fast)
+import Backend.Pipeline (link_ir)
+
+type Session = Session {
+  retained: Map(String, CoreFn),
+  types: Bool,
+  effects: Bool,
+  timing: Bool,
+  holes: Bool,
+  llvm: Bool,
+  project: Bool,
+  evaluator: Option((String, LiveContext) -> Result(Report, String)),
+  bindings: Map(String, Datum),
+  slots: Map(String, LiveBinding),
+  code: Option(Submission),
+  declarations: String,
+  choices: List(String),
+  files: List((String, String)),
+  loaded: String,
+  roots: List(String)
+}
+
+type Submission = Submission {
+  renderer: String,
+  binding: LiveBinding,
+  source: String,
+  holes: Bool,
+  ty: String,
+  functions: Map(String, CoreFn)
+}
+
+type Tools = Tools {
+  prelude: List(Item),
+  prepare: (List(String), String) -> Result((String, LiveContext) -> Result(Report, String), String) ! {FileSystem},
+  worker: String,
+  lib: String,
+  binary: String,
+  runtime: String
+}
+
+let newline = 10
+
+fn rest_after(prefix, line) =
+  trim(str_slice(line, byte_len(prefix), byte_len(line)))
+
+fn session_source(s : Session) =
+  str_join("\n", append(map(snd, s.files), [s.declarations]))
+
+fn session_items(s : Session) =
+  match parse_source(session_source(s)) of
+    Ok(items) => items
+    _ => []
+
+fn environment(s : Session, mode) =
+  LiveContext {
+    values = s.bindings,
+    slots = s.slots,
+    retained = s.retained,
+    mode = mode,
+    deferred = s.holes
+  }
+
+fn evaluator(t : Tools, s : Session) =
+  match s.evaluator of
+    Some(run) => Ok(run)
+    None =>
+      let prepare = t.prepare
+      prepare(s.roots, session_source(s))
+
+fn query(t : Tools, s : Session, text, mode) =
+  let run = evaluator(t, s)?
+  let report = run(text, environment(s, mode))?
+  Ok(report.text)
+
+fn result_type(t, s : Session, expr : String) =
+  let text = query(t, s, "fn session_result() = {expr}", Interfaces)?
+  let lines = split(newline, text)
+  let prefix = "session_result : "
+  let named = "{expr} : "
+  let [line] = filter(\(l) -> starts_with(prefix, l), lines)
+  else
+    Err("no inferred result")
+  -- A reference to a polymorphic function instantiates its scheme in
+  -- session_result. Prefer the declaration to retain shared row binders.
+  let ty =
+    match filter(\(l) -> starts_with(named, l), lines) of
+      [decl] if expr /= "session_result" => rest_after(named, decl)
+      _ =>
+        let label = returned_type(rest_after(prefix, line))
+        -- Imported declarations carry their module in the first column.
+        -- Keep the inferred answer for shadowing or ambiguous spellings.
+        let imported = filter(
+            \(l) -> starts_with(named, l),
+            filter_map(visible_signature, lines),
+          )
+        match imported of
+          [decl] if not(map_member(expr, s.slots)) && expr /= "session_result" =>
+            rest_after(named, decl)
+          _ => label
+  Ok(with_effects(s, ty))
+
+fn returned_type(label) =
+  let at = index_of("() -> ", label)
+  if at == 0 || starts_with("forall ", label) && at > 0 then
+    "{str_slice(label, 0, at)}{str_slice(label, at + 6, byte_len(label))}"
+  else
+    label
+
+fn with_effects(s : Session, ty) =
+  if s.effects && not(contains(" ! ", ty)) then
+    "{ty} ! \{\}"
+  else
+    ty
+
+fn quoted(text) = "\"{escape_str(text)}\""
+
+-- No guest effects are performed by inference. Once checked, a submission
+-- runs exactly once with this handler, including reads after partial output.
+fn live_reply(request) =
+  match request of
+    Stdout(text) =>
+      print(text)
+      Ok(None)
+    Stderr(text) =>
+      eprint(text)
+      Ok(None)
+    BreakLine =>
+      println("")
+      Ok(None)
+    NextLine | NextInteger =>
+      match read_input("", []) of
+        Interrupted => Err("interrupted")
+        InputError => Err("cannot read input")
+        EndOfInput => Err("end of input")
+        Line(text) =>
+          if request == NextLine then
+            Ok(Some(LineInput(text)))
+          else
+            let Some(n) = parse_int(trim(text))
+            else
+              Err("read_int requires an integer")
+            Ok(Some(IntegerInput(n)))
+    HostRequest(op, values) =>
+      let answer = observe_host(JArr([JStr(op), JArr(map(JStr, values))]))?
+      Ok(Some(HostInput(answer)))
+
+fn compile_expression(
+  run : (String, LiveContext) -> Result(Report, String),
+  source,
+  live : LiveContext
+) =
+  let request = \(render) -> run("{source}\nfn main() = let answer = session_result() in (answer, {render})\n", live)
+  let shown = request("show(answer)")?
+  let render =
+    if shown.complete then
+      Ok("show(answer)")
+    else
+      let Some(result) = shown.scheme else Err("missing result scheme")
+      match result.body of
+        VThunk(_) => Ok(quoted("<function>"))
+        VVar(_) | VMeta(_) => Ok("show((answer : Unit))")
+        _ => Ok("\"\{answer\}\"")
+  let renderer = render?
+  let checked =
+    if shown.complete then
+      Ok(shown)
+    else
+      request(renderer)
+  let report = checked?
+  let prefix = "session_result : "
+  let line :: _ =
+    filter(\(l) -> starts_with(prefix, l), split(newline, report.text))
+  else
+    Err("no inferred result")
+  let Some(scheme) = report.scheme else Err("missing result scheme")
+  let functions = function_table(report.functions)
+  let Some(signature) = map_lookup("session_result", functions)
+  else
+    Err("missing Core result")
+  Ok(
+      Submission {
+        renderer = renderer,
+        binding = LiveBinding { scheme = scheme, signature = core_signature(signature) },
+        source = source,
+        holes = live.deferred,
+        ty = returned_type(rest_after(prefix, line)),
+        functions = functions
+      },
+    )
+
+fn previous_reference(node : Sp(Expr)) =
+  match node.node of
+    EVar(name) => name == "it"
+    _ => false
+
+fn uses_previous(expr) =
+  if contains("it", expr) then
+    match parse_expr_source(expr) of
+      Ok(tree) => any(previous_reference, expr_universe(tree))
+      Err(_) => false
+  else
+    false
+
+fn interpreted(t : Tools, s : Session, expr : String, name : String) =
+  let run = evaluator(t, s)?
+  let source = "fn session_result() = {expr}"
+  let checked =
+    match s.code of
+      Some(saved) if saved.source == source && saved.holes == s.holes && not(uses_previous(expr)) =>
+        Ok(saved)
+      _ => compile_expression(run, source, environment(s, SessionValue))
+  let code = checked?
+  match run_session(code.functions, s.bindings, 50000000, live_reply) of
+    Err(Exited(n, _)) => Err("program exited {n}")
+    Err(reason) => Err(stuck_message(reason))
+    Ok((MTuple([value, MText(rendered)]), _)) =>
+      let ty = with_effects(s, code.ty)
+      println(if s.types then "{rendered} : {ty}" else rendered)
+      let binding = { code.binding | signature = { code.binding.signature | name = name, row = [] } }
+      let slots = map_insert(name, binding, s.slots)
+      let retained =
+        if name == "it" && not(s.holes) then
+          code.functions
+        else
+          map_empty
+      Ok(
+          { s | bindings = map_insert(name, value, s.bindings), slots = slots, retained = retained, evaluator = Some(run), code = Some(code) },
+        )
+    _ => Err("invalid interpreter result")
+
+fn evaluate(t : Tools, s : Session, expr : String) =
+  if s.llvm then
+    compiled(t, s, expr)
+  else
+    interpreted(t, s, expr, "it")
+
+fn compiled(t : Tools, s : Session, expr : String) =
+  let run = evaluator(t, s)?
+  let code = compile_expression(
+      run,
+      "fn session_result() = {expr}",
+      environment(s, SessionValue),
+    )?
+  let suffix =
+    if s.types then
+      " : {with_effects(s, code.ty)}"
+    else
+      ""
+  let program = "{code.source}\nfn main() =\n  let answer = session_result()\n  let rendered = {code.renderer}\n  println(concat(rendered, {quoted(suffix)}))"
+  let ir = query(t, s, program, EmitMachine(Standard, Fast, false))?
+  let cc = c_compiler()?
+  link_ir(t.runtime, t.binary, cc, "-O0", Some(ir))?
+  let status = launch(t.binary, [])?
+  if status == 0 then
+    Ok(s)
+  else
+    Err("program exited {status}")
+
+let verbs =
+  [
+      "help",
+      "load",
+      "quit",
+      "reload",
+      "type",
+      "kind",
+      "info",
+      "browse",
+      "edit",
+      "explain",
+      "core",
+      "set",
+    ]
+
+let commands = map(\(name) -> ":{name}", verbs)
+
+fn completion(item) =
+  match item of
+    IDecl { decl = d, .. } if d.name /= "main" => Some(d.name)
+    _ => None
+
+fn choices(items, previous) = append(filter_map(completion, items), previous)
+
+fn declares_main(item) =
+  match item of
+    IDecl { decl = d, .. } => d.name == "main"
+    _ => false
+
+fn accept(t : Tools, s : Session) =
+  let run = evaluator(t, s)?
+  let _checked = run("", environment(s, CheckOnly))?
+  Ok({ s | evaluator = Some(run) })
+
+fn load_file(t : Tools, name, s : Session) =
+  if name == "" || not(file_exists(name)) then
+    Err("expected a source file")
+  else
+    let Ok(p) = path(name) else Err("invalid path")
+    let Ok(text) = run_filesystem(\() -> read_text(p))
+    else
+      Err("cannot read {name}")
+    let Ok(items) = parse_source(text) else Err("cannot parse {name}")
+    let roots = on_disk(t.worker, t.lib, \() -> sources_near(name))?
+    let source =
+      match filter(declares_main, items) of
+        [IDecl { decl = d, .. }] =>
+          let before = str_slice(text, 0, d.span.lo)
+          let after = str_slice(text, d.span.hi, byte_len(text))
+          "{before}\n{after}"
+        _ => text
+    -- Keep prompt declarations separate so reload replaces only this file.
+    let files =
+      append(filter(\(f) -> fst(f) /= name, s.files), [(name, source)])
+    let next = { s | evaluator = None, retained = map_empty, code = None, files = files, loaded = name, roots = Cons(folder(name), append(roots, s.roots)) }
+    let checked = accept(t, next)?
+    println("ok")
+    Ok({ checked | choices = choices(session_items(checked), commands) })
+
+-- Package discovery evaluates project manifests. Wait until an import
+-- actually needs the search path and retain it for subsequent submissions.
+fn project_session(t : Tools, s : Session) =
+  if s.project then
+    Ok(s)
+  else
+    let roots = on_disk(t.worker, t.lib, \() -> sources_near("."))?
+    Ok({ s | roots = append(s.roots, roots), project = true })
+
+fn is_import(item) =
+  match item of
+    IImport { .. } => true
+    _ => false
+
+fn submission(t, s : Session, line) =
+  match parse_source(line) of
+    Ok(items) if any(declares_main, items) =>
+      Err("main is reserved for the session")
+    Ok([IDecl { decl = d, declkind = kind, .. }]) if kind == "const" && not(s.llvm) =>
+      if (d.name == "it"
+          || d.name == "session_result"
+          || any(\(i) -> completion(i) == Some(d.name), session_items(s))) then
+        Err("reserved session name")
+      else
+        let expr =
+          match d.ret of
+            Some(ty) => "({unparse_expr(d.body)} : {unparse_ty(ty)})"
+            None => unparse_expr(d.body)
+        let bound = interpreted(t, s, expr, d.name)?
+        Ok({ bound | code = None, choices = Cons(d.name, s.choices) })
+    Ok(first :: more) =>
+      let context =
+        if any(is_import, Cons(first, more)) then
+          project_session(t, s)
+        else
+          Ok(s)
+      let active = context?
+      let next = { active | evaluator = None, retained = map_empty, code = None, declarations = "{s.declarations}\n{line}", choices = choices(Cons(first, more), s.choices) }
+      let next = accept(t, next)?
+      match first of
+        IDecl { decl = d, declkind = kind, .. } if kind == "const" =>
+          if next.llvm then
+            compiled(t, next, d.name)
+          else
+            interpreted(t, next, d.name, d.name)
+        IImport { path = parts, .. } =>
+          println("Imported {str_join(".", parts)} successfully")
+          Ok(next)
+        _ =>
+          println("ok")
+          Ok(next)
+    _ =>
+      match parse_expr_source(line) of
+        Ok(_) => evaluate(t, s, line)
+        Err(_) => Err("expected an expression or declaration")
+
+fn declared(item) =
+  match item of
+    IData { name = n, params = ps, .. } | ISynonym { name = n, params = ps, .. } =>
+      Some((n, length(ps)))
+    IClass { name = n, .. } => Some((n, 1))
+    _ => None
+
+fn kind(s : Session, name : String) =
+  let known = [
+      ("Int", 0),
+      ("Bool", 0),
+      ("String", 0),
+      ("Float", 0),
+      ("Char", 0),
+      ("Unit", 0),
+      ("I64", 0),
+      ("U64", 0),
+      ("Buf", 0),
+      ("List", 1),
+      ("Option", 1),
+      ("Result", 2),
+      ("Map", 2),
+      ("Set", 1),
+    ]
+  let items = session_items(s)
+  match (filter(\(p) -> fst(p) == name, append(filter_map(declared, items), known))) of
+    [] => Err("'{name}' is not a known type")
+    (_, arity) :: _ =>
+      Ok("{name} : {str_join(" -> ", replicate(arity + 1, "*"))}")
+
+fn exposed(owner : String, name : String, row : String) =
+  match split(9, row) of
+    [m, line] if (owner == "" || m == owner) && (name == "" || starts_with("{name} : ", line)) =>
+      Some("{m}.{line}")
+    _ => None
+
+fn constructor_info(c : Ctor, owner : String, result : String) =
+  let (types, fields) =
+    match c.shape of
+      CPositional(args) => (args, "")
+      CRecord(fs) =>
+        let names = str_join(", ", map(\(field) -> field.name, fs))
+        (map(\(field) -> field.ty, fs), "\n  fields: {names}")
+  let args =
+    if is_nil(types) then
+      ""
+    else
+      "({str_join(", ", map(unparse_ty, types))}) -> "
+  "constructor of {owner}: {args}{result}{fields}"
+
+fn data_info(name, item : Item) =
+  match item of
+    IClass { name = n, .. } if n == name => Some(trim(unparse_item(item)))
+    IData { name = n, params = ps, ctors = cs, .. } =>
+      let head =
+        if is_nil(ps) then
+          n
+        else
+          "{n}({str_join(", ", ps)})"
+      if n == name then
+        Some("type {head} = {str_join(" | ", map(\(c) -> c.name, cs))}")
+      else
+        match filter(\(c) -> c.name == name, cs) of
+          [c] => Some(constructor_info(c, n, head))
+          _ => None
+    _ => None
+
+fn info(t : Tools, s : Session, name) =
+  match (filter_map(
+        \(item) -> data_info(name, item),
+        append(session_items(s), t.prelude),
+      )) of
+    line :: _ => Ok(line)
+    [] => describe(t, s, "", name)
+
+fn visible_signature(row) =
+  match split(9, row) of
+    [_, line] => Some(line)
+    [line] if line /= "" && not(starts_with("main :", line)) => Some(line)
+    _ => None
+
+fn describe(t : Tools, s : Session, owner, name) =
+  let response =
+    if owner == "" || owner == "Base" then
+      query(t, s, "fn main() = ()", Interfaces)
+    else
+      let prepare = t.prepare
+      let inspect = prepare(s.roots, "import {owner}")?
+      let report = inspect("fn main() = ()", environment(s, Interfaces))?
+      Ok(report.text)
+  let api = response?
+  let bindings = map(
+      \(p) -> "{fst(p)} : {show_signature(snd(p).scheme, [])}",
+      map_to_list(s.slots),
+    )
+  let rows = append(bindings, split(newline, api))
+  let local = filter(\(l) -> starts_with("{name} : ", l), rows)
+  let matches =
+    if owner == "" && name == "" then
+      sort(filter_map(visible_signature, rows))
+    elif owner == "" && not(is_nil(local)) then
+      local
+    else
+      filter_map(\(row) -> exposed(owner, name, row), rows)
+  if not(is_nil(matches)) then
+    Ok(str_join("\n", matches))
+  elif owner /= "" then
+    Ok("no public bindings in {owner}")
+  else
+    Err("'{name}' is not in scope")
+
+fn settings(s : Session) =
+  let on = \(v) -> if v then "on" else "off"
+  println(str_join("\n", [
+      "options (:set +x to enable, -x to disable):",
+      "  +t  types    show the inferred type and effects  [{on(s.types)}]",
+      "  +e  effects  show empty effect rows              [{on(s.effects)}]",
+      "  +s  timing   show evaluation time                [{on(s.timing)}]",
+      "  +h  holes    defer typed holes to runtime faults [{on(s.holes)}]",
+      "  backend      {if s.llvm then "llvm" else "interpreter"}",
+    ]))
+  Ok(s)
+
+fn toggle(s : Session, flag : String) =
+  let on = starts_with("+", flag)
+  let keys = rest_after(if on then "+" else "-", flag)
+  if (not(on || starts_with("-", flag))
+      || keys == ""
+      || not(all(\(c) -> elem(c, ['t', 'e', 's', 'h']), chars(keys)))) then
+    Err("expected :set [+-]tesh")
+  else
+    Ok(
+        { s | types = if contains("t", keys) then on else s.types, effects = if contains("e", keys) then on else s.effects, timing = if contains("s", keys) then on else s.timing, holes = if contains("h", keys) then on else s.holes },
+      )
+
+fn edit(t : Tools, s : Session, arg : String) =
+  let name =
+    if arg /= "" then
+      arg
+    elif s.loaded /= "" then
+      s.loaded
+    else
+      "{t.binary}.pr"
+  -- A scratch file is a new file segment. Copying prompt declarations
+  -- into it would define them a second time on load.
+  let fallback =
+    if getenv("PRISM_STDERR_TTY") == "1" then
+      "vi"
+    else
+      ""
+  let editor = setting("VISUAL", setting("EDITOR", fallback))
+  if editor == "" then
+    Err("set VISUAL or EDITOR to an executable")
+  else
+    let status = launch(editor, [name])?
+    if status == 0 then
+      load_file(t, name, s)
+    else
+      Err("editor exited {status}")
+
+fn inspect(t : Tools, s : Session, verb : String, arg : String) =
+  if verb == "type" then
+    let ty = result_type(t, s, arg)?
+    Ok("{arg} : {ty}")
+  elif verb == "kind" then
+    kind(s, arg)
+  elif verb == "info" then
+    info(t, s, arg)
+  elif verb == "browse" then
+    match describe(t, s, arg, "") of
+      Err(_) if arg /= "" && not(s.project) =>
+        let active = project_session(t, s)?
+        describe(t, active, arg, "")
+      result => result
+  elif verb == "core" then
+    let expr =
+      if arg == "" then
+        "()"
+      else
+        arg
+    query(t, s, "fn main() = {expr}", SessionCore(arg /= ""))
+  elif verb == "explain" then
+    match diagnostic_page(arg) of
+      Some(page) => Ok(page)
+      _ => Err("unknown diagnostic {arg}")
+  else
+    Ok(str_join("\n", [
+        "Enter a declaration or expression. The last result is it.",
+        "",
+        "  :type EXPR        show the inferred type and effects (also :t)",
+        "  :kind TYPE        show the kind of a type constructor",
+        "  :info NAME        describe a binding, type, constructor or class",
+        "  :browse [MODULE]  list visible bindings or a module’s exports",
+        "  :core [EXPR]      show Core for the session or an expression",
+        "  :explain CODE     explain a diagnostic",
+        "",
+        "  :load FILE        load declarations from a file",
+        "  :reload           reload the active file",
+        "  :edit [FILE]      open $VISUAL or $EDITOR and load the result",
+        "  :\{ ... :\}         enter a multiline block",
+        "",
+        "  :set              list options and their current values",
+        "  :set [+-]tesh     toggle types, effects, timing or holes",
+        "  :set backend MODE select interpreter or llvm",
+        "                    LLVM compilation requires explicit selection",
+        "  :help, :?         show this help",
+        "  :quit             leave the session",
+        "",
+        "  let x = EXPR      evaluate once and bind the result",
+        "  EXPR              evaluate and bind the result to it",
+        "  import, fn, type, class and instance add declarations",
+        "",
+        "Unambiguous prefixes work, for example :t, :r and :q.",
+      ]))
+
+fn options(s : Session, words : List(String)) : Result(Session, String) =
+  match words of
+    [] => Ok(s)
+    [flag, mode] if flag == "backend" && mode == "interpreter" =>
+      Ok({ s | llvm = false })
+    [flag, mode] if flag == "backend" && mode == "llvm" =>
+      Ok({ s | llvm = true })
+    flag :: _ if flag == "backend" =>
+      Err("expected :set backend interpreter or :set backend llvm")
+    word :: rest =>
+      let next = toggle(s, word)?
+      options(next, rest)
+
+fn entry(t, s : Session, line) =
+  if not(starts_with(":", line)) then
+    submission(t, s, line)
+  else
+    let first :: _ = split(32, line) else Err("expected command")
+    let arg = rest_after(first, line)
+    let matches =
+      if first == ":?" then
+        ["help"]
+      else
+        filter(\(v) -> starts_with(rest_after(":", first), v), verbs)
+    let [verb] = matches
+    else
+      if is_nil(matches) then
+        Err("unknown command `{first}` (:help for the list)")
+      else
+        Err("ambiguous `{first}`: :{str_join(", :", matches)}")
+    if verb == "load" then
+      if arg == "" then
+        Err("usage: :load <file>")
+      else
+        load_file(t, arg, s)
+    elif verb == "reload" then
+      if s.loaded == "" then
+        Err("no active file; load one with :load <file>")
+      else
+        load_file(t, s.loaded, s)
+    elif verb == "edit" then
+      edit(t, s, arg)
+    elif verb == "set" then
+      if arg == "" then
+        settings(s)
+      else
+        let next = options(s, filter(\(word) -> word /= "", split(32, arg)))?
+        if s.holes /= next.holes && session_source(s) /= "" then
+          accept(t, { next | code = None, retained = map_empty })
+        else
+          Ok(next)
+    else
+      let response = inspect(t, s, verb, arg)?
+      println(response)
+      Ok(s)
+
+fn incomplete(line : String) =
+  ends_with("=", line)
+    || ends_with("->", line)
+    || ends_with(" of", line)
+    || ends_with(" then", line)
+    || ends_with(" else", line)
+    || ends_with("(", line)
+    || ends_with("[", line)
+    || ends_with(",", line)
+
+fn more(text : String, block : Bool) : Input ! {IO} =
+  match read_input("    | ", []) of
+    Line(raw) =>
+      if (block && trim(raw) == ":\}" || not(block) && trim(raw) == "") then
+        Line(text)
+      else
+        let next =
+          if text == "" then
+            raw
+          else
+            "{text}\n{raw}"
+        if block || incomplete(trim(next)) then
+          more(next, block)
+        else
+          Line(next)
+    other => other
+
+fn read_entry(s : Session, first : Option(Input)) =
+  let input =
+    match first of
+      Some(line) => line
+      None => read_input("prism> ", s.choices)
+  match input of
+    Line(raw) if trim(raw) == ":\{" => more("", true)
+    Line(raw) if incomplete(trim(raw)) => more(raw, false)
+    other => other
+
+fn prompt(t : Tools, s : Session, first) =
+  match read_entry(s, first) of
+    InputError => Err("cannot read REPL input")
+    EndOfInput => Ok(())
+    Interrupted => prompt(t, s, None)
+    Line(raw) =>
+      let line = trim(raw)
+      if starts_with(":q", line) && starts_with(line, ":quit") then
+        Ok(())
+      elif line == "" then
+        prompt(t, s, None)
+      else
+        let start = prim_mono_now()
+        let outcome = entry(t, s, line)
+        if s.timing then
+          println("{(prim_mono_now() - start) / 1000000} ms")
+        match outcome of
+          Ok(next) => prompt(t, next, None)
+          Err(reason) =>
+            eprintln(reason)
+            prompt(t, s, None)
+
+fn banner() =
+  let lines = [
+      "     /\\     prism interactive compiler",
+      "    /  \\    version {compiler_version}",
+      "   /    \\   prelude loaded",
+      "  /======\\  type :help for commands, :quit to quit",
+    ]
+  let colors = ["31", "33", "32", "36"]
+  let esc = str_of_char(chr(27))
+  map(
+      \(pair) -> if getenv("NO_COLOR") == "" then println("{esc}[{fst(pair)}m{snd(pair)}{esc}[0m") else println(snd(pair)),
+      zip(colors, lines),
+    )
+  ()
+
+fn repl(quiet) =
+  if not(quiet) && getenv("PRISM_STDERR_TTY") == "1" then
+    banner()
+  else
+    println("prism {compiler_version} | :help for commands")
+  let home = getenv("PRISM_HOME")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  scratch() fn(dir)
+    let file = "{dir}/Session.pr"
+    let finish = start_edit("prism> ", commands)
+    let (prelude, prepare) = prepare_session(file, lib)?
+    let run = prepare(["."], "")?
+    let tools =
+      Tools {
+        prelude = prelude,
+        worker = worker,
+        lib = lib,
+        prepare = prepare,
+        binary = "{dir}/program",
+        runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+      }
+    prompt(
+        tools,
+        Session {
+          retained = map_empty,
+          types = true,
+          effects = false,
+          timing = false,
+          holes = false,
+          llvm = false,
+          project = false,
+          evaluator = Some(run),
+          bindings = map_empty,
+          slots = map_empty,
+          code = None,
+          declarations = "",
+          choices = commands,
+          files = [],
+          loaded = "",
+          roots = ["."]
+        },
+        Some(finish()),
+      )
+
+fn main() = session_entry(not(is_nil(args())))
+
+pub fn session_entry(quiet) =
+  match repl(quiet) of
+    Ok(_) => ()
+    Err(reason) =>
+      eprintln(reason)
+      exit(1)

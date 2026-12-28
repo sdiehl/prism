@@ -1,0 +1,10 @@
+Main.pr: error[E1022]: Main.main: type mismatch: expected Int, got String
+  ╭─[ Main.pr:1:19 ]
+1 │ fn main() : Int = "oops"
+  │                   ───┬──
+  │                      ╰─ here
+  │             ─┬─
+  │              ╰─ expected here
+──╯
+note: The return annotation fixes the type of this expression.
+help: Change the expression or update the return type.

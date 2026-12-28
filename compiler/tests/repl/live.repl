@@ -1,0 +1,21 @@
+println("foo")
+println("foo")
+let _ = println("effect") in 21
+it + it
+let once = let _ = println("binding") in 10
+once + once
+read_line()
+hello
+it
+type Custom = Example(Int)
+:{
+instance customShow : Show(Custom)
+  fn show(x) = "decorative"
+:}
+Example(42)
+match it of { Example(n) => n + 1 }
+None
+Ok(3)
+exit(7)
+2 + 3
+:q

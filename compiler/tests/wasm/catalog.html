@@ -1,0 +1,29 @@
+<title>Prism playground catalog</title>
+<script type="module">
+import init, {run} from "./legacy/prism.js";
+import {createRunner} from "./pkg/runner.mjs";
+const report = result => fetch("/", {method: "POST", body: JSON.stringify(result)});
+const runner = createRunner(90000);
+try {
+  await init();
+  const examples = await (await fetch("examples.json")).json();
+  for (const [name, source] of Object.entries(examples)) {
+    const {code, stdout, stderr, ms, memoryBytes, compileMs, runMs, phase} = await runner.run(source);
+    const start = performance.now();
+    let expected;
+    try {
+      expected = run(source);
+    } catch (error) {
+      await report({name, ok: false, legacyError: String(error)});
+      continue;
+    }
+    const legacyMs = performance.now() - start;
+    const ok = phase === "execute" && !code && !stderr && stdout === expected;
+    await report(ok ? {name, ok, ms, legacyMs, compileMs, runMs, memoryBytes} : {name, ok, ms, code, stderr: stderr.slice(0, 500),
+      actual: stdout.slice(0, 300), expected: expected.slice(0, 300)});
+  }
+} finally {
+  runner.stop();
+  await report(null);
+}
+</script>

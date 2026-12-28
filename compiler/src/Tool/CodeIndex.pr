@@ -1,0 +1,293 @@
+-- | Derive documentation and changes from checked definition addresses.
+import Semantic.Namespace (Project, Artifact, artifacts, namespace_root)
+import Store.Object (scheme)
+import Common.Refusal (attempt, reject)
+import Tool.Library (Library, Source, imported, signatures, project_units)
+import Syntax.Ast (IDecl)
+import Syntax.Parse (parse_source)
+import Rules (rl_item_span)
+import Data.List (map, filter_map, concat_map, append, filter, reverse)
+import Data.Foldable (length, any)
+import Data.Map (map_from_list, map_lookup, map_lookup_default)
+import Data.String (
+  starts_with, ends_with, str_join, str_slice, index_of, split, trim
+)
+import Path (path, stem)
+import Json (encode, JObj, JStr, JArr, JInt, JNull)
+import Tool.Host (ensure_dir)
+import Tool.Atomic (publish_text)
+import Stage0 (compiler_version)
+
+let short_width = 16
+
+let comma = 44
+
+let dot = 46
+
+let signature_separator = " : "
+
+fn location(item) =
+  match item of
+    IDecl { decl = d, .. } =>
+      Some((d.name, (rl_item_span(item).lo, rl_item_span(item).hi)))
+    _ => None
+
+fn effects(sig : String) =
+  let start = index_of(" ! \{", sig)
+  if start < 0 then
+    ""
+  else
+    str_slice(sig, start + byte_len(" ! "), byte_len(sig))
+
+fn definition(context, names, address, sig, refs) =
+  let (identity, name) = names
+  let (title, raw, spans, hide) = context
+  let (source, span) =
+    match map_lookup(name, spans) of
+      None => (JNull, JNull)
+      Some((lo, hi)) =>
+        let fragment =
+          if hide then
+            JNull
+          else
+            JStr(str_slice(raw, lo, hi))
+        (fragment, JObj([("start", JInt(lo)), ("end", JInt(hi))]))
+  JObj([
+      ("id", JStr(identity)),
+      ("name", JStr(name)),
+      ("module", JStr(title)),
+      ("kind", JStr("value")),
+      ("hash", JStr(address)),
+      ("ty", JStr(sig)),
+      ("effects", JStr(effects(sig))),
+      ("source", source),
+      ("span", span),
+      ("refs", JArr(map(JStr, refs))),
+      ("tokens", JStr("")),
+      ("types", JStr("")),
+      ("ty_tokens", JStr("")),
+      ("ty_refs", JArr([])),
+      ("eff_tokens", JStr("")),
+      ("eff_refs", JArr([])),
+    ])
+
+fn artifact_row(c, a : Artifact, name) =
+  definition(c, (a.name, name), a.address, a.signature, a.calls)
+
+fn row(entry, contexts, a : Artifact) =
+  match reverse(split(dot, a.name)) of
+    name :: parts if length(parts) > 0 =>
+      let owner = str_join(".", reverse(parts))
+      match map_lookup(owner, contexts) of
+        Some(c) => artifact_row(c, a, name)
+        None => artifact_row((owner, "", map_from_list([]), true), a, name)
+    _ => artifact_row(entry, a, a.name)
+
+fn edges(a : Artifact) =
+  let edge = \(kind) -> \(target) -> JObj([("kind", JStr(kind)), ("from", JStr(a.name)), ("to", JStr(target))])
+  let eff = effects(a.signature)
+  let labels =
+    if byte_len(eff) <= byte_len("\{\}") then
+      []
+    else
+      split(comma, str_slice(eff, 1, byte_len(eff) - 1))
+  append(
+      map(edge("calls"), a.calls),
+      map(\(label) -> edge("performs")(trim(label)), labels),
+    )
+
+fn document(file, raw, project : Project, hide, roots) =
+  let Ok(items) = parse_source(raw) else Err("cannot parse {file}")
+  let Ok(p) = path(file) else Err("invalid path")
+  let Some(title) = stem(p) else Err("missing module name")
+  let contract = attempt(\() -> namespace_root(project))?
+  let envelope = JObj([
+      ("format", JStr("prism-index-v1")),
+      ("scheme", JStr(scheme)),
+      ("compiler", JStr(compiler_version)),
+      ("contract", JStr(contract)),
+      ("title", JStr(title)),
+      ("tests", JStr("empty")),
+    ])
+  let units = project_units(file, raw, roots)?
+  let contexts = attempt(
+      \() -> map_from_list(map(\(u : Source) -> (u.name, context(u, hide)), units)),
+    )?
+  let entry = Source { name = title, file = file, relative = file, raw = raw }
+  let local = (title, raw, map_from_list(filter_map(location, items)), hide)
+  Ok(encode(JObj([
+      ("envelope", envelope),
+      ("modules", JArr(map(\(u) -> module_row(u, hide), entry :: units))),
+      (
+          "defs",
+          JArr(
+              map(
+                  \(a : Artifact) -> row(local, contexts, a),
+                  project.definitions,
+                ),
+            ),
+        ),
+      ("edges", JArr(concat_map(edges, project.definitions))),
+      ("builtins", JArr([])),
+      ("token_classes", JArr(map(JStr, ["kw", "op", "num", "ty", "ctor"]))),
+      ("type_table", JArr([])),
+    ])))
+
+fn module_row(u : Source, hide) =
+  JObj([
+      ("dotted", JStr(u.name)),
+      ("path", JStr(u.relative)),
+      ("source", if hide then JNull else JStr(u.raw)),
+    ])
+
+fn context(u : Source, hide) =
+  let Ok(items) = parse_source(u.raw) else reject("cannot parse {u.file}")
+  (u.name, u.raw, map_from_list(filter_map(location, items)), hide)
+
+fn member(c, prefix, a : Artifact) =
+  if starts_with(prefix, a.name) then
+    let name = str_slice(a.name, byte_len(prefix), byte_len(a.name))
+    if index_of(".", name) >= 0 then
+      None
+    else
+      Some(artifact_row(c, a, name))
+  else
+    None
+
+fn members(u : Source, hide, defs) =
+  let c = context(u, hide)
+  filter_map(\(a) -> member(c, "{u.name}.", a), defs)
+
+-- The reference worker exports checked signatures, not semantic-store objects.
+-- Keep these hashes in their own domain so diff cannot mistake them for Core.
+fn reference_row(c, owner : String, line : String) =
+  let pos = index_of(signature_separator, line)
+  let name = str_slice(line, 0, pos)
+  let sig = str_slice(line, pos + byte_len(signature_separator), byte_len(line))
+  let (_, raw, spans, _) = c
+  let text =
+    match map_lookup(name, spans) of
+      Some((i, j)) => str_slice(raw, i, j)
+      _ => ""
+  let h = buf_hash(buf_of_string(encode(JArr([JStr(line), JStr(text)]))))
+  definition(c, ("{owner}.{name}", name), h, sig, [])
+
+fn reference_rows(u : Source, hide, table) =
+  let c = context(u, hide)
+  map(
+      \(line) -> reference_row(c, u.name, line),
+      map_lookup_default(u.name, [], table),
+    )
+
+fn collected(lib : Library, hide) =
+  if lib.standard then
+    let table = signatures(lib)?
+    let rows = attempt(
+        \() -> concat_map(\(u) -> reference_rows(u, hide, table), lib.units),
+      )?
+    let hashes = map(
+        \(u : Source) -> "{u.name} {buf_hash(buf_of_string(u.raw))}",
+        lib.units,
+      )
+    Ok((
+        "prism-source-v1",
+        "Standard Library",
+        buf_hash(buf_of_string(str_join("\n", hashes))),
+        rows,
+        [],
+      ))
+  else
+    let text = imported(lib, "semantic-bundle")?
+    let project = attempt(\() -> artifacts(text))?
+    let defs = filter(\(a : Artifact) -> a.name /= "main", project.definitions)
+    let rows = attempt(\() -> concat_map(\(u) -> members(u, hide, defs), lib.units))?
+    let title =
+      match lib.units of
+        [u] => u.name
+        _ => "Project"
+    let contract = attempt(\() -> namespace_root({ project | definitions = defs }))?
+    Ok((scheme, title, contract, rows, concat_map(edges, defs)))
+
+fn expanded(lib : Library) =
+  match lib.units of
+    [entry] if not(lib.standard) =>
+      let units = project_units(entry.file, entry.raw, lib.roots)?
+      Ok({ lib | units = entry :: units })
+    _ => Ok(lib)
+
+-- | Encode a library index, optionally omitting source text.
+pub fn library_index(input : Library, hide) =
+  let lib = expanded(input)?
+  let (kind, title, contract, defs, links) = collected(lib, hide)?
+  let env = JObj([
+      ("format", JStr("prism-index-v1")),
+      ("scheme", JStr(kind)),
+      ("compiler", JStr(compiler_version)),
+      ("contract", JStr(contract)),
+      ("title", JStr(title)),
+      ("tests", JStr("empty")),
+    ])
+  Ok(encode(JObj([
+      ("envelope", env),
+      ("modules", JArr(map(\(u) -> module_row(u, hide), lib.units))),
+      ("defs", JArr(defs)),
+      ("edges", JArr(links)),
+      ("builtins", JArr([])),
+      ("token_classes", JArr([])),
+      ("type_table", JArr([])),
+    ])))
+
+-- | Check mode never creates output directories.
+pub fn source_index(
+  file : String,
+  text : String,
+  hide : Bool,
+  roots : List(String)
+) : Result(String, String) ! {Env, FileSystem} =
+  let project = attempt(\() -> artifacts(text))?
+  document(file, read_file(file), project, hide, roots)
+
+-- | Check or publish the index without overwriting any source file.
+pub fn write_index(files : List(String), contents, output : String, check) =
+  if ends_with(".pr", output) || any(\(f) -> output == f, files) then
+    Err("refusing to overwrite source {output}")
+  elif check then
+    if file_exists(output) && read_file(output) == contents then
+      Ok(())
+    else
+      Err("stale index {output}")
+  elif output == "-" then
+    Ok(println(contents))
+  else
+    let ready =
+      if output == "target/index.json" then
+        ensure_dir("target")
+      else
+        Ok(())
+    ready?
+    publish_text(output, contents)
+
+fn short(h) = str_slice(h, 0, short_width)
+
+fn unmatched(xs, other, marker : String) =
+  let missing = \(a : Artifact) -> match map_lookup(a.name, other) of { None => Some("  {marker} {a.name}  {short(a.address)}"), _ => None }
+  filter_map(missing, xs)
+
+-- | Whole definition identities include the dependency closure.
+pub fn source_diff(before, after) =
+  let old = attempt(\() -> artifacts(before))?
+  let new = attempt(\() -> artifacts(after))?
+  let entries = \(p : Project) -> map_from_list(map(\(a : Artifact) -> (a.name, a.address), p.definitions))
+  let prior = entries(old)
+  let added = unmatched(new.definitions, prior, "+")
+  let removed = unmatched(old.definitions, entries(new), "-")
+  let change = \(a : Artifact) -> match map_lookup(a.name, prior) of { Some(h) if h /= a.address => Some("  ~ {a.name}  {short(h)} -> {short(a.address)}"), _ => None }
+  let changed = filter_map(change, new.definitions)
+  let same = length(new.definitions) - length(added) - length(changed)
+  println(
+      "diff: {length(changed)} changed, {length(added)} added, {length(removed)} removed, {same} unchanged",
+    )
+  let lines = append(changed, append(added, removed))
+  if length(lines) > 0 then
+    println(str_join("\n", lines))
+  Ok(())

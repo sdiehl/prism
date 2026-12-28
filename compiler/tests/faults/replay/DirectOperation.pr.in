@@ -1,0 +1,5 @@
+import Data.String.Builder (stream_string, write)
+import Control.Writer (exec_writer, tell)
+
+fn main() =
+  println(concat_all(exec_writer(\() -> stream_string(tell, \() -> write("ok")))))

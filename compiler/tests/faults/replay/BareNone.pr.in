@@ -1,0 +1,5 @@
+fn pick(t : Int) =
+  let x = if t > 0 then None else Some(t)
+  x
+
+fn main() = println(show(pick(0)))

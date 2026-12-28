@@ -1,0 +1,39 @@
+#!/bin/sh
+# Prism intentionally omits argv[0]. Resolve the installation once here.
+set -eu
+bin=$(CDPATH='' cd -P "${0%/*}" && pwd)
+export PRISM_HOME="${PRISM_HOME:-${bin%/*}}"
+# The worker writes to a pipe. Only the launcher sees the real destination.
+if [ -t 2 ]; then PRISM_STDERR_TTY=1; else PRISM_STDERR_TTY=0; fi
+export PRISM_STDERR_TTY
+case "${1-} ${2-}" in
+    "pkg publish"|"patch serve"|"patch apply"|"patch commit"|"patch discard")
+        case "$2:$#" in
+            apply:5|commit:4|discard:4)
+                if [ -d "$3/index" ]; then
+                    exec "$bin/store-host" lock "$3/index" "$bin/compiler" "$@"
+                fi ;;
+            apply:6|commit:5|discard:5)
+                if [ "$3" = --root ] && [ -d "$4/index" ]; then
+                    exec "$bin/store-host" lock "$4/index" "$bin/compiler" "$@"
+                fi ;;
+        esac
+        root=${PRISM_STORE_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/prism/store}
+        for arg do
+            if [ "$arg" = --help ] || [ "$arg" = -h ]; then exec "$bin/compiler" "$@"; fi
+        done
+        if [ ! -L "$root" ] && [ ! -L "$root/index" ]; then
+            mkdir -p "$root/index"
+            exec "$bin/store-host" lock "$root/index" "$bin/compiler" "$@"
+        fi ;;
+    "store gc")
+        root=${PRISM_STORE_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/prism/store}
+        for arg do
+            if [ "$arg" = --dry-run ]; then exec "$bin/compiler" "$@"; fi
+        done
+        if [ -f "$root/VERSION" ] && [ ! -L "$root" ]; then
+            mkdir -p "$root/index"
+            exec "$bin/store-host" lock "$root/index" "$bin/compiler" "$@"
+        fi ;;
+esac
+exec "$bin/compiler" "$@"

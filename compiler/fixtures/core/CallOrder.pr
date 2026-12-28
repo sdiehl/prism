@@ -1,0 +1,5 @@
+fn make() =
+  println("make")
+  \(x : Int, y : Int) -> let _ = println("apply") in x + y
+
+fn main() = println(make()(let _ = println("arg") in 1, 2))

@@ -1,0 +1,159 @@
+-- | Local contractions over already evaluated operands.
+import Core (..)
+import Control.Rewrite (rw_apply)
+import Data.List (..)
+import Data.Foldable (all, elem, length)
+import Optimize.Facts (inspect, uses)
+import Data.Name (bound_name)
+import Optimize.Constants (Number, Truth, immediate, fold_int)
+
+-- | A typed expression with the same answer as its last computation.
+pub fn bind_value(x : Local, v : Value, body : Comp) =
+  let rhs = Comp { result = x.ty, node = Return(v) }
+  Comp { result = body.result, node = Bind(rhs, x, body) }
+
+-- | Beta reduction binds each actual once. A later pass can propagate
+-- constants without copying a closure into every use of a parameter.
+pub fn apply_values(xs : List(Local), vs : List(Value), body : Comp) =
+  foldr(\(p, k) -> bind_value(fst(p), snd(p), k), body, zip(xs, vs))
+
+fn literal(c : Comp, result) =
+  match result of
+    Some(Number(n)) => Some({ c | node = Return(IntVal(n)) })
+    Some(Truth(b)) => Some({ c | node = Return(BoolVal(b)) })
+    None => None
+
+fn string_builtin(c : Comp, op : BuiltinOp, vs) =
+  match (op.convention, op.name, vs) of
+    (Call, name, [TextVal(s), IntVal(i)]) if name == "ByteAt" =>
+      literal(
+          c,
+          immediate(if i < 0 || i >= byte_len(s) then -1 else byte_at(s, i)),
+        )
+    (Call, name, [TextVal(s)]) if name == "ByteLen" =>
+      literal(c, immediate(byte_len(s)))
+    (Call, name, [TextVal(a), TextVal(b)]) if name == "StrEq" =>
+      literal(c, Some(Truth(a == b)))
+    _ => None
+
+fn field(p : (Option(Local), Value), body : Comp) =
+  match fst(p) of
+    None => body
+    Some(x) => bind_value(x, snd(p), body)
+
+fn select(v : Value, arms : List((Branch, Comp))) : Option(Comp) =
+  match arms of
+    [] => None
+    (pat, body) :: rest =>
+      match (pat, v) of
+        (Otherwise, _) => Some(body)
+        (Whole(x), _) => Some(bind_value(x, v, body))
+        (Split(xs), Product(_, vs)) | (Split(xs), Unboxed(_, vs)) =>
+          Some(apply_values(xs, vs, body))
+        (Unpack(want, _, xs), Packed(got, _, vs)) =>
+          if want.parent == got.parent && want.tag == got.tag then
+            Some(foldr(field, body, zip(xs, vs)))
+          else
+            select(v, rest)
+        _ => None
+
+-- Each output arm is consumed at most once. This keeps the rewrite
+-- linear in output size and preserves fresh identities without cloning.
+fn explicit(arm : (Branch, Comp)) =
+  match fst(arm) of
+    Unpack(_, _, _) => true
+    _ => false
+
+fn select_leaf(c : Comp, arms, seen : List(Int)) =
+  match c.node of
+    Return(Packed(tag, ts, xs)) if not(elem(tag.tag, seen)) =>
+      match select(Packed(tag, ts, xs), arms) of
+        Some(body) => Some((tag.tag :: seen, body))
+        None => None
+    _ => None
+
+fn fuse_arms(
+  inner : List((Branch, Comp)),
+  outer : List((Branch, Comp)),
+  seen : List(Int)
+) : Option(List((Branch, Comp))) =
+  match inner of
+    [] => Some([])
+    (pat, leaf) :: rest =>
+      let Some((next, body)) = select_leaf(leaf, outer, seen) else None
+      let Some(tail) = fuse_arms(rest, outer, next) else None
+      Some((pat, body) :: tail)
+
+-- Each constructor lookup scans the outer arms. Bound both sides.
+let join_limit = 16
+
+-- Only adjacent decisions. Never move an effect, duplicate a default
+-- continuation or exchange the order of two scrutinees.
+fn join_cases(first : Comp, body : Comp, arms) =
+  if length(arms) > join_limit || not(all(explicit, arms)) then
+    None
+  else
+    match first.node of
+      IfThenElse(test_value, a, b) =>
+        let Some((seen, yes)) = select_leaf(a, arms, []) else None
+        let Some((_, no)) = select_leaf(b, arms, seen) else None
+        Some({ body | node = IfThenElse(test_value, yes, no) })
+      Switch(v, inner) if length(inner) <= join_limit =>
+        let Some(next) = fuse_arms(inner, arms, []) else None
+        Some({ body | node = Switch(v, next) })
+      _ => None
+
+-- Both operands are already values. Do not erase a strict computation,
+-- even for an absorbing zero. Float signed zero follows different laws.
+fn identity(c : Comp, op, a, b) =
+  match (op, a, b) of
+    (
+      IntAdd,
+      x,
+      IntVal(0)
+    ) | (
+      IntAdd,
+      IntVal(0),
+      x
+    ) | (
+      IntSub,
+      x,
+      IntVal(0)
+    ) | (IntMul, x, IntVal(1)) | (IntMul, IntVal(1), x) | (IntDiv, x, IntVal(1)) =>
+      Some({ c | node = Return(x) })
+    (IntMul, _, IntVal(0)) | (IntMul, IntVal(0), _) | (IntRem, _, IntVal(1)) =>
+      Some({ c | node = Return(IntVal(0)) })
+    _ => None
+
+-- One local rewrite. Declining preserves the original node, including
+-- arithmetic whose overflow or division must be handled by the runtime.
+fn redex(c : Comp) : Option(Comp) =
+  match c.node of
+    IfThenElse(BoolVal(b), yes, no) => Some(if b then yes else no)
+    Switch(v, arms) => select(v, arms)
+    Force(Thunk(body)) => Some(body)
+    App(g, vs) =>
+      match g.node of
+        Lam([], xs, body) => Some(apply_values(xs, vs, body))
+        _ => None
+    IntPrim(op, IntVal(x), IntVal(y)) => literal(c, fold_int(op_tag(op), x, y))
+    IntPrim(op, a, b) => identity(c, op, a, b)
+    Negate(IntVal(n)) => literal(c, immediate(0 - n))
+    BuiltinCall(op, vs) => string_builtin(c, op, vs)
+    Bind(first, x, body) =>
+      match body.node of
+        Return(Var(k, _, [])) if k == bound_name(x.binder) && first.result == c.result =>
+          Some(first)
+        Switch(Var(k, _, []), arms) if k == bound_name(x.binder) =>
+          match first.node of
+            IfThenElse(_, _, _) | Switch(_, _) =>
+              if uses(inspect(body), k) == 1 then
+                join_cases(first, body, arms)
+              else
+                None
+            _ => None
+        _ => None
+    _ => None
+
+-- | Contract one redex. Never float a bind through a handler or mask.
+pub fn contract(c : Comp) : Comp = rw_apply(redex, c)

@@ -1,0 +1,17 @@
+effect Ask
+  ask() : Int
+
+fn consume(f : () -> (List(Int), List(Int)) ! {Ask}) : Int ! {Ask} =
+  let (a, b) = f()
+  match a of
+    [] => 42
+    _ => ask()
+
+fn test_callback() : Int ! {Ask} = consume(\() -> ([], []))
+
+fn main() =
+  let answer =
+    handle test_callback() with
+      ask() resume k => k(1)
+      return x => x
+  println(answer)

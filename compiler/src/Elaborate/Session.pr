@@ -1,0 +1,147 @@
+-- | Close a compiled REPL submission over the values it actually references.
+-- Slot functions are pure constants. Never replay the effectful expression
+-- that produced a value or parse its user-defined Show representation.
+import Core (..)
+import Core.Evaluate (
+  Datum, MUnit, MInt, MFloat, MBool, MText, MTuple, MData, MThunk
+)
+import Common.Refusal (Refusal, reject)
+import Control.Fresh (Fresh)
+import Elaborate.Build (comp, operands, bind_result, pure_int)
+import Data.Name (Binder, name_id)
+import Data.Traversal (collect_map)
+import Data.Map (map_from_list)
+import Elaborate.Types (variant_named)
+import Elaborate.Calls (direct_calls)
+import Data.List (..)
+import Data.Foldable (length)
+import Data.Map (map_lookup, map_empty, map_member, map_insert, map_to_list)
+import Syntax.Source (Span)
+
+-- The evaluator keeps a persistent environment at every thunk. Materialize
+-- only the free locals referenced by this body, once per binder identity.
+fn references(v : Value) : List((Int, Local)) =
+  match v of
+    Var(k, ty, []) =>
+      [
+          (
+              name_id(k),
+              Local {
+                binder = Binder { name = k, hint = "capture" },
+                ty = ty
+              },
+            ),
+        ]
+    Product(_, xs) | Unboxed(_, xs) | Packed(_, _, xs) =>
+      concat_map(references, xs)
+    AsChar(x) | AsInt(x) => references(x)
+    _ => []
+
+fn captures(c : Comp) =
+  let args =
+    match c.node of
+      Return(
+        v
+      ) | Force(
+        v
+      ) | PrintInt(
+        v
+      ) | PrintText(
+        v
+      ) | Trap(v) | Negate(v) | IfThenElse(v, _, _) | Switch(v, _) =>
+        [v]
+      Direct(_, _, _, vs, _) | BuiltinCall(_, vs) | Perform(_, vs) | App(_, vs) =>
+        vs
+      IntPrim(_, a, b) | FloatPrim(_, a, b) => [a, b]
+      _ => []
+  match concat_map(references, args) of
+    [] => None
+    refs => Some(refs)
+
+fn constant(
+  data : List(DataDef),
+  name : String,
+  ty : CoreType,
+  value : Datum
+) : Comp ! {Fresh, Refusal} =
+  match (value, ty) of
+    (MInt(i), TInt) => pure_int(i)
+    (MFloat(x), TFloat) =>
+      comp(ty, BuiltinCall(parse_float(), [TextVal(show(x))]))
+    (MThunk(env, body), TThunk(_)) =>
+      let refs = map_to_list(
+          map_from_list(concat_map(\(xs) -> xs, collect_map(captures, body))),
+        )
+      let result = comp(ty, Return(Thunk(body)))
+      foldr(
+          \((id, x), rest) -> match map_lookup(id, env) of { Some(d) => bind_result(constant(data, name, x.ty, d), x, rest), None => rest },
+          result,
+          refs,
+        )
+    (MTuple(xs), TTuple(ts)) =>
+      let fields =
+        map(\(p) -> constant(data, name, fst(p), snd(p)), zip(ts, xs))
+      operands(fields, \(vs) -> comp(ty, Return(Product(ts, vs))))
+    (MData(tag, key, xs), TData(_, args)) =>
+      let Some(v) = variant_named(data, ty, key)
+      else
+        reject("unknown constructor in `{name}`")
+      let ts = field_types(v, args)
+      if tag /= v.tag || length(ts) /= length(xs) then
+        reject("changed constructor in `{name}`")
+      let fields =
+        map(\(p) -> constant(data, name, fst(p), snd(p)), zip(ts, xs))
+      operands(fields, \(vs) -> comp(ty, Return(Packed(v, args, vs))))
+    _ =>
+      let operand =
+        match value of
+          MUnit => UnitVal
+          MBool(b) => BoolVal(b)
+          MInt(i) if ty == char_type => AsChar(IntVal(i))
+          MInt(i) if ty == long_type => LongVal(i)
+          MInt(i) if ty == word_type => WordVal(i)
+          MInt(i) => IntVal(i)
+          MText(s) => TextVal(s)
+          _ => reject("cannot transfer live binding `{name}` to LLVM")
+      comp(ty, Return(operand))
+
+fn close_slots(
+  data : List(DataDef),
+  bindings : (Map(String, CoreSignature), Map(String, Datum)),
+  pending : List(String),
+  seen : Map(String, Unit),
+  program : List((CoreFn, Span))
+) : List((CoreFn, Span)) ! {Fresh, Refusal} =
+  let (slots, values) = bindings
+  match pending of
+    [] => program
+    key :: rest =>
+      match map_lookup(key, slots) of
+        Some(f) if not(map_member(key, seen)) =>
+          let Some(value) = map_lookup(key, values)
+          else
+            reject("missing live binding `{key}`")
+          let body = constant(data, key, f.result, value)
+          let slot =
+            CoreFn {
+              name = key,
+              rows = f.rows,
+              variables = f.variables,
+              params = [],
+              row = [],
+              body = body
+            }
+          let next = append(direct_calls(body), rest)
+          close_slots(
+              data,
+              bindings,
+              next,
+              map_insert(key, (), seen),
+              Cons((slot, Span { lo = 0, hi = 0 }), program),
+            )
+        _ => close_slots(data, bindings, rest, seen, program)
+
+-- | Include transitive references from closures as well as named functions.
+pub fn snapshot(data, slots, values, program : List((CoreFn, Span))) =
+  let calls = concat_map(\(p) -> direct_calls(fst(p).body), program)
+  close_slots(data, (slots, values), calls, map_empty, program)

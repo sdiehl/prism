@@ -1,0 +1,57 @@
+import Control.Fresh (run_fresh)
+import Core (..)
+import Lower.Analysis (
+  analyze, analyze_with, direct, needs_cleanup, route, unknown
+)
+import Optimize.Facts (inspect)
+import Optimize.Graph (Allowed, Depends, Missing, LocalBarrier)
+import Test (expect_equal)
+
+fn entry(name, body) =
+  CoreFn {
+    name = name,
+    params = [],
+    rows = [],
+    variables = [],
+    row = [],
+    body = body
+  }
+
+fn invoke(name) = Comp { result = TInt, node = Direct(name, [], [], [], []) }
+
+let value = Comp { result = TInt, node = Return(IntVal(1)) }
+
+test fn forced_trampolines_invalidate_callers() =
+  let caller = entry("caller", invoke("leaf"))
+  let leaf = entry("leaf", value)
+  let fs = [caller, leaf]
+  let fast = analyze(fs)
+  let slow = analyze_with(fs, ["leaf"])
+  expect_equal(Some(Allowed), route(fast, "caller"))
+  expect_equal(Some(LocalBarrier), route(slow, "leaf"))
+  expect_equal(Some(Depends("leaf")), route(slow, "caller"))
+  expect_equal(Some(Missing), route(analyze([caller]), "leaf"))
+  expect_equal(None, route(unknown(), "leaf"))
+  expect_equal(true, direct(fast, "leaf"))
+  expect_equal(false, direct(analyze([caller]), "caller"))
+
+fn deferred() =
+  let x = local("x", TInt)
+  let finish = Comp { result = TUnit, node = Return(UnitVal) }
+  let handled = Comp {
+    result = TInt,
+    node = Handle(invoke("external"), x, value, Some(finish), [], [], [])
+  }
+  Comp { result = TThunk(TInt), node = Return(Thunk(handled)) }
+
+test fn delayed_cleanup_does_not_add_strict_edges() =
+  let body = run_fresh(deferred)
+  let facts = inspect(body)
+  let a = analyze([entry("make", body)])
+  expect_equal([], facts.execution.calls)
+  expect_equal(true, direct(a, "make"))
+  expect_equal(true, needs_cleanup(a))
+  expect_equal(false, needs_cleanup(analyze([entry("make", value)])))
+  match facts.calls of
+    [c] => expect_equal("external", c.target)
+    _ => fail()

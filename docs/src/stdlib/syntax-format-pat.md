@@ -8,7 +8,7 @@ Patterns. A pattern lays out through the document engine, so a long constructor 
 
 ### `fmt_pat_inline`
 
-```prism,sig,h-614630790a59770fade004aa7a2bf8df8cf15ced94d70bad7bec30265a726759
+```prism,sig,h-b5ef2f26da794af42de001c090c2516f01908ac26ff32b6140d2e73670bbf7fd
 fmt_pat_inline : (Syntax.Format.Context.Cx, Syntax.Ast.Sp(Syntax.Ast.Pat)) -> String
 ```
 
@@ -16,7 +16,7 @@ A pattern on one line, however long.
 
 ### `fmt_pat`
 
-```prism,sig,h-b7b5d3a9beac3f2f901e0b18fa0c045c8b31df287718655e0ead219499be3a87
+```prism,sig,h-8da5274558808feb4ee1305d3b3c25d9c80d84bbd343ccacb05c664d4151bd47
 fmt_pat : (Syntax.Format.Context.Cx, Syntax.Ast.Sp(Syntax.Ast.Pat), Int) -> String
 ```
 

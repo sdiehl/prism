@@ -1,0 +1,501 @@
+import Syntax.Ast (..)
+import Control.Rewrite (rw_everywhere)
+import Syntax.Walk (expr_children, expr_layer)
+import Desugar.Place (
+  minted, minted_pat, minted_var, minted_call, minted_param, minted_stride,
+  settled, redeclared, rebodied
+)
+import Data.List (map, filter, append, concat_map, zip, foldl, map_accum)
+import Data.Foldable (all, any, length, elem)
+
+-- Each path expression owns the block of generated positions its own end
+-- selects: a nested one ends before the one that holds it.
+let path_origin : Int = 17592186044416
+
+-- A constructor a `?Ctor` step can name: its fields in declaration order
+-- and how many constructors its type has.
+type Built = Built {
+  name: String,
+  record: Bool,
+  fields: List(String),
+  arity: Int,
+  siblings: Int
+}
+
+-- Where a rewrite stands: the end of its path expression and the steps
+-- walked to the current focus, which together name its binders.
+type Site = Site { end: Int, walked: String, built: List(Built) }
+
+-- Each standard sum has two constructors.
+let standard_siblings : Int = 2
+
+let standard_built : List(Built) =
+  [
+      Built {
+        name = "Some",
+        record = false,
+        fields = [],
+        arity = 1,
+        siblings = standard_siblings
+      },
+      Built {
+        name = "None",
+        record = false,
+        fields = [],
+        arity = 0,
+        siblings = standard_siblings
+      },
+      Built {
+        name = "Ok",
+        record = false,
+        fields = [],
+        arity = 1,
+        siblings = standard_siblings
+      },
+      Built {
+        name = "Err",
+        record = false,
+        fields = [],
+        arity = 1,
+        siblings = standard_siblings
+      },
+    ]
+
+-- A name the source cannot spell, distinct across the whole file.
+fn path_binder(s : Site, role : String) : String =
+  "@{role}@{show(s.end)}{s.walked}"
+
+fn path_binders(s : Site, i : Int, n : Int) : List(String) =
+  if i >= n then
+    []
+  else
+    Cons(path_binder(s, "field{show(i)}"), path_binders(s, i + 1, n))
+
+fn beneath(s : Site, step : String) : Site =
+  Site { end = s.end, walked = "{s.walked}@{step}", built = s.built }
+
+fn path_rest(u : PathUpdate) : PathUpdate =
+  match u.path of
+    [] => u
+    _ :: rest => PathUpdate { path = rest, op = u.op }
+
+fn leading_fields(u : PathUpdate) : List(String) =
+  match u.path of
+    PSField(name) :: _ => [name]
+    _ => []
+
+fn leading_cases(u : PathUpdate) : List(String) =
+  match u.path of
+    PSCase(name) :: _ => [name]
+    _ => []
+
+fn leads_with(name : String, u : PathUpdate) : Bool =
+  match u.path of
+    PSField(other) :: _ => other == name
+    PSCase(other) :: _ => other == name
+    _ => false
+
+fn path_ends(u : PathUpdate) : Bool @ noalloc =
+  match u.path of
+    [] => true
+    _ => false
+
+fn path_distinct(names : List(String)) : List(String) =
+  match names of
+    [] => []
+    name :: rest =>
+      Cons(name, path_distinct(filter(\(other) -> not(other == name), rest)))
+
+fn shape_of(
+  built : List(Built),
+  name : String
+) : Option(Built) @ bounded_stack =
+  match built of
+    [] => None
+    b :: rest =>
+      if b.name == name then
+        Some(b)
+      else
+        shape_of(rest, name)
+
+-- The value at `focus` once every update beneath it has been applied.
+fn path_written(s : Site, focus : Sp(Expr), ups : List(PathUpdate)) : Sp(Expr) =
+  match ups of
+    [] => focus
+    [PathUpdate { path = [], op = POSet(value) }] => value
+    [PathUpdate { path = [], op = POModify(f) }] => minted(ECall(f, [focus]))
+    first :: _ =>
+      match first.path of
+        PSEach :: _ => each_written(s, focus, map(path_rest, ups))
+        PSCase(_) :: _ => cases_written(s, focus, ups)
+        PSIndex(_) :: _ => slots_written(s, focus, ups, 0)
+        PSWhere(test) :: _ =>
+          let kept = path_written(beneath(s, "w"), focus, map(path_rest, ups))
+          minted(EIf(minted(ECall(test, [focus])), kept, focus))
+        _ => fields_written(s, focus, ups)
+
+-- Paths that share a leading field rebuild that field once.
+fn fields_written(
+  s : Site,
+  focus : Sp(Expr),
+  ups : List(PathUpdate)
+) : Sp(Expr) =
+  let labels = path_distinct(concat_map(leading_fields, ups))
+  minted(
+      EPathUpdate(
+          focus,
+          map(\(label) -> field_set(s, focus, label, ups), labels),
+        ),
+    )
+
+fn field_set(
+  s : Site,
+  focus : Sp(Expr),
+  label : String,
+  ups : List(PathUpdate)
+) : PathUpdate =
+  let inner = map(path_rest, filter(\(u) -> leads_with(label, u), ups))
+  let value =
+    path_written(beneath(s, "f{label}"), minted(EField(focus, label)), inner)
+  PathUpdate { path = [PSField(label)], op = POSet(value) }
+
+-- Every element of a container is rewritten through its functor.
+fn each_written(
+  s : Site,
+  container : Sp(Expr),
+  rests : List(PathUpdate)
+) : Sp(Expr) =
+  let name = path_binder(s, "each")
+  let mapper =
+    match rests of
+      [PathUpdate { path = [], op = POModify(f) }] => f
+      [PathUpdate { path = [], op = POSet(value) }] =>
+        minted(ELam([minted_param(name)], value))
+      _ =>
+        let body = path_written(beneath(s, "e"), minted_var(name), rests)
+        minted(ELam([minted_param(name)], body))
+  minted_call("fmap", [mapper, container])
+
+-- A named constructor is rebuilt and every other one passes through.
+fn cases_written(
+  s : Site,
+  target : Sp(Expr),
+  ups : List(PathUpdate)
+) : Sp(Expr) =
+  let names = path_distinct(concat_map(leading_cases, ups))
+  let arms = concat_map(\(name) -> case_arms(s, name, ups), names)
+  let covered =
+    match names of
+      [] => false
+      name :: _ =>
+        match shape_of(s.built, name) of
+          Some(b) => b.siblings == length(names)
+          None => false
+  if covered then
+    minted(EMatch(target, arms))
+  else
+    let other = Arm { pat = minted_pat(PWild), guard = None, body = target }
+    minted(EMatch(target, append(arms, [other])))
+
+fn case_arms(s : Site, name : String, ups : List(PathUpdate)) : List(Arm) =
+  let inner = map(path_rest, filter(\(u) -> leads_with(name, u), ups))
+  match shape_of(s.built, name) of
+    None => []
+    Some(b) => [case_arm(beneath(s, "c{name}"), b, inner)]
+
+fn case_arm(s : Site, b : Built, subs : List(PathUpdate)) : Arm =
+  let binders = path_binders(s, 0, b.arity)
+  let again = case_value(b, case_values(s, b.fields, binders, subs))
+  let body =
+    match filter(path_ends, subs) of
+      PathUpdate { op = POSet(value), .. } :: _ => value
+      PathUpdate { op = POModify(f), .. } :: _ => minted(ECall(f, [again]))
+      [] => again
+  Arm { pat = case_pattern(b, binders), guard = None, body = body }
+
+fn case_values(
+  s : Site,
+  labels : List(String),
+  binders : List(String),
+  subs : List(PathUpdate)
+) : List(Sp(Expr)) =
+  match (binders, labels) of
+    ([], _) => []
+    (binder :: others, []) =>
+      Cons(minted_var(binder), case_values(s, [], others, subs))
+    (binder :: others, label :: rest) =>
+      let inner = map(path_rest, filter(\(u) -> leads_with(label, u), subs))
+      let value =
+        path_written(beneath(s, "f{label}"), minted_var(binder), inner)
+      Cons(value, case_values(s, rest, others, subs))
+
+fn case_value(b : Built, values : List(Sp(Expr))) : Sp(Expr) =
+  if b.record then
+    let fields = map(
+        \(p) -> NamedExpr { name = fst(p), value = snd(p) },
+        zip(b.fields, values),
+      )
+    minted(ERecord(b.name, fields))
+  elif b.arity == 0 then
+    minted_var(b.name)
+  else
+    minted_call(b.name, values)
+
+fn case_pattern(b : Built, binders : List(String)) : Sp(Pat) =
+  let pats = map(\(binder) -> minted_pat(PVar(binder)), binders)
+  if b.record then
+    let fields =
+      map(\(p) -> PatField { name = fst(p), pat = snd(p) }, zip(b.fields, pats))
+    minted_pat(PRecord(b.name, fields, false))
+  else
+    minted_pat(PCtor(b.name, pats))
+
+-- Index paths run left to right over the container, so a later write sees
+-- an earlier one.
+fn slots_written(
+  s : Site,
+  target : Sp(Expr),
+  ups : List(PathUpdate),
+  i : Int
+) : Sp(Expr) =
+  match ups of
+    [] => target
+    u :: rest =>
+      match u.path of
+        PSIndex(key) :: steps =>
+          let here = beneath(s, "i{show(i)}")
+          let held = path_binder(here, "slots")
+          let inner = slot_written(
+              here,
+              held,
+              key,
+              PathUpdate { path = steps, op = u.op },
+            )
+          slots_written(s, minted(ELet(held, target, inner)), rest, i + 1)
+        _ => slots_written(s, target, rest, i + 1)
+
+-- A write that reads the old element leaves the container as it was when
+-- the index is out of range.
+fn slot_written(
+  s : Site,
+  held : String,
+  key : Sp(Expr),
+  u : PathUpdate
+) : Sp(Expr) =
+  match (u.path, u.op) of
+    ([], POSet(value)) => minted(EIndexSet(minted_var(held), key, value))
+    _ =>
+      let old = path_binder(s, "slot")
+      let read = minted(EIndex(minted_var(held), key))
+      let stored = minted(EIndexSet(minted_var(held), key, path_written(s, minted_var(old), [
+          u,
+        ])))
+      minted(EDefault(minted(ELet(old, read, stored)), minted_var(held)))
+
+-- Compound statements contain a synthetic read of the same path. Bind the
+-- keys left to right after the root, and share them between read and write.
+type Access = Access {
+  focus: Sp(Expr),
+  keys: List((String, Sp(Expr))),
+  next: Int
+}
+
+fn access_step(s : Site, a : Access, step : PathStep) : (Access, PathStep) =
+  match step of
+    PSField(label) => ({ a | focus = minted(EField(a.focus, label)) }, step)
+    PSIndex(key) =>
+      let name = path_binder(s, "key{show(a.next)}")
+      let slot = minted_var(name)
+      let read = minted(EIndex(a.focus, slot))
+      (
+          Access {
+            focus = read,
+            keys = Cons((name, key), a.keys),
+            next = a.next + 1
+          },
+          PSIndex(slot),
+        )
+    _ => (a, step)
+
+fn update_body(s : Site, root : Sp(Expr), ups : List(PathUpdate)) : Sp(Expr) =
+  match ups of
+    [
+      PathUpdate {
+        path = steps,
+        op = POSet(Sp { node = EBin(op, read, rhs), synth = true, .. }),
+      }
+    ] if read.synth =>
+      let start = Access { focus = root, keys = [], next = 0 }
+      let (a, path) =
+        map_accum(\(acc, step) -> access_step(s, acc, step), start, steps)
+      let value = minted(EBin(op, a.focus, rhs))
+      let body =
+        path_written(s, root, [PathUpdate { path = path, op = POSet(value) }])
+      foldl(\(inner, k) -> minted(ELet(fst(k), snd(k), inner)), body, a.keys)
+    _ => path_written(s, root, ups)
+
+fn path_update(s : Site, base : Sp(Expr), ups : List(PathUpdate)) : Sp(Expr) =
+  let held = path_binder(s, "path")
+  minted(ELet(held, base, update_body(s, minted_var(held), ups)))
+
+-- The foci a path selects, as a list.
+fn path_foci(s : Site, focus : Sp(Expr), steps : List(PathStep)) : Sp(Expr) =
+  match steps of
+    [] => minted(EList([focus]))
+    PSField(label) :: rest =>
+      path_foci(beneath(s, "f{label}"), minted(EField(focus, label)), rest)
+    PSEach :: rest =>
+      let name = path_binder(s, "each")
+      let body = path_foci(beneath(s, "e"), minted_var(name), rest)
+      let gather = minted(ELam([minted_param(name)], body))
+      minted_call("concat_map", [gather, focus])
+    PSWhere(test) :: rest =>
+      let kept = path_foci(beneath(s, "w"), focus, rest)
+      minted(EIf(minted(ECall(test, [focus])), kept, minted(EList([]))))
+    PSIndex(key) :: rest =>
+      let inner = path_foci(beneath(s, "i"), minted(EIndex(focus, key)), rest)
+      minted(EDefault(inner, minted(EList([]))))
+    PSCase(name) :: rest =>
+      match shape_of(s.built, name) of
+        None => minted(EList([]))
+        Some(b) => case_foci(beneath(s, "c{name}"), focus, b, rest)
+
+fn field_binder(
+  labels : List(String),
+  binders : List(String),
+  label : String
+) : String @ bounded_stack =
+  match (labels, binders) of
+    (l :: ls, b :: bs) =>
+      if l == label then
+        b
+      else
+        field_binder(ls, bs, label)
+    _ => label
+
+fn case_foci(
+  s : Site,
+  focus : Sp(Expr),
+  b : Built,
+  rest : List(PathStep)
+) : Sp(Expr) =
+  let binders = path_binders(s, 0, b.arity)
+  let body =
+    match rest of
+      PSField(label) :: deeper =>
+        path_foci(
+            beneath(s, "f{label}"),
+            minted_var(field_binder(b.fields, binders, label)),
+            deeper,
+          )
+      _ => minted(EList([case_value(b, map(minted_var, binders))]))
+  let seen = Arm { pat = case_pattern(b, binders), guard = None, body = body }
+  if b.siblings == 1 then
+    minted(EMatch(focus, [seen]))
+  else
+    let missed =
+      Arm { pat = minted_pat(PWild), guard = None, body = minted(EList([])) }
+    minted(EMatch(focus, [seen, missed]))
+
+-- A path is rewritten only when every constructor it names is known here.
+fn steps_known(built : List(Built), steps : List(PathStep)) : Bool =
+  match steps of
+    [] => true
+    PSCase(name) :: rest =>
+      match (shape_of(built, name), rest) of
+        (None, _) => false
+        (Some(_), []) => true
+        (Some(b), PSField(label) :: deeper) =>
+          elem(label, b.fields) && steps_known(built, deeper)
+        _ => false
+    _ :: rest => steps_known(built, rest)
+
+-- Paths overlap if either ends before their first differing step.
+-- Indexed writes are sequenced, even if the two indices look alike.
+fn overlap(xs : List(PathStep), ys : List(PathStep)) : Bool =
+  match (xs, ys) of
+    ([], _) | (_, []) => true
+    (PSField(a) :: x, PSField(b) :: y) | (PSCase(a) :: x, PSCase(b) :: y) =>
+      a == b && overlap(x, y)
+    (PSEach :: x, PSEach :: y) | (PSWhere(_) :: x, PSWhere(_) :: y) =>
+      overlap(x, y)
+    _ => false
+
+-- | Detect overlapping paths in a record update.
+pub fn conflicting(ups : List(PathUpdate)) : Bool =
+  match ups of
+    [] => false
+    u :: rest =>
+      any(\(v : PathUpdate) -> overlap(u.path, v.path), rest)
+        || conflicting(rest)
+
+-- A single field assignment is already the form the checker reads.
+fn path_direct(u : PathUpdate) : Bool =
+  match (u.path, u.op) of
+    ([PSField(_)], POSet(_)) => true
+    _ => false
+
+fn holds_paths(e : Sp(Expr)) : Bool =
+  match e.node of
+    EReadPath(_, _) => true
+    EPathUpdate(_, ups) =>
+      not(all(path_direct, ups)) || any(holds_paths, expr_children(e))
+    _ => any(holds_paths, expr_children(e))
+
+fn path_free(e : Sp(Expr), built : List(Built)) : Sp(Expr) =
+  rw_everywhere(expr_layer(), \(tree) -> path_rule(tree, built), e)
+
+fn path_rule(tree : Sp(Expr), built : List(Built)) : Option(Sp(Expr)) =
+  let s = Site { end = tree.span.hi, walked = "", built = built }
+  let first = path_origin + tree.span.hi * minted_stride
+  match tree.node of
+    EPathUpdate(base, ups) =>
+      if all(path_direct, ups) || conflicting(ups) then
+        None
+      elif all(\(u : PathUpdate) -> steps_known(built, u.path), ups) then
+        Some(fst(settled(path_update(s, base, ups), first)))
+      else
+        None
+    EReadPath(base, steps) =>
+      if steps_known(built, steps) then
+        Some(fst(settled(path_foci(s, base, steps), first)))
+      else
+        None
+    _ => None
+
+fn path_free_body(e : Sp(Expr), built : List(Built)) : Sp(Expr) =
+  if holds_paths(e) then
+    path_free(e, built)
+  else
+    e
+
+fn built_of(c : Ctor, siblings : Int) : Built =
+  match c.shape of
+    CRecord(fields) =>
+      Built {
+        name = c.name,
+        record = true,
+        fields = map(\(f : CField) -> f.name, fields),
+        arity = length(fields),
+        siblings = siblings
+      }
+    CPositional(types) =>
+      Built {
+        name = c.name,
+        record = false,
+        fields = [],
+        arity = length(types),
+        siblings = siblings
+      }
+
+fn built_by(item : Item) : List(Built) =
+  match item of
+    IData { ctors = cs, .. } => map(\(c : Ctor) -> built_of(c, length(cs)), cs)
+    _ => []
+
+-- | Rewrite optic paths into the functor maps, matches, conditionals and
+-- single field assignments they abbreviate.
+pub fn clear_paths(items : List(Item)) : List(Item) =
+  let built = append(concat_map(built_by, items), standard_built)
+  let rewrite = \(d) -> rebodied(\(e) -> path_free_body(e, built), d)
+  map(\(item) -> redeclared(rewrite, item), items)

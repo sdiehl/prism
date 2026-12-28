@@ -1,0 +1,4 @@
+type Point = Point { x: Int, y: Int }
+fn main() =
+  match Point { x = 1, y = 2 } of
+    Point { x = n, x = m, .. } => println(n)

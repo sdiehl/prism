@@ -1,0 +1,142 @@
+-- | Build deterministic linear integer obligations before starting a solver.
+-- A pending function cannot hide a refutation in another declaration.
+import Syntax.Ast (..)
+import Verify.Logic (
+  Scope, definitions, sort_of, parameters, bind_term, checked, predicates
+)
+import Verify.Calls (Context, Goal, needs_calls, calls)
+import Data.List (append, concat_map, reverse, map)
+import Data.Map (map_empty)
+import Data.Index (index_by)
+import Data.Foldable (length, any)
+import Data.String (str_join)
+import Verify.Packet (Obligation, encode_queries)
+
+fn query(declarations, assumptions, goal : Goal) =
+  let conditions = append(assumptions, reverse(goal.path))
+  let assertions = map(\(s : String) -> "(assert {s})", conditions)
+  let lines = "(set-logic QF_LIA)" :: append(declarations, assertions)
+  let prefix = str_join("\n", lines)
+  let script = "{prefix}\n(assert (not {goal.claim}))\n(check-sat)\n"
+  Obligation { label = goal.label, script = script, ranking = goal.ranking }
+
+fn postconditions(
+  posts : List(Ensure),
+  name : String,
+  scope : Scope,
+  result,
+  i : Int
+) =
+  match posts of
+    [] => Ok([])
+    post :: rest =>
+      let inner = bind_term(scope, post.binder, result)
+      let predicate = checked(post.expr, inner, "Bool")?
+      let goal = Goal {
+        label = "{name} ensures {i}",
+        path = [],
+        claim = predicate.code,
+        ranking = false
+      }
+      let more = postconditions(rest, name, scope, result, i + 1)?
+      Ok(goal :: more)
+
+fn ensure_goals(d : Decl, scope) =
+  match d.enss of
+    [] => Ok([])
+    _ =>
+      let result = sort_of(d.ret)?
+      let body = checked(d.body, scope, result)?
+      postconditions(d.enss, d.name, scope, body, 1)
+
+fn ranking(d : Decl, scope) =
+  match (d.totality, d.measure) of
+    (Some(mode), Some(expr)) if mode == "prove" =>
+      let m = checked(expr, scope, "Int")?
+      let entry = Goal {
+        label = "{d.name} ranking entry",
+        path = [],
+        claim = "(>= {m.code} 0)",
+        ranking = true
+      }
+      Ok((Some((expr, m.code)), [entry]))
+    (_, None) => Ok((None, []))
+    _ => Err("a decreases clause requires total fn")
+
+fn has_measure(d : Decl) =
+  match d.measure of
+    Some(_) => true
+    None => false
+
+fn active(functions, d : Decl) =
+  let uses = \(e) -> needs_calls(functions, e)
+  length(d.reqs) > 0
+    || length(d.enss) > 0
+    || has_measure(d)
+    || uses(d.body)
+    || any(\(p) -> uses(p.value), d.wheres)
+    || any(
+        \(p) -> match p.dflt of { Some(e) => uses(e), None => false },
+        d.params,
+      )
+
+fn call_goals(functions, d : Decl, scope) =
+  let (measure, entry) = ranking(d, scope)?
+  let ctx =
+    Context {
+      caller = d.name,
+      functions = functions,
+      scope = scope,
+      ranking = measure,
+      path = []
+    }
+  let sites = calls(ctx, d.body)?
+  Ok(append(entry, sites))
+
+fn batch(
+  name : String,
+  declarations,
+  assumptions,
+  result : Result(List(Goal), String)
+) =
+  match result of
+    Err(why) => [Err("{name}: pending ({why})")]
+    Ok([]) => []
+    Ok(goals) => [Ok(map(\(g) -> query(declarations, assumptions, g), goals))]
+
+fn contract_assumptions(d : Decl, scope) =
+  match d.reqs of
+    [] => Ok([])
+    _ =>
+      let _result = sort_of(d.ret)?
+      predicates(d.reqs, scope)
+
+fn generate(functions, defs, d : Decl) =
+  let [] = d.wheres else Err("unsupported local declarations")
+  let (scope, declarations) = parameters(d.params, defs)?
+  let assumptions = contract_assumptions(d, scope)?
+  let group = \(result) -> batch(d.name, declarations, assumptions, result)
+  let edges = group(call_goals(functions, d, scope))
+  let ensures_rows = group(ensure_goals(d, scope))
+  Ok(append(edges, ensures_rows))
+
+fn one(functions, defs, d : Decl) =
+  if active(functions, d) then
+    match generate(functions, defs, d) of
+      Ok(qs) => qs
+      Err(why) => [Err("{d.name}: pending ({why})")]
+  else
+    []
+
+-- | Preconditions belong to callers, including uncontracted entry points
+-- and instance methods. Requires-only functions have no standalone goal.
+pub fn obligations(decls : List(Decl), runtime : List(Decl), methods : List(Decl)) =
+  let by_name = \(d : Decl) -> d.name
+  let Ok(_) = index_by(by_name, append(decls, runtime))
+  else
+    Err("duplicate logical or runtime name")
+  let Ok(functions) = index_by(by_name, runtime) else Err("duplicate function")
+  let defs = definitions(decls, map_empty)?
+  let bodies = append(runtime, methods)
+  let batches = concat_map(\(d) -> one(functions, defs, d), bodies)
+  Ok(encode_queries(batches))

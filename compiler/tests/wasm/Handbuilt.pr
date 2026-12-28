@@ -1,0 +1,191 @@
+-- | Write a module that exercises each machine construct once.
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Machine.Build (..)
+import Machine.Verify (verify)
+import Machine.Wasm.Select (module_bytes)
+import Common.Refusal (attempt)
+import Wire (bytes_of_buf)
+import Data.Bytes (write_bytes)
+import Data.List (append, map)
+import Data.String (str_join)
+
+let binaries =
+  [
+      ("add", Add),
+      ("sub", Sub),
+      ("and", BitAnd),
+      ("or", BitOr),
+      ("xor", BitXor),
+      ("shl", ShiftLeft),
+      ("shr", ShiftRight),
+      ("fadd", FloatAdd),
+      ("fsub", FloatSub),
+      ("fmul", FloatMul),
+      ("fdiv", FloatDiv),
+    ]
+
+let tests =
+  [
+      ("eq", Equal),
+      ("ne", NotEqual),
+      ("lt", Less),
+      ("gt", Greater),
+      ("le", LessEqual),
+      ("ge", GreaterEqual),
+      ("feq", FloatEqual),
+      ("fne", FloatNotEqual),
+      ("flt", FloatLess),
+      ("fgt", FloatGreater),
+      ("fle", FloatLessEqual),
+      ("fge", FloatGreaterEqual),
+    ]
+
+let unaries =
+  [
+      ("itof", IntToFloat),
+      ("ftoi", FloatToInt),
+      ("round", FloatRound),
+      ("fabs", FloatAbs),
+      ("fneg", FloatNeg),
+      ("ceil", FloatCeil),
+      ("floor", FloatFloor),
+      ("trunc", FloatTrunc),
+      ("sqrt", FloatSqrt),
+    ]
+
+fn two(name, op) =
+  function(name, 2, \() -> close(Return(binary(op, param(0), param(1)))))
+
+fn test_of(name, t) =
+  function(name, 2, \() -> close(Return(compare(t, param(0), param(1)))))
+
+fn one(name, op) = function(name, 1, \() -> close(Return(unary(op, param(0)))))
+
+-- Return a different number from each case of a switch on `keys`.
+fn switching(name : String, keys : List(Int)) : Function =
+  let label_of = \(k : Int) -> "case{k}"
+  let answer = \(l, n) -> Block { label = l, body = [], term = Return(Imm(n)) }
+  let cases = map(\(k) -> (k, label_of(k)), keys)
+  let entry =
+    Block { label = "entry", body = [], term = Switch(Reg(0), "other", cases) }
+  Function {
+    name = name,
+    params = [0],
+    convention = ordinary(1),
+    blocks = entry :: answer("other", 0 - 1) :: map(\(k) -> answer(label_of(k), k * 10), keys)
+  }
+
+-- The arguments trade places, so each must be read before any is set.
+fn fib() : Function =
+  function("fib", 3) fn
+    let more = label("more")
+    let done = label("done")
+    close(Branch(param(0), more, done))
+    open(more)
+    let n = binary(Sub, param(0), Imm(1))
+    let next = binary(Add, param(1), param(2))
+    close(Recur([n, param(2), next]))
+    open(done)
+    close(Return(param(1)))
+
+-- A mutual tail call between functions of different arity.
+fn parity(name, arity, other, padding, answer) : Function =
+  function(name, arity) fn
+    let more = label("more")
+    let done = label("done")
+    close(Branch(param(0), more, done))
+    open(more)
+    let n = binary(Sub, param(0), Imm(1))
+    close(TailCall(MayTail, other, n :: padding))
+    open(done)
+    close(Return(Imm(answer)))
+
+-- Two nested diamonds that share the code after them.
+fn clamp() : Function =
+  function("clamp", 3) fn
+    let low = compare(Less, param(0), param(1))
+    let chosen = choose(
+        low,
+        \() -> param(1),
+        \() -> let high = compare(Greater, param(0), param(2)) in choose(high, \() -> param(2), \() -> param(0)),
+      )
+    close(Return(binary(Add, chosen, Imm(0))))
+
+fn memory() : Function =
+  function("memory", 2) fn
+    store(param(1), param(0), 128)
+    close(Return(load(param(0), 128)))
+
+fn constant() : Function =
+  function("constant", 1) fn
+    close(Return(load(binary(Add, Symbol("table"), param(0)), 0)))
+
+fn halve() : Function =
+  function("halve", 1) fn
+    close(Return(call(External("half"), [(Double, param(0))], Double)))
+
+fn guard() : Function =
+  function("guard", 1) fn
+    inst(Guard("seen", param(0)))
+    close(Return(Imm(0)))
+
+fn giving(name : String, v : Value) : Function =
+  function(name, 0, \() -> close(Return(v)))
+
+fn control() : List(Function) =
+  [
+      fib(),
+      parity("even", 1, "odd", [Imm(0)], 1),
+      parity("odd", 2, "even", [], 0),
+      clamp(),
+      switching("dense", [3, 4, 5, 6]),
+      switching("sparse", [0 - 7, 2, 1000000000000]),
+      memory(),
+      constant(),
+      halve(),
+      guard(),
+      giving("text", Symbol("greeting")),
+      giving("wide", Imm(18446744073709551615)),
+    ]
+
+fn handbuilt() : Module =
+  Module {
+    functions = append(
+        map(\((n, op)) -> two(n, op), binaries),
+        append(
+            map(\((n, t)) -> test_of(n, t), tests),
+            append(map(\((n, op)) -> one(n, op), unaries), control()),
+          ),
+      ),
+    constants = [
+        Data { name = "greeting", items = [TextDatum("hello")] },
+        Data {
+          name = "table",
+          items = [WordDatum(0 - 5), WordDatum(9223372036854775807)]
+        },
+      ],
+    externs = [
+        Extern { name = "half", result = Double, params = [Double] },
+        Extern { name = "seen", result = Void, params = [Word] },
+      ]
+  }
+
+fn written(path : String) : Result(Unit, String) ! {IO} =
+  let m = handbuilt()
+  match verify(m) of
+    [] =>
+      let names = map(\(f : Function) -> f.name, m.functions)
+      let bytes = attempt(\() -> module_bytes(m, names))?
+      write_bytes(path, bytes_of_buf(bytes))
+    problems => Err(str_join("\n", problems))
+
+fn main() =
+  match args() of
+    path :: _ =>
+      match written(path) of
+        Ok(_) => ()
+        Err(e) =>
+          eprintln(e)
+          exit(1)
+    [] => exit(2)

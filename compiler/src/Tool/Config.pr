@@ -1,0 +1,117 @@
+-- | The worker checks and evaluates in isolation. Only a complete packet
+-- may reach stdout, including when the selected Wire frame contains NULs.
+import Data.String (split, trim, str_join)
+import Data.List (reverse)
+import Data.Bytes (hex_decode, write_bytes)
+import Tool.Execution (scratch, launch)
+import Json (encode, decode, JArr, JStr, JObj)
+import Tool.Evidence (field)
+import Tool.Host (setting)
+import Tool.Package (on_disk, sources_near)
+import Driver.Worker (config_artifact)
+
+let colon = 58
+
+fn selected(selector) =
+  match reverse(split(colon, selector)) of
+    entry :: first :: rest => (str_join(":", reverse(Cons(first, rest))), entry)
+    _ => (selector, "config")
+
+fn profile(selector, format, budget : Int) =
+  let (file, entry) = selected(selector)
+  if not(file_exists(file)) then
+    Err("missing configuration file {file}")
+  elif budget < 0 then
+    Err("expected nonnegative --max-steps")
+  elif format /= "json" && format /= "wire" && format /= "check" then
+    Err("expected --format wire or json")
+  else
+    query(file, entry, format, budget)
+
+fn label(status, name) =
+  match field(status, name) of
+    JStr(s) => s
+    other => encode(other)
+
+fn report(status, machine) =
+  if machine then
+    encode(status)
+  else
+    let base = "recipe  {label(status, "recipe")}\nshape   {label(status, "output_shape")}\ntotal   {label(status, "totality_badge")}"
+    if label(status, "value") == "null" then
+      base
+    else
+      "{base}\nvalue   {label(status, "value")}\nsteps   {label(status, "steps_consumed")} / {label(status, "step_budget")}"
+
+-- Only classify a JSON refusal as a codec failure if the independent
+-- Wire profile checks. This retry never executes the selected function.
+fn refusal_code(selector, format) =
+  if format == "json" then
+    match profile(selector, "check", 0) of
+      Ok(_) => "ConfigEncodingError"
+      Err(_) => "ConfigProfileError"
+  else
+    "ConfigProfileError"
+
+fn failure(selector, machine, status) =
+  if machine then
+    let JObj(fields) = status else Err("invalid configuration status")
+    Err(
+        encode(
+            JObj(
+                Cons(
+                    ("selector", JStr(selector)),
+                    Cons(("status", JStr("error")), fields),
+                  ),
+              ),
+          ),
+      )
+  else
+    Err("{label(status, "code")}: {label(status, "message")}")
+
+-- | Send evaluation status to stderr so the output can be piped verbatim.
+pub fn configure(selector, format, budget, machine) =
+  match profile(selector, format, budget) of
+    Err(msg) =>
+      failure(selector, machine, JObj([
+          ("schema", JStr("prism-config-status-v1")),
+          ("code", JStr(refusal_code(selector, format))),
+          ("message", JStr(msg)),
+        ]))
+    Ok((status, output)) =>
+      if label(status, "code") /= "null" then
+        failure(selector, machine, status)
+      elif format == "check" then
+        println(report(status, machine))
+        Ok(())
+      else
+        emit_value(format, output)?
+        eprintln(report(status, machine))
+        Ok(())
+
+-- Text printing decodes UTF-8. Let the byte copy inherit the actual output
+-- descriptor so appending, pipes and redirections preserve arbitrary frames.
+fn emit_value(format, output) =
+  if format == "wire" then
+    let Some(frame) = hex_decode(output) else Err("invalid Wire frame")
+    scratch() fn(dir)
+      let file = "{dir}/frame"
+      write_bytes(file, frame)?
+      let status = launch("/bin/cat", [file])?
+      if status == 0 then
+        Ok(())
+      else
+        Err("failed to write Wire frame")
+  else
+    print(output)
+    Ok(())
+
+fn query(file, entry, format, budget : Int) =
+  let home = getenv("PRISM_HOME")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let roots = on_disk(worker, lib, \() -> sources_near(file))?
+  let raw = config_artifact(worker, (file, lib, roots), entry, format, budget)?
+  match decode(trim(raw)) of
+    Ok(JArr([status, JStr(output)])) => Ok((status, output))
+    _ => Err("invalid configuration packet")

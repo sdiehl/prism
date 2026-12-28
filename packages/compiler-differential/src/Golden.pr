@@ -1,0 +1,47 @@
+-- | Check one execution against reviewed observations without a live oracle.
+-- The corpus scheduler owns selection, distribution and the replay command.
+import Compare (Tools, Execute, compare_expected)
+import Routes (single)
+import Test.Differential (Agree, Different, Inconclusive)
+import Proc (Outcome, Exited, Feed, NoInput)
+import Data.Bytes (hex_decode)
+import Wire (bytes_buf)
+
+let blocked = 2
+
+fn invalid(message) =
+  eprintln(message)
+  exit(blocked)
+
+fn bytes(s) =
+  let Some(value) = hex_decode(s) else invalid("invalid bytes")
+  bytes_buf(value)
+
+fn main() =
+  let tool :: name :: file :: status :: input :: output :: errors :: flags =
+    args()
+  else
+    invalid("expected DRIVER ROUTE FILE STATUS STDIN STDOUT STDERR [FLAGS...]")
+  let Ok(route) = single(name, flags) else invalid("expected one route")
+  let Some(code) = parse_int(status) else invalid("invalid exit status")
+  let tools =
+    Tools {
+      left = tool,
+      right = tool,
+      search = getenv("PATH"),
+      mode = Execute,
+      corpus = ""
+    }
+  let expected =
+    Outcome { status = Exited(code), out = bytes(output), err = bytes(errors) }
+  let stream =
+    if input == "" then
+      NoInput
+    else
+      Feed(bytes(input))
+  match (compare_expected(tools, read_file(file), route, stream, expected)) of
+    Agree => ()
+    Different(reason) =>
+      eprintln(reason)
+      exit(1)
+    Inconclusive(reason) => invalid(reason)

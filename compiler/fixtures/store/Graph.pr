@@ -1,0 +1,50 @@
+type Flag = Off | On
+
+instance eqFlag : Eq(Flag)
+  fn eq(a, b) =
+    match (a, b) of
+      (Off, Off) => true
+      (On, On) => true
+      _ => false
+
+fn leaf(x : Int) = x + 7
+
+fn caller(x : Int) = leaf(x)
+
+fn even(n : Int) : Bool =
+  if n == 0 then
+    true
+  else
+    odd(n - 1)
+
+fn odd(n : Int) : Bool =
+  if n == 0 then
+    false
+  else
+    even(n - 1)
+
+fn main() =
+  if even(2) && eq(On, On) then
+    caller(10)
+  else
+    0
+
+effect Ask
+  ask() : Int
+
+fn effectful() : Int ! {Ask} = ask()
+
+fn handled() =
+  var current := 2
+  let x =
+    handle effectful() with
+      ask() resume k => k(current)
+      return value => value
+      finally => current := 0
+  current + x
+
+fn literals() = (18446744073709551615u64, -9223372036854775808i64, -0.25)
+
+fn primitives(x : Float, label : String) =
+  println(label)
+  byte_len(label) + truncate(-x)

@@ -1,0 +1,72 @@
+$ compiler --help
+status Proc.Exited(0)
+balance clean
+stdout:
+Usage: prism <command> [args]
+
+Compile Prism programs
+
+Commands:
+  config                Check or evaluate pure configurations
+  pkg                   Manage packages
+  lineage               Inspect recorded inputs and outputs
+  why-output            Explain an output
+  explain               Explain a diagnostic code with an example and a fix
+  fmt                   Format files, directories or stdin
+  lint                  Check source files or directories
+  docs                  Write Markdown API documentation
+  report                Inspect compiler stages and run the program
+  repl                  Evaluate interactive entries
+  clean                 Remove the package build directory
+  run                   Build and run a native program
+  exec                  Inspect recorded executions
+  verify                Check contracts and termination with an external SMT solver
+  test                  Run native tests
+  bootstrap             Check or rebuild the installed compiler
+  index                 Index a project or compare index artifacts
+  diff                  Compare source identities or lineage receipts
+  build                 Build a native executable
+  store                 Maintain and query the semantic store
+  why-effect            Trace a checked effect through calls and handlers
+  why-alloc             Explain reuse in verified ownership output
+  why-slower            Compare profiles with matching runtime and output
+  patch                 Stage, commit or discard one definition patch in a store
+  why-rebuild           Compare current sources with the last successful check
+  search                Search checked interfaces by type
+  synth                 Generate and check expressions for a typed hole
+  check                 Check a module and its imports
+  dump                  Print a compiler artifact
+
+Run 'prism <command> --help' for details.
+
+Inherited options (where applicable):
+      --no-erase-newtypes  Keep wrappers (no separate erasure pass)
+      --no-specialize
+      --no-ho-spec
+      --no-simplify
+      --no-inline
+      --no-cse
+      --fuse
+      --no-fuse
+      --core-lint      Recheck Core after every pass (always enabled)
+      --direct-object  Direct host object compilation (already the default, no ThinLTO)
+      --verify-opt     Compare bounded Core observations after each pass
+      --opt-stats
+      --compiler-stats
+      --explain-cache
+      --time-compile
+      --verbose
+      --deny-warnings
+      --no-warn-shadowing
+      --no-compiler-cache
+      --opt VALUE
+      --backend-opt VALUE
+      --passes SPEC  Select simplify,specialize,inline,cse,callbacks,fusion
+      --dump-core VALUE
+      --scheduler POLICY  Cooperative scheduling only
+      --query-threads N  Upper bound on query workers (currently serial)
+      --warn-dupes[=warn|strict|off]
+      --warn-stdlib-dupes[=warn|strict|off]
+      --warn-prelude-capture[=warn|strict|off]
+
+stderr:

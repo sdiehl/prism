@@ -1,0 +1,7 @@
+type Point(a) = Point { x: a, y: a }
+
+fn score(p : Point(Int)) =
+  match p of
+    Point { y = n, .. } => n + p.x
+
+fn main() = println(score(Point { y = 15, x = 8 }))

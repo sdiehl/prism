@@ -1,0 +1,11 @@
+effect Ask
+  ask() : Int
+
+fn read_env() = ask() + 1
+
+fn main() =
+  let n =
+    handle read_env() with
+      ask() resume k => k(20)
+      return x => x * 2
+  println(n)

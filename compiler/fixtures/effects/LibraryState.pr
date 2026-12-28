@@ -1,0 +1,10 @@
+import Control.State (State, get, put, run_state)
+
+fn tick() : Int ! {State(Int)} =
+  let x = get()
+  put(x + 2)
+  x
+
+fn main() =
+  let (old, new) = run_state(20, \() -> tick())
+  println(old + new)

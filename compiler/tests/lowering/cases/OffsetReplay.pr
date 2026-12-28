@@ -1,0 +1,40 @@
+effect Read
+  read() : Int
+
+fn triangular(n : Int) : Int ! {Read} =
+  if n <= 0 then
+    read()
+  else
+    triangular(n - 1) + n
+
+let increment = 3
+
+let interval = 2
+
+fn stride(n : Int) : Int ! {Read} =
+  if n <= 0 then
+    read()
+  else
+    increment + stride(n - interval)
+
+let first_answer = 3
+
+let second_answer = 5
+
+let depth = 4
+
+let start = 7
+
+fn twice(n) =
+  handle triangular(n) with
+    read() resume k => k(first_answer) + k(second_answer)
+    return x => x
+
+fn main() =
+  println(twice(depth))
+  println(twice(-1))
+  let result =
+    handle stride(start) with
+      read() resume k => k(1)
+      return x => x
+  println(result)

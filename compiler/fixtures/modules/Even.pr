@@ -1,0 +1,7 @@
+import Odd (odd)
+
+pub fn even(n : Int) : Bool =
+  if n == 0 then
+    true
+  else
+    odd(n - 1)

@@ -1,0 +1,117 @@
+-- | WebAssembly binary encoding. Every address and every word is an `i64`,
+-- and doubles appear only between two reinterpretations.
+-- lint: allow-file(L0108)
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Machine.Arm64 (field)
+import Machine.Object (copy)
+import Data.List (foldl)
+import Data.Foldable (length)
+
+-- | Append fixed instruction bytes.
+pub fn bytes(out : Buf, bs : List(Int)) : Buf = foldl(buf_push, out, bs)
+
+-- | Append an unsigned LEB128 number.
+pub fn unsigned(out : Buf, n : Int) : Buf =
+  if n < 128 then
+    buf_push(out, n)
+  else
+    unsigned(buf_push(out, n % 128 + 128), n / 128)
+
+-- | Append a signed LEB128 number.
+pub fn signed(out : Buf, n : Int) : Buf =
+  if n >= 0 - 64 && n < 64 then
+    buf_push(out, field(n, 7))
+  else
+    let low = field(n, 7)
+    signed(buf_push(out, low + 128), (n - low) / 128)
+
+-- | Append an instruction with one unsigned operand.
+pub fn indexed(out : Buf, op : Int, n : Int) : Buf = unsigned(buf_push(out, op), n)
+
+-- | Append a word constant. The upper half of the unsigned range names the
+-- same words as the negative numbers.
+pub fn constant(out : Buf, n : Int) : Buf =
+  let word =
+    if n >= 9223372036854775808 then
+      n - 18446744073709551616
+    else
+      n
+  signed(buf_push(out, 0x42), word)
+
+-- | Append a buffer behind its length.
+pub fn sized(out : Buf, body : Buf) : Buf =
+  copy(unsigned(out, buf_len(body)), body, 0)
+
+-- | Append a UTF-8 name behind its length.
+pub fn name(out : Buf, s : String) : Buf =
+  buf_append_str(unsigned(out, byte_len(s)), s)
+
+-- | Append a vector of items.
+pub fn vector(out : Buf, xs : List(a), item : (Buf, a) -> Buf) : Buf =
+  foldl(item, unsigned(out, length(xs)), xs)
+
+-- | Append a section, or nothing when it would be empty.
+pub fn section(out : Buf, id : Int, xs : List(a), item : (Buf, a) -> Buf) : Buf =
+  match xs of
+    [] => out
+    _ => sized(buf_push(out, id), vector(buf_empty(), xs, item))
+
+-- | The magic number and version.
+pub fn header() : Buf =
+  bytes(buf_empty(), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+
+fn valtype(out : Buf, c : Class) : Buf =
+  match c of
+    Word => buf_push(out, 0x7e)
+    Double => buf_push(out, 0x7c)
+    Void => out
+
+-- | A function type. A void result is an empty result list.
+pub fn signature(out : Buf, sig : (List(Class), Class)) : Buf =
+  let (params, result) = sig
+  let head = vector(buf_push(out, 0x60), params, valtype)
+  let results =
+    if result == Void then
+      []
+    else
+      [result]
+  vector(head, results, valtype)
+
+-- | Read the word on the stack as a double.
+pub let as_double : List(Int) = [0xbf]
+
+-- | Read the double on the stack as a word.
+pub let as_word : List(Int) = [0xbd]
+
+-- | Whether an operation reads doubles, and its opcode.
+pub fn binary(op : BinOp) : (Bool, Int) =
+  match op of
+    Add => (false, 0x7c)
+    Sub => (false, 0x7d)
+    BitAnd => (false, 0x83)
+    BitOr => (false, 0x84)
+    BitXor => (false, 0x85)
+    ShiftLeft => (false, 0x86)
+    ShiftRight => (false, 0x87)
+    FloatAdd => (true, 0xa0)
+    FloatSub => (true, 0xa1)
+    FloatMul => (true, 0xa2)
+    FloatDiv => (true, 0xa3)
+
+-- | Whether a test reads doubles, and its opcode. Only the float
+-- inequality holds when an operand is not a number.
+pub fn compare(t : Test) : (Bool, Int) =
+  match t of
+    Equal => (false, 0x51)
+    NotEqual => (false, 0x52)
+    Less => (false, 0x53)
+    Greater => (false, 0x55)
+    LessEqual => (false, 0x57)
+    GreaterEqual => (false, 0x59)
+    FloatEqual => (true, 0x61)
+    FloatNotEqual => (true, 0x62)
+    FloatLess => (true, 0x63)
+    FloatGreater => (true, 0x64)
+    FloatLessEqual => (true, 0x65)
+    FloatGreaterEqual => (true, 0x66)

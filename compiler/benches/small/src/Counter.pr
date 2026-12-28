@@ -1,0 +1,5 @@
+pub fn count(n : Int, acc : Int) : Int =
+  if n == 0 then
+    acc
+  else
+    count(n - 1, acc + n % 97)

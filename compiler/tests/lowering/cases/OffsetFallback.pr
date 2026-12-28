@@ -1,0 +1,30 @@
+effect Sample
+  sample() : Int
+
+fn double_answer(n : Int) : Int ! {Sample} =
+  if n == 0 then
+    sample()
+  else
+    let x = double_answer(n - 1)
+    x + x
+
+fn after(n : Int) : Int ! {Sample} =
+  if n == 0 then
+    sample()
+  else
+    after(n - 1) + sample()
+
+let doublings = 4
+
+let extra_samples = 2
+
+let sample_value = 2
+
+fn main() =
+  let total =
+    handle double_answer(doublings) + after(extra_samples) with
+      sample() resume k =>
+        println("sample")
+        k(sample_value)
+      return x => x
+  println(total)

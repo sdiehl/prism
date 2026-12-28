@@ -1,0 +1,6 @@
+fn main() =
+  let a = read_line()
+  let b = read_int()
+  eprint("read {b}")
+  println(a)
+  exit(7)

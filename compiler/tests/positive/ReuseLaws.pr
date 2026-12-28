@@ -1,0 +1,19 @@
+import Lowered (..)
+import Ownership.Reuse (reuse)
+import Ownership.Balance (balanced)
+import Ownership.Borrow (Loans)
+import Data.Map (map_empty)
+import Common.Refusal (attempt)
+import Test (expect_equal)
+
+-- A decision tree can test the same local twice. The inner nullary arm
+-- must not spend the outer two-field shell, even on an unreachable path.
+test fn rematch_uses_innermost_capacity() =
+  let x = NamedLocal("x")
+  let body =
+    Bind(Primitive("Drop", [x]), "_", Yield(Product(0, None, [Immediate(1)])))
+  let inner = Inspect(x, [(Fields(Some(0), []), body)])
+  let outer = Inspect(x, [(Fields(Some(1), [None, None]), inner)])
+  let info = Loans { formals = map_empty, borrowed = map_empty }
+  let result = attempt(\() -> balanced(info, ["x"], [], reuse(outer)))
+  expect_equal(true, match result of { Ok(_) => true, Err(_) => false })

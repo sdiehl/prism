@@ -1,0 +1,12 @@
+fn convert(x : Float) =
+  println(truncate(x))
+  println(floor_to_int(x))
+  println(ceil_to_int(x))
+  println(round(x))
+
+fn main() =
+  convert(1e300)
+  convert(-1e300)
+  convert(-2.5)
+  convert(2.5)
+  convert(0.0 / 0.0)

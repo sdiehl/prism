@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -43,7 +43,6 @@ const MUSL_LOADER_PREFIX: &str = "ld-musl-";
 const LIB_DIR: &str = "/lib";
 
 const BOLD: &str = "\x1b[1m";
-const DIM: &str = "\x1b[2m";
 const GREEN: &str = "\x1b[32m";
 const RESET: &str = "\x1b[0m";
 
@@ -52,13 +51,17 @@ A CLI tool to install and manage versions of the Prism language.
 
 Usage: prismup [OPTIONS]
 
+With no installed versions, prismup installs the newest self-hosted release.
+For a legacy Rust release use prismup -s X.Y.Z --allow-legacy.
+
 Options:
   -v, --version                   Print PrismUp version
   -c, --current-version           Print the current Prism version
-  -u, --upgrade                   Install and set the latest Prism version
+  -u, --upgrade                   Install and set the latest self-hosted version
   -l, --versions-list             Show list of available Prism versions
   -i, --install-version <SEMVER>  Install Prism in the given version
   -s, --set-version <SEMVER>      Set the current Prism to the given version
+      --allow-legacy              Permit an explicit legacy Rust version with -i or -s
   -r, --remove-version <SEMVER>   Remove the given Prism version
   -h, --help                      Print help";
 
@@ -74,42 +77,6 @@ struct Version {
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
-    }
-}
-
-impl Version {
-    /// The first X.Y.Z run of digits anywhere in the string, so "v0.17.0",
-    /// "0.17.0", and a symlink target ending in ".../0.17.0/prism" all parse.
-    fn parse(s: &str) -> Res<Self> {
-        let bytes = s.as_bytes();
-        for i in 0..bytes.len() {
-            if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
-                if let Some(v) = Self::parse_at(&s[i..]) {
-                    return Ok(v);
-                }
-            }
-        }
-        Err(format!("no X.Y.Z version found in '{s}'"))
-    }
-
-    fn parse_at(s: &str) -> Option<Self> {
-        let mut parts = [0u64; 3];
-        let mut rest = s;
-        for (k, slot) in parts.iter_mut().enumerate() {
-            let end = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            *slot = rest[..end].parse().ok()?;
-            rest = &rest[end..];
-            if k < 2 {
-                rest = rest.strip_prefix('.')?;
-            }
-        }
-        Some(Self {
-            major: parts[0],
-            minor: parts[1],
-            patch: parts[2],
-        })
     }
 }
 
@@ -197,9 +164,31 @@ fn fetch_file_backoff(url: &str, out: &Path) -> Res<()> {
     Err(last)
 }
 
-/// The manifest of released versions, ascending: served from the pages site,
-/// cached for an hour, and falling back to a stale cache when offline.
-fn released_versions(dirs: &Dirs) -> Res<Vec<Version>> {
+// Only an explicit marker qualifies an artifact for unattended installation.
+const HOSTED: &str = "self-hosted";
+const LEGACY: &str = "legacy Rust";
+
+fn pinned(s: &str) -> Res<Version> {
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let mut fields = s.split('.');
+    let mut part = || {
+        fields
+            .next()
+            .and_then(|x| x.parse().ok())
+            .ok_or_else(|| format!("expected a pinned X.Y.Z version, got {s}"))
+    };
+    let v = Version {
+        major: part()?,
+        minor: part()?,
+        patch: part()?,
+    };
+    if s != v.to_string() {
+        return Err(format!("expected a pinned X.Y.Z version, got {s}"));
+    }
+    Ok(v)
+}
+
+fn released_versions(dirs: &Dirs) -> Res<Vec<(Version, &'static str)>> {
     let cache = dirs.cache.join("versions.txt");
     let fresh = fs::metadata(&cache)
         .and_then(|m| m.modified())
@@ -209,18 +198,37 @@ fn released_versions(dirs: &Dirs) -> Res<Vec<Version>> {
     if !fresh {
         match fetch_text(MANIFEST_URL) {
             Ok(text) => {
-                fs::write(&cache, &text).map_err(|e| format!("caching manifest: {e}"))?;
+                let versions = parse_manifest(&text)?;
+                let tmp = cache.with_extension(format!("tmp.{}", process::id()));
+                fs::write(&tmp, &text)
+                    .and_then(|()| fs::rename(&tmp, &cache))
+                    .map_err(|e| format!("caching manifest: {e}"))?;
+                return Ok(versions);
             }
             Err(e) if !cache.exists() => return Err(e),
-            Err(_) => {}
+            Err(e) => eprintln!("warning: using cached release list after refresh failed: {e}"),
         }
     }
     let text = fs::read_to_string(&cache).map_err(|e| format!("reading manifest cache: {e}"))?;
+    parse_manifest(&text)
+}
+
+fn parse_manifest(text: &str) -> Res<Vec<(Version, &'static str)>> {
     let mut versions = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        versions.push(Version::parse(line)?);
+        let mut fields = line.split_whitespace();
+        let version = pinned(fields.next().unwrap())?;
+        let kind = match (line.starts_with('v'), fields.next(), fields.next()) {
+            (false, None, None) => LEGACY,
+            (false, Some(HOSTED), None) => HOSTED,
+            _ => return Err(format!("invalid release entry: {line}")),
+        };
+        versions.push((version, kind));
     }
     versions.sort();
+    if versions.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err("duplicate release in manifest".into());
+    }
     Ok(versions)
 }
 
@@ -229,7 +237,7 @@ fn installed_versions(dirs: &Dirs) -> Vec<Version> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| Version::parse(&e.file_name().to_string_lossy()).ok())
+        .filter_map(|e| pinned(&e.file_name().to_string_lossy()).ok())
         .collect();
     versions.sort();
     versions
@@ -237,7 +245,7 @@ fn installed_versions(dirs: &Dirs) -> Vec<Version> {
 
 fn current_version(dirs: &Dirs) -> Option<Version> {
     let target = fs::read_link(dirs.current_link()).ok()?;
-    Version::parse(target.to_str()?).ok()
+    pinned(target.parent()?.file_name()?.to_str()?).ok()
 }
 
 fn musl_host() -> bool {
@@ -293,11 +301,13 @@ fn sha256_hex(path: &Path) -> Res<String> {
 }
 
 fn replace_symlink(target: &Path, link: &Path) -> Res<()> {
-    if fs::symlink_metadata(link).is_ok() {
-        fs::remove_file(link).map_err(|e| format!("removing {}: {e}", link.display()))?;
-    }
-    symlink(target, link)
-        .map_err(|e| format!("linking {} -> {}: {e}", link.display(), target.display()))
+    let tmp = link.with_extension(format!("tmp.{}", process::id()));
+    symlink(target, &tmp)
+        .map_err(|e| format!("linking {} -> {}: {e}", link.display(), target.display()))?;
+    fs::rename(&tmp, link).map_err(|e| {
+        let _ = fs::remove_file(tmp);
+        format!("activating {}: {e}", link.display())
+    })
 }
 
 fn install(dirs: &Dirs, version: Version) -> Res<()> {
@@ -328,12 +338,16 @@ fn install(dirs: &Dirs, version: Version) -> Res<()> {
         .map_err(|e| format!("unpacking {pkg}.tar.gz: {e}"))?;
     let _ = fs::remove_file(&tarball);
 
+    let extracted = dirs.versions().join(&pkg);
+    if !extracted.join("prism").is_file() {
+        return Err(format!("missing {pkg}/prism"));
+    }
     let version_dir = dirs.version_dir(version);
     if version_dir.exists() {
         fs::remove_dir_all(&version_dir)
             .map_err(|e| format!("replacing {}: {e}", version_dir.display()))?;
     }
-    fs::rename(dirs.versions().join(&pkg), &version_dir)
+    fs::rename(extracted, &version_dir)
         .map_err(|e| format!("placing {}: {e}", version_dir.display()))?;
 
     replace_symlink(&version_dir.join("prism"), &dirs.version_link(version))?;
@@ -381,66 +395,49 @@ fn remove(dirs: &Dirs, version: Version) -> Res<()> {
     Ok(())
 }
 
-fn install_and_set(dirs: &Dirs, version: Version) -> Res<()> {
-    let released = released_versions(dirs)?;
-    if !released.contains(&version) {
-        return Err(format!("{version} is not a released Prism version."));
+fn select(dirs: &Dirs, requested: Option<Version>, allow_legacy: bool, activate: bool) -> Res<()> {
+    let releases = released_versions(dirs)?;
+    let (version, kind) = match requested {
+        Some(v) => releases
+            .into_iter()
+            .find(|r| r.0 == v)
+            .ok_or_else(|| format!("{v} is not a released Prism version."))?,
+        None => releases.into_iter().rev().find(|r| r.1 == HOSTED).ok_or(
+            "no self-hosted release available. For legacy Rust use prismup -s X.Y.Z --allow-legacy",
+        )?,
+    };
+    if kind == LEGACY {
+        if !allow_legacy {
+            return Err(format!(
+                "Prism {version} is a legacy Rust compiler. Pass --allow-legacy to proceed."
+            ));
+        }
+        eprintln!("warning: Prism {version} uses the legacy Rust compiler");
     }
-    if installed_versions(dirs).contains(&version) {
-        println!(
-            "Prism {} already installed.",
-            style(BOLD, &version.to_string())
-        );
+    if dirs.version_dir(version).join("prism").is_file() {
+        println!("Prism {version} already installed.");
     } else {
         install(dirs, version)?;
     }
-    Ok(())
-}
-
-fn upgrade(dirs: &Dirs) -> Res<()> {
-    let released = released_versions(dirs)?;
-    let latest = *released
-        .last()
-        .ok_or_else(|| "no Prism version released yet".to_string())?;
-    if installed_versions(dirs).contains(&latest) {
-        println!(
-            "The latest Prism version {} is already installed.",
-            style(BOLD, &latest.to_string())
-        );
-    } else {
-        println!(
-            "Installation of the latest Prism compiler ({}).",
-            style(BOLD, &latest.to_string())
-        );
-        install(dirs, latest)?;
+    if activate {
+        set_current(dirs, version)?;
     }
-    set_current(dirs, latest)
+    Ok(())
 }
 
 fn list(dirs: &Dirs) -> Res<()> {
     let released = released_versions(dirs)?;
     let installed = installed_versions(dirs);
     let current = current_version(dirs);
-    for version in released.iter().rev() {
-        if installed.contains(version) {
-            let status = if current == Some(*version) {
-                "(installed, current)"
-            } else {
-                "(installed)"
-            };
-            println!(
-                "{} {} {}",
-                style(BOLD, "Prism"),
-                style(BOLD, &version.to_string()),
-                style(GREEN, status)
-            );
+    for (version, kind) in released.into_iter().rev() {
+        let status = if current == Some(version) {
+            " (installed, current)"
+        } else if installed.contains(&version) {
+            " (installed)"
         } else {
-            println!(
-                "{} {}",
-                style(DIM, "Prism"),
-                style(DIM, &version.to_string())
-            );
-        }
+            ""
+        };
+        println!("Prism {version} [{kind}]{}", style(GREEN, status));
     }
     Ok(())
 }
@@ -457,10 +454,19 @@ enum Cmd {
     Help,
 }
 
-fn parse_args() -> Res<Cmd> {
-    let mut args = env::args().skip(1);
+fn parse_args() -> Res<(Cmd, bool)> {
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let allow = args.iter().position(|a| a == "--allow-legacy");
+    if let Some(i) = allow {
+        args.remove(i);
+    }
+    let mut args = args.into_iter();
     let Some(flag) = args.next() else {
-        return Ok(Cmd::Default);
+        return if allow.is_some() {
+            Err("--allow-legacy requires -i or -s and a version".into())
+        } else {
+            Ok((Cmd::Default, false))
+        };
     };
     let mut value = |name: &str| {
         args.next()
@@ -477,13 +483,17 @@ fn parse_args() -> Res<Cmd> {
         "-h" | "--help" => Cmd::Help,
         other => return Err(format!("unknown option '{other}'\n\n{HELP}")),
     };
-    Ok(cmd)
+    if args.next().is_some() || allow.is_some() && !matches!(cmd, Cmd::Install(_) | Cmd::Set(_)) {
+        return Err(format!("unexpected arguments\n\n{HELP}"));
+    }
+    Ok((cmd, allow.is_some()))
 }
 
 fn run() -> Res<()> {
     let dirs = Dirs::discover()?;
     dirs.ensure()?;
-    match parse_args()? {
+    let (cmd, allow) = parse_args()?;
+    match cmd {
         Cmd::PrintVersion => {
             println!(
                 "PrismUp {} released under the 3-Clause BSD License",
@@ -496,38 +506,26 @@ fn run() -> Res<()> {
             println!("{HELP}");
             Ok(())
         }
-        Cmd::Current => {
+        Cmd::Default if installed_versions(&dirs).is_empty() => {
+            select(&dirs, None, false, true)?;
+            println!("Please add '$HOME/.prismup/bin/' to your PATH.");
+            Ok(())
+        }
+        Cmd::Default | Cmd::Current => {
             match current_version(&dirs) {
                 Some(version) => println!("Prism {}", style(BOLD, &version.to_string())),
                 None => println!("No Prism version set"),
             }
-            Ok(())
-        }
-        Cmd::List => list(&dirs),
-        Cmd::Upgrade => upgrade(&dirs),
-        Cmd::Install(s) => install_and_set(&dirs, Version::parse(&s)?),
-        Cmd::Set(s) => {
-            let version = Version::parse(&s)?;
-            if !installed_versions(&dirs).contains(&version) {
-                install_and_set(&dirs, version)?;
-            }
-            set_current(&dirs, version)
-        }
-        Cmd::Remove(s) => remove(&dirs, Version::parse(&s)?),
-        Cmd::Default => {
-            if installed_versions(&dirs).is_empty() {
-                println!("No Prism compiler installed yet.");
-                upgrade(&dirs)?;
-                println!("Please add '$HOME/.prismup/bin/' to your PATH.");
-            } else {
-                match current_version(&dirs) {
-                    Some(version) => println!("Prism {}", style(BOLD, &version.to_string())),
-                    None => println!("No Prism version set"),
-                }
+            if matches!(cmd, Cmd::Default) {
                 println!("Run 'prismup --help' for usage.");
             }
             Ok(())
         }
+        Cmd::List => list(&dirs),
+        Cmd::Upgrade => select(&dirs, None, false, true),
+        Cmd::Install(s) => select(&dirs, Some(pinned(&s)?), allow, false),
+        Cmd::Set(s) => select(&dirs, Some(pinned(&s)?), allow, true),
+        Cmd::Remove(s) => remove(&dirs, pinned(&s)?),
     }
 }
 

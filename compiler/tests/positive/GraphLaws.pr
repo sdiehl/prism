@@ -1,0 +1,116 @@
+import Optimize.Graph (
+  Summary, graph, solve_graph, proven, decision, Allowed, LocalBarrier, Missing,
+  Depends
+)
+import Optimize.Query (cache, demand, update_local)
+import Data.List (map, filter)
+import Data.Foldable (all, elem)
+import Incr as I
+
+fn equal(a : t, b : t) : Unit ! {Fail} given Eq(t) =
+  if not(a == b) then
+    fail()
+
+fn row(name, ok, edges) = (name, Summary { local = ok, calls = edges })
+
+fn revision(enabled) =
+  [
+      row("caller", true, ["cycle"]),
+      row("cycle", true, ["peer"]),
+      row("peer", true, ["cycle", "leaf"]),
+      row("leaf", enabled, []),
+      row("isolated", true, []),
+      row("external", true, ["unknown"]),
+    ]
+
+-- Deliberately rescan everything to detect scheduling or edge direction bugs.
+fn rounds(
+  rows : List((String, Summary)),
+  candidates : List(String)
+) : List(String) =
+  let keep = filter(
+      \(pair) -> snd(pair).local && all(\(n) -> elem(n, candidates), snd(pair).calls),
+      rows,
+    )
+  let names = map(fst, keep)
+  if names == candidates then
+    names
+  else
+    rounds(keep, names)
+
+test fn batch_matches_rounds_and_retains_causes() =
+  let yes = revision(true)
+  let no = revision(false)
+  equal(rounds(yes, map(fst, yes)), proven(graph(yes)))
+  equal(rounds(no, map(fst, no)), proven(graph(no)))
+  let p = solve_graph(graph(no))
+  equal(Allowed, decision(p, "isolated"))
+  equal(Depends("leaf"), decision(p, "peer"))
+  equal(Depends("peer"), decision(p, "cycle"))
+  equal(LocalBarrier, decision(p, "leaf"))
+  equal(Missing, decision(p, "unknown"))
+  equal(Depends("unknown"), decision(p, "external"))
+  equal([], proven(graph(row("peer", true, []) :: yes)))
+
+fn edit_cycle() =
+  let c = cache(graph(revision(true)))
+  let (a, before) = demand(c, "caller")
+  let (b, earlier) = demand(a, "cycle")
+  let edited = update_local(b, "leaf", false)
+  let (d, later) = demand(b, "peer")
+  let (e, after) = demand(d, "caller")
+  equal([true, true, true, false, false], [
+      before,
+      earlier,
+      edited,
+      later,
+      after,
+    ])
+  restore_cycle(e)
+
+fn restore_cycle(e) =
+  let (f, apart) = demand(e, "isolated")
+  let missing = update_local(f, "unknown", true)
+  let (g, blocked) = demand(f, "external")
+  let restored = update_local(g, "leaf", true)
+  let (_, again) = demand(g, "caller")
+  [apart, missing, blocked, restored, again]
+
+test fn demand_tracks_edits_across_recursive_components() =
+  equal([true, false, false, true, true], I.run_incr(edit_cycle))
+
+let radix = 2
+
+let edge_sets = 4
+
+let second_edges = 16
+
+let graph_count = 64
+
+-- Two local predicates and four independently present edges exercise
+-- every two-definition graph, including self calls and isolated vertices.
+fn choices(bits : Int) =
+  match bits % edge_sets of
+    0 => []
+    1 => ["a"]
+    2 => ["b"]
+    _ => ["a", "b"]
+
+fn check_graph(bits : Int) : Unit ! {Fail} =
+  if bits >= 0 then
+    let rows = [
+        row("a", bits % radix == 1, choices(bits / edge_sets)),
+        row("b", bits / radix % radix == 1, choices(bits / second_edges)),
+      ]
+    let g = graph(rows)
+    let want = rounds(rows, ["a", "b"])
+    equal(want, proven(g))
+    let answers = I.run_incr(\() -> both(g))
+    equal((elem("a", want), elem("b", want)), answers)
+    check_graph(bits - 1)
+
+fn both(g) =
+  let (next, a) = demand(cache(g), "a")
+  (a, snd(demand(next, "b")))
+
+test fn recursive_demand_matches_rescanning() = check_graph(graph_count - 1)

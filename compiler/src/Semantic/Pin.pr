@@ -1,0 +1,3 @@
+-- | Pin the prelude and its transitive source modules together.
+pub let library_pin =
+  "186c864a37eb3281d30d9f8a702fcc582dd75ce1b101c32a760466dc81cb08dc"

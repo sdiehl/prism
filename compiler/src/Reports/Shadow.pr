@@ -1,0 +1,102 @@
+-- | Locate shadowed bindings in the exact source used for this check.
+import Frontend.Lexer (tokenize)
+import Frontend.Resolve (Sources)
+import Syntax.Token (Token, TIdent, TFixed)
+import Data.SourceMap (source_file, span_of)
+import Data.List (filter, map)
+import Diagnostic (report_warning, primary, secondary, plain_report, note, help)
+import Reports.Render (position_json)
+import Json (encode, JStr, JObj)
+
+fn binding(tokens : List(Token), n, lo, hi) =
+  match tokens of
+    [] => None
+    t :: rest =>
+      if t.span.lo >= hi then
+        None
+      elif t.span.lo >= lo && t.kind == TIdent && t.value == Some(n) then
+        Some(t.span)
+      else
+        binding(rest, n, lo, hi)
+
+fn declaration(tokens : List(Token), name) =
+  match tokens of
+    keyword :: ident :: rest =>
+      if keyword.kind == TFixed("fn") && ident.value == Some(name) then
+        Some(ident.span)
+      else
+        declaration(ident :: rest, name)
+    _ => None
+
+fn warning(
+  json,
+  file,
+  owner : String,
+  tokens,
+  shadow : (String, String, Int, Int)
+) =
+  let (n, key, lo, hi) = shadow
+  let local = key == "{owner}.{n}"
+  let global_name =
+    if local then
+      n
+    else
+      key
+  let message = "`{n}` shadows global `{global_name}`"
+  let here =
+    match binding(tokens, n, lo, hi) of
+      Some(at) => span_of(file, at.lo, at.hi)
+      None => None
+  let original =
+    if local then
+      declaration(tokens, n)
+    else
+      None
+  let there =
+    match original of
+      Some(at) => span_of(file, at.lo, at.hi)
+      None => None
+  let code = "W0001"
+  if json then
+    encode(JObj([
+        ("schema", JStr("prism.diagnostic/1")),
+        ("severity", JStr("warning")),
+        ("code", JStr(code)),
+        ("message", JStr(message)),
+        ("primary", position_json(here)),
+        ("secondary", position_json(there)),
+      ]))
+  else
+    let report = report_warning(code, message)
+    let marked =
+      match here of
+        Some(span) => primary(span, "here", report)
+        None => report
+    let related =
+      match there of
+        Some(span) => secondary(span, "defined here", marked)
+        None => marked
+    let reason =
+      note("Inside this scope, `{n}` refers to the local binding.", related)
+    let advice =
+      help("Rename the local binding or pass --no-warn-shadowing.", reason)
+    "warning: {encode(JStr(plain_report(advice)))}"
+
+-- | Only tokenize files containing warnings. Patterns have exact ranges,
+-- but the surface AST stores parameter and let binders as bare names.
+pub fn render_shadows(owner : String, deps : Sources, shadows, json) =
+  match shadows of
+    [] => []
+    _ =>
+      let files =
+        Cons((deps.entry, fst(deps.origin), snd(deps.origin)), deps.files)
+      let (path, text) =
+        match (filter(\(row) -> match row of { (k, _, _) => k == owner }, files)) of
+          (_, path, text) :: _ => (path, text)
+          [] => (owner, "")
+      let file = source_file(path, text)
+      let tokens =
+        match tokenize(text) of
+          Ok(ts) => ts
+          Err(_) => []
+      map(\(s) -> warning(json, file, owner, tokens, s), shadows)

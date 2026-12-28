@@ -1,0 +1,64 @@
+-- Project verified post-ownership actions into the query's structural vocabulary.
+-- Physical tag numbers are local to a datatype and cannot recover source names.
+-- lint: allow(L0106)
+import Lowered (..)
+import Lower.Fields (
+  slot, node, ref, number, ret, term, tuple, call, cond, binary, select
+)
+import Json (Json, JObj, JStr, JInt, JArr)
+import Data.List (map)
+
+fn pat_json(p) =
+  match p of
+    DefaultArm => JStr("Wild")
+    VariableArm(x) => ref(x)
+    Nullable(b, v) =>
+      if b then
+        term("Ctor", [JStr("This"), JArr([slot(v)])])
+      else
+        term("Ctor", [JStr("Null"), JArr([])])
+    Fields(None, xs) => tuple(map(slot, xs))
+    Fields(Some(n), xs) => term("Ctor", [JStr("tag {n}"), JArr(map(slot, xs))])
+
+fn value(a : Atom) : Json =
+  match a of
+    NamedLocal(x) => ref(x)
+    Immediate(n) => number(n)
+    BoxedWord(n) => node("Boxed", JInt(n))
+    TextLiteral(i) => node("Literal", JInt(i))
+    Product(n, origin, xs) =>
+      let payload =
+        term("Ctor", [JStr("tag {n}"), JInt(n), JArr(map(value, xs))])
+      match origin of
+        None => payload
+        Some((owner, lo, hi)) =>
+          term("Located", [JStr(owner), JInt(lo), JInt(hi), payload])
+    Closure(i, xs) => term("Closure", [JInt(i), JArr(map(ref, xs))])
+
+fn arm(pair) =
+  let (pat, body) = pair
+  JArr([pat_json(pat), action_body(body)])
+
+-- | Encode operation kinds, references and physical products, never a guessed binder role.
+pub fn action_body(b : Action) : Json =
+  match b of
+    Yield(a) => ret(value(a))
+    Bind(a, x, rest) =>
+      term("Bind", [action_body(a), JStr(x), action_body(rest)])
+    Direct(name, xs) => call(name, map(value, xs))
+    Apply(f, xs) => term("App", [action_body(f), JArr(map(value, xs))])
+    Choose(c, y, n) => cond(value(c), action_body(y), action_body(n))
+    Inspect(a, arms) => select(value(a), map(arm, arms))
+    BinaryOp(op, a, z) =>
+      binary(op, value(operand_atom(a)), value(operand_atom(z)))
+    Primitive(op, [a]) if op == "Drop" || op == "Dup" => node(op, value(a))
+    Primitive(op, xs) => term("Primitive", [JStr(op), JArr(map(value, xs))])
+    BuiltinCall(op, xs) => term("Builtin", [JStr(op), JArr(map(value, xs))])
+    Initialize(cell, a) => term("InitAt", [value(cell), value(a)])
+    Recycle(token, a, body) =>
+      node("WithReuse", JObj([
+          ("token", JStr(token)),
+          ("freed", value(a)),
+          ("body", action_body(body)),
+        ]))
+    Rebuild(token, a) => term("Reuse", [JStr(token), value(a)])

@@ -1,0 +1,2 @@
+fn stop() : Unit ! {} = break
+fn main() = stop()

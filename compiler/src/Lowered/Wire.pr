@@ -1,0 +1,272 @@
+-- | Read trusted, versioned captures from the reference compiler.
+import Lowered (..)
+import Lowered.Collect (
+  Collect, lift_body, lift_mobile, literal, application, runtime_call,
+  collect_program
+)
+import Common.Refusal (Refusal, reject, attempt)
+import Json (
+  Json, JObj, JStr, JInt, JBool, JArr, JNull, decode, json_error_message
+)
+import Data.Map (map_from_list)
+import Data.List (map)
+import Data.Foldable (length)
+
+fn fields(j) =
+  match j of
+    JObj(xs) => xs
+    _ => reject("expected object")
+
+fn field(j, k : String) =
+  match assoc_get(fields(j), k) of
+    Some(x) => x
+    None => reject("missing field {k}")
+
+fn array(j) =
+  match j of
+    JArr(xs) => xs
+    _ => reject("expected array")
+
+fn string(j) =
+  match j of
+    JStr(x) => x
+    _ => reject("expected string")
+
+fn number(j) =
+  match j of
+    JInt(x) => x
+    _ => reject("expected integer")
+
+fn slot(j) =
+  match j of
+    JNull => None
+    JStr(x) => Some(x)
+    _ => reject("expected binder")
+
+fn constructor(cs, name : String, n) =
+  match assoc_get(cs, name) of
+    Some(JArr([JInt(tag), JInt(arity)])) =>
+      if arity == n then
+        tag
+      else
+        reject("arity of {name}")
+    _ => reject("unknown constructor {name}")
+
+fn read_pattern(cs, j) =
+  match j of
+    JStr(kind) if kind == "Wild" => DefaultArm
+    JObj([(kind, JStr(x))]) if kind == "Var" => VariableArm(x)
+    JObj([(kind, JArr(xs))]) if kind == "Tuple" => Fields(None, map(slot, xs))
+    JObj([(kind, JArr([JStr(name), JArr(xs)]))]) if kind == "Ctor" =>
+      match (name, xs) of
+        (n, []) if n == "Null" => Nullable(false, None)
+        (n, [x]) if n == "This" => Nullable(true, slot(x))
+        _ => Fields(Some(constructor(cs, name, length(xs))), map(slot, xs))
+    _ => reject("unsupported pattern")
+
+fn atom(cs, j : Json) : Atom ! {Collect, Refusal} =
+  match j of
+    JObj([(kind, JArr([JStr(owner), JInt(lo), JInt(hi), inner]))]) if kind == "Located" =>
+      match inner of
+        JObj([(k, JArr([JStr(name), _, _]))]) if k == "Ctor" && lo >= 0 && hi > lo =>
+          let value = atom(cs, inner)
+          -- Nullable constructors have no allocation of their own.
+          if name == "Null" || name == "This" then
+            value
+          else
+            match value of
+              Product(tag, None, values) =>
+                Product(tag, Some((owner, lo, hi)), values)
+              _ => reject("invalid located product")
+        _ => reject("invalid constructor origin")
+    JStr(kind) if kind == "Unit" => Immediate(0)
+    JObj([(kind, JStr(x))]) if kind == "Var" => NamedLocal(x)
+    JObj([(kind, JInt(n))]) if kind == "Int" => Immediate(tagged(n))
+    JObj([(kind, JBool(b))]) if kind == "Bool" =>
+      Immediate(if b then true_word else tagged(0))
+    JObj([(kind, JInt(n))]) if kind == "I64" || kind == "U64" || kind == "Float" =>
+      BoxedWord(n)
+    JObj([(kind, JStr(s))]) if kind == "Str" => literal(s)
+    _ => compound_atom(cs, j)
+
+fn compound_atom(cs, j : Json) : Atom ! {Collect, Refusal} =
+  match j of
+    JObj([(kind, JArr(xs))]) if kind == "Tuple" =>
+      Product(0, None, atoms(cs, xs))
+    JObj([(kind, JArr(xs))]) if kind == "UnboxedTuple" =>
+      Product(0, None, atoms(cs, xs))
+    JObj([(kind, JArr([JStr(name), JInt(tag), JArr(xs)]))]) if kind == "Ctor" =>
+      match (name, tag, xs) of
+        (n, 0, []) if n == "Null" => Immediate(0)
+        (n, 1, [x]) if n == "This" => atom(cs, x)
+        _ =>
+          if not(constructor(cs, name, length(xs)) == tag) then
+            reject("tag of {name}")
+          Product(tag, None, atoms(cs, xs))
+    JObj([(kind, JObj([(inner, JArr([JArr(params), body]))]))]) if kind == "Thunk" && inner == "Lam" =>
+      lift_body(map(string, params), action(cs, body))
+    JObj([(kind, JArr([JObj(xs), body]))]) if kind == "Mobile" =>
+      lift_mobile(map(\(p) -> (fst(p), string(snd(p))), xs), action(cs, body))
+    JObj([(op, _)]) => reject("unsupported atom {op}")
+    _ => reject("malformed atom")
+
+fn atoms(cs, xs) = map(\(x) -> atom(cs, x), xs)
+
+fn arm(cs, j) =
+  match j of
+    JArr([p, b]) => (read_pattern(cs, p), action(cs, b))
+    _ => reject("malformed case arm")
+
+-- The Prism lowerer packs consecutive binds in evaluation order.
+fn sequence(cs, xs : List(Json)) : Action ! {Collect, Refusal} =
+  match xs of
+    [last] => action(cs, last)
+    a :: JStr(x) :: rest => Bind(action(cs, a), x, sequence(cs, rest))
+    _ => reject("invalid binding sequence")
+
+fn action(cs, j : Json) : Action ! {Collect, Refusal} =
+  match j of
+    JObj([(kind, a)]) if kind == "Return" => Yield(atom(cs, a))
+    JObj([(kind, a)]) if kind == "Force" => Yield(atom(cs, a))
+    JObj([(kind, JArr(xs))]) if kind == "Binds" => sequence(cs, xs)
+    JObj([(kind, JArr([a, JStr(x), b]))]) if kind == "Bind" =>
+      Bind(action(cs, a), x, action(cs, b))
+    JObj([(kind, JArr([JStr(x), JArr(xs)]))]) if kind == "Call" =>
+      Direct(x, atoms(cs, xs))
+    JObj([(kind, JArr([f, JArr(xs)]))]) if kind == "App" =>
+      application(length(xs))
+      Apply(action(cs, f), atoms(cs, xs))
+    _ => branch_action(cs, j)
+
+fn branch_action(cs, j : Json) : Action ! {Collect, Refusal} =
+  match j of
+    JObj([(kind, JArr([c, y, n]))]) if kind == "If" =>
+      Choose(atom(cs, c), action(cs, y), action(cs, n))
+    JObj([(kind, JArr([a, JArr(xs)]))]) if kind == "Case" =>
+      Inspect(atom(cs, a), map(\(x) -> arm(cs, x), xs))
+    JObj([(kind, JArr([JStr(op), a, b]))]) if kind == "Prim" =>
+      BinaryOp(op, Owned(atom(cs, a)), Owned(atom(cs, b)))
+    JObj([(kind, JArr([JStr(op), a]))]) if kind == "FloatBuiltin" =>
+      Primitive(op, [atom(cs, a)])
+    JObj([(kind, JArr([JStr(inner), a]))]) if kind == "Neg" && inner == "Float" =>
+      Primitive("NegFloat", [atom(cs, a)])
+    _ => numeric_action(cs, j)
+
+fn numeric_action(cs, j : Json) : Action ! {Collect, Refusal} =
+  match j of
+    JObj([(kind, JArr([JStr(inner), a]))]) if kind == "Neg" && inner == "Int" =>
+      BinaryOp("Sub", Owned(Immediate(1)), Owned(atom(cs, a)))
+    JObj([(kind, JArr([JStr(inner), a]))]) if kind == "Neg" && inner == "I64" =>
+      BuiltinCall("I64Sub", [BoxedWord(0), atom(cs, a)])
+    JObj([(kind, JArr([JStr(op), JArr(xs)]))]) if kind == "Io" =>
+      Primitive(op, atoms(cs, xs))
+    JObj([(kind, JArr([JStr(op), JArr(xs)]))]) if kind == "StrBuiltin" =>
+      runtime_call(op, atoms(cs, xs))
+    JObj([(kind, JArr([cell, value]))]) if kind == "InitAt" =>
+      Initialize(atom(cs, cell), atom(cs, value))
+    _ => ownership_action(cs, j)
+
+fn ownership_action(cs, j : Json) : Action ! {Collect, Refusal} =
+  match j of
+    JObj([(kind, obj)]) if kind == "WithReuse" =>
+      Recycle(
+          string(field(obj, "token")),
+          atom(cs, field(obj, "freed")),
+          action(cs, field(obj, "body")),
+        )
+    JObj([(kind, JArr([JStr(x), a]))]) if kind == "Reuse" =>
+      Rebuild(x, atom(cs, a))
+    JObj([(kind, JArr([a, b]))]) if kind == "RefSet" =>
+      Primitive("RefSet", [atom(cs, a), atom(cs, b)])
+    JObj([(op, JObj([(kind, JStr(s))]))]) if op == "Error" && kind == "Str" =>
+      Primitive("Fatal", [literal(s)])
+    JObj([(op, a)]) if op == "Error" => Primitive("ErrorInt", [atom(cs, a)])
+    JObj([(op, a)]) =>
+      match op of
+        kind if kind == "Dup" => Primitive(op, [atom(cs, a)])
+        kind if kind == "Drop" => Primitive(op, [atom(cs, a)])
+        kind if kind == "RefNew" => Primitive(op, [atom(cs, a)])
+        kind if kind == "RefGet" => Primitive(op, [atom(cs, a)])
+        _ => reject("unsupported action {op}")
+    _ => reject("malformed computation")
+
+fn entry(cs, j) =
+  Entry {
+    name = string(field(j, "name")),
+    params = map(string, array(field(j, "params"))),
+    body = action(cs, field(j, "body"))
+  }
+
+fn prototype(pair) =
+  let (name, j) = pair
+  (name, string(field(j, "result")), map(string, array(field(j, "params"))))
+
+fn input_mode(j) =
+  let name = string(j)
+  if name == "word" then
+    PassWord
+  elif name == "immediate" then
+    Untag
+  elif name == "float" then
+    Unbox
+  else
+    reject("unknown builtin input mode {name}")
+
+fn flag(j) =
+  match j of
+    JBool(b) => b
+    _ => reject("expected flag")
+
+fn convention(pair) =
+  let (op, j) = pair
+  let call = Builtin {
+    symbol = string(field(j, "symbol")),
+    inputs = map(input_mode, array(field(j, "inputs"))),
+    retag = flag(field(j, "retag")),
+    consumes = flag(field(j, "consumes"))
+  }
+  (op, call)
+
+fn math_entry(pair) =
+  let (name, symbol) = pair
+  (name, string(symbol))
+
+fn layout(a, ops, math) =
+  Layout {
+    builtins = map_from_list(map(convention, fields(ops))),
+    word = number(field(a, "word")),
+    header = number(field(a, "header")),
+    tag = number(field(a, "tag")),
+    static_cell = number(field(a, "static_cell")),
+    string_tag = number(field(a, "string_tag")),
+    math = map_from_list(map(math_entry, fields(math))),
+    runtime = map(prototype, fields(field(a, "runtime")))
+  }
+
+fn program(j, version) =
+  if not(string(field(j, "format")) == version) then
+    reject("unsupported lowered format")
+  let abi = layout(field(j, "abi"), field(j, "builtins"), field(j, "math"))
+  lift_program(abi, j)
+
+-- | Closure conversion with an explicit runtime layout.
+pub fn lift_program(abi : Layout, j : Json) : Program ! {Refusal} =
+  let cs = fields(field(j, "constructors"))
+  let fs = array(field(field(j, "core"), "fns"))
+  collect_program(abi, \() -> map(\(f) -> entry(cs, f), fs))
+
+-- | Refuse unknown formats and unsupported constructs before emitting code.
+pub fn read_lowered(s : String) : Result(Program, String) =
+  match decode(s) of
+    Err(e) => Err(json_error_message(e))
+    Ok(j) => attempt(\() -> program(j, "prism-lowered-v1"))
+
+fn raw_program(j) =
+  let p = program(j, "prism-post-effect-v1")
+  (p, map(string, array(field(field(j, "facts"), "pure"))))
+
+-- | Only the ownership pass may consume this version.
+pub fn read_post_effect(s : String) =
+  match decode(s) of
+    Err(e) => Err(json_error_message(e))
+    Ok(j) => attempt(\() -> raw_program(j))

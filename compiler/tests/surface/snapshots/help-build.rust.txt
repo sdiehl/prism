@@ -1,0 +1,45 @@
+$ reference build --help
+status Proc.Exited(0)
+stdout:
+Compile the enclosing project to a native binary
+
+Usage: prism build [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]  Where to start the search for the project's manifest [default: .]
+
+Options:
+  -o, --out <OUT>                       Output path for the compiled binary
+      --mlir                            Use the MLIR backend instead of LLVM
+      --watch                           Keep the compiler session alive and rebuild when project sources change
+  -O, --opt [<LEVEL>]                   Core optimizer level (0-2; bare -O is highest)
+      --passes <SPEC>                   Explicit pass list, overriding -O (see docs)
+      --backend-opt <LEVEL>             Native-backend optimization level for emitted code (0-3, s, z)
+      --direct-object                   Emit native objects through LLVM in-process and skip `ThinLTO`
+      --scheduler <POLICY>              Default cooperative scheduler policy (cooperative or lifo)
+      --no-erase-newtypes               Disable the newtype-erasure pass
+      --no-specialize                   Disable the dictionary-specialization pass
+      --no-ho-spec                      Disable the higher-order-specialization pass
+      --no-simplify                     Disable the simplifier pass
+      --no-inline                       Disable the inliner pass
+      --no-cse                          Disable the scalar-CSE pass
+      --fuse                            Force stream fusion of pull-Sequence pipelines below -O2 (on at -O2)
+      --no-fuse                         Disable the stream-fusion pass
+      --core-lint                       Run Core Lint between optimization passes
+      --verify-opt                      Compare supported definitions before and after every late optimization pass
+      --opt-stats                       Print per-pass rewrite counts to stderr
+      --compiler-stats                  Print compiler-query hit, miss, and write counts
+      --explain-cache                   Explain native artifact cache decisions after a build
+      --query-threads <N>               Worker count for independent compiler queries
+      --time-compile                    Emit one timing row per compiler phase to stderr
+      --verbose                         Print detailed diagnostics; watch builds include impact and timing
+      --deny-warnings                   Fail a compile that reports any warning
+      --no-warn-shadowing               Silence warnings for bindings that hide other names in scope
+      --no-compiler-cache               Disable the persistent compiler artifact cache
+      --dump-core <SINK>                Dump Core after each pass to SINK (stdout, stderr, or a directory)
+      --warn-dupes[=<LEVEL>]            Flag your own definitions sharing a behavior hash: `warn` reports them, `strict` fails the build (bare `--warn-dupes` is `warn`; off by default)
+      --warn-stdlib-dupes[=<LEVEL>]     Flag a definition that reimplements a standard-library function: `warn` (default) reports it, `strict` fails the build, `off` silences it
+      --warn-prelude-capture[=<LEVEL>]  Flag a definition taking a name the prelude already opened: `warn` (default) reports it, `strict` fails the build, `off` silences it
+  -h, --help                            Print help
+
+stderr:

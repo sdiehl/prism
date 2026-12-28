@@ -1,0 +1,123 @@
+-- | Compare independent observations. No claim is published on a failed run.
+import Proc (run_proc, command, collect, check, Capture, max_capture)
+import Path (path, file_name)
+import Data.String (starts_with, ends_with, split, str_join, str_slice, chars)
+import Data.Char (is_alnum, is_upper)
+import Data.Foldable (all)
+import Tool.Atomic (publish_text)
+import Tool.Package (physical, folder)
+import Driver.Worker (artifact_within)
+import Json (encode, JObj, JStr, JBool)
+import Tool.Package (Target)
+import Tool.Host (ensure_dir)
+
+let timeout_ms = 60000
+
+fn observe(file : String) =
+  let dir = "{file}.work"
+  ensure_dir(dir)?
+  let Ok(p) = path(dir) else Err("invalid working directory")
+  let base = command(file, [])
+  let capture = Capture(max_capture)
+  let cmd = { base | directory = Some(p), stdout_policy = capture, stderr_policy = capture, deadline_ms = Some(timeout_ms) }
+  let result = run_proc(\() -> collect(cmd))
+  match check(result) of
+    Err(status) => Err("{file} did not complete successfully: {show(status)}")
+    Ok(out) => Ok((out, result.err))
+
+-- | Both executables get empty stdin and separate working directories.
+pub fn attest(dir : String, root : String, compile) =
+  let first = "{dir}/llvm"
+  let second = "{dir}/native"
+  compile(first, "llvm")?
+  compile(second, "native")?
+  let (out, err) = observe(first)?
+  let (out2, err2) = observe(second)?
+  if not(buf_eq(out, out2) && buf_eq(err, err2)) then
+    Err("backend output disagrees for {root}")
+  else
+    Ok(println("attested: {root} identical across LLVM, native"))
+
+-- | Keep a Core verification pass separate from optional seed comparison.
+fn compare(aim : Target, lib, current, previous : String) =
+  let other = "{previous}/bin/frontend"
+  if previous /= "" then
+    if (not(file_exists(other))
+        || buf_eq(read_file_bytes(other), read_file_bytes(current))) then
+      Err("expected a distinct installed frontend under {previous}")
+    else
+      -- The human-readable report can hide a quantified ambient row.
+      -- Compare the same structural scheme packets as the parity suite.
+      let left = artifact_within(current, "schemes", aim.entry, lib, aim.roots)?
+      let right = artifact_within(other, "schemes", aim.entry, lib, aim.roots)?
+      if left /= "" && left == right then
+        Ok(())
+      else
+        Err("bootstrap: inferred declarations disagree")
+  else
+    Ok(())
+
+-- | Print only after both checks succeed.
+pub fn compare_seed(
+  aim : Target,
+  source : String,
+  lib,
+  frontends : (String, String),
+  json
+) =
+  let (current, previous) = frontends
+  compare(aim, lib, current, previous)?
+  let mode =
+    if previous == "" then
+      "verified Core"
+    else
+      "verified Core and matching inferred declarations"
+  if json then
+    Ok(println(encode(JObj([
+        ("file", JStr(source)),
+        ("ok", JBool(true)),
+        ("checked", JStr(mode)),
+      ]))))
+  else
+    Ok(println("{source}: {mode}"))
+
+fn module_part(name) =
+  match chars(name) of
+    first :: rest =>
+      is_upper(ord(first)) && all(\(c) -> is_alnum(ord(c)) || c == '_', rest)
+    _ => false
+
+fn module_target(
+  aim : Target,
+  root : String,
+  dir : String,
+  base : String,
+  home : String
+) =
+  let Ok(p) = path(aim.entry) else Err("invalid module path")
+  let Some(name) = file_name(p) else Err("expected a module")
+  let full = "{home}/{name}"
+  let prefix = "{base}/"
+  if not(starts_with(prefix, full) && ends_with(".pr", full)) then
+    Err("{full} is outside --library-root {root}")
+  else
+    let parts = split(
+        ord('/'),
+        str_slice(full, byte_len(prefix), byte_len(full) - byte_len(".pr")),
+      )
+    if not(all(module_part, parts)) then
+      Err("invalid module path {full}")
+    else
+      let check = "{dir}/LibraryCheck.pr"
+      let key = str_join(".", parts)
+      publish_text(check, "import {key}\nfn main() = ()\n")?
+      Ok(Target { entry = check, roots = base :: aim.roots })
+
+-- | Import through the supplied root so nested modules see their siblings.
+pub fn library_target(aim : Target, root, dir : String) =
+  if root == "" then
+    Ok(aim)
+  else
+    let base = physical(".", root)?
+    let home = physical(".", folder(aim.entry))?
+    module_target(aim, root, dir, base, home)

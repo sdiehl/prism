@@ -1,0 +1,244 @@
+{"file": "tests/cases/run/accum.pr", "stdout": "1275\n6765\n1024\n"}
+{"file": "tests/cases/run/adapter_observation.pr", "stdout": "50\n0\n42\n"}
+{"file": "tests/cases/run/annot.pr", "stdout": "3\n[]\n42\n"}
+{"file": "tests/cases/run/arena_mixed.pr", "stdout": "79\n"}
+{"file": "tests/cases/run/array_value_semantics.pr", "stdout": "0\n99\n"}
+{"file": "tests/cases/run/big_drop.pr", "stdout": "1\n"}
+{"file": "tests/cases/run/big_show_overflow.pr", "stdout": "6021\n3577510519869570675234892321663406309376\n"}
+{"file": "tests/cases/run/bignum.pr", "stdout": "99999999999999999999999\n100000000000000000000000\n9999999999999999999999800000000000000000000001\n-99999999999999999999999\n0\n14285714285714285714285\n4\n-3\n-1\n-3\n1\n3\n-1\n1\n1\n1\nSome(123456789012345678901234567890)\nSome(-42)\nSome(17)\nNone\nNone\n-123456789012345678901234567890\n265252859812191058636308480000000\n"}
+{"file": "tests/cases/run/blit_seq.pr", "stdout": "hello there!\n[0, 7, 8, 9, 0]\nhello123ld\nxyz\n"}
+{"file": "tests/cases/run/block_ifelse.pr", "stdout": "3\n2\n1\n3\n2\n4\n"}
+{"file": "tests/cases/run/block_match.pr", "stdout": "0\n0\n7\n3\n21\n"}
+{"file": "tests/cases/run/block_stmts.pr", "stdout": "100\n2\n4\n6\n8\n21\n"}
+{"file": "tests/cases/run/bool_print.pr", "stdout": "true\nfalse\nfalse\ntrue\ntrue and true\n()\n"}
+{"file": "tests/cases/run/borrow.pr", "stdout": "4\n40\n10\n"}
+{"file": "tests/cases/run/buf_shared.pr", "stdout": "0\n200\n6\n7\n250\nhash-eq\ninvalid\nnone\na�b\n5\n"}
+{"file": "tests/cases/run/buffer_ops.pr", "stdout": "12\n1122\n200\n5\n472\n6\nneq\n-1\n0\nAAA\nhéllo, world\n<invalid>\nea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f\nround trip\n"}
+{"file": "tests/cases/run/bytes_codec.pr", "stdout": "11\n776f726c64\n68656c6c6f20776f726c64\naGVsbG8gd29ybGQ=\nZg==\nZm8=\nZm9v\nok\nok\nnone\nnone\nnone\nnone\n"}
+{"file": "tests/cases/run/bytes_view.pr", "stdout": "whole: [68656c6c6f207769646520776f726c64] len=16\nmiddle: [77696465] len=4\nstart negative: [68656c6c] len=4\nstart past end: [] len=0\nlen negative: [] len=0\nlen past end: [776f726c64] len=5\nempty span: [] len=0\nnested: [207769646520] len=6\npeeled: [68656c6c6f207769646520776f726c64] len=16\npeeled text: [hello wide world]\neq=true cmp=0\nhash=true\nconcat: [77696465776f726c64] len=9\nbase64 roundtrip: [wide]\nraw window: [ff10fe80] len=4\nraw window text: <not utf-8>\n"}
+{"file": "tests/cases/run/cancel_await.pr", "stdout": "target cleanup ran\none observed Cancelled\ntwo observed Cancelled\n-1\n"}
+{"file": "tests/cases/run/cancel_completed.pr", "stdout": "quick: done\nawaited 7\ncancel of completed leaf was a no-op\n7\nunstarted observed Cancelled\n-1\n"}
+{"file": "tests/cases/run/cancel_finalizer.pr", "stdout": "worker: before yield\ninner cleanup: start\ncleanup child cancelled\ninner cleanup: end\nouter cleanup: start\nouter cleanup: end\nawait joined cancellation\nscene done\n0\nfailing cleanup: start\ncleanup failure recovered with -9\n"}
+{"file": "tests/cases/run/cancel_grandchild.pr", "stdout": "child: running\ngrandchild: running\ngrandchild finalizer ran\nchild finalizer ran\nscene done\n0\nmain descendant: parked\nmain descendant cleanup ran\nmain cancellation recovered with -7\n"}
+{"file": "tests/cases/run/cancel_idempotent.pr", "stdout": "worker: before yield\nfinalizer ran\nscene done\n0\n"}
+{"file": "tests/cases/run/cancel_sibling_fail.pr", "stdout": "outsider: parked\nsibling: running\nfifo failer: about to fail\ngrandchild: parked\noutsider cleanup: waiting\nsibling cleanup ran\ngrandchild cleanup ran\nfifo root cleanup ran\noutsider cleanup ran\nfifo recovered with -1\noutsider: parked\nsibling: running\ngrandchild: parked\nlifo failer: about to fail\ngrandchild cleanup ran\nsibling cleanup ran\noutsider cleanup: waiting\nlifo root cleanup ran\noutsider cleanup ran\nlifo recovered with -2\nawaited sibling completed\nqueued main recovered with -3\n"}
+{"file": "tests/cases/run/chars.pr", "stdout": "A\nA\n65\nB\nay\nzed\nq\ntrue\n-1\n[h, i, !]\n[a, b, c]\n"}
+{"file": "tests/cases/run/class_context.pr", "stdout": "-1\n1\n0\n29\n31\n314\n"}
+{"file": "tests/cases/run/class_effects.pr", "stdout": "40\n1\n70\n"}
+{"file": "tests/cases/run/class_named.pr", "stdout": "-1\n1\n1\n2\n3\n3\n2\n1\n"}
+{"file": "tests/cases/run/classes.pr", "stdout": "int:42\nyes\nint:7!\nno!\n"}
+{"file": "tests/cases/run/cleanup_outer_abort.pr", "stdout": "clause 1\ncleanup 1\n17\n"}
+{"file": "tests/cases/run/cleanup_parameter.pr", "stdout": "cleanup\napply\ncleanup\n7\n"}
+{"file": "tests/cases/run/cleanup_parameter_once.pr", "stdout": "cleanup\ndiscarded\n"}
+{"file": "tests/cases/run/combine_effects.pr", "stdout": "-1\n7\n15\n"}
+{"file": "tests/cases/run/comp_guard_dispatch.pr", "stdout": "3\n1\n"}
+{"file": "tests/cases/run/comp_guards.pr", "stdout": "16\n36\n1\n9\n10\n0\n2\n"}
+{"file": "tests/cases/run/comp_in_annotated_row.pr", "stdout": "20\n255\n"}
+{"file": "tests/cases/run/comp_map_once.pr", "stdout": "eval-source\n0\n1\n4\n9\n16\n"}
+{"file": "tests/cases/run/constrained_mutual.pr", "stdout": "0\n9\n"}
+{"file": "tests/cases/run/control_effects.pr", "stdout": "3\n3\n13\n13\nhello world\n0\n[\"a\", \"b\", \"c\"]\n0\n[\"a\", \"b\", \"c\"]\n[\"a\", \"b\", \"c\"]\n[\"c\", \"b\", \"a\"]\n(10, 6)\n[\"x0\", \"x1\", \"y2\"]\n"}
+{"file": "tests/cases/run/control_validate.pr", "stdout": "Data.Validation.Valid(42)\nData.Validation.Invalid([\"before\", \"boom\"])\nData.Validation.Invalid([\"first\", \"second\"])\nData.Validation.Invalid([\"before\", \"boom\", \"after\"])\nData.Validation.Invalid([\"first\", \"second\"])\nData.Validation.Invalid([\"left\", \"right\"])\n[\"only\"]\n"}
+{"file": "tests/cases/run/curry.pr", "stdout": "688\n"}
+{"file": "tests/cases/run/curry_effect.pr", "stdout": "106\n106\n103\n"}
+{"file": "tests/cases/run/deep_effect_recursion.pr", "stdout": "100000\n"}
+{"file": "tests/cases/run/default_args.pr", "stdout": "3\n8\n12\n6\n"}
+{"file": "tests/cases/run/default_or.pr", "stdout": "6\n7\n-1\n200\n"}
+{"file": "tests/cases/run/deriving.pr", "stdout": "true\nfalse\nfalse\ntrue\nfalse\nfalse\n-1\n1\n0\n-1\n-1\n-1\nRect(4, 5, Blue)\nRect(4, 5, Blue)\nc = Circle(7, Blue)\nRed\nGreen\nBlue\n"}
+{"file": "tests/cases/run/deriving_json.pr", "stdout": "{\"x\":1,\"y\":2}\n{\"$\":\"Circle\",\"_0\":{\"x\":1,\"y\":2},\"_1\":3}\n{\"$\":\"Dot\"}\n{\"name\":\"s\",\"origin\":{\"x\":1,\"y\":2},\"shapes\":[{\"$\":\"Circle\",\"_0\":{\"x\":1,\"y\":2},\"_1\":3},{\"$\":\"Rect\",\"corner\":{\"x\":1,\"y\":2},\"h\":5,\"w\":4},{\"$\":\"Dot\"}]}\ntrue\ntrue\ntrue\nNone\nNone\nNone\n"}
+{"file": "tests/cases/run/deriving_lens.pr", "stdout": "1\nPoint { x = 1, y = 9 }\nPoint { x = 10, y = 2 }\n1\nLine { start = Point { x = 40, y = 2 }, weight = 3 }\nLine { start = Point { x = 1, y = 2 }, weight = 4 }\n1\nTagged { label = \"hits!\", count = 1 }\nTagged { label = \"hits\", count = 7 }\n"}
+{"file": "tests/cases/run/deriving_phantom.pr", "stdout": "D { text = \"hi\", revision = 0 }\nD { text = \"hi\", revision = 1 }\ntrue\nfalse\nBag([1, 2])\nfalse\n"}
+{"file": "tests/cases/run/deriving_plate.pr", "stdout": "[Add(Lit(1), Lit(2)), Neg(Some(Lit(3))), Block([Lit(4), Lit(5)])]\n9\n[]\n[]\n[]\n[]\n2\nSome(Switch(Add(Lit(1), Lit(2)), [Arm { tag = 0, body = Neg(Some(Lit(3))) }, Arm { tag = 1, body = Block([Lit(4), Lit(5)]) }]))\nSome(Red)\nSome(Switch(Add(Lit(2), Lit(3)), [Arm { tag = 0, body = Neg(Some(Lit(4))) }, Arm { tag = 1, body = Block([Lit(5), Lit(6)]) }]))\nNone\nNone\n9\n3\nSwitch(Add(Lit(2), Lit(3)), [Arm { tag = 0, body = Neg(Some(Lit(4))) }, Arm { tag = 1, body = Block([Lit(5), Lit(6)]) }])\n"}
+{"file": "tests/cases/run/dot_chains.pr", "stdout": "56\n4\n9\n50\n60\n70\n"}
+{"file": "tests/cases/run/dot_records.pr", "stdout": "3\n40\n12\n20\n"}
+{"file": "tests/cases/run/dot_strings.pr", "stdout": "3\n11\n402\np!m\n8\n"}
+{"file": "tests/cases/run/early_return.pr", "stdout": "-1\n0\n1\n3\n13\n100\n14\n"}
+{"file": "tests/cases/run/eff_closure_arg.pr", "stdout": "363\n"}
+{"file": "tests/cases/run/eff_eta_thunk.pr", "stdout": "-1\n"}
+{"file": "tests/cases/run/eff_fn_list.pr", "stdout": "5\n-6\n12\n13\n"}
+{"file": "tests/cases/run/eff_fuse.pr", "stdout": "10\n20\n30\n"}
+{"file": "tests/cases/run/eff_pending_arg.pr", "stdout": "112\n"}
+{"file": "tests/cases/run/eff_poly_fn_arg.pr", "stdout": "[(0, 10), (1, 20), (2, 30)]\ncell read\ncell read\ncell read\n[1, 2, 3]\n"}
+{"file": "tests/cases/run/eff_poly_handler_install.pr", "stdout": "((), 3)\n"}
+{"file": "tests/cases/run/eff_row_forward.pr", "stdout": "6\n42\n"}
+{"file": "tests/cases/run/eff_row_unwitnessed.pr", "stdout": "4\n"}
+{"file": "tests/cases/run/eff_two_handlers.pr", "stdout": "33\n"}
+{"file": "tests/cases/run/effects_demo.pr", "stdout": "22\n-1\n"}
+{"file": "tests/cases/run/effop_tax.pr", "stdout": "200\n"}
+{"file": "tests/cases/run/errors.pr", "stdout": "7\n-1\n100\n42\n300\n"}
+{"file": "tests/cases/run/evidence_residual_row_after_handle.pr", "stdout": "((), 3)"}
+{"file": "tests/cases/run/evidence_residual_row_clause.pr", "stdout": "((), 3)"}
+{"file": "tests/cases/run/factorial.pr", "stdout": "5040\n"}
+{"file": "tests/cases/run/fail_guard.pr", "stdout": "1\n2\n3\n99\n1\n0\n"}
+{"file": "tests/cases/run/fib.pr", "stdout": "55\n"}
+{"file": "tests/cases/run/fib_var.pr", "stdout": "0\n1\n5\n55\n6765\n"}
+{"file": "tests/cases/run/field_projection_single.pr", "stdout": "22\n"}
+{"file": "tests/cases/run/final_ctl.pr", "stdout": "20000\n-60\n32\n110\n42\n"}
+{"file": "tests/cases/run/fip.pr", "stdout": "10\n14\n22\n"}
+{"file": "tests/cases/run/fip_inplace.pr", "stdout": "10\n63\n12\n"}
+{"file": "tests/cases/run/fixed_ints.pr", "stdout": "-9223372036854775808\n9223372036854775807\n-9223372036854775808\n-6446744073709551616\n-9223372036854775808\n0\n18446744073709551615\n0\n18446744073709551615\n922337203685477580\n8\n1\n1\n-9223372036854775808\n9223372036854775808\n18446744073709551615\n5\n9223372036854775806\n1\n1\n36893488147419103232\n340282366920938463463374607431768211456\n6148914691236517205\n"}
+{"file": "tests/cases/run/flat_array.pr", "stdout": "4\n4\n42\n"}
+{"file": "tests/cases/run/float_math.pr", "stdout": "0\n0.479425538604203\n0.8414709848078965\n-0.8414709848078965\n1\n1.2246467991473532e-16\n-0\n-0.5063656411097588\n9.999999983333334e-05\n-0.7034419212632563\n1\n0.8775825618903728\n0.5403023058681398\n0.5403023058681398\n6.123233995736766e-17\n-1\n1\n0.8623188722876839\n0.999999995\n0.7107527442152148\n0\n0.5463024898437905\n1.5574077246549023\n-1.5574077246549023\n1.633123935319537e+16\n-1.2246467991473532e-16\n-0\n-0.5872139151569291\n0.00010000000033333334\n-0.9897139715443085\n0\n0.4636476090008061\n0.7853981633974483\n-0.7853981633974483\n1.0038848218538872\n1.2626272556789115\n-0\n1.5607966601082315\n9.999999966666667e-05\n1.5707153267943366\n0\n0.5210953054937474\n1.1752011936438014\n-1.1752011936438014\n2.3012989023072947\n11.548739357257748\n-0\n1.3440585709080678e+43\n0.00010000000016666667\ninf\n1\n1.1276259652063807\n1.5430806348152437\n1.5430806348152437\n2.5091784786580567\n11.591953275521519\n1\n1.3440585709080678e+43\n1.000000005\ninf\n0\n0.46211715726000974\n0.7615941559557649\n-0.7615941559557649\n0.9171523356672744\n0.99627207622075\n-0\n1\n9.999999966666668e-05\n1\n1\n1.6487212707001282\n2.718281828459045\n0.36787944117144233\n4.810477380965351\n23.140692632779267\n1\n2.6881171418161356e+43\n1.0001000050001667\ninf\n1\n1.4142135623730951\n2\n0.5\n2.9706864235520194\n8.824977827076287\n1\n1.2676506002282294e+30\n1.0000693171203765\ninf\n0\n0.6487212707001282\n1.718281828459045\n-0.6321205588285577\n3.8104773809653514\n22.140692632779267\n-0\n2.6881171418161356e+43\n0.00010000500016667084\ninf\n0\n0\n1\n-1\n1\n3\n-0\n100\n0\n12345\n0\n1\n1\n-1\n2\n4\n-0\n100\n1\n12346\n0\n1\n1\n-1\n2\n3\n-0\n100\n0\n12346\n0\n0\n1\n-1\n1\n3\n-0\n100\n0\n12345\n0\n0.5\n1\n1\n1.5707963267948966\n3.141592653589793\n0\n100\n0.0001\n12345.6789\n0.5235987755982989\n-0.5235987755982989\n0\n1.5707963267948966\n-1.5707963267948966\n1.0471975511965979\n2.0943951023931957\n1.5707963267948966\n0\n0\n1.4142135623730951\n1\n1e+150\n0.01\n0\n3\n-2\n1.2599210498948732\n-0\n0\n1\n2.302585092994046\n-0.6931471805599453\n4.605170185988092\n0\n10\n-1\n1.584962500721156\n0\n3\n-0.3010299956639812\n2\n0\n9.999500033330834e-05\n0.6931471805599453\n-0.6931471805599453\n3\n-4\n4\n-3\n-3\n3\n9223372036854775807\n-9223372036854775808\n42\n-7\n1\n1\n81\n0\n56.25\n56.25\n1024\n0.4636476090008061\n-0.4636476090008061\n0.6435011087932844\n0\n1.3101939350475558\n-1.3101939350475558\n0.19739555984988078\n2.23606797749979\n2.23606797749979\n5\n1\n7.762087348130012\n7.762087348130012\n10.198039027185569\n1\n-1\n3\n0\n1.5\n-1.5\n2\n"}
+{"file": "tests/cases/run/float_prec.pr", "stdout": "1.500000000000000000000000000000000000000000000000000000000000\n1.5000000000000000000000000000000000000000000000000000000000000\n1.5000000000000000000000000000000000000000000000000000000000000\n1.5000000000000000000000000000000000000000000000000000000000000\n1048576.5000000000000000000000000000000000000000000000000000000\n3.2500\n"}
+{"file": "tests/cases/run/floats.pr", "stdout": "3.25\n3.5\n3\n3\n4\n4\n9\n10\n1\n1\n1\n1\n1\n1\n"}
+{"file": "tests/cases/run/fold.pr", "stdout": "28\n5040\n8\n84\n12345\n"}
+{"file": "tests/cases/run/fold_chains.pr", "stdout": "30\n78\n24\n120\n10\n20\n0\n0\n"}
+{"file": "tests/cases/run/for_blocks.pr", "stdout": "0\n1\n2\n1\n4\n9\n16\n"}
+{"file": "tests/cases/run/for_break.pr", "stdout": "15\n6\n"}
+{"file": "tests/cases/run/forward.pr", "stdout": "1\n2\n-7\n"}
+{"file": "tests/cases/run/frozen_array.pr", "stdout": "3\n10\n30\n60\n[11, 21, 31]\n99\n20\n3\n2\n"}
+{"file": "tests/cases/run/fs.pr", "stdout": "false\ntrue\nalpha, beta\nfalse\n"}
+{"file": "tests/cases/run/fs_bytes.pr", "stdout": "wrote\n4\n686900ff\ntrue\n"}
+{"file": "tests/cases/run/generic_fold.pr", "stdout": "10\n24\n3\ntrue\ntrue\nSome(2)\ntrue\n[4, 5]\ntrue\n10\n0\ntrue\n[7]\nSome(3)\nSome(42)\nSome(6)\nSome([1, 2, 3])\nNone\nSome([1, 2, 3])\n"}
+{"file": "tests/cases/run/grade_ops.pr", "stdout": "42\n10\n999\n"}
+{"file": "tests/cases/run/graph_algorithms.pr", "stdout": "[1, 2, 3, 4, 5, 6]\n[[4, 5], [1, 2, 3], [6]]\n[6, 1, 2, 3, 4, 5]\n[1, 2, 3, 4, 5]\n[1, 2, 3, 4, 5]\n[1, 4]\n[4, 5, 6]\n[3, 5, 6]\n"}
+{"file": "tests/cases/run/guards.pr", "stdout": "big\nsmall\nother\nempty\nzero\nhuge\npos\nneg\n1\n2\n3\n4\n10\n20\n30\n35\n"}
+{"file": "tests/cases/run/handler_arms_answer_apart.pr", "stdout": "too small odd none\ntrue\nfirst fatal none\nfalse\n"}
+{"file": "tests/cases/run/handler_funval.pr", "stdout": "999\n10\n41\n41\n51\n114\n"}
+{"file": "tests/cases/run/handler_implicit_return.pr", "stdout": "42\n9\n"}
+{"file": "tests/cases/run/handler_partial_forward.pr", "stdout": "31\n"}
+{"file": "tests/cases/run/higher.pr", "stdout": "12\n64\n40\n30\n25\n"}
+{"file": "tests/cases/run/ho_row_inst.pr", "stdout": "3\n2\n2\n4\n"}
+{"file": "tests/cases/run/identifiable.pr", "stdout": "true\nfalse\n-1\n1\ntrue\nfalse\nUserId(42)\nTag(\"x\")\nUserId(1)\nUserId(2)\nUserId(3)\n"}
+{"file": "tests/cases/run/incr_diff.pr", "stdout": "incremental == from-scratch: PASS\n"}
+{"file": "tests/cases/run/indexing_ops.pr", "stdout": "15\n30\n102\n"}
+{"file": "tests/cases/run/int_boundary.pr", "stdout": "4611686018427387903\n4611686018427387904\n4611686018427387904\n4611686018427387903\n-4611686018427387904\n-4611686018427387905\n9223372036854775806\n9223372036854775808\n4611686018427387904\ntrue\ntrue\n1\n4611686018427387904\n"}
+{"file": "tests/cases/run/int_low64_neg.pr", "stdout": "18446744073709539271\n-12345\n18446744073709551615\n0\n"}
+{"file": "tests/cases/run/intern_replay.pr", "stdout": "ids: [0, 1, 0, 2, 1, 3]\nreplay stable: true\nsize: 4\nid of match: Some(2)\nid of where: None\nname of 2: Some(\"match\")\nrepeat id: 1, size unchanged: true\n"}
+{"file": "tests/cases/run/interp_basic.pr", "stdout": "plain\nn = 7, sum = 7\n12\nesc {x} ok\nhi prism, n = 7\nlen = 5\n"}
+{"file": "tests/cases/run/interp_effects.pr", "stdout": "1\n2\npair = 1 then 2\nrow [0][1][2] done\n"}
+{"file": "tests/cases/run/interp_show.pr", "stdout": "p = Point { x = 1, y = 2 }\nxs = [1, 2, 3]\nanswer = 42\n"}
+{"file": "tests/cases/run/interp_string.pr", "stdout": "ab\n}x\n\"x\n3!\nxyz\n"}
+{"file": "tests/cases/run/intmap.pr", "stdout": "-- determinism\n5\n[(-100, -1000), (-3, -30), (-1, -10), (0, 0), (1, 10), (5, 50), (17, 170), (63, 630), (64, 640), (128, 1280)]\n[(-100, -1000), (-3, -30), (-1, -10), (0, 0), (1, 10), (5, 50), (17, 170), (63, 630), (64, 640), (128, 1280)]\n[(-100, -1000), (-3, -30), (-1, -10), (0, 0), (1, 10), (5, 50), (17, 170), (63, 630), (64, 640), (128, 1280)]\n[(-100, -1000), (-3, -30), (-1, -10), (0, 0), (1, 10), (5, 50), (17, 170), (63, 630), (64, 640), (128, 1280)]\n[(-100, -1000), (-3, -30), (-1, -10), (0, 0), (1, 10), (5, 50), (17, 170), (63, 630), (64, 640), (128, 1280)]\ntrue\n-- negative keys\n[-9223372036854775808, -1000000, -1, 0, 1, 1000000, 9223372036854775807]\n[-9223372036854775808, -1000000, -1, 0, 1, 1000000, 9223372036854775807]\n[-9223372036854775808, -1000000, -1, 0, 1, 1000000, 9223372036854775807]\ntrue\ntrue\n[-1000000, -1, 0, 1, 1000000, 9223372036854775807]\n[(-9223372036854775808, -9223372036854775808), (-1000000, -1000000), (-1, -1), (0, 0), (1, 1), (1000000, 1000000), (9223372036854775807, 9223372036854775807)]\n-- differential against Data.Map / Data.Set\nto_list: OK, passed 60 tests.\nsize: OK, passed 60 tests.\nlookup: OK, passed 60 tests.\ndelete: OK, passed 60 tests.\nalgebra: OK, passed 60 tests.\nunion: OK, passed 60 tests.\ncanonical: OK, passed 60 tests.\n"}
+{"file": "tests/cases/run/law_checked.pr", "stdout": "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"}
+{"file": "tests/cases/run/law_fail.pr", "stdout": "Fail short-circuit: OK, passed 100 tests.\nFail unwinds through State: OK, passed 100 tests.\n"}
+{"file": "tests/cases/run/law_names.pr", "stdout": "Name replay deterministic: OK, passed 100 tests.\nName distinct under one spelling: true\nScope push-lookup-pop: true\nScope unknown refused: true\n"}
+{"file": "tests/cases/run/law_reader.pr", "stdout": "Reader ask-ask: OK, passed 100 tests.\n"}
+{"file": "tests/cases/run/law_state.pr", "stdout": "State get-get: OK, passed 100 tests.\nState put-get: OK, passed 100 tests.\nState put-put: OK, passed 100 tests.\n"}
+{"file": "tests/cases/run/law_ufp.pr", "stdout": "UnionFind.Payload order-independent: OK, passed 100 tests.\nUnionFind.Payload find idempotent: OK, passed 100 tests.\nUnionFind.Payload root is minimum: OK, passed 100 tests.\nUnionFind.Payload combine exactly once: OK, passed 100 tests.\nUnionFind.Payload explicit errors: true\nUnionFind.Payload hostile chain: true\n"}
+{"file": "tests/cases/run/let_else.pr", "stdout": "10\n0\n6\n100\n7\n-1\n"}
+{"file": "tests/cases/run/list_diff.pr", "stdout": "same\nindex 1: left 2, right 9\nindex 2: left ended, right 3\nindex 2: right ended, left 3\nindex 0: left ended, right 7\nindex: 2, shape: Data.Diff.DiffRightEnd(2, 3)\ntags agree: None\nvalues differ: Some(Data.Diff.DiffAt(0, (1, \"a\"), (1, \"x\")))\n"}
+{"file": "tests/cases/run/list_ops.pr", "stdout": "55\n120\n"}
+{"file": "tests/cases/run/list_show.pr", "stdout": "[1, 2, 3]\n[]\n[[1], [2, 3]]\nSome([1, 2])\n"}
+{"file": "tests/cases/run/list_singleton.pr", "stdout": "[7]\n[[1], [2, 3]]\n[7, 2]\n"}
+{"file": "tests/cases/run/local_constrained_let.pr", "stdout": "7\n42\n\"hi\"\n[1, 2, 3]\n"}
+{"file": "tests/cases/run/local_mono_combined.pr", "stdout": "985050\n18\n"}
+{"file": "tests/cases/run/local_mono_effectful_helper.pr", "stdout": "3045\n34\n"}
+{"file": "tests/cases/run/local_mono_escape.pr", "stdout": "18\n"}
+{"file": "tests/cases/run/local_mono_multishot.pr", "stdout": "2450\n66\n"}
+{"file": "tests/cases/run/local_mono_nontail_effect.pr", "stdout": "2450\npeeked\npeeked\npeeked\n40\n"}
+{"file": "tests/cases/run/local_mono_nontail_resume.pr", "stdout": "2450\n40\n"}
+{"file": "tests/cases/run/local_mono_state_rest.pr", "stdout": "3\n12\n"}
+{"file": "tests/cases/run/local_mono_two_entries.pr", "stdout": "2340\n32\n34\n66\n"}
+{"file": "tests/cases/run/local_polymorphic_let.pr", "stdout": "1\nhi\n"}
+{"file": "tests/cases/run/loop_break.pr", "stdout": "111\n5\n12\n"}
+{"file": "tests/cases/run/loop_control.pr", "stdout": "64\n8\n10\n"}
+{"file": "tests/cases/run/looptest.pr", "stdout": "10\n9\n8\n7\n6\n5\n4\n3\n2\n1\n"}
+{"file": "tests/cases/run/main_heap_result.pr", "stdout": "", "value": "result"}
+{"file": "tests/cases/run/main_returns_int.pr", "stdout": "42\n", "value": 42}
+{"file": "tests/cases/run/map_newtype.pr", "stdout": "2\n1\n0\n"}
+{"file": "tests/cases/run/mask.pr", "stdout": "3\n110\n77\n23\n45\n"}
+{"file": "tests/cases/run/math_constants.pr", "stdout": "1.4142135623730951\n0.7071067811865476\n0.6931471805599453\n2.302585092994046\n1.4426950408889634\n0.4342944819032518\n1.618033988749895\n1.5707963267948966\n0.7853981633974483\n0.3183098861837907\n"}
+{"file": "tests/cases/run/mergesort.pr", "stdout": "1\n2\n3\n4\n5\n6\n7\n8\n9\n"}
+{"file": "tests/cases/run/multishot_thunk_param.pr", "stdout": "[1, 1]\n"}
+{"file": "tests/cases/run/named_handlers.pr", "stdout": "1\n2\n12\n70\n"}
+{"file": "tests/cases/run/neg_lanes.pr", "stdout": "-5\n-7\n5\n5\n-1.5\n-2.5\n-0\n-inf\ninf\n-5\n-42\n-9223372036854775808\n-9223372036854775808\n-6\n-4\n5\n"}
+{"file": "tests/cases/run/nested_patterns.pr", "stdout": "7\n0\n100\n200\n300\n1000\n42\n-1\n1\n0\n1\n0\n42\n"}
+{"file": "tests/cases/run/nested_split.pr", "stdout": "107\n1\n0\ntrue\nfalse\n"}
+{"file": "tests/cases/run/noescape.pr", "stdout": "42\n7\n"}
+{"file": "tests/cases/run/nullary_fn.pr", "stdout": "42\n100\n20\n7\n"}
+{"file": "tests/cases/run/num_fixed_wrap.pr", "stdout": "-9223372036854775808\n-2\n-9223372036854775808\n0\n0\n-1\n"}
+{"file": "tests/cases/run/num_float_ieee.pr", "stdout": "0.30000000000000004\n0.3333333333333333\ninf\n-inf\nnan\n-0\n-inf\nnan\nnan\nnan==nan is false\nnan/=nan is true\n0.0==-0.0 is true\nnan<1 is false\n"}
+{"file": "tests/cases/run/num_int_div.pr", "stdout": "3\n-3\n-3\n3\n1\n-1\n1\n-1\n142857142857142857142\n-6\n-4\n4\n0\n1\n-1\n"}
+{"file": "tests/cases/run/numeric_separators.pr", "stdout": "1000000\ntrue\n1000\n4294967296\n1000.0005\n125000000000\n"}
+{"file": "tests/cases/run/nursery_name_collision.pr", "stdout": "note 1\nnote 2\nnote 3\nsum 6\n"}
+{"file": "tests/cases/run/once.pr", "stdout": "42\n105\n"}
+{"file": "tests/cases/run/open_nontail.pr", "stdout": "10\n10\n40\n140\n240\n"}
+{"file": "tests/cases/run/opt_chain.pr", "stdout": "7\n-1\n99\n"}
+{"file": "tests/cases/run/optic_lens.pr", "stdout": "1\nPlayer { name = \"ada\", pos = Pos { x = 40, y = 2 }, hp = 10 }\nPlayer { name = \"ada\", pos = Pos { x = 1, y = 2 }, hp = 20 }\n1\n(1, 9)\n(1, (20, 3))\n7\n6\nPlayer { name = \"ada\", pos = Pos { x = 6, y = 2 }, hp = 30 }\n"}
+{"file": "tests/cases/run/optic_prism_modify.pr", "stdout": "50\n-1\n"}
+{"file": "tests/cases/run/optic_solver.pr", "stdout": "[TFun(TInt, TMeta(2)), TFun(TInt, TInt), TMeta(9)]\n5\n[TInt, TFun(TMeta(0), TMeta(2))]\n[(0, TFun(TInt, TInt)), (1, TFun(TFun(TMeta(0), TMeta(2)), TFun(TMeta(0), TMeta(2))))]\nSolver { subst = [(0, TInt), (1, TInt)], steps = 0 }\n"}
+{"file": "tests/cases/run/optics_each.pr", "stdout": "[Player { name = \"a\", pos = Vec2 { x = 1, y = 2 }, hp = 15, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"b\", pos = Vec2 { x = 1, y = 2 }, hp = 18, bag = [Item { name = \"sword\", count = 1 }] }]\n[Player { name = \"a\", pos = Vec2 { x = 1, y = 2 }, hp = 0, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"b\", pos = Vec2 { x = 1, y = 2 }, hp = 0, bag = [Item { name = \"sword\", count = 1 }] }]\n[Player { name = \"a\", pos = Vec2 { x = 1, y = 2 }, hp = 99, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"b\", pos = Vec2 { x = 1, y = 2 }, hp = 99, bag = [Item { name = \"sword\", count = 1 }] }]\nWorld { party = [Player { name = \"a\", pos = Vec2 { x = 0, y = 2 }, hp = 5, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"b\", pos = Vec2 { x = 0, y = 2 }, hp = 8, bag = [Item { name = \"sword\", count = 1 }] }], turn = 1 }\nWorld { party = [Player { name = \"z\", pos = Vec2 { x = 1, y = 2 }, hp = 15, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"z\", pos = Vec2 { x = 1, y = 2 }, hp = 18, bag = [Item { name = \"sword\", count = 1 }] }], turn = 1 }\nWorld { party = [Player { name = \"a\", pos = Vec2 { x = 1, y = 2 }, hp = 5, bag = [Item { name = \"sword\", count = 6 }] }, Player { name = \"b\", pos = Vec2 { x = 1, y = 2 }, hp = 8, bag = [Item { name = \"sword\", count = 6 }] }], turn = 1 }\nWorld { party = [Player { name = \"a\", pos = Vec2 { x = 1, y = 2 }, hp = 1, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"b\", pos = Vec2 { x = 1, y = 2 }, hp = 1, bag = [Item { name = \"sword\", count = 1 }] }], turn = 2 }\nSome(Item { name = \"gem\", count = 6 })\nNone\n"}
+{"file": "tests/cases/run/optics_index.pr", "stdout": "[Vec2 { x = 99, y = 2 }, Vec2 { x = 3, y = 4 }]\n[Vec2 { x = 1, y = 2 }, Vec2 { x = 3, y = 104 }]\n[Vec2 { x = 7, y = 2 }, Vec2 { x = 8, y = 4 }]\nWorld { party = [Vec2 { x = 0, y = 2 }, Vec2 { x = 3, y = 4 }], turn = 5 }\n[Vec2 { x = 1, y = 2 }, Vec2 { x = 3, y = 4 }]\n"}
+{"file": "tests/cases/run/optics_index_effect.pr", "stdout": "Vec2 { x = 1, y = 4 }\nWorld { party = [Player { pos = Vec2 { x = 3, y = 4 }, hp = 100 }], turn = 1 }\n"}
+{"file": "tests/cases/run/optics_modify.pr", "stdout": "Player { name = \"hero\", pos = Vec2 { x = 3, y = 4 }, hp = 30 }\nPlayer { name = \"hero\", pos = Vec2 { x = 3, y = 4 }, hp = 40 }\nPlayer { name = \"hero\", pos = Vec2 { x = 4, y = 4 }, hp = 20 }\nPlayer { name = \"healed\", pos = Vec2 { x = 3, y = 4 }, hp = 30 }\n"}
+{"file": "tests/cases/run/optics_prism.pr", "stdout": "Circle { radius = 10 }\nSquare { side = 3 }\nCircle { radius = 100 }\nSquare { side = 6 }\nSquare { side = 1 }\n[Circle { radius = 2 }, Square { side = 2 }, Circle { radius = 6 }]\n"}
+{"file": "tests/cases/run/optics_read.pr", "stdout": "[5, 0, 3]\n[\"a\"]\n[5, 3]\n[1, 2, 1, 2, 1, 2]\n[7, 9]\n"}
+{"file": "tests/cases/run/optics_where.pr", "stdout": "[Player { name = \"a\", hp = 15, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"b\", hp = 0, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"c\", hp = 13, bag = [Item { name = \"sword\", count = 1 }] }]\n[Player { name = \"X\", hp = 5, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"b\", hp = 0, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"X\", hp = 3, bag = [Item { name = \"sword\", count = 1 }] }]\nWorld { party = [Player { name = \"a\", hp = 5, bag = [Item { name = \"sword\", count = 6 }] }, Player { name = \"b\", hp = 0, bag = [Item { name = \"sword\", count = 1 }] }, Player { name = \"c\", hp = 3, bag = [Item { name = \"sword\", count = 6 }] }], turn = 1 }\n"}
+{"file": "tests/cases/run/option_chain.pr", "stdout": "50\n"}
+{"file": "tests/cases/run/or_null.pr", "stdout": "found\nnothing\n"}
+{"file": "tests/cases/run/or_null_layout.pr", "stdout": "0\n99\n41\ngreen 7\nnone\n5\n0\n"}
+{"file": "tests/cases/run/ord_dispatch.pr", "stdout": "true\nfalse\ntrue\ntrue\ntrue\ntrue\n"}
+{"file": "tests/cases/run/ordered_wire_stopgap.pr", "stdout": "ok, size 3\nFAULT: map arrived ordered by a different Ord(k)\n"}
+{"file": "tests/cases/run/param_eff.pr", "stdout": "1\n2\na\nb\n"}
+{"file": "tests/cases/run/param_patterns.pr", "stdout": "42\n7\n9\n21\n8\n11\n42\n1\n0\n12\n12\n0\n0\n2\n"}
+{"file": "tests/cases/run/parse_float.pr", "stdout": "3.14\n-2.5\n6.25\n0\n1000\nnan\ninf\n-inf\n0\n0\n0\n0\n0\n0\n0\n0\n"}
+{"file": "tests/cases/run/path_lit.pr", "stdout": "1\n10\n42\n30\n2\n9\n6\n30\n"}
+{"file": "tests/cases/run/path_sugar.pr", "stdout": "Solver { metas = Metas { forest = [1, 2, 3], next = 5 } }\n38\nSolver { metas = Metas { forest = [10, 20, 30], next = 3 } }\nSolver { metas = Metas { forest = [9, 8], next = 5 } }\n(0, 1)\nSolver { metas = Metas { forest = [], next = 2 } }\nSolver { metas = Metas { forest = [2], next = 2 } }\n"}
+{"file": "tests/cases/run/pattern_views.pr", "stdout": "10\n2\n0\n"}
+{"file": "tests/cases/run/poly_print.pr", "stdout": "[]\nNone\n[[], []]\n[None, None]\nSome([])\n(1, [], \"hi\", None)\nLeaf\n[Leaf]\n"}
+{"file": "tests/cases/run/portable.pr", "stdout": "36\n42\n25\n"}
+{"file": "tests/cases/run/primes.pr", "stdout": "10\n129\n"}
+{"file": "tests/cases/run/print_structural.pr", "stdout": "Green\n[1, 2, 3]\n(7, false)\nNode(Leaf, 5, Leaf)\n[(1, true), (2, false)]\n3\n7\ntrue\n()\n1000000000000000000000\n"}
+{"file": "tests/cases/run/quickcheck_detect.pr", "stdout": "every Bool holds (false): FAILED after 0 tests.\n  counterexample: false\n  reproduce: seed 6340811551041280257 size 1\nevery list is empty (false): FAILED after 0 tests.\n  counterexample: [true]\n  reproduce: seed 6340811551041280257 size 1\n"}
+{"file": "tests/cases/run/ranges.pr", "stdout": "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n[0, 2, 4, 6, 8, 10]\n[0, 3, 6, 9]\n[]\n[10, 8, 6, 4, 2]\n5050\n0\n"}
+{"file": "tests/cases/run/record_pattern_rest.pr", "stdout": "1\n2\n7\n2.5\n9\n3.5\n"}
+{"file": "tests/cases/run/reflect.pr", "stdout": "-- A colour of the traffic light.\ntype Light = Red | Amber | Green\n-- Twice its argument.\nfn double(x : Int) : Int = x * 2\nfn main() =\n  println(reflect type Light)\n  println(reflect fn double)\n  println(reflect fn main)\n"}
+{"file": "tests/cases/run/reified_under_world.pr", "stdout": "18\n"}
+{"file": "tests/cases/run/repeat_block.pr", "stdout": "1\n7\n7\n7\n2\n"}
+{"file": "tests/cases/run/replayable_ok.pr", "stdout": "42\n"}
+{"file": "tests/cases/run/rewrite_strategies.pr", "stdout": "(1 (1 3) 1)\n(2 (2 3) 2)\n(2 (1 3) 1)\n(2 (1 3) 1)\n(2 (2 3!) 2)\n(1 (1 3) 1)\n(2 (1 3) 1)\n(1 (1 3) 1)\n(2 (2 3) 2) 3 true\n77777777 3 false\n[\"(2 (1 3) 1)\", \"(1 (2 3) 1)\", \"(1 (1 3) 2)\"]\n4\n(1@0 (1@1 3@2) 1@3)\n"}
+{"file": "tests/cases/run/rollback.pr", "stdout": "6\n11\n6\n6\n11\n-2\n"}
+{"file": "tests/cases/run/row_widen_named_effect_list.pr", "stdout": "(2, 4)\n"}
+{"file": "tests/cases/run/row_widen_task_list.pr", "stdout": "63\n"}
+{"file": "tests/cases/run/row_widen_user_effect.pr", "stdout": "21\n"}
+{"file": "tests/cases/run/scc_effect_row.pr", "stdout": "42\n"}
+{"file": "tests/cases/run/scientific.pr", "stdout": "1000\n1000\n1500\n0.01\n0.01\ntrue\n-100\n2.9\n"}
+{"file": "tests/cases/run/sequence_pull.pr", "stdout": "[1, 2, 3, 4, 5]\n[10, 20, 30]\n[1, 2, 4, 8, 16]\n[7, 7, 7]\n[99]\n[]\n[0, 1, 4, 9]\n[\"1\", \"2\", \"3\"]\n[2, 4, 6, 8, 10]\n[20, 40]\n[1, 2, 7, 8]\n[0, 0, 1, 0, 1, 2]\n[4, 5, 6, 7]\n[1, 2, 3, 4]\n[4, 5, 6, 7]\n[1, 2, 3, 1]\n[0, 1, 3, 6, 10]\n[(0, \"a\"), (1, \"b\"), (2, \"c\")]\n[1, 10, 2, 11, 3, 12, 13, 14]\n[(1, \"10\"), (2, \"11\"), (3, \"12\")]\n[101, 202, 303]\n[[1, 2, 3], [4, 5, 6], [7]]\n[[1, 2, 3], [2, 3, 4], [3, 4, 5]]\n5050\n120\n42\nSome(5)\nSome(51)\ntrue\nfalse\n100\n200\n300\n[104, 105, 33]\n"}
+{"file": "tests/cases/run/sequence_with_handler.pr", "stdout": "46\n12\n[1, 4, 9, 16]\n"}
+{"file": "tests/cases/run/set_ops.pr", "stdout": "6\n2\n2\n21\n7\n3\n"}
+{"file": "tests/cases/run/shadow_prelude.pr", "stdout": "1000\n"}
+{"file": "tests/cases/run/shadowed_field_binder.pr", "stdout": "10\n10\n"}
+{"file": "tests/cases/run/shared_answer.pr", "stdout": "3\n10\n10\n"}
+{"file": "tests/cases/run/show.pr", "stdout": "abc\n42true\n1\n0\n5\n"}
+{"file": "tests/cases/run/show_mangle_clash.pr", "stdout": "F(B)\nG\n"}
+{"file": "tests/cases/run/simd4_edge.pr", "stdout": "0.10000000149011612\n0.10000000149011612\n16777216\n2.5\n2.5\n0\n-2147483648\n1\n8\n-1\n"}
+{"file": "tests/cases/run/simd_edge.pr", "stdout": "1\n1\n1e-323\n1e-323\n-2\n-9223372036854775808\n"}
+{"file": "tests/cases/run/sort_demo.pr", "stdout": "1\n2\n4\n5\n8\n"}
+{"file": "tests/cases/run/stable_ladder.pr", "stdout": "stable roundtrip: OK\nstable ladder adjacent: OK\nstable frame roundtrip: OK\nstable ladder unknown digest: OK\nstable ladder old frame defaults: OK\nstable ladder empty body: OK\n"}
+{"file": "tests/cases/run/stable_migrations.pr", "stdout": "v1 hero: Ada\nv1 dropped: [\"mist\", \"fog\"]\nrestored fog: 30\nrestored mist: 7\n"}
+{"file": "tests/cases/run/str_view.pr", "stdout": "whole: [the quick brown fox jumps over the lazy dog] len=43\nmid: [quick] len=5\nempty: [] len=0\nreversed: [] len=0\nclamped_hi: [azy dog] len=7\nclamped_lo: [the] len=3\nboth_out: [] len=0\nnested: [uick] len=4\neaten: [quick brown] len=11\nuni_aligned: [naive] len=5\nuni_split_hi: [naive cafe: �] len=15\nuni_split_lo: [�nïc] len=7\nview_trim: [quick] len=5\nview_concat: [the/quick] len=9\nview_eq: [true] len=4\nview_cmp: [0] len=1\nview_upper: [QUICK] len=5\nview_index: [6] len=1\nview_char_at: [110] len=3\nview_len: [4] len=1\nview_sub: [nï] len=3\nview_parse_float: [3.14] len=4\nview_parse_cut: [3.1] len=3\nview_parse_int: [Some(123)] len=9\n"}
+{"file": "tests/cases/run/stream_take.pr", "stdout": "0\n3\n18\n4\n12\n24\n10\n11\n"}
+{"file": "tests/cases/run/streams_edge.pr", "stdout": "0\n0\n6\n"}
+{"file": "tests/cases/run/string_edges.pr", "stdout": "\nlo\nhél\n\n233\n-1\n-1\nNone\nNone\nSome(42)\nSome(-7)\nNone\nSome(99999999999999999999)\n"}
+{"file": "tests/cases/run/strings_lib.pr", "stdout": "3\n49\n3\n1025\n"}
+{"file": "tests/cases/run/sugar_if.pr", "stdout": "4\n3\n2\n0\n0\n2\n4\n200\n33\n"}
+{"file": "tests/cases/run/sugar_letpat.pr", "stdout": "12\n6\n10\n6\n3\n23\n"}
+{"file": "tests/cases/run/sugar_try.pr", "stdout": "3\n-3\n8\n-5\n"}
+{"file": "tests/cases/run/syntax_hostile.pr", "stdout": "control decodes a well-formed document: OK\ncontrol accepts nesting under the limit: OK\nwrong schema tag rejected: OK\ntruncated document rejected: OK\nmissing stream rejected: OK\ninverted span rejected: OK\nspan past the source rejected: OK\nabsurd offset rejected: OK\nnesting past the limit rejected: OK\n"}
+{"file": "tests/cases/run/syntax_walk.pr", "stdout": "7\ntrue\n7\n"}
+{"file": "tests/cases/run/tbuf.pr", "stdout": "4\n8\n4\n1.5\n"}
+{"file": "tests/cases/run/teleport.pr", "stdout": "40\n11\n"}
+{"file": "tests/cases/run/tensor.pr", "stdout": "2\n6\n1\n6\n-1\n-2\n-3\n100\n1\n7\n9\n3\n4\n6\n19\n22\n43\n50\n36\n2.5\n24\n12\n4\n20\n"}
+{"file": "tests/cases/run/thunk_effect_absorb.pr", "stdout": "7\n3\n"}
+{"file": "tests/cases/run/trmc.pr", "stdout": "200000\n100000\n10000100000\n200000\n15000150000\n"}
+{"file": "tests/cases/run/trmc_under_multishot.pr", "stdout": "5\n9\n[3, 2, 1, 2, 1]\n"}
+{"file": "tests/cases/run/tuple_eq_ord.pr", "stdout": "true\nfalse\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[(1, 1), (1, 2), (2, 0), (2, 1)]\n20\n30\nfalse\n"}
+{"file": "tests/cases/run/unboxed_run.pr", "stdout": "30\n19\n"}
+{"file": "tests/cases/run/unionfind.pr", "stdout": "true\nfalse\n1\ntrue\n"}
+{"file": "tests/cases/run/validation.pr", "stdout": "Data.Validation.Valid(7)\nData.Validation.Invalid([\"x must be positive\", \"y must be positive\"])\ntrue\n0\nData.Validation.Invalid([\"a\", \"b\"])\nOk(9)\n"}
+{"file": "tests/cases/run/var_basic.pr", "stdout": "7\n302\n85138\n"}
+{"file": "tests/cases/run/var_effects.pr", "stdout": "1\n2\n3\n300\n"}
+{"file": "tests/cases/run/var_in_handler.pr", "stdout": "211\n"}
+{"file": "tests/cases/run/var_interp.pr", "stdout": "got x\nn = 7\no = Some(3)\nNone\n"}
+{"file": "tests/cases/run/var_string.pr", "stdout": "hello world\n"}
+{"file": "tests/cases/run/var_under_handlers.pr", "stdout": "215\n"}
+{"file": "tests/cases/run/vec_head.pr", "stdout": "70"}
+{"file": "tests/cases/run/vec_nat.pr", "stdout": "21"}
+{"file": "tests/cases/run/visibility.pr", "stdout": "12\n9\n"}
+{"file": "tests/cases/run/while_compound.pr", "stdout": "15\n12\n"}
+{"file": "tests/cases/run/while_state.pr", "stdout": "0\n10\n20\n30\n4\n"}
+{"file": "tests/cases/run/wire_hostile.pr", "stdout": "control accepts good frame: OK\ncontrol accepts ascending map: OK\nwrong scheme rejected: OK\nwrong kind rejected: OK\nwrong digest rejected: OK\ntruncated body rejected: OK\nhostile length rejected: OK\ndescending map rejected: OK\nvarint at cap accepted: OK\noverlong varint rejected: OK\nlong continuation run rejected: OK\n"}
+{"file": "tests/cases/run/wire_laws.pr", "stdout": "roundtrip product: OK\nroundtrip sum: OK\nroundtrip recursive: OK\nroundtrip pair: OK\nroundtrip triple: OK\nroundtrip list of pairs: OK\nladder adjacent: OK\nladder composed: OK\nenvelope digest+trailing: OK\nstable wrappers roundtrip+hostile: OK\nstable frame real digest: OK\nhostile decode terminates: OK\n"}
+{"file": "tests/cases/run/with_handler.pr", "stdout": "13\n"}
+{"file": "tests/cases/run/with_reader.pr", "stdout": "42\n82\n"}
+{"file": "tests/cases/run/with_resource.pr", "stdout": "enter outer\nenter inner\nbody\nexit inner\nexit outer\n"}

@@ -1,0 +1,17 @@
+effect Stop
+  never stop() : a
+
+effect Work
+  work() : Int
+
+fn test() : Int =
+  var n := 0
+  handle (handle work() + stop() with {
+      work() resume k => k(3),
+      return x => x,
+      finally => n := 1
+    }) with
+    never stop() => n
+    return v => v
+
+fn main() = println(test())

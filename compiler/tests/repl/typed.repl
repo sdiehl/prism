@@ -1,0 +1,15 @@
+fn bump(n) = n + 1
+bump(4)
+bump(8)
+let saved = let _ = println("once") in Some(7)
+:t saved
+:info saved
+:core saved
+fn again(n) = (bump(n), saved)
+again(5)
+again(9)
+let missing = None
+match missing of { Some(x) => x, None => true }
+match missing of { Some(x) => x, None => 42 }
+it + 2
+:q

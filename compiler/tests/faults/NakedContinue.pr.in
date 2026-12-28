@@ -1,0 +1,2 @@
+fn skip() : Unit ! {} = continue
+fn main() = skip()

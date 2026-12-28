@@ -1,0 +1,64 @@
+$ compiler test --help
+status Proc.Exited(0)
+balance clean
+stdout:
+Usage: prism test [--timeout-ms MS] [--timeout SECONDS] [--opt LEVEL] [--general] [--backend-opt N] [--exact] [--list] [--no-run] [--format FMT] [--show-output] [--junit PATH] [--fail-if-no-tests] [--tag TAG] [--seed U64] [--case INDEX] [--shrink-path PATH] [--max-steps N] [--batch-size N] [--files-from FILE] [--watch] [<PATH>] [<FILTER>] [--help]
+
+Run native tests
+
+Arguments:
+  PATH                  Test file or directory (default src and tests)
+  FILTER                Substring of a logical test ID
+
+Options:
+      --timeout-ms MS   Per-test deadline
+      --timeout SECONDS Per-test timeout in seconds
+  -O, --opt LEVEL       Core optimization (0 raw, 1 simplify, 2 full)
+      --general         Use the general effect convention
+      --backend-opt N   Clang optimization (0/1/2/3/s/z)
+      --exact           Match a complete logical test ID
+      --list            List selected tests without compiling
+      --no-run          Compile without running
+      --format FMT      human or json
+      --show-output     Show output for successful tests
+      --junit PATH      Write JUnit XML
+      --fail-if-no-testsFail for an empty selection
+      --tag TAG         Select any matching tag (repeatable)
+      --seed U64        Property seed
+      --case INDEX      Zero-based property case
+      --shrink-path PATHReplay root or dotted child indices
+      --max-steps N     Native function and branch budget per test
+      --batch-size N    Compile up to N test modules together
+      --files-from FILE Read project test paths, one per line
+      --watch           Repeat when project sources change
+  -h, --help            show this help and exit
+
+Inherited options (where applicable):
+      --no-erase-newtypes  Keep wrappers (no separate erasure pass)
+      --no-specialize
+      --no-ho-spec
+      --no-simplify
+      --no-inline
+      --no-cse
+      --fuse
+      --no-fuse
+      --core-lint      Recheck Core after every pass (always enabled)
+      --direct-object  Direct host object compilation (already the default, no ThinLTO)
+      --verify-opt     Compare bounded Core observations after each pass
+      --opt-stats
+      --compiler-stats
+      --explain-cache
+      --time-compile
+      --verbose
+      --deny-warnings
+      --no-warn-shadowing
+      --no-compiler-cache
+      --passes SPEC  Select simplify,specialize,inline,cse,callbacks,fusion
+      --dump-core VALUE
+      --scheduler POLICY  Cooperative scheduling only
+      --query-threads N  Upper bound on query workers (currently serial)
+      --warn-dupes[=warn|strict|off]
+      --warn-stdlib-dupes[=warn|strict|off]
+      --warn-prelude-capture[=warn|strict|off]
+
+stderr:

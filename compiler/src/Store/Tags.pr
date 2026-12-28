@@ -1,0 +1,18 @@
+-- | Wire order from the reference builtin registry. Refresh with scripts/store_tags.py.
+import Data.String (split)
+
+let separator = 44
+
+-- | Hash tokens indexed by float_ops wire id.
+pub let float_tags =
+  split(
+      separator,
+      "ToFloat,Truncate,FloorToInt,CeilToInt,AbsFloat,Sqrt,Sin,Cos,Exp,Ln,Floor,Ceil,Round,Trunc,Tan,Asin,Acos,Atan,Sinh,Cosh,Tanh,Exp2,Expm1,Log2,Log10,Log1p,Cbrt",
+    )
+
+-- | Hash tokens indexed by builtins wire id.
+pub let builtin_tags =
+  split(
+      separator,
+      "Concat,StrLen,StrEq,StrCmp,Substring,CharAt,ShowChar,Blake3,ParseInt,BigLit,ParseFloat,PowFloat,ShowFloatPrec,Getenv,ReadFile,WriteFile,FileExists,AppendFile,RemoveFile,Exit,System,Eprint,ArgsCount,Arg,ShowInt,ShowI64,ShowU64,ShowBool,ShowFloat,ToI64,ToU64,IntOfI64,IntOfU64,I64Add,I64Sub,I64Mul,I64Div,U64Div,I64Rem,U64Rem,I64Cmp,U64Cmp,U64Add,U64Sub,U64Mul,ByteAt,ByteLen,StringOfBytes,ArrayPop,I64And,I64Or,I64Xor,I64Shl,I64Shr,U64And,U64Or,U64Xor,U64Shl,U64Shr,ArrayNew,ArrayEmpty,ArrayLen,ArrayGet,ArraySet,ArrayPush,StringOfArray,SortPrim,TaqSnoc,TaqConcat,TaqUncons,Atan2,Hypot,Fmod,ReadBytesFile,WriteBytesFile,StoreGet,StorePut,StoreHas,BufEmpty,BufNew,BufLen,BufGet,BufSet,BufPush,BufSlice,BufCat,BufEq,BufCmp,BufHash,BufOfString,StringOfBuf,BufUtf8Valid,WallNow,MonoNow,ProbeEnabled,TbufNew,TbufLen,TbufGet,TbufSet,TbufBlit,IbufNew,IbufLen,IbufGet,IbufSet,IbufBlit,Bump,ArenaEnter,ArenaExit,SimdFSplat,SimdFExtract,SimdFAdd,SimdFSub,SimdFMul,SimdFMin,SimdFMax,SimdISplat,SimdIExtract,SimdIAdd,SimdISub,SimdIAnd,SimdIOr,SimdIXor,Entropy,SimdF32Splat,SimdF32Extract,SimdF32Add,SimdF32Sub,SimdF32Mul,SimdF32Min,SimdF32Max,SimdI32Splat,SimdI32Extract,SimdI32Add,SimdI32Sub,SimdI32And,SimdI32Or,SimdI32Xor,StrSlice,BufAppendStr,NetListen,NetAccept,NetConnect,NetRecv,NetSend,NetClose,NetLocalAddr,NetPeerAddr,KontEncode,KontResume,DriveEnter,DriveLeave,ProcCollect,ProcPipeline,NetPoll,TbufLoad2,TbufStore2,IbufLoad2,IbufStore2,BufLoadU32Le,TbufSumMulAdd,TbufMatmul,TbufSum,TbufPrefixSum,TbufMaxAbsDiff,FsCall",
+    )

@@ -1,0 +1,9 @@
+type Boxed = Boxed((Int) -> Int)
+
+fn run_box(b : Boxed, x : Int) =
+  match b of
+    Boxed(f) => f(x)
+
+fn main() =
+  let offset = 7
+  println(run_box(Boxed(\(x) -> x + offset), 35))

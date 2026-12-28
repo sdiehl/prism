@@ -1,0 +1,14 @@
+type Grid = Grid { cells: Array(Array(Int)) }
+
+fn step(label : String, value : Int) : Int ! {IO} =
+  println(label)
+  value
+
+let initial = 5
+
+let increment = 7
+
+fn main() : Unit ! {Fail, IO} =
+  var g : Grid := Grid { cells = array_of_list([array_of_list([0, initial])]) }
+  (g.cells)[step("row", 0)][step("column", 1)] += step("rhs", increment)
+  println(show((g.cells)[0][1] ?? 0))

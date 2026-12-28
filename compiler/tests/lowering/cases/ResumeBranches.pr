@@ -1,0 +1,18 @@
+effect Choose
+  choose(Bool) : Int
+
+fn run(flag) =
+  handle (handle choose(flag) with {
+      return n => n + 1,
+      finally => println("cleanup")
+    }) with
+    choose(x) resume k =>
+      if x then
+        k(20)
+      else
+        k(40)
+    return v => v
+
+fn main() =
+  println(run(true))
+  println(run(false))

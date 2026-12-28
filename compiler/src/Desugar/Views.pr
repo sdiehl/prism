@@ -1,0 +1,277 @@
+-- | Rewrite `pattern` declarations and their uses into ordinary functions
+-- and matches.
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Control.Rewrite (rw_everywhere)
+import Syntax.Walk (expr_layer)
+import Desugar.Place (
+  minted, minted_pat, minted_var, minted_call, minted_param, minted_stride,
+  settled, settled_pat, redeclared, rebodied
+)
+import Data.List (map, append, concat_map)
+import Data.Foldable (any, find)
+
+-- Each rewritten arm and each pattern declaration owns the block of
+-- generated positions its own start selects.
+let view_origin : Int = 35184372088832
+
+-- A declared pattern: whether an expression may build through it.
+type Viewed = Viewed { name: String, built: Bool }
+
+fn view_function(name : String) : String = "view@{name}"
+
+fn make_function(name : String) : String = "make@{name}"
+
+fn viewed_by(item : Item) : List(Viewed) =
+  match item of
+    IPattern { name = name, makefn = Some(_), .. } =>
+      [Viewed { name = name, built = true }]
+    IPattern { name = name, makefn = None, .. } =>
+      [Viewed { name = name, built = false }]
+    _ => []
+
+fn is_viewed(views : List(Viewed), name : String) : Bool =
+  any(\(v : Viewed) -> v.name == name, views)
+
+fn is_built(views : List(Viewed), name : String) : Bool =
+  any(\(v : Viewed) -> v.name == name && v.built, views)
+
+fn view_arm(views : List(Viewed), arm : Arm) : Bool =
+  match arm.pat.node of
+    PCtor(name, _) => is_viewed(views, name)
+    _ => false
+
+fn catches_all(arm : Arm) : Bool =
+  match (arm.guard, arm.pat.node) of
+    (None, PVar(_)) => true
+    (None, PWild) => true
+    _ => false
+
+-- The arms up to the first one that looks through a view, that arm, and the
+-- arms after it.
+fn split_view(
+  views : List(Viewed),
+  arms : List(Arm)
+) : (List(Arm), Option(Arm), List(Arm)) =
+  match arms of
+    [] => ([], None, [])
+    arm :: rest =>
+      if view_arm(views, arm) then
+        ([], Some(arm), rest)
+      else
+        let (before, found, after) = split_view(views, rest)
+        (Cons(arm, before), found, after)
+
+-- What the view's result is matched against: its one argument, or all of
+-- them as a tuple.
+fn view_payload(pats : List(Sp(Pat))) : Sp(Pat) =
+  match pats of
+    [] => minted_pat(PWild)
+    [only] => only
+    several => minted_pat(PTuple(several))
+
+-- A view arm becomes an arm that catches everything and matches the view's
+-- result. When the view declines, the arms after it are tried on the same
+-- value, so a match with a view arm needs an arm that catches everything.
+fn view_arms(views : List(Viewed), arms : List(Arm)) : List(Arm) =
+  match split_view(views, arms) of
+    (_, None, _) => arms
+    (before, Some(arm), after) =>
+      match (arm.pat.node, find(catches_all, arms)) of
+        (PCtor(name, pats), Some(last)) =>
+          let held = "@scrut@{show(arm.pat.span.lo)}"
+          let later =
+            if any(catches_all, after) then
+              after
+            else
+              append(after, [last])
+          let declined =
+            minted(EMatch(minted_var(held), view_arms(views, later)))
+          let seen = minted_call(view_function(name), [minted_var(held)])
+          let taken = Arm {
+            pat = minted_pat(PCtor("Some", [view_payload(pats)])),
+            guard = arm.guard,
+            body = arm.body
+          }
+          let other =
+            Arm { pat = minted_pat(PWild), guard = None, body = declined }
+          let first = view_origin + arm.pat.span.lo * minted_stride
+          let (binder, next) = settled_pat(minted_pat(PVar(held)), first)
+          let (body, _) = settled(minted(EMatch(seen, [taken, other])), next)
+          append(before, [Arm { pat = binder, guard = None, body = body }])
+        _ => arms
+
+fn view_free(e : Sp(Expr), views : List(Viewed)) : Sp(Expr) =
+  rw_everywhere(expr_layer(), \(tree) -> view_rule(tree, views), e)
+
+fn view_rule(tree : Sp(Expr), views : List(Viewed)) : Option(Sp(Expr)) =
+  match tree.node of
+    EMatch(scrutinee, arms) =>
+      if any(\(arm) -> view_arm(views, arm), arms) then
+        Some(
+            Sp {
+              node = EMatch(scrutinee, view_arms(views, arms)),
+              span = tree.span,
+              synth = tree.synth
+            },
+          )
+      else
+        None
+    ECall(Sp { node = EVar(name), span = at, synth = synth }, args) =>
+      if is_built(views, name) then
+        let made =
+          Sp { node = EVar(make_function(name)), span = at, synth = synth }
+        Some(
+            Sp {
+              node = ECall(made, args),
+              span = tree.span,
+              synth = tree.synth
+            },
+          )
+      else
+        None
+    _ => None
+
+fn lifted_clause(
+  name : String,
+  params : List(Param),
+  body : Sp(Expr),
+  at : Span
+) : Decl =
+  Decl {
+    name = name,
+    params = params,
+    ret = None,
+    eff = None,
+    constraints = [],
+    body = body,
+    wheres = [],
+    reqs = [],
+    enss = [],
+    measure = None,
+    is_test = false,
+    totality = None,
+    fip_word = None,
+    is_replayable = false,
+    is_no_alloc = false,
+    is_bounded_stack = false,
+    is_linear = false,
+    span = at
+  }
+
+fn clause_item(d : Decl) : Item =
+  IDecl { decl = d, declkind = "fn", vis = None, dep = None }
+
+-- The first parameter of a view over a data type is that type.
+fn typed_first(params : List(Param), ty : Ty) : List(Param) =
+  match params of
+    [] => []
+    p :: rest => Cons(Param { ..p, ty = Some(ty) }, rest)
+
+fn data_type(items : List(Item), name : String) : Option(Ty) =
+  match items of
+    [] => None
+    IData { name = n, params = ps, .. } :: rest =>
+      if n == name then
+        Some(TyCon(n, map(TyVar, ps)))
+      else
+        data_type(rest, name)
+    _ :: rest => data_type(rest, name)
+
+fn class_method(
+  items : List(Item),
+  cls : String,
+  method : String
+) : Option((String, Ty)) =
+  match items of
+    [] => None
+    IClass { name = n, param = param, methods = methods, .. } :: rest =>
+      if n == cls then
+        match find(\(m : Method) -> m.name == method, methods) of
+          Some(m) => Some((param, m.ty))
+          None => None
+      else
+        class_method(rest, cls, method)
+    _ :: rest => class_method(rest, cls, method)
+
+fn method_result(ty : Ty) : Option(Ty) =
+  match ty of
+    TyForall(_, body) => method_result(body)
+    TyFun([_], _, ret) => Some(ret)
+    _ => None
+
+-- A view named by a class method looks through every instance of the class.
+fn class_view(
+  name : String,
+  cls : String,
+  method : Sp(Expr),
+  at : Span,
+  items : List(Item)
+) : List(Item) =
+  match method.node of
+    EVar(spelled) =>
+      match class_method(items, cls, spelled) of
+        Some((param, ty)) =>
+          match method_result(ty) of
+            Some(ret) =>
+              let call = minted_call(spelled, [minted_var("_x")])
+              let body = fst(settled(call, view_origin + at.lo * minted_stride))
+              let subject =
+                Param { ..minted_param("_x"), ty = Some(TyVar(param)) }
+              let shell =
+                lifted_clause(view_function(name), [subject], body, at)
+              let given_class =
+                Constraint { cls = cls, ty = TyVar(param), span = at }
+              [
+                  clause_item(
+                      Decl {
+                        ..shell,
+                        ret = Some(ret),
+                        constraints = [given_class]
+                      },
+                    ),
+                ]
+            None => []
+        None => []
+    _ => []
+
+fn view_items(item : Item, items : List(Item)) : List(Item) =
+  match item of
+    IPattern {
+      name = name,
+      forty = forty,
+      viewfn = viewfn,
+      makefn = makefn,
+      span = at,
+      ..
+    } =>
+      match (data_type(items, forty), viewfn.node) of
+        (Some(ty), ELam(params, body)) =>
+          let seen = clause_item(
+              lifted_clause(
+                  view_function(name),
+                  typed_first(params, ty),
+                  body,
+                  at,
+                ),
+            )
+          match makefn of
+            Some(Sp { node = ELam(made, built), .. }) =>
+              let shell = lifted_clause(make_function(name), made, built, at)
+              [seen, clause_item(Decl { ..shell, ret = Some(ty) })]
+            _ => [seen]
+        (None, _) => class_view(name, forty, viewfn, at, items)
+        _ => [item]
+    other => [other]
+
+-- | Replace each `pattern` declaration by its view and make functions, each
+-- arm that matches through one by a match on the view's result, and each
+-- expression that builds through one by a call.
+pub fn clear_views(items : List(Item)) : List(Item) =
+  let views = concat_map(viewed_by, items)
+  match views of
+    [] => items
+    _ =>
+      let lifted = concat_map(\(item) -> view_items(item, items), items)
+      let rewrite = \(d) -> rebodied(\(e) -> view_free(e, views), d)
+      map(\(item) -> redeclared(rewrite, item), lifted)

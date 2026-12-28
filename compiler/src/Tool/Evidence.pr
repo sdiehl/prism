@@ -1,0 +1,87 @@
+-- | The four query reports share a dependency trace. Inputs are content
+-- identities, not path-based claims about which revision ran.
+import Data.Bytes (bytes_hash, read_bytes)
+import Data.Provenance (Reason, empty_trace, explain_by, explanation)
+import Data.TreeDiff (first_tree_diff)
+import Data.List (map, map_accum, reverse, append)
+import Data.Maybe (unwrap_or)
+import Data.String (trim)
+import Tool.Host (setting, utility)
+import Json (Json, JArr, JObj, JInt, JStr, JNull, decode, encode, json_children)
+import Common.Content (digest)
+
+-- | A missing measurement stays absent in a report.
+pub fn field(doc, key) =
+  match doc of
+    JObj(pairs) => unwrap_or(JNull, assoc_get(pairs, key))
+    _ => JNull
+
+-- | Require valid structured evidence at the CLI boundary.
+pub fn packet(text) =
+  match decode(text) of
+    Ok(JObj(fields)) => Ok(JObj(fields))
+    _ => Err("expected an evidence object")
+
+fn digest_of(file) =
+  if file /= "" && file_exists(file) then
+    JStr(bytes_hash(read_bytes(file)))
+  else
+    JNull
+
+fn reason(pair : (Int, Reason(Json))) =
+  let (id, r) = pair
+  JObj([
+      ("id", JInt(id)),
+      ("fact", r.fact),
+      ("premises", JArr(map(JInt, r.premises))),
+    ])
+
+fn input(trace, p) =
+  let fact = JObj([("kind", JStr(fst(p))), ("value", snd(p))])
+  let Some((id, next)) = explain_by(trace, fact, []) else (trace, -1)
+  (next, id)
+
+-- | Chain a query to its inputs and exact tool binaries. Only run on
+-- explicit requests. A failed derivation cannot look like a complete trace.
+pub fn evidence(doc, source, flags, facts) =
+  let home = getenv("PRISM_HOME")
+  let platform =
+    match utility("/usr/bin/uname", ["-sm"]) of
+      Ok(s) => JStr(trim(s))
+      Err(_) => JNull
+  let inputs = [
+      ("compiler", digest_of("{home}/bin/compiler")),
+      ("frontend", digest_of(setting("PRISM_FRONTEND", "{home}/bin/frontend"))),
+      ("host", platform),
+      ("source", digest_of(source)),
+      ("flags", flags),
+    ]
+  let (t, ids) = map_accum(input, empty_trace(), append(inputs, facts))
+  let inputs_digest = digest(encode(JObj(append(inputs, facts))))
+  let subject = digest(encode(JArr([JStr(inputs_digest), doc])))
+  let Some((id, final)) = explain_by(t, JStr(subject), ids)
+  else
+    Err("invalid evidence inputs")
+  let Some(nodes) = explanation(final, id) else Err("missing evidence premises")
+  let JObj(fields) = doc else Err("missing query result")
+  let trace = JObj([
+      ("schema", JStr("prism.evidence/1")),
+      ("root", JInt(id)),
+      ("nodes", JArr(map(reason, reverse(nodes)))),
+    ])
+  Ok(encode(JObj(Cons(("evidence", trace), fields))))
+
+fn same_node(a, b) =
+  match (a, b) of
+    (JArr(_), JArr(_)) => true
+    (JObj(x), JObj(y)) => map(fst, x) == map(fst, y)
+    _ => encode(a) == encode(b)
+
+-- | The first change in the recorded ownership sites, independent of timings.
+pub fn site_change(a, b) = first_change(field(a, "sites"), field(b, "sites"))
+
+-- | Compare ordered optimizer facts with the same tree oracle as sites.
+pub fn first_change(a, b) =
+  match first_tree_diff(json_children, same_node, a, b) of
+    None => JNull
+    Some(change) => JArr(map(JInt, change.path))

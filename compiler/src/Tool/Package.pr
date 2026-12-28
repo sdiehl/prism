@@ -1,0 +1,700 @@
+-- | Packages on disk. A directory is a package when it holds a manifest:
+-- `prism.pr` when present, otherwise `prism.toml`. One file is selected and
+-- its errors are reported as they stand, never mended from the other.
+--
+-- A build searches the entry's own directory, then the source directories of
+-- the package it belongs to and of every package reached through local path
+-- dependencies, then the packages those pin.
+--
+-- A pinned package is read from the bundle `vendor/<digest>.bundle` of a
+-- local package of the build, the built package's own first. Nothing is
+-- fetched. The bundle must hash to its pin, and a pin written in the built
+-- package's manifest must be the one its `prism.lock` records. The modules of
+-- a bundle are laid down in `target/vendor/<digest>` of the built package,
+-- which the frontend then searches like any source directory.
+import Data.Blake3 (digest_hex, hash_text)
+import Data.Foldable (any, length)
+import Data.List (append, concat_map, drop, filter, foldl, map, sort_by)
+import Data.Maybe (map_option)
+import Data.Set (set_from_list, set_to_list)
+import Data.String (ends_with, split, str_join, trim)
+import Path (join, parent, path, path_str)
+import Proc (command)
+import Project (
+  Dependency, Local, Git, Pinned, Project, pin_digest, project_of_json
+)
+import Project.Resolve (
+  Need, Package, PinConflict, PinMissing, PinStale, World, refusal_message,
+  resolve
+)
+import Project.Toml (project_of_toml)
+import Project.Vendor (
+  Bundle, Lock, Locked, bundle_of_text, is_digest, lock_of_text, locked_pin,
+  module_file
+)
+import Common.Refusal (Refusal, attempt, or_reject, reject)
+import Store.Index (object_path)
+import Tool.Host (run, ensure_dir, holdings)
+import Tool.Check (config_document)
+
+-- | What loading a package asks of its surroundings.
+--
+-- - `manifest_in(dir)`: the manifest file a directory uses, if it is a package.
+-- - `described(file)`: the project a manifest file describes.
+-- - `settled(base, path)`: the directory `path` names from inside `base`,
+--   absolute and free of `..` and links.
+-- - `written(file)`: the text of a file, if there is one.
+-- - `unpacked(dir, files)`: make `dir` hold exactly `files`, each a path
+--   below it and its text.
+pub effect Packages
+  manifest_in(String) : Option(String)
+  described(String) : Result(Project, String)
+  settled(String, String) : Result(String, String)
+  written(String) : Option(String)
+  unpacked(String, List((String, String))) : Result(Unit, String)
+
+-- | One local package of a build: its directory, its manifest, the directories
+-- of the packages it depends on by path and the packages it pins.
+pub type Member = Member {
+  dir: String,
+  project: Project,
+  needs: List(String),
+  pins: List(Need)
+} deriving (Eq, Show)
+
+-- | One pinned package of a build: the package directory whose `vendor` holds
+-- its bundle, the digest it is pinned to and what the bundle decodes to.
+pub type Vendored = Vendored {
+  shelf: String,
+  file: String,
+  digest: String,
+  bundle: Bundle
+} deriving (Eq, Show)
+
+-- | What the frontend is asked to compile: an entry file, and the package
+-- directories searched after the entry's own.
+pub type Target = Target { entry: String, roots: List(String) } deriving (Eq, Show)
+
+-- | One package of a copy made to build elsewhere: the directory it is copied
+-- from, where it sits below the top of the copy, the manifest it is read from,
+-- the source directory copied with it and the other files a build reads from
+-- it: its lock and the bundles its `vendor` directory serves.
+pub type Kept = Kept {
+  dir: String,
+  place: String,
+  manifest: String,
+  sources: String,
+  extras: List(String)
+} deriving (Eq, Show)
+
+let fallback_entry : String = "src/Main.pr"
+
+let slash : Int = 47
+
+fn dependency_order(a : Dependency, b : Dependency) : Int = cmp(a.name, b.name)
+
+-- An outcome inside the dependencies named by `trail`, outermost first.
+fn told(trail : String, outcome : Result(a, String)) : a ! {Refusal} =
+  match outcome of
+    Ok(value) => value
+    Err(reason) => reject("{trail}{reason}")
+
+-- A dependency of the package in `dir` as it is followed: a local path as the
+-- dependency's name and directory, a pin as the name and digest wanted.
+type Wanted = Near(String, String) | Far(Need)
+
+fn wanted(
+  dir : String,
+  trail : String,
+  dep : Dependency
+) : Wanted ! {Packages, Refusal} =
+  match dep.source of
+    Local { path = rel } =>
+      Near(
+          dep.name,
+          told("{trail}dependency `{dep.name}`: ", settled(dir, rel)),
+        )
+    Pinned { pin = pin } =>
+      match pin_digest(pin) of
+        Some(digest) if is_digest(digest) => Far(Need(dep.name, digest))
+        _ =>
+          reject(
+              "{trail}dependency `{dep.name}`: {pin} is not a pin to a lowercase digest",
+            )
+    Git { url = url, tag = tag } =>
+      let file = "{dir}/prism.lock"
+      let Some(text) = written(file)
+      else
+        reject("{trail}dependency {dep.name} requires a locked git release")
+      let lock = told("{file}: ", lock_of_text(text))
+      let [row] = filter(\(r : Locked) -> r.name == dep.name, lock.rows)
+      else
+        reject("missing or ambiguous git pin for {dep.name}")
+      if (split(ord(' '), row.source) /= ["git", url, tag]
+          || not(is_digest(row.digest))) then
+        reject("stale git pin for {dep.name}")
+      Far(Need(dep.name, row.digest))
+
+fn near_one(w : Wanted) : List((String, String)) =
+  match w of
+    Near(name, dir) => [(name, dir)]
+    Far(_) => []
+
+fn far_one(w : Wanted) : List(Need) =
+  match w of
+    Near(_, _) => []
+    Far(need) => [need]
+
+-- Depth first, a package before its dependencies in name order. A directory
+-- already seen is not read again, which is also what ends the walk on a cycle.
+fn visit(
+  dir : String,
+  trail : String,
+  seen : List(Member)
+) : List(Member) ! {Packages, Refusal} =
+  if any(\(m : Member) -> m.dir == dir, seen) then
+    seen
+  else
+    match manifest_in(dir) of
+      None => reject("{trail}no `prism.pr` or `prism.toml` in {dir}")
+      Some(file) =>
+        let project = told(trail, described(file))
+        let asked = foldl(
+            \(found, dep) -> append(found, [wanted(dir, trail, dep)]),
+            [],
+            sort_by(dependency_order, project.dependencies),
+          )
+        let needs = concat_map(near_one, asked)
+        let here = Member {
+          dir = dir,
+          project = project,
+          needs = map(snd, needs),
+          pins = concat_map(far_one, asked)
+        }
+        foldl(
+            \(acc, need) -> visit(snd(need), "{trail}dependency `{fst(need)}`: ", acc),
+            append(seen, [here]),
+            needs,
+          )
+
+-- The pins of the built package must be the ones its lock records.
+fn locked(root : Member) : Lock ! {Packages, Refusal} =
+  let file = "{root.dir}/prism.lock"
+  let lock =
+    match written(file) of
+      None => Lock("", [])
+      Some(text) => told("{file}: ", lock_of_text(text))
+  let direct = filter(
+      \(need : Need) -> not(any(\(d : Dependency) -> match d.source of { Git { .. } => d.name == need.name, _ => false }, root.project.dependencies)),
+      root.pins,
+    )
+  foldl(\(kept, need) -> agreed(kept, need), lock, direct)
+
+fn agreed(lock : Lock, need : Need) : Lock ! {Refusal} =
+  match locked_pin(lock, need.name) of
+    None => reject("dependency `{need.name}` is not pinned in prism.lock")
+    Some(pin) =>
+      if pin == need.pin then
+        lock
+      else
+        reject(
+            "dependency `{need.name}` is pinned to {pin} in prism.lock but {need.pin} in the manifest",
+          )
+
+-- The bundle a pin names, from the first of `shelves` that holds a file for
+-- it. A file that does not hash to the pin is refused where it sits.
+fn fetched(
+  shelves : List((String, Bool)),
+  want : Need
+) : Option(Vendored) ! {Packages, Refusal} =
+  match shelves of
+    [] => None
+    (shelf, cache) :: rest =>
+      let file =
+        if cache then
+          object_path(shelf, want.pin)
+        else
+          "{shelf}/vendor/{want.pin}.bundle"
+      match written(file) of
+        None => fetched(rest, want)
+        Some(text) =>
+          let held = digest_hex(hash_text(text))
+          if held == want.pin then
+            Some(
+                Vendored {
+                  shelf = shelf,
+                  file = file,
+                  digest = want.pin,
+                  bundle = told("{file}: ", bundle_of_text(text))
+                },
+              )
+          else
+            reject(
+                "dependency `{want.name}` is pinned to {want.pin}, but {file} hashes to {held}",
+              )
+
+-- Every bundle reached from `wants`, each digest read once, the pins of a
+-- bundle followed after the ones already waiting.
+fn gathered(
+  shelves : List((String, Bool)),
+  wants : List(Need),
+  held : List(Vendored)
+) : List(Vendored) ! {Packages, Refusal} =
+  match wants of
+    [] => held
+    want :: rest =>
+      if any(\(v : Vendored) -> v.digest == want.pin, held) then
+        gathered(shelves, rest, held)
+      else
+        match fetched(shelves, want) of
+          None => gathered(shelves, rest, held)
+          Some(found) =>
+            gathered(shelves, append(rest, found.bundle.needs), append(held, [
+                found,
+              ]))
+
+fn described_itself(v : Vendored) : Bool = v.bundle.name /= ""
+
+-- A bundle that names no package answers to the name each dependency gives it.
+fn aliases(
+  wants : List(Need),
+  held : List(Vendored),
+  runtime : String
+) : List(Package) =
+  let bare = \(want : Need) -> any(\(v : Vendored) -> v.digest == want.pin && not(described_itself(v)), held)
+  map(
+      \(pair) -> Package(fst(pair), snd(pair), runtime, []),
+      set_to_list(
+          set_from_list(
+              map(\(want : Need) -> (want.name, want.pin), filter(bare, wants)),
+            ),
+        ),
+    )
+
+-- What a refusal means for someone at a terminal: the judgment, then the way
+-- out.
+fn explained(refusal) : String =
+  match refusal of
+    PinMissing(_, _, pin) if pin /= "" =>
+      "{refusal_message(refusal)}: no bundle for it in a `vendor` directory"
+    PinStale(name, _, _) =>
+      "{refusal_message(refusal)}; bundle it again with `prism pkg vendor {name} <DIR>`"
+    _ => refusal_message(refusal)
+
+-- A package reached by a local path may not also be pinned.
+fn apart(paths : List(Member), wants : List(Need)) : Unit ! {Refusal} =
+  match wants of
+    [] => ()
+    want :: rest =>
+      if any(\(m : Member) -> m.project.name == want.name, paths) then
+        reject(refusal_message(PinConflict(want.name, ["", want.pin])))
+      else
+        apart(paths, rest)
+
+-- The pinned packages a build of `found` reaches, once the whole build is
+-- judged buildable. A build with no pin reads no lock and no bundle.
+--
+-- The standard library root a bundle must have been made against is the one
+-- the lock pins. Without one it is the root of the first bundle read, so
+-- bundles are only held to agree with each other.
+fn judged_on(
+  found : List(Member),
+  extra : List(String)
+) : List(Vendored) ! {Packages, Refusal} =
+  let local = \(runtime) -> map(\(m : Member) -> Package(m.dir, "", runtime, append(map(\(d) -> Need(d, ""), m.needs), m.pins)), found)
+  let accept = \(world) -> match resolve(world) of { Ok(_) => (), Err(refusal) => reject(explained(refusal)) }
+  match (found, concat_map(\(m : Member) -> m.pins, found)) of
+    (root :: paths, first :: more) =>
+      let lock = locked(root)
+      let asked = Cons(first, more)
+      let held = gathered(
+          append(
+              map(\(m : Member) -> (m.dir, false), found),
+              map(\(dir) -> (dir, true), extra),
+            ),
+          asked,
+          [],
+        )
+      let dated = filter(described_itself, held)
+      let runtime =
+        match dated of
+          [] => ""
+          v :: _ =>
+            if lock.runtime == "" then
+              v.bundle.runtime
+            else
+              lock.runtime
+      let wants =
+        append(asked, concat_map(\(v : Vendored) -> v.bundle.needs, held))
+      let pinned = map(
+          \(v : Vendored) -> Package(v.bundle.name, v.digest, v.bundle.runtime, v.bundle.needs),
+          dated,
+        )
+      accept(
+          World(
+              runtime,
+              append(
+                  local(runtime),
+                  append(pinned, aliases(wants, held, runtime)),
+                ),
+            ),
+        )
+      apart(paths, wants)
+      held
+    _ =>
+      accept(World("", local("")))
+      []
+
+-- Every package of a build, the local ones and then the pinned ones.
+fn reached(dir : String) : (List(Member), List(Vendored)) ! {Packages, Refusal} =
+  let found = visit(dir, "", [])
+  (found, judged_on(found, []))
+
+-- | Every local package a build of the package in `dir` reaches. The package
+-- itself comes first, then its path dependencies in name order, each before
+-- its own. A cycle of dependencies is refused, and so is a pin the build
+-- cannot honour.
+pub fn members(dir : String) : Result(List(Member), String) ! {Packages} =
+  attempt(\() -> fst(reached(dir)))
+
+-- | Every pinned package a build of the package in `dir` reaches, in the order
+-- their bundles were read.
+pub fn vendored(dir : String) : Result(List(Vendored), String) ! {Packages} =
+  attempt(\() -> snd(reached(dir)))
+
+fn placed(dir : String, rel : String) : String =
+  match (path(dir), path(rel)) of
+    (Ok(base), Ok(inner)) => path_str(join(base, inner))
+    _ => "{dir}/{rel}"
+
+-- | Directory containing a source or manifest, defaulting to the working directory.
+pub fn folder(file : String) : String =
+  match path(file) of
+    Ok(p) =>
+      match parent(p) of
+        Some(up) => path_str(up)
+        None => "."
+    Err(_) => "."
+
+-- The nearest directory at or above `dir` that is a package.
+fn owner(dir : String) : Option(String) ! {Packages} =
+  match manifest_in(dir) of
+    Some(_) => Some(dir)
+    None =>
+      let above =
+        match path(dir) of
+          Ok(p) => map_option(path_str, parent(p))
+          Err(_) => None
+      match above of
+        Some(up) => owner(up)
+        None => None
+
+-- A module of a bundle as the file it is laid down in and its text.
+fn filed(m : (String, String)) : (String, String) ! {Refusal} =
+  match module_file(fst(m)) of
+    Some(file) => (file, snd(m))
+    None => reject("module `{fst(m)}` is not a dotted name")
+
+-- Lay the modules of a bundle down below the built package in `top`.
+fn laid(top : String, v : Vendored) : String ! {Packages, Refusal} =
+  let dir = "{top}/target/vendor/{v.digest}"
+  let _done = told("", unpacked(dir, map(filed, v.bundle.modules)))
+  dir
+
+-- The source directories of the build of the package `root`, without the
+-- one the entry sits in: the local packages, then the pinned ones.
+fn search(
+  home : String,
+  root : Member,
+  rest : List(Member),
+  pinned : List(Vendored)
+) : List(String) ! {Packages, Refusal} =
+  append(
+      filter(
+          \(source) -> source /= home,
+          map(
+              \(m : Member) -> placed(m.dir, m.project.source_dir),
+              Cons(root, rest),
+            ),
+        ),
+      map(\(v) -> laid(root.dir, v), pinned),
+    )
+
+-- The source directories of the build of the package in `dir`.
+fn searched(home : String, dir : String) : List(String) ! {Packages, Refusal} =
+  match reached(dir) of
+    ([], _) => []
+    (root :: rest, pinned) => search(home, root, rest, pinned)
+
+fn package_target(dir : String) : Target ! {Packages, Refusal} =
+  match reached(dir) of
+    ([], _) => reject("no `prism.pr` or `prism.toml` in {dir}")
+    (root :: rest, pinned) =>
+      let entry = placed(dir, root.project.entry)
+      Target {
+        entry = entry,
+        roots = search(folder(entry), root, rest, pinned)
+      }
+
+fn file_target(file : String) : Target ! {Packages, Refusal} =
+  match settled(".", folder(file)) of
+    -- A file in no directory is left for the frontend to report.
+    Err(_) => Target { entry = file, roots = [] }
+    Ok(home) =>
+      match owner(home) of
+        None => Target { entry = file, roots = [] }
+        Some(dir) => Target { entry = file, roots = searched(home, dir) }
+
+-- | Decide what to compile. A directory is built as a package from the entry
+-- its manifest names. A file is built with the dependencies of the nearest
+-- package above it, if there is one. No source at all means the package in the
+-- current directory, or `src/Main.pr` when the directory is not a package.
+pub fn target(source : String) : Result(Target, String) ! {Packages} =
+  attempt(\() -> aimed(source))
+
+fn aimed(source : String) : Target ! {Packages, Refusal} =
+  let here =
+    if source == "" then
+      "."
+    else
+      source
+  match settled(".", here) of
+    Err(_) => file_target(source)
+    Ok(dir) =>
+      match manifest_in(dir) of
+        Some(_) => package_target(dir)
+        None =>
+          if source == "" then
+            file_target(fallback_entry)
+          else
+            reject("no `prism.pr` or `prism.toml` in {source}")
+
+-- The directory a path names, or the one holding the file it names.
+fn home_of(path : String) : Option(String) ! {Packages} =
+  match settled(".", path) of
+    Ok(dir) => Some(dir)
+    Err(_) =>
+      match settled(".", folder(path)) of
+        Ok(dir) => Some(dir)
+        Err(_) => None
+
+fn near(path : String) : List(String) ! {Packages, Refusal} =
+  match home_of(path) of
+    None => []
+    Some(home) =>
+      match owner(home) of
+        None => []
+        Some(dir) => searched("", dir)
+
+-- | The source directories a file at or under `path` may import from: those
+-- of the nearest package at or above it and of every package that one
+-- depends on or pins. No path means the current directory, and a path in no
+-- package has none.
+pub fn sources_near(path : String) : Result(List(String), String) ! {Packages} =
+  attempt(\() -> near(if path == "" then "." else path))
+
+fn shared(a : List(String), b : List(String)) : List(String) =
+  match (a, b) of
+    (x :: xs, y :: ys) if x == y => Cons(x, shared(xs, ys))
+    _ => []
+
+fn steps(m : Member) : List(String) = split(slash, m.dir)
+
+fn keep(
+  above : Int,
+  extras : List(String),
+  m : Member
+) : Kept ! {Packages, Refusal} =
+  match manifest_in(m.dir) of
+    None => reject("no `prism.pr` or `prism.toml` in {m.dir}")
+    Some(file) =>
+      Kept {
+        dir = m.dir,
+        place = str_join("/", drop(above, steps(m))),
+        manifest = file,
+        sources = m.project.source_dir,
+        extras = extras
+      }
+
+-- The bundles a build reads from the `vendor` directory of the package in
+-- `dir`.
+fn served(dir : String, pinned : List(Vendored)) : List(String) =
+  map(
+      \(v : Vendored) -> "vendor/{v.digest}.bundle",
+      filter(\(v : Vendored) -> v.shelf == dir, pinned),
+    )
+
+fn kept_from(dir : String) : List(Kept) ! {Packages, Refusal} =
+  let home = or_reject(settled(".", dir))
+  match manifest_in(home) of
+    None => []
+    Some(_) =>
+      match reached(home) of
+        ([], _) => []
+        (root :: rest, pinned) =>
+          let top =
+            foldl(\(found, m) -> shared(found, steps(m)), steps(root), rest)
+          let lock =
+            match (pinned, written("{root.dir}/prism.lock")) of
+              (_ :: _, Some(_)) => ["prism.lock"]
+              _ => []
+          Cons(
+              keep(length(top), append(lock, served(root.dir, pinned)), root),
+              map(\(m) -> keep(length(top), served(m.dir, pinned), m), rest),
+            )
+
+-- | The packages a build of the package in `dir` reaches, the package itself
+-- first, each placed below the nearest directory holding them all. Copied to
+-- those places, every local path between them leads to the same package, and
+-- every pin to the same bundle. A directory that is not a package has none.
+pub fn kept(dir : String) : Result(List(Kept), String) ! {Packages} =
+  attempt(\() -> kept_from(dir))
+
+-- | Select the same on-disk manifest for resolution and build receipts.
+pub fn selected_manifest(dir : String) : Option(String) ! {FileSystem} =
+  if file_exists("{dir}/prism.pr") then
+    Some("{dir}/prism.pr")
+  elif file_exists("{dir}/prism.toml") then
+    Some("{dir}/prism.toml")
+  else
+    None
+
+fn read_manifest(cache, worker : String, lib : String, file : String) =
+  if ends_with(".pr", file) then
+    match config_document(cache, worker, file, lib) of
+      Ok(document) => in_file(file, project_of_json(document))
+      Err(reason) => Err(reason)
+  else
+    in_file(file, project_of_toml(read_file(file)))
+
+fn in_file(
+  file : String,
+  outcome : Result(Project, String)
+) : Result(Project, String) =
+  match outcome of
+    Ok(project) => Ok(project)
+    Err(reason) => Err("{file}: {reason}")
+
+-- | Resolve a directory relative to the base, following symbolic links.
+pub fn physical(base : String, rel : String) =
+  match path(placed(base, rel)) of
+    Err(_) => Err("invalid directory {rel}")
+    Ok(dir) =>
+      let asked = command("/bin/pwd", ["-P"])
+      match run({ asked | directory = Some(dir) }) of
+        Ok(name) => Ok(trim(name))
+        Err(_) => Err("{path_str(dir)} is not a directory")
+
+fn text_of(file : String) =
+  if file_exists(file) then
+    Some(read_file(file))
+  else
+    None
+
+-- Write the files whose text on disk is not already theirs.
+fn refreshed(dir : String, files : List((String, String))) =
+  match files of
+    [] => Ok(())
+    (file, text) :: rest =>
+      let place = "{dir}/{file}"
+      if text_of(place) == Some(text) then
+        refreshed(dir, rest)
+      else
+        let _made = ensure_dir(folder(place))?
+        let _wrote = write_file(place, text)?
+        refreshed(dir, rest)
+
+-- A directory is reused when it already holds the files. Anything else in it
+-- is refused, since the frontend would search it too.
+fn laid_down(dir : String, files : List((String, String))) =
+  let _made = ensure_dir(dir)?
+  refreshed(dir, files)?
+  let found = holdings(dir)?
+  match (filter(\(file) -> not(any(\(f) -> fst(f) == file, files)), found)) of
+    [] => Ok(())
+    stray :: _ =>
+      Err(
+          "{dir}/{stray} is not in the bundle unpacked to {dir}, remove the directory",
+        )
+
+-- | Answer from the disk. A `prism.pr` is evaluated by the frontend `worker`
+-- against the library in `lib`, and a `prism.toml` is read as text.
+pub fn on_disk(worker : String, lib : String, action) =
+  with_manifests(None, worker, lib, action)
+
+-- | An incremental check may reuse a validated manifest projection.
+pub fn with_manifests(cache, worker : String, lib : String, action) =
+  handle action() with
+    manifest_in(dir) resume k => k(selected_manifest(dir))
+    described(file) resume k => k(read_manifest(cache, worker, lib, file))
+    settled(base, rel) resume k => k(physical(base, rel))
+    written(file) resume k => k(text_of(file))
+    unpacked(dir, files) resume k => k(laid_down(dir, files))
+    return value => value
+
+-- | Only a manifest can establish ownership of a build directory.
+pub fn build_directory(start : String) : Result(String, String) ! {Packages} =
+  let dir = package_root(start)?
+  Ok("{dir}/target")
+
+-- | Locate the owner without evaluating a manifest.
+pub fn package_root(start : String) : Result(String, String) ! {Packages} =
+  let here = settled(".", start)?
+  match owner(here) of
+    None => Err("no package containing {start}")
+    Some(dir) => Ok(dir)
+
+-- | Read lint overrides without unpacking dependencies.
+pub fn lint_levels(start : String) : Result(List(Project.Lint), String) ! {Packages} =
+  match home_of(start) of
+    None => Ok([])
+    Some(home) =>
+      match owner(home) of
+        None => Ok([])
+        Some(dir) =>
+          let Some(file) = manifest_in(dir) else Err("missing package manifest")
+          let config = described(file)?
+          Ok(config.lints)
+
+-- | Validate an offline package closure before copying any bundles.
+pub fn bundle_inputs(dir, extra) =
+  attempt() fn
+    let found = visit(dir, "", [])
+    (found, judged_on(found, extra))
+
+-- | Resolve a dependency against the manifest or an explicit source.
+pub fn vendor_source(home, name, from) =
+  let Some(file) = manifest_in(home) else Err("missing manifest")
+  let project = described(file)?
+  let deps = filter(\(d : Dependency) -> d.name == name, project.dependencies)
+  let source =
+    if from /= "" then
+      settled(".", from)
+    else
+      match deps of
+        [Dependency { source = Local { path = rel }, .. }] => settled(home, rel)
+        [Dependency { source = Pinned { .. }, .. }] => Ok("")
+        _ => Err("name a local directory for {name}")
+  let dir = source?
+  Ok((file, dir))
+
+-- | Return the selected manifest for a project edit.
+pub fn editable_manifest(home) =
+  let Some(file) = manifest_in(home) else Err("missing project manifest")
+  let _ = described(file)?
+  Ok(file)
+
+-- | Validate an incoming release and every transitive pin before editing
+-- the project. Bare module tables are named by the signed index.
+pub fn release_inputs(home, cache, top : Need, runtime) =
+  let held = gathered([(home, false), (cache, true)], [top], [])
+  let wants = top :: concat_map(\(v : Vendored) -> v.bundle.needs, held)
+  let named = map(
+      \(v : Vendored) -> Package(v.bundle.name, v.digest, v.bundle.runtime, v.bundle.needs),
+      filter(described_itself, held),
+    )
+  let packages = append(named, aliases(wants, held, runtime))
+  let root = Package(home, "", runtime, [top])
+  match resolve(World(runtime, root :: packages)) of
+    Err(reason) => reject(explained(reason))
+    Ok(_) => held

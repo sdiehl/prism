@@ -1,0 +1,7 @@
+effect Ask
+  ask() : Int
+
+fn handled(x : Int) =
+  handle ask() with
+    ask() resume k => k(x)
+    return x => x

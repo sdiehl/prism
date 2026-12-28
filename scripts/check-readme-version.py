@@ -13,7 +13,16 @@ if not m:
     sys.exit("could not find [package] version in Cargo.toml")
 want = m.group(1)
 
-manifest = (root / "scripts" / "versions.txt").read_text().split()
+manifest = []
+for row in (root / "scripts" / "versions.txt").read_text().splitlines():
+    if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+(?:[ \t]+self-hosted)?", row):
+        sys.exit(f"invalid release entry: {row}")
+    number = row.split()[0]
+    if any(str(int(part)) != part for part in number.split(".")):
+        sys.exit(f"noncanonical release version: {number}")
+    manifest.append(number)
+if len(set(manifest)) != len(manifest):
+    sys.exit("duplicate version in scripts/versions.txt")
 if want not in manifest:
     sys.exit(f"scripts/versions.txt lacks {want}; append it so prismup can see the release")
 if manifest != sorted(manifest, key=lambda v: [int(p) for p in v.split(".")]):

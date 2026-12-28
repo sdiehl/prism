@@ -1,0 +1,9 @@
+effect Scale
+  once scale(Int) : Int
+
+fn main() =
+  let n =
+    handle scale(21) with
+      once scale(x) => x * 2
+      return x => x
+  println(n)

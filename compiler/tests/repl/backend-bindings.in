@@ -1,0 +1,16 @@
+let x = let _ = println("once") in 5
+let g = \(n) -> n + x
+g(2)
+let h = let m = x + 1 in \(n) -> n + m
+h(3)
+let pair = (Some(1), "hi")
+fn add_saved(n) = n+x
+:set backend llvm
+it
+add_saved(3)
+g(4)
+h(5)
+pair
+:set backend interpreter
+show(g)
+:q

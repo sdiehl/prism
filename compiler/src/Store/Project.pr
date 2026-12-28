@@ -1,0 +1,39 @@
+-- | Publish checked definition generations for store refresh and patch commit.
+import Semantic.Namespace (Artifact)
+import Store.Transaction (snapshot)
+import Common.Refusal (reject)
+import Data.Map (map_from_list, map_to_list, map_lookup)
+import Data.Set (set_from_list, set_to_list)
+import Data.Graph (graph_reverse)
+import Data.List (map, filter)
+import Data.String (str_join)
+
+fn line(pair : (String, String)) = "{fst(pair)}\t{snd(pair)}\n"
+
+fn dependency(bindings : Map(String, String), name : String) =
+  let Some(h) = map_lookup(name, bindings)
+  else
+    reject("unresolved dependency {name}")
+  h
+
+fn project_edges(bindings, a : Artifact) =
+  let refs = map(\(n) -> dependency(bindings, n), a.calls)
+  if set_to_list(set_from_list(refs)) /= a.outgoing then
+    reject("call graph disagrees with object {a.name}")
+  let external = filter(\(name) -> name /= a.name, a.calls)
+  (a.address, map(\(n) -> dependency(bindings, n), external))
+
+-- | Publish the generation identified by the new namespace.
+pub fn refresh(root : String, project : List(Artifact), base : String) =
+  let names = str_join("", map(\(a) -> line((a.name, a.address)), project))
+  let objects =
+    map_to_list(map_from_list(map(\(a) -> (a.address, a.payload), project)))
+  let bindings = map_from_list(map(\(a) -> (a.name, a.address), project))
+  let edges = graph_reverse(
+      map_from_list(map(\(a) -> project_edges(bindings, a), project)),
+    )
+  let deps = map(
+      \((h, uses)) -> line((h, str_join(" ", set_to_list(set_from_list(uses))))),
+      filter(\(p) -> snd(p) /= [], map_to_list(edges)),
+    )
+  snapshot(root, base, names, str_join("", deps), objects)

@@ -1,0 +1,77 @@
+import Test (expect_equal)
+-- lint: allow(L0106)
+import Machine.IR (..)
+-- lint: allow(L0106)
+import Machine.Build (..)
+import Machine.Print (show_function)
+import Machine.Verify (verify)
+
+fn sample() : Function =
+  function("pick", 2) fn
+    let small = compare(Less, param(0), Imm(7))
+    let r = choose(
+        small,
+        \() -> binary(Add, param(0), param(1)),
+        \() -> load(param(1), 16),
+      )
+    store(r, param(1), 0)
+    close(TailCall(MustTail, "pick", [r, Symbol("table")]))
+
+fn unit(f : Function) =
+  Module {
+    functions = [f],
+    constants = [Data { name = "table", items = [WordDatum(0)] }],
+    externs = []
+  }
+
+let rendered =
+  "define word @pick(%0, %1) \{\nentry:\n  %2 = icmp slt %0, 7\n  br %2, label %then.1, label %else.2\nthen.1:\n  %4 = add %0, %1\n  %3 = copy %4\n  br label %join.3\nelse.2:\n  %5 = load [%1 + 16]\n  %3 = copy %5\n  br label %join.3\njoin.3:\n  store %3, [%1]\n  musttail call word @pick(%3, @table)\n\}"
+
+test fn functions_print_like_assembly() =
+  expect_equal(show_function(sample()), rendered)
+
+test fn built_functions_verify() = expect_equal(verify(unit(sample())), [])
+
+fn half() : Function =
+  Function {
+    name = "half",
+    params = [0],
+    convention = ordinary(1),
+    blocks = [
+        Block { label = "entry", body = [], term = Branch(Reg(0), "a", "b") },
+        Block { label = "a", body = [Copy(1, Imm(1))], term = Jump("b") },
+        Block { label = "b", body = [], term = Return(Reg(1)) },
+      ]
+  }
+
+test fn a_register_assigned_on_one_path_is_rejected() =
+  expect_equal(verify(unit(half())), [
+      "half: %1 may be read before it is assigned",
+    ])
+
+fn stray() : Function =
+  Function {
+    name = "stray",
+    params = [0],
+    convention = ordinary(1),
+    blocks = [
+        Block {
+          label = "entry",
+          body = [
+              Call(
+                  Some(1),
+                  Internal("stray"),
+                  [(Word, Reg(0)), (Word, Reg(0))],
+                  Word,
+                ),
+            ],
+          term = Jump("nowhere")
+        },
+      ]
+  }
+
+test fn missing_blocks_and_wrong_arity_are_rejected() =
+  expect_equal(verify(unit(stray())), [
+      "stray: entry branches to the missing block nowhere",
+      "stray: stray takes 1 words but receives 2",
+    ])

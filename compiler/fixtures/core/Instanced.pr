@@ -1,0 +1,30 @@
+type Tagged(a, p) = Tagged(a)
+
+effect Count
+  next() : Int
+
+fn tag(x : a) : Tagged(a, p) = Tagged(x)
+
+fn held(t : Tagged(a, p)) : a =
+  match t of
+    Tagged(x) => x
+
+fn through(f : (Tagged(Int, Unit)) -> Int, t : Tagged(Int, Unit)) : Int = f(t)
+
+-- The local function is general in the tag it never looks at, and both
+-- of its uses take it at the same one.
+fn total() : Int ! {Count} =
+  let base = next()
+  let reach = \(t) -> held(t) + base
+  let first = through(reach, tag(20))
+  first + reach(tag(1)) + next()
+
+fn counted(f : () -> Int ! {Count}) : Int =
+  var n := 9
+  handle f() with
+    next() resume k =>
+      n := n + 1
+      k(n)
+    return x => x
+
+fn main() = println(counted(total))

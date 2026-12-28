@@ -1,0 +1,91 @@
+import Execution.LegacyTrace (
+  Frame, IntegerFrame, TextFrame, BooleanFrame, OutputFrame, NetworkFrame,
+  CapabilityFrame, MissingDelimiter, BadLength, PastEnd, BadPayload, UnknownTag,
+  encode_trace, decode_trace, bound_result
+)
+import Data.List (map, filter)
+import Data.Foldable (length)
+import Data.String (str_join, str_repeat)
+import Test (expect_equal)
+
+fn samples() : List(Frame) =
+  [
+      IntegerFrame(0),
+      IntegerFrame(-9223372036854775808),
+      IntegerFrame(9223372036854775807),
+      TextFrame(""),
+      TextFrame("a:b\nS1:x"),
+      TextFrame("é, 漢 and 🙂"),
+      BooleanFrame(true),
+      BooleanFrame(false),
+      OutputFrame,
+      NetworkFrame("peer\nclosed"),
+      CapabilityFrame("sha256:00\nS2:éé"),
+    ]
+
+test fn every_frame_survives_a_round_trip() =
+  expect_equal(decode_trace(encode_trace(samples())), Ok(samples()))
+
+test fn frames_match_the_shared_spelling() =
+  expect_equal(encode_trace(samples()), spelled())
+
+fn spelled() : String =
+  str_join("", [
+      "I1:0I20:-9223372036854775808I19:9223372036854775807",
+      "S0:S8:a:b\nS1:xS10:é, 漢 and 🙂B1:1B1:0O0:",
+      "N11:peer\nclosedC15:sha256:00\nS2:éé",
+    ])
+
+test fn malformed_frames_are_located_in_characters() =
+  expect_equal(map(decode_trace, ["I3", "S2:ééS9:hi", "S2:ééSx:hi", "S2:ééX0:", "é0:", "S:", "S-1:", "S99999999999999999999:x", "I3:abc", "I0:", "I19:9223372036854775808", "O0:tail"]), [
+      Err(MissingDelimiter(0)),
+      Err(PastEnd(8)),
+      Err(BadLength(5)),
+      Err(UnknownTag(5)),
+      Err(UnknownTag(0)),
+      Err(BadLength(0)),
+      Err(BadLength(0)),
+      Err(BadLength(0)),
+      Err(BadPayload(3)),
+      Err(BadPayload(3)),
+      Err(BadPayload(4)),
+      Err(MissingDelimiter(3)),
+    ])
+
+-- These decode in Rust but would not encode back to the same text.
+test fn alternate_spellings_are_refused() =
+  expect_equal(map(decode_trace, ["S+1:x", "S01:x", "I2:+1", "I2:01", "B1:2", "O1:x"]), [
+      Err(BadLength(0)),
+      Err(BadLength(0)),
+      Err(BadPayload(3)),
+      Err(BadPayload(3)),
+      Err(BadPayload(3)),
+      Err(BadPayload(3)),
+    ])
+
+test fn only_checked_frames_have_a_request() =
+  expect_equal(map(bound_result, [CapabilityFrame("sha256:00\nS3:a\nb"), CapabilityFrame("sha256:00\nI1:4I1:5"), CapabilityFrame("sha256:00\nN1:x"), CapabilityFrame("sha256:00\nC1:x"), CapabilityFrame("sha256:00\n"), CapabilityFrame("I1:4"), TextFrame("x")]), [
+      Some(("sha256:00", TextFrame("a\nb"))),
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+    ])
+
+test fn a_long_payload_decodes() =
+  let payload = str_repeat("é", 2000)
+  expect_equal(decode_trace(encode_trace([TextFrame(payload), OutputFrame])), Ok([
+      TextFrame(payload),
+      OutputFrame,
+    ]))
+
+-- Recorded by the Rust compiler from fixtures/replay/observe.pr.
+test fn a_rust_recording_is_reproduced_exactly() =
+  let text = prim_read_file("fixtures/replay/observe.replay")
+  let Ok(frames) = decode_trace(text) else expect_equal("decoded", "refused")
+  let unchecked = filter(\(f) -> bound_result(f) == None, frames)
+  expect_equal(encode_trace(frames), text)
+  expect_equal(length(frames), 16)
+  expect_equal(unchecked, [])

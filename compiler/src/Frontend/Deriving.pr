@@ -1,0 +1,1018 @@
+-- | Write the instances a deriving clause asks for as ordinary declarations.
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Data.List (map, filter, append, concat_map, foldr, zip, range)
+import Data.Foldable (any, length)
+import Data.String (chars, str_of_char, to_lower)
+import Data.Char (is_upper, is_lower, is_digit)
+import Desugar.Place (
+  minted, minted_pat, minted_var, minted_call, minted_param, settled
+)
+import Desugar.Shape (shape_digest)
+
+-- Generated nodes sit past the end of any source file, one position each,
+-- because a use is identified by where it stands.
+let derived_origin : Int = 1073741824
+
+let derived_item_stride : Int = 134217728
+
+let derived_block_stride : Int = 16384
+
+-- A derivation builds its bodies unplaced and numbers them in one pass, each
+-- from its own block of a declaration's positions. The lenses of a record
+-- start at the first.
+let derived_lenses : Int = 0
+
+-- The getter, the setter and the pairing of one field, a block each.
+let lens_blocks : Int = 3
+
+let lens_setter : Int = 1
+
+let lens_pairing : Int = 2
+
+let derived_encode : Int = 1000
+
+let derived_decode : Int = 1500
+
+-- | Keep implicit printers in their own block of synthetic positions.
+pub fn display_span(index : Int) : Span =
+  let pos = derived_origin + derived_item_stride - 1 - index
+  Span { lo = pos, hi = pos + 1 }
+
+-- Number a generated body from the start of one block of a declaration.
+fn derived_placed(item : Int, block : Int, body : Sp(Expr)) : Sp(Expr) =
+  let first =
+    derived_origin + item * derived_item_stride + block * derived_block_stride
+  fst(settled(body, first))
+
+fn derived_decl(name : String, param : String, body : Sp(Expr)) : Decl =
+  Decl {
+    name = name,
+    params = [
+        Param {
+          name = param,
+          pat = None,
+          ty = None,
+          is_borrow = false,
+          dflt = None
+        },
+      ],
+    ret = None,
+    eff = None,
+    constraints = [],
+    body = body,
+    wheres = [],
+    reqs = [],
+    enss = [],
+    measure = None,
+    is_test = false,
+    totality = None,
+    fip_word = None,
+    is_replayable = false,
+    is_no_alloc = false,
+    is_bounded_stack = false,
+    is_linear = false,
+    span = body.span
+  }
+
+fn derive_indices(n : Int) : List(Int) = range(0, n)
+
+fn ctor_arity(c : Ctor) : Int =
+  match c.shape of
+    CPositional(args) => length(args)
+    CRecord(fields) => length(fields)
+
+-- | Constructor argument types in declaration order.
+pub fn ctor_field_types(c : Ctor) : List(Ty) =
+  match c.shape of
+    CPositional(args) => args
+    CRecord(fields) => map(\(f : CField) -> f.ty, fields)
+
+-- Every variable a field type spells, however deep.
+fn type_variables(t : Ty) : List(String) =
+  match t of
+    TyVar(n) => [n]
+    TyApp(n, args) => Cons(n, concat_map(type_variables, args))
+    TyCon(_, args) => concat_map(type_variables, args)
+    TyTuple(args) => concat_map(type_variables, args)
+    TyFun(args, _, ret) => concat_map(type_variables, Cons(ret, args))
+    TyForall(_, body) => type_variables(body)
+    _ => []
+
+-- The fields in declaration order, each through its own instance. Derived
+-- code names a method by its class's module, since the deriving module may
+-- import a function of the same name.
+fn encoded_fields(n : Int) : Sp(Expr) =
+  foldr(
+      \(i, rest) -> minted_call("Wire.wire_cat", [minted_call("Wire.encode", [minted_var("_f{i}")]), rest]),
+      minted_var("Wire.wire_empty"),
+      derive_indices(n),
+    )
+
+-- A sum writes the constructor's position first. A product has no tag.
+fn encode_arm(tagged : Bool, p : (Int, Ctor)) : Arm =
+  let (tag, c) = p
+  let n = ctor_arity(c)
+  let fields = encoded_fields(n)
+  let body =
+    if tagged then
+      let mark = minted_call("Wire.wire_tag", [minted_int(tag)])
+      minted_call("Wire.wire_cat", [mark, fields])
+    else
+      fields
+  minted_arm(PCtor(c.name, minted_binders("_f", n)), body)
+
+fn remaining(start : String, i : Int) : String =
+  if i == 0 then
+    start
+  else
+    "_r{i}"
+
+-- Each field is read from what the field before it left.
+fn decoded_ctor(c : Ctor, start : String) : Sp(Expr) =
+  let n = ctor_arity(c)
+  let built =
+    minted_ctor(c, map(\(i) -> minted_var("_a{i}"), derive_indices(n)))
+  let result = minted(ETuple([built, minted_var(remaining(start, n))]))
+  foldr(\(i, body) -> decoded_field(start, i, body), result, derive_indices(n))
+
+fn decoded_field(start : String, i : Int, body : Sp(Expr)) : Sp(Expr) =
+  let read = minted_call("Wire.decode", [minted_var(remaining(start, i))])
+  let pair = PTuple([minted_pat(PVar("_a{i}")), minted_pat(PVar("_r{i + 1}"))])
+  minted(EMatch(read, [minted_arm(pair, body)]))
+
+fn decode_arm(p : (Int, Ctor)) : Arm =
+  let (tag, c) = p
+  minted_arm(PInt(show(tag), SufNone), decoded_ctor(c, "_r0"))
+
+-- A tag no constructor has is hostile input, answered by failing.
+fn decoded_sum(ctors : List(Ctor)) : Sp(Expr) =
+  let unknown = minted_arm(PWild, minted_call("fail", []))
+  let known = map(decode_arm, zip(derive_indices(length(ctors)), ctors))
+  let chosen = minted(EMatch(minted_var("_t"), append(known, [unknown])))
+  let pair = PTuple([minted_pat(PVar("_t")), minted_pat(PVar("_r0"))])
+  let tag = minted_call("Wire.wire_get_tag", [minted_var("_bs")])
+  minted(EMatch(tag, [minted_arm(pair, chosen)]))
+
+fn serialize_methods(item : Int, ctors : List(Ctor)) : List(Decl) =
+  let tagged = length(ctors) > 1
+  let arms = map(
+      \(p) -> encode_arm(tagged, p),
+      zip(derive_indices(length(ctors)), ctors),
+    )
+  let encode = minted(EMatch(minted_var("_x"), arms))
+  let decode =
+    match ctors of
+      [only] => decoded_ctor(only, "_bs")
+      _ => decoded_sum(ctors)
+  [
+      derived_decl(
+          "encode",
+          "_x",
+          derived_placed(item, derived_encode, encode),
+        ),
+      derived_decl(
+          "decode",
+          "_bs",
+          derived_placed(item, derived_decode, decode),
+        ),
+    ]
+
+let derived_to_json : Int = 2000
+
+let derived_from_json : Int = 2500
+
+let derived_arbitrary : Int = 3000
+
+fn minted_arm(pat : Pat, body : Sp(Expr)) : Arm =
+  Arm { pat = minted_pat(pat), guard = None, body = body }
+
+fn minted_binders(prefix : String, n : Int) : List(Sp(Pat)) =
+  map(\(i) -> minted_pat(PVar("{prefix}{i}")), derive_indices(n))
+
+-- A constructor applied to the values bound under one prefix.
+fn minted_ctor(c : Ctor, args : List(Sp(Expr))) : Sp(Expr) =
+  match args of
+    [] => minted_var(c.name)
+    _ => minted_call(c.name, args)
+
+-- The key each argument travels under: its field name, or its position.
+fn json_keys(c : Ctor) : List(String) =
+  match c.shape of
+    CRecord(fields) => map(\(f : CField) -> f.name, fields)
+    CPositional(args) => map(\(i) -> "_{i}", derive_indices(length(args)))
+
+let json_variant_key : String = "$"
+
+fn json_member(key : String, value : Sp(Expr)) : Sp(Expr) =
+  minted(ETuple([minted(EStr(key)), value]))
+
+fn json_written(p : (Int, String)) : Sp(Expr) =
+  json_member(snd(p), minted_call("Json.to_json", [minted_var("_f{fst(p)}")]))
+
+-- One constructor is one object. A sum also names the variant it holds.
+fn to_json_arm(tagged : Bool, c : Ctor) : Arm =
+  let keys = json_keys(c)
+  let fields = map(json_written, zip(derive_indices(length(keys)), keys))
+  let variant = json_member(json_variant_key, minted_call("Json.JStr", [
+      minted(EStr(c.name)),
+    ]))
+  let members =
+    if tagged then
+      Cons(variant, fields)
+    else
+      fields
+  minted_arm(PCtor(c.name, minted_binders("_f", length(keys))), minted_call("Json.JObj", [
+      minted(EList(members)),
+    ]))
+
+fn to_json_method(item : Int, ctors : List(Ctor)) : Decl =
+  let arms = map(\(c) -> to_json_arm(length(ctors) > 1, c), ctors)
+  let body = minted(EMatch(minted_var("_x"), arms))
+  derived_decl("to_json", "_x", derived_placed(item, derived_to_json, body))
+
+fn json_absent() : Sp(Expr) = minted_call("fail", [])
+
+fn json_member_read(key : String) : Sp(Expr) =
+  minted_call("Json.json_field", [minted_var("_kvs"), minted(EStr(key))])
+
+-- A constructor rebuilt from the members by the keys the encoder wrote.
+fn json_read(c : Ctor) : Sp(Expr) =
+  minted_ctor(
+      c,
+      map(
+          \(key) -> minted_call("Json.from_json", [json_member_read(key)]),
+          json_keys(c),
+        ),
+    )
+
+fn json_dispatch(c : Ctor, otherwise : Sp(Expr)) : Sp(Expr) =
+  let hit = minted(EBin("==", minted_var("_tag"), minted(EStr(c.name))))
+  minted(EIf(hit, json_read(c), otherwise))
+
+-- A sum reads its variant name first and tries each constructor in the order
+-- written. Whatever is not such an object is one failure.
+fn json_object(ctors : List(Ctor)) : Sp(Expr) =
+  match ctors of
+    [only] => json_read(only)
+    _ =>
+      let chosen = foldr(json_dispatch, json_absent(), ctors)
+      minted(EMatch(json_member_read(json_variant_key), [
+          minted_arm(PCtor("Json.JStr", [minted_pat(PVar("_tag"))]), chosen),
+          minted_arm(PWild, json_absent()),
+        ]))
+
+fn from_json_method(item : Int, ctors : List(Ctor)) : Decl =
+  let arms = [
+      minted_arm(
+          PCtor("Json.JObj", [minted_pat(PVar("_kvs"))]),
+          json_object(ctors),
+        ),
+      minted_arm(PWild, json_absent()),
+    ]
+  let body = minted(EMatch(minted_var("_j"), arms))
+  derived_decl("from_json", "_j", derived_placed(item, derived_from_json, body))
+
+fn minted_int(n : Int) : Sp(Expr) = minted(EInt(show(n), SufNone))
+
+fn size_spent() : Sp(Expr) =
+  minted(EBin("<=", minted_var("size"), minted_int(0)))
+
+-- A field is generated one size down, and never below nothing.
+fn field_generator() : Sp(Expr) =
+  let smaller = minted(EBin("-", minted_var("size"), minted_int(1)))
+  let budget = minted(EIf(size_spent(), minted_int(0), smaller))
+  minted_call("Quickcheck.gen_resize", [
+      budget,
+      minted_call("Test.arb_gen", []),
+    ])
+
+fn generated_field(i : Int, rest : Sp(Expr)) : Sp(Expr) =
+  minted_call("Quickcheck.gen_bind", [
+      field_generator(),
+      minted(ELam([minted_param("_a{i}")], rest)),
+    ])
+
+-- Every recursive use sits inside a generator the runner forces, so the
+-- method never calls itself on an effectful path.
+fn ctor_generator(c : Ctor) : Sp(Expr) =
+  let n = ctor_arity(c)
+  let built =
+    minted_ctor(c, map(\(i) -> minted_var("_a{i}"), derive_indices(n)))
+  foldr(
+      generated_field,
+      minted_call("Quickcheck.gen_const", [built]),
+      derive_indices(n),
+    )
+
+fn chosen_generator(ctors : List(Ctor)) : Sp(Expr) =
+  match ctors of
+    [] => minted_call("fail", [])
+    [only] => ctor_generator(only)
+    first :: rest =>
+      minted_call("Quickcheck.gen_choose", [
+          ctor_generator(first),
+          minted(EList(map(ctor_generator, rest))),
+        ])
+
+fn type_named(name : String, t : Ty) : Bool =
+  match t of
+    TyCon(n, args) => n == name || any(\(a) -> type_named(name, a), args)
+    TyApp(n, args) => n == name || any(\(a) -> type_named(name, a), args)
+    TyTuple(args) => any(\(a) -> type_named(name, a), args)
+    TyFun(args, _, ret) => any(\(a) -> type_named(name, a), Cons(ret, args))
+    TyForall(_, body) => type_named(name, body)
+    TyUsage(body, _) => type_named(name, body)
+    _ => false
+
+-- Once the size is spent only the constructors that do not recur are chosen
+-- from, so generation ends.
+fn arbitrary_method(item : Int, name : String, ctors : List(Ctor)) : Decl =
+  let ends = filter(
+      \(c) -> not(any(\(t) -> type_named(name, t), ctor_field_types(c))),
+      ctors,
+    )
+  let generator =
+    if length(ends) == length(ctors) then
+      chosen_generator(ctors)
+    else
+      let floor =
+        if length(ends) == 0 then
+          ctors
+        else
+          ends
+      minted(
+          EIf(size_spent(), chosen_generator(floor), chosen_generator(ctors)),
+        )
+  let body = minted_call("Quickcheck.gen_run", [generator, minted_var("size")])
+  derived_decl(
+      "arbitrary",
+      "size",
+      derived_placed(item, derived_arbitrary, body),
+    )
+
+-- The instance, the helper that takes a replacement, and a block for each
+-- helper of each type the traversal looks inside.
+let derived_plate : Int = 3400
+
+let derived_plate_rebuild : Int = 3401
+
+let derived_plate_take : Int = 3402
+
+let derived_plate_kids : Int = 3500
+
+let plate_shape_limit : Int = 512
+
+-- Reserve disjoint blocks for every carrier plus the derived root.
+let derived_plate_fill : Int = derived_plate_kids + plate_shape_limit + 1
+
+-- What one derivation knows: the type derived, its own occurrence, the
+-- declarations it can look inside, and the types that can lead back to it.
+type PlateTarget = PlateTarget {
+  name: String,
+  whole: Ty,
+  decls: List(Item),
+  reaching: List(String)
+}
+
+-- What a component gives the children list: itself, the children inside a
+-- walked type, or nothing.
+type PlatePart = PlateNode | PlateInside(Int) | PlateLeaf
+
+-- One way a walked type is built: its constructor, or none for a tuple, and
+-- the types it holds.
+type PlateArm = PlateArm { ctor: Option(String), holds: List(Ty) }
+
+fn plate_declared(
+  decls : List(Item),
+  name : String
+) : List((List(String), List(Ctor))) =
+  concat_map(
+      \(i) -> match i of { IData { name = n, params = ps, ctors = cs, .. } if n == name => [(ps, cs)], _ => [] },
+      decls,
+    )
+
+fn plate_bound(sub : List((String, Ty)), name : String, otherwise : Ty) : Ty =
+  match filter(\(p : (String, Ty)) -> fst(p) == name, sub) of
+    p :: _ => snd(p)
+    [] => otherwise
+
+fn plate_applied(sub : List((String, Ty)), t : Ty) : Ty =
+  match t of
+    TyVar(n) => plate_bound(sub, n, t)
+    TyCon(n, args) => TyCon(n, map(\(a) -> plate_applied(sub, a), args))
+    TyApp(n, args) => TyApp(n, map(\(a) -> plate_applied(sub, a), args))
+    TyTuple(args) => TyTuple(map(\(a) -> plate_applied(sub, a), args))
+    _ => t
+
+fn plate_reaches(found : List(String), i : Item) : List(String) =
+  match i of
+    IData { name = n, ctors = cs, .. } =>
+      let fields = concat_map(ctor_field_types, cs)
+      let leads = any(\(t) -> any(\(m) -> type_named(m, t), found), fields)
+      if leads && not(any(\(m) -> m == n, found)) then
+        [n]
+      else
+        []
+    _ => []
+
+-- The declared types from which the derived type can be reached.
+fn plate_reaching(decls : List(Item), found : List(String)) : List(String) =
+  let more = concat_map(\(i) -> plate_reaches(found, i), decls)
+  if length(more) == 0 then
+    found
+  else
+    plate_reaching(decls, append(found, more))
+
+fn plate_ctor_arm(sub : List((String, Ty)), c : Ctor) : PlateArm =
+  PlateArm {
+    ctor = Some(c.name),
+    holds = map(\(t) -> plate_applied(sub, t), ctor_field_types(c))
+  }
+
+-- How a type is taken apart, when the traversal can see inside it.
+fn plate_arms(env : PlateTarget, t : Ty) : List(PlateArm) =
+  match t of
+    TyTuple(ts) => [PlateArm { ctor = None, holds = ts }]
+    TyCon(n, [u]) if n == "List" =>
+      [
+          PlateArm { ctor = Some("Nil"), holds = [] },
+          PlateArm { ctor = Some("Cons"), holds = [u, t] },
+        ]
+    TyCon(n, [u]) if n == "Option" =>
+      [
+          PlateArm { ctor = Some("None"), holds = [] },
+          PlateArm { ctor = Some("Some"), holds = [u] },
+        ]
+    TyCon(n, args) =>
+      match plate_declared(env.decls, n) of
+        (ps, cs) :: _ => map(\(c) -> plate_ctor_arm(zip(ps, args), c), cs)
+        [] => []
+    _ => []
+
+-- A type is walked when a child can sit inside it and it can be taken apart.
+fn plate_walked(env : PlateTarget, t : Ty) : Bool =
+  let holds = any(\(m) -> type_named(m, t), env.reaching)
+  holds && not(t == env.whole) && not(length(plate_arms(env, t)) == 0)
+
+fn plate_shapes(
+  env : PlateTarget,
+  pending : List(Ty),
+  done : List(Ty)
+) : List(Ty) =
+  match pending of
+    [] => done
+    t :: rest =>
+      let seen = any(\(d) -> d == t, done)
+      if seen || not(plate_walked(env, t)) then
+        plate_shapes(env, rest, done)
+      elif length(done) > plate_shape_limit then
+        -- [] cannot be a successful traversal. Even a leaf has a root.
+        []
+      else
+        let inside = concat_map(\(a : PlateArm) -> a.holds, plate_arms(env, t))
+        plate_shapes(env, append(rest, inside), append(done, [t]))
+
+fn plate_index(shapes : List(Ty), t : Ty, i : Int) : PlatePart =
+  match shapes of
+    [] => PlateLeaf
+    s :: rest =>
+      if s == t then
+        PlateInside(i)
+      else
+        plate_index(rest, t, i + 1)
+
+fn plate_part(env : PlateTarget, shapes : List(Ty), t : Ty) : PlatePart =
+  if t == env.whole then
+    PlateNode
+  else
+    plate_index(shapes, t, 0)
+
+fn plate_parts(
+  env : PlateTarget,
+  shapes : List(Ty),
+  a : PlateArm
+) : List((Int, PlatePart)) =
+  zip(
+      derive_indices(length(a.holds)),
+      map(\(t) -> plate_part(env, shapes, t), a.holds),
+    )
+
+fn plate_kids_name(env : PlateTarget, i : Int) : String =
+  "plate_kids_{env.name}_{i}"
+
+fn plate_fill_name(env : PlateTarget, i : Int) : String =
+  "plate_fill_{env.name}_{i}"
+
+fn plate_take_name(env : PlateTarget) : String = "plate_take_{env.name}"
+
+fn plate_pattern(a : PlateArm, prefix : String) : Pat =
+  let binders = minted_binders(prefix, length(a.holds))
+  match a.ctor of
+    Some(name) => PCtor(name, binders)
+    None => PTuple(binders)
+
+fn plate_built(a : PlateArm, args : List(Sp(Expr))) : Sp(Expr) =
+  match (a.ctor, args) of
+    (None, _) => minted(ETuple(args))
+    (Some(name), []) => minted_var(name)
+    (Some(name), _) => minted_call(name, args)
+
+-- The children of one component, ahead of those already gathered.
+fn plate_gathered(
+  env : PlateTarget,
+  p : (Int, PlatePart),
+  rest : Sp(Expr)
+) : Sp(Expr) =
+  let held = minted_var("_a{fst(p)}")
+  match snd(p) of
+    PlateNode => minted_call("Cons", [held, rest])
+    PlateInside(k) => minted_call(plate_kids_name(env, k), [held, rest])
+    PlateLeaf => rest
+
+fn plate_kids_arm(env : PlateTarget, shapes : List(Ty), a : PlateArm) : Arm =
+  minted_arm(
+      plate_pattern(a, "_a"),
+      foldr(
+          \(p, rest) -> plate_gathered(env, p, rest),
+          minted_var("_acc"),
+          plate_parts(env, shapes, a),
+        ),
+    )
+
+fn plate_put(p : (Int, PlatePart)) : Sp(Expr) =
+  match snd(p) of
+    PlateLeaf => minted_var("_a{fst(p)}")
+    _ => minted_var("_b{fst(p)}")
+
+-- Put each component back in order, passing along the replacements left.
+fn plate_threaded(
+  env : PlateTarget,
+  parts : List((Int, PlatePart)),
+  k : Int,
+  finish : Sp(Expr)
+) : Sp(Expr) =
+  match parts of
+    [] => minted(ETuple([finish, minted_var("_r{k}")]))
+    p :: rest =>
+      let held = minted_var("_a{fst(p)}")
+      let left = minted_var("_r{k}")
+      let after =
+        PTuple([minted_pat(PVar("_b{fst(p)}")), minted_pat(PVar("_r{k + 1}"))])
+      match snd(p) of
+        PlateLeaf => plate_threaded(env, rest, k, finish)
+        PlateNode =>
+          minted(EMatch(minted_call(plate_take_name(env), [left]), [
+              minted_arm(after, plate_threaded(env, rest, k + 1, finish)),
+            ]))
+        PlateInside(j) =>
+          minted(EMatch(minted_call(plate_fill_name(env, j), [held, left]), [
+              minted_arm(after, plate_threaded(env, rest, k + 1, finish)),
+            ]))
+
+fn plate_fill_arm(env : PlateTarget, shapes : List(Ty), a : PlateArm) : Arm =
+  let parts = plate_parts(env, shapes, a)
+  minted_arm(
+      plate_pattern(a, "_a"),
+      plate_threaded(env, parts, 0, plate_built(a, map(plate_put, parts))),
+    )
+
+fn plate_fails() : Option(Syntax.Ast.Row) =
+  Some(Row { labels = [EffLabel { name = "Fail", args = [] }], tail = None })
+
+fn plate_helper(
+  name : String,
+  params : List(Param),
+  sig : (Option(Ty), Option(Syntax.Ast.Row)),
+  body : Sp(Expr)
+) : Item =
+  let shell = lens_decl(name, params, fst(sig), body)
+  lens_item("fn", { shell | eff = snd(sig) })
+
+-- The two helpers of one walked type: gather its children, and put it back
+-- from replacements.
+fn plate_shape_items(
+  item : Int,
+  env : PlateTarget,
+  shapes : List(Ty),
+  p : (Int, Ty)
+) : List(Item) =
+  let (i, t) = p
+  let many = TyCon("List", [env.whole])
+  let arms = plate_arms(env, t)
+  let kids = minted(
+      EMatch(
+          minted_var("_x"),
+          map(\(a) -> plate_kids_arm(env, shapes, a), arms),
+        ),
+    )
+  let fill = minted(
+      EMatch(
+          minted_var("_x"),
+          map(\(a) -> plate_fill_arm(env, shapes, a), arms),
+        ),
+    )
+  [
+      plate_helper(
+          plate_kids_name(env, i),
+          [lens_param("_x", Some(t)), lens_param("_acc", Some(many))],
+          (Some(many), None),
+          derived_placed(item, derived_plate_kids + i, kids),
+        ),
+      plate_helper(
+          plate_fill_name(env, i),
+          [lens_param("_x", Some(t)), lens_param("_r0", Some(many))],
+          (Some(TyTuple([t, many])), plate_fails()),
+          derived_placed(item, derived_plate_fill + i, fill),
+        ),
+    ]
+
+-- Take the next replacement, which fails when none is left.
+fn plate_take(item : Int, env : PlateTarget) : Item =
+  let many = TyCon("List", [env.whole])
+  let some = PCtor("Cons", [minted_pat(PVar("_g")), minted_pat(PVar("_t"))])
+  let body = minted(EMatch(minted_var("_r"), [
+      minted_arm(some, minted(ETuple([minted_var("_g"), minted_var("_t")]))),
+      minted_arm(PWild, minted_call("fail", [])),
+    ]))
+  plate_helper(
+      plate_take_name(env),
+      [lens_param("_r", Some(many))],
+      (Some(TyTuple([env.whole, many])), plate_fails()),
+      derived_placed(item, derived_plate_take, body),
+    )
+
+fn plate_instance(item : Int, env : PlateTarget, at : Span) : Item =
+  let gathered =
+    minted_call(plate_kids_name(env, 0), [minted_var("_e"), minted(EList([]))])
+  let spent = minted(EMatch(minted_var("_left"), [
+      minted_arm(PCtor("Nil", []), minted_var("_y")),
+      minted_arm(PWild, minted_call("fail", [])),
+    ]))
+  let pair = PTuple([minted_pat(PVar("_y")), minted_pat(PVar("_left"))])
+  let put = minted(EMatch(minted_call(plate_fill_name(env, 0), [minted_var("_e"), minted_var("_ks")]), [
+      minted_arm(pair, spent),
+    ]))
+  IInstance {
+    name = "plate{env.name}",
+    cls = "Plate",
+    head = env.whole,
+    context = [],
+    decls = [
+        derived_decl(
+            "children",
+            "_e",
+            derived_placed(item, derived_plate, gathered),
+          ),
+        lens_decl(
+            "rebuild",
+            [lens_param("_e", None), lens_param("_ks", None)],
+            None,
+            derived_placed(item, derived_plate_rebuild, put),
+          ),
+      ],
+    span = at
+  }
+
+-- The one-layer traversal of a type and its inverse, with a helper pair for
+-- each type the traversal looks inside.
+fn plate_items(item : Int, decls : List(Item), i : Item) : List(Item) =
+  match i of
+    IData { name = name, params = params, ctors = ctors, derivs = ds, .. } if not(length(ctors) == 0) =>
+      match filter(\(d : Deriving) -> d.name == "Plate", ds) of
+        [] => []
+        d :: _ =>
+          let env = plate_target(decls, name, params)
+          let shapes = plate_reached(env)
+          if incomplete(env, shapes) then
+            []
+          else
+            append(
+                Cons(plate_instance(item, env, d.span), [
+                    plate_take(item, env),
+                  ]),
+                concat_map(
+                    \(p) -> plate_shape_items(item, env, shapes, p),
+                    zip(derive_indices(length(shapes)), shapes),
+                  ),
+              )
+    _ => []
+
+fn plate_target(
+  decls : List(Item),
+  name : String,
+  params : List(String)
+) : PlateTarget =
+  PlateTarget {
+    name = name,
+    whole = TyCon(name, map(TyVar, params)),
+    decls = decls,
+    reaching = plate_reaching(decls, [name])
+  }
+
+-- The derived type and every type the traversal looks inside.
+fn plate_reached(env : PlateTarget) : List(Ty) =
+  plate_shapes(env, plate_held(env, [env.whole]), [env.whole])
+
+fn plate_held(env : PlateTarget, shapes : List(Ty)) : List(Ty) =
+  concat_map(
+      \(s) -> concat_map(\(a : PlateArm) -> a.holds, plate_arms(env, s)),
+      shapes,
+    )
+
+-- A component that may hold a child where no traversal can find it: the
+-- derived type at other arguments, or a type that leads back to it and
+-- cannot be taken apart. Deriving over one would silently drop subterms.
+fn plate_lost(env : PlateTarget, t : Ty) : Bool =
+  let leads = any(\(m) -> type_named(m, t), env.reaching)
+  let again =
+    match t of
+      TyCon(n, _) | TyApp(n, _) => n == env.name
+      _ => false
+  not(t == env.whole) && leads && (again || length(plate_arms(env, t)) == 0)
+
+fn incomplete(env, shapes : List(Ty)) =
+  length(shapes) == 0
+    || any(\(t) -> plate_lost(env, t), plate_held(env, shapes))
+
+-- Whether a written `Plate` derivation is refused. It is then left on the
+-- declaration, which is how the refusal is reported.
+fn plate_refused(decls : List(Item), i : Item) : Bool =
+  match i of
+    IData { name = name, params = params, .. } =>
+      let env = plate_target(decls, name, params)
+      incomplete(env, plate_reached(env))
+    _ => false
+
+-- The methods a class is written as, and the prefix of its instance name.
+fn structural_methods(
+  cls : String,
+  item : Int,
+  name : String,
+  ctors : List(Ctor)
+) : Option((String, List(Decl))) =
+  if cls == "Serialize" then
+    Some(("serialize", serialize_methods(item, ctors)))
+  elif cls == "ToJson" then
+    Some(("toJson", [to_json_method(item, ctors)]))
+  elif cls == "FromJson" then
+    Some(("fromJson", [from_json_method(item, ctors)]))
+  elif cls == "Arbitrary" then
+    Some(("arbitrary", [arbitrary_method(item, name, ctors)]))
+  else
+    None
+
+-- A request the type's own structure answers, with no instance behind it.
+fn derived_class(i : Item) : List(String) =
+  match i of
+    IInstance { name = name, cls = cls, head = TyCon(owner, _), .. } =>
+      match structural_methods(cls, 0, owner, []) of
+        Some((prefix, _)) if name == "{prefix}{owner}" => [cls]
+        _ => []
+    _ => []
+
+-- | The classes among `missing` that a deriving clause of the file asked
+-- | for. Such a class is unknown to the clause, not to a signature.
+pub fn derive_unknown(items : List(Item), missing : List(String)) : List(String) =
+  let asked = concat_map(derived_class, items)
+  filter(\(c) -> any(\(a) -> a == c, asked), missing)
+
+fn certified_class(name : String) : Bool = name == "Portable"
+
+-- | Whether a deriving request has a built-in expansion.
+pub fn written_class(d : Deriving) : Bool =
+  match structural_methods(d.name, 0, "", []) of
+    Some(_) => true
+    None =>
+      d.name == "Lens"
+        || d.name == "Plate"
+        || d.name == "Stable"
+        || certified_class(d.name)
+
+let derived_stable : Int = 3300
+
+-- The witness that a type's format is known: its digest, whatever value
+-- asks.
+fn stable_instance(item : Int, i : Item, d : Deriving) : List(Item) =
+  match (i, shape_digest(i)) of
+    (IData { name = name, params = params, .. }, Some(digest)) if d.name == "Stable" =>
+      [
+          IInstance {
+            name = "stable{name}",
+            cls = d.name,
+            head = TyCon(name, map(TyVar, params)),
+            context = [],
+            decls = [
+                derived_decl(
+                    "shape_digest_of",
+                    "_x",
+                    derived_placed(item, derived_stable, minted(EStr(digest))),
+                  ),
+              ],
+            span = d.span
+          },
+        ]
+    _ => []
+
+-- A type name in the spelling values are written in: lowercased, with a
+-- separator before each capital that follows a lowercase letter or a digit.
+fn lens_prefix(name : String) : String = lens_spelled(chars(name), false)
+
+fn lens_spelled(cs : List(Char), after_small : Bool) : String =
+  match cs of
+    [] => ""
+    c :: rest =>
+      let code = ord(c)
+      let piece = to_lower(str_of_char(c))
+      let tail = lens_spelled(rest, is_lower(code) || is_digit(code))
+      if is_upper(code) && after_small then
+        "_{piece}{tail}"
+      else
+        "{piece}{tail}"
+
+fn lens_param(name : String, ty : Option(Ty)) : Param =
+  Param {
+    name = name,
+    pat = None,
+    ty = ty,
+    is_borrow = false,
+    dflt = None
+  }
+
+fn lens_decl(
+  name : String,
+  params : List(Param),
+  ret : Option(Ty),
+  body : Sp(Expr)
+) : Decl =
+  let shell = derived_decl(name, "_r", body)
+  { shell | params = params, ret = ret }
+
+fn lens_item(kind : String, d : Decl) : Item =
+  IDecl { decl = d, declkind = kind, vis = None, dep = None }
+
+fn lens_read(label : String, from : Sp(Expr)) : Sp(Expr) =
+  minted(EField(from, label))
+
+fn lens_write(label : String, from : Sp(Expr)) : Sp(Expr) =
+  let set = PathUpdate { path = [PSField(label)], op = POSet(minted_var("_v")) }
+  minted(EPathUpdate(from, [set]))
+
+fn lens_receiver(whole : Ty) : Sp(Expr) = minted(EAnn(minted_var("_r"), whole))
+
+-- The getter and the setter of one field, and their pairing as a lens value
+-- when the optic library is in scope. The value holds its own copies of the
+-- two functions because their names carry the field and not the type.
+fn field_lenses(
+  item : Int,
+  owner : (String, Ty),
+  paired : Bool,
+  p : (Int, CField)
+) : List(Item) =
+  let (i, f) = p
+  let (name, whole) = owner
+  let block = derived_lenses + lens_blocks * i
+  let read = derived_placed(item, block, lens_read(f.name, minted_var("_r")))
+  let write = derived_placed(
+      item,
+      block + lens_setter,
+      lens_write(f.name, minted_var("_r")),
+    )
+  let getter =
+    lens_decl("{f.name}_of", [lens_param("_r", Some(whole))], Some(f.ty), read)
+  let setter = lens_decl(
+      "with_{f.name}",
+      [lens_param("_r", Some(whole)), lens_param("_v", Some(f.ty))],
+      Some(whole),
+      write,
+    )
+  let accessors = [lens_item("fn", getter), lens_item("fn", setter)]
+  if not(paired) then
+    accessors
+  else
+    let reader = minted(
+        ELam([lens_param("_r", None)], lens_read(f.name, lens_receiver(whole))),
+      )
+    let writer = minted(
+        ELam(
+            [lens_param("_r", None), lens_param("_v", None)],
+            lens_write(f.name, lens_receiver(whole)),
+          ),
+      )
+    let pair = derived_placed(item, block + lens_pairing, minted_call("MkLens", [
+        reader,
+        writer,
+      ]))
+    let value = lens_decl("{lens_prefix(name)}_{f.name}", [], None, pair)
+    append(accessors, [lens_item("const", value)])
+
+fn derived_lens_items(item : Int, paired : Bool, i : Item) : List(Item) =
+  match i of
+    IData {
+      name = name,
+      params = params,
+      ctors = [Ctor { shape = CRecord(fields), .. }],
+      derivs = ds,
+      ..
+    } if any(\(d : Deriving) -> d.name == "Lens", ds) =>
+      let owner = (name, TyCon(name, map(TyVar, params)))
+      concat_map(
+          \(p) -> field_lenses(item, owner, paired, p),
+          zip(derive_indices(length(fields)), fields),
+        )
+    _ => []
+
+fn derived_instances(item : Int, paired : Bool, i : Item) : List(Item) =
+  match i of
+    IData { name = name, params = params, ctors = ctors, derivs = ds, .. } if not(length(ctors) == 0) =>
+      let used = concat_map(type_variables, concat_map(ctor_field_types, ctors))
+      let required = filter(\(p) -> any(\(u) -> u == p, used), params)
+      append(
+          concat_map(
+              \(d : Deriving) -> append(structural_instance(item, (name, params, required), ctors, d), stable_instance(item, i, d)),
+              ds,
+            ),
+          derived_lens_items(item, paired, i),
+        )
+    _ => []
+
+fn derived_from(
+  items : List(Item),
+  paired : Bool,
+  p : (Int, Item)
+) : List(Item) =
+  append(
+      derived_instances(fst(p), paired, snd(p)),
+      plate_items(fst(p), items, snd(p)),
+    )
+
+fn structural_instance(
+  item : Int,
+  head : (String, List(String), List(String)),
+  ctors : List(Ctor),
+  d : Deriving
+) : List(Item) =
+  let (name, params, required) = head
+  match structural_methods(d.name, item, name, ctors) of
+    None => []
+    Some((prefix, methods)) =>
+      [
+          IInstance {
+            name = "{prefix}{name}",
+            cls = d.name,
+            head = TyCon(name, map(TyVar, params)),
+            context = map(
+                \(p) -> Constraint { cls = d.name, ty = TyVar(p), span = d.span },
+                required,
+              ),
+            decls = methods,
+            span = d.span
+          },
+        ]
+
+fn without_written(decls : List(Item), i : Item) : Item =
+  match i of
+    IData {
+      nt = nt,
+      name = n,
+      params = ps,
+      param_kinds = ks,
+      ctors = cs,
+      derivs = ds,
+      span = sp,
+      vis = v,
+      dep = p,
+    } if not(length(cs) == 0) =>
+      IData {
+        nt = nt,
+        name = n,
+        params = ps,
+        param_kinds = ks,
+        ctors = cs,
+        derivs = filter(
+            \(d : Deriving) -> not(written_class(d)) || certified_class(d.name) || d.name == "Plate" && plate_refused(decls, i),
+            ds,
+          ),
+        span = sp,
+        vis = v,
+        dep = p
+      }
+    other => other
+
+-- Whether the file can name the optic library's lens constructor.
+fn opens_optics(i : Item) : Bool =
+  match i of
+    IImport { path = path, names = names, glob = glob, .. } if path == ["Data", "Optic"] =>
+      match names of
+        Some(listed) => glob || any(\(n) -> n == "MkLens", listed)
+        None => glob
+    _ => false
+
+-- | Replace each derivation that has a written form by the declarations it
+-- means.
+pub fn derive_items(items : List(Item)) : List(Item) =
+  let paired = any(opens_optics, items)
+  concat_map(
+      \(p) -> Cons(without_written(items, snd(p)), derived_from(items, paired, p)),
+      zip(derive_indices(length(items)), items),
+    )

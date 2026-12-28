@@ -1,0 +1,9 @@
+effect Echo
+  echo(a) : a
+
+fn main() =
+  let answer =
+    handle if echo(true) then echo(42) else 0 with
+      echo(x) resume k => k(0)
+      return x => x
+  println(answer)

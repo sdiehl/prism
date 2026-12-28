@@ -1,0 +1,343 @@
+-- | The local package index and its append-only history. Publication uses
+-- the same store writer lock as other ref updates. Nothing is uploaded.
+import Common.Refusal (attempt, reject, or_reject)
+import Store.Object (scheme, valid_digest)
+import Store.Transaction (
+  within, put, set_ref, get_object, replace_durable, forget_journal
+)
+import Tool.Library (Source)
+import Tool.Package (on_disk, package_root)
+import Project.Vendor (lock_of_text, Locked, bundle_of_text)
+import Tool.Packages (store_path)
+import Tool.Host (setting, ensure_dir, utility)
+import Data.Sha256 (sha256_text)
+import Data.Foldable (length)
+import Data.List (map, sort_by, filter, is_nil)
+import Data.String (
+  split, str_join, trim, contains, starts_with, str_slice, ends_with
+)
+import Data.Set (set_size, set_from_list)
+import Data.Map (map_empty, map_lookup, map_insert, map_size)
+import Filesystem (run_filesystem)
+import Proc (run_proc, command, collect, check, text, Capture, Feed)
+import Path (path, stem)
+
+let index_header = "prism-pkg-index\tv4"
+
+let log_header = "prism-pkg-log\tv5"
+
+let ssh_timeout_ms = 30000
+
+let ssh_capture_bytes = 65536
+
+let digest_prefix_length = 16
+
+let scope = "prism-package-index"
+
+type Pointer = Pointer {
+  origin: String,
+  name: String,
+  tag: String,
+  digest: String
+}
+
+fn safe_field(s) =
+  s /= "" && not(contains("\n", s) || contains("\r", s) || contains("\t", s))
+
+fn key(p : Pointer) = "{p.origin}\t{p.name}\t{p.tag}"
+
+fn row(p : Pointer) = "{key(p)}\t{scheme}\tsource-bundle\t{p.digest}"
+
+fn parse_row(fields) =
+  match fields of
+    [origin, name, tag, s, kind, h] if s == scheme && kind == "source-bundle" && valid_digest(h) && safe_field(origin) && safe_field(name) && safe_field(tag) =>
+      Pointer { origin = origin, name = name, tag = tag, digest = h }
+    _ => reject("invalid or unsupported package pointer")
+
+fn lines(body, header) =
+  let first :: rest = split(ord('\n'), body)
+  else
+    reject("empty package metadata")
+  if first /= header || not(ends_with("\n", body)) then
+    reject("invalid package metadata header or truncated line")
+  filter(\(s) -> s /= "", rest)
+
+fn chain(line : String) = "sha256:{sha256_text(line)}"
+
+fn history(rows, seq, prev, seen) =
+  match rows of
+    [] => (seq, prev, seen)
+    line :: rest =>
+      let n :: stamp :: prior :: fields = split(ord('\t'), line)
+      else
+        reject("malformed transparency log")
+      let Some(time) = parse_int(stamp) else reject("bad log timestamp")
+      if n /= show(seq) || time < 0 || prior /= chain(prev) then
+        reject("broken package log at sequence {seq}")
+      let p = parse_row(fields)
+      match map_lookup(key(p), seen) of
+        Some(old) if old /= p.digest => reject("repointed tag {p.name}@{p.tag}")
+        _ => history(rest, seq + 1, line, map_insert(key(p), p.digest, seen))
+
+fn ssh(flags, body) =
+  let base = command("ssh-keygen", flags)
+  let cmd = { base | input = Feed(buf_of_string(body)), deadline_ms = Some(ssh_timeout_ms), stdout_policy = Capture(ssh_capture_bytes), stderr_policy = Capture(ssh_capture_bytes) }
+  let result = run_proc(\() -> collect(cmd))
+  let Ok(out) = check(result)
+  else
+    reject("ssh-keygen failed: {show(result.status)}")
+  let Some(s) = text(out) else reject("invalid signature tool output")
+  s
+
+fn signature(body, sigfile, allow_unsigned) =
+  if file_exists(sigfile) then
+    let allowed = getenv("PRISM_SIGN_ALLOWED_SIGNERS")
+    let who = getenv("PRISM_SIGN_IDENTITY")
+    if allowed == "" || who == "" then
+      reject(
+          "set PRISM_SIGN_ALLOWED_SIGNERS and PRISM_SIGN_IDENTITY to verify the index",
+        )
+    let _verified = ssh(
+        ["-Y", "verify", "-f", allowed, "-I", who, "-n", scope, "-s", sigfile],
+        body,
+      )
+    "verified"
+  elif allow_unsigned then
+    "unsigned (dev mode)"
+  else
+    reject("unsigned package index")
+
+fn confirm(root, seen, p : Pointer) =
+  if map_lookup(key(p), seen) /= Some(p.digest) then
+    reject("unlogged package {p.name}@{p.tag}")
+  let bytes = get_object(root, p.digest)
+  if buf_hash(bytes) /= p.digest then
+    reject("corrupt source bundle for {p.name}@{p.tag}")
+  "ok    {p.origin} {p.name}@{p.tag}  {str_slice(p.digest, 0, digest_prefix_length)}  (1 objects verified)"
+
+-- A durable marker commits all three staged files together. Readers can
+-- use them immediately, even if the publisher died during installation.
+fn seal(body, log, sig) =
+  "prism-registry/1\n{blake3(body)}\n{blake3(log)}\n{blake3(sig)}\n"
+
+fn snapshot(dir : String) =
+  if file_exists("{dir}/pending") then
+    if (not(file_exists("{dir}/next.index") && file_exists("{dir}/next.log"))) then
+      reject("incomplete registry transaction")
+    let body = read_file("{dir}/next.index")
+    let log = read_file("{dir}/next.log")
+    let sigfile = "{dir}/next.sig"
+    let sig =
+      if file_exists(sigfile) then
+        read_file(sigfile)
+      else
+        ""
+    if read_file("{dir}/pending") /= seal(body, log, sig) then
+      reject("damaged registry transaction")
+    if file_exists("{dir}/index.sig") && sig == "" then
+      reject("unsigned registry transaction over signed index")
+    if (file_exists("{dir}/log") && not(starts_with(read_file("{dir}/log"), log))) then
+      reject("registry transaction conflicts with history")
+    (body, log, sigfile)
+  elif file_exists("{dir}/index") && file_exists("{dir}/log") then
+    (read_file("{dir}/index"), read_file("{dir}/log"), "{dir}/index.sig")
+  else
+    reject("index signature: unverifiable: no signed index has been published")
+
+fn load(root, allow_unsigned) =
+  checked(root, allow_unsigned, snapshot("{root}/pkg"))
+
+fn checked(root, allow_unsigned, generation) =
+  let (body, log, sigfile) = generation
+  let verdict = signature(body, sigfile, allow_unsigned)
+  let rows =
+    map(\(s) -> parse_row(split(ord('\t'), s)), lines(body, index_header))
+  let (seq, prev, seen) =
+    history(lines(log, log_header), 0, log_header, map_empty)
+  let sorted = sort_by(\(x, y) -> cmp(key(x), key(y)), rows)
+  let serialized = str_join("", map(\(p) -> "{row(p)}\n", sorted))
+  if (body /= "{index_header}\n{serialized}"
+      || map_size(seen) /= length(rows)
+      || set_size(set_from_list(map(key, rows))) /= length(rows)) then
+    reject("package index does not match log")
+  let status = map(\(p) -> confirm(root, seen, p), rows)
+  (verdict, seq, prev, rows, log, status)
+
+fn verify_lock(dir : String, root : String, pin : Locked) =
+  let local = "{dir}/vendor/{pin.digest}.bundle"
+  let bytes =
+    if file_exists(local) then
+      read_file_bytes(local)
+    else
+      get_object(root, pin.digest)
+  if buf_hash(bytes) /= pin.digest then
+    reject("corrupt lock pin for {pin.name}")
+  "ok    locked {pin.name}  {str_slice(pin.digest, 0, digest_prefix_length)}"
+
+fn nearby_lock() =
+  match on_disk("", "", \() -> package_root(".")) of
+    Ok(dir) => dir
+    Err(_) => "."
+
+-- | Check signed bytes, all chained log links and each referenced blob.
+pub fn audit_registry(allow_unsigned) =
+  let dir = nearby_lock()
+  attempt() fn
+    run_filesystem() fn
+      let (verdict, _, prev, _, _, status) = load(store_path(), allow_unsigned)
+      let pins =
+        if file_exists("{dir}/prism.lock") then
+          let locked = or_reject(lock_of_text(read_file("{dir}/prism.lock")))
+          map(\(p) -> verify_lock(dir, store_path(), p), locked.rows)
+        else
+          []
+      let _pins = map(\(s) -> println(s), pins)
+      println("index signature: {verdict}")
+      println("log head: {chain(prev)}")
+      let _shown = map(\(s) -> println(s), status)
+      ()
+
+fn save(file, contents) =
+  let Ok(dest) = path(file) else reject("invalid registry path")
+  replace_durable(dest, contents)
+
+fn finish(dir : String, body, log, signed : String) =
+  save("{dir}/log", log)
+  if signed /= "" then
+    save("{dir}/index.sig", signed)
+  save("{dir}/index", body)
+  forget_journal("{dir}/pending")
+
+fn recover(root, dir : String, unsigned) =
+  let generation = snapshot(dir)
+  let result = checked(root, unsigned, generation)
+  if file_exists("{dir}/pending") then
+    let (body, log, sigfile) = generation
+    let signed =
+      if file_exists(sigfile) then
+        read_file(sigfile)
+      else
+        ""
+    finish(dir, body, log, signed)
+  result
+
+fn install(root, p : Pointer, blob, mode) =
+  let dir = "{root}/pkg"
+  let unsigned = mode == "unsigned"
+  let (_, seq, prev, rows, log, _) =
+    if (file_exists("{dir}/pending")
+        || file_exists("{dir}/index")
+        || file_exists("{dir}/log")
+        || file_exists("{dir}/index.sig")) then
+      recover(root, dir, unsigned)
+    else
+      ("", 0, log_header, [], "{log_header}\n", [])
+  if unsigned && file_exists("{dir}/index.sig") then
+    reject("refusing to replace a signed index with an unsigned one")
+  let same = filter(\(item) -> key(item) == key(p), rows)
+  if not(is_nil(filter(\(item) -> item.digest /= p.digest, same))) then
+    reject("tag already points at another root")
+  let all_rows =
+    if is_nil(same) then
+      p :: rows
+    else
+      rows
+  let sorted = sort_by(\(x, y) -> cmp(key(x), key(y)), all_rows)
+  let body =
+    "{index_header}\n{str_join("", map(\(item) -> "{row(item)}\n", sorted))}"
+  let signed =
+    if unsigned then
+      ""
+    elif mode == "ssh" then
+      let signer = getenv("PRISM_SIGN_KEY")
+      if signer == "" then
+        reject("ssh signing needs PRISM_SIGN_KEY")
+      ssh(["-Y", "sign", "-f", signer, "-n", scope], body)
+    else
+      reject("unsupported signing mode {mode}")
+  let stamp = trim(or_reject(utility("/bin/date", ["+%s"])))
+  let line = "{seq}\t{stamp}000000000\t{chain(prev)}\t{row(p)}\n"
+  within(root) fn(txn)
+    set_ref(
+        put(txn, p.digest, buf_of_string(blob)),
+        "pkg-root-{p.digest}",
+        p.digest,
+      )
+  let updated = "{log}{line}"
+  save("{dir}/next.log", updated)
+  save("{dir}/next.index", body)
+  if not(unsigned) then
+    save("{dir}/next.sig", signed)
+  elif file_exists("{dir}/next.sig") then
+    forget_journal("{dir}/next.sig")
+  save("{dir}/pending", seal(body, updated, signed))
+  finish(dir, body, updated, signed)
+  println("published {p.origin} {p.name}@{p.tag} -> {p.digest}")
+  if unsigned then
+    println("  index is UNSIGNED (dev mode)")
+  else
+    println("  index signed with ssh")
+  println("  source bundle stored for module {p.name}")
+  println("  transparency log sequence {seq}")
+
+fn publish_bundle(root : String, release, raw, imports) =
+  let (label, module_name, tag) = release
+  let rows =
+    (module_name, raw) :: map(\(u : Source) -> (u.name, u.raw), imports)
+  let sorted = sort_by(\(a, b) -> cmp(fst(a), fst(b)), rows)
+  let table = str_join(
+      "",
+      map(\((n, s)) -> "{byte_len(n)}\t{byte_len(s)}\n{n}{s}", sorted),
+    )
+  let blob = "prism-source-bundle\tv1\nscheme\t{scheme}\n{table}"
+  let _valid = bundle_of_text(blob)?
+  let p = Pointer {
+    origin = label,
+    name = module_name,
+    tag = tag,
+    digest = blake3(blob)
+  }
+  ensure_dir("{root}/objects")?
+  ensure_dir("{root}/pkg")?
+  attempt() fn
+    run_filesystem() fn
+      if not(file_exists("{root}/VERSION")) then
+        save("{root}/VERSION", "{scheme}\nprism-store-v1\n")
+      install(root, p, blob, setting("PRISM_SIGN_MODE", "ssh"))
+
+-- | Publish a checked source to the local store only.
+pub fn publish_source(source, tag, name, origin, imports) =
+  let (file, raw) = source
+  let root = store_path()
+  let Ok(entry) = path(file) else Err("invalid source path")
+  let Some(base) = stem(entry) else Err("missing source name")
+  let module_name =
+    if name == "" then
+      base
+    else
+      name
+  let label =
+    if origin == "" then
+      module_name
+    else
+      origin
+  if getenv("PRISM_LOCKED_INDEX") /= "{root}/index" then
+    Err("publication requires the store writer lock")
+  elif (not(safe_field(module_name) && safe_field(label) && safe_field(tag))) then
+    Err("invalid package name, origin or tag")
+  elif raw /= read_file(file) then
+    Err("source changed after checking")
+  else
+    publish_bundle(root, (label, module_name, tag), raw, imports)
+
+-- | Resolve a single signed origin and tag. Comparing the complete spelling
+-- preserves SSH user information. Ambiguous aliases never select by order.
+pub fn signed_release(spec : String) =
+  attempt() fn
+    run_filesystem() fn
+      let (_, _, _, rows, _, _) = load(store_path(), false)
+      let matches = filter(\(p : Pointer) -> "{p.origin}@{p.tag}" == spec, rows)
+      match matches of
+        [p] => (p.name, p.digest)
+        [] => reject("no signed release for {spec}")
+        _ => reject("ambiguous signed release {spec}")

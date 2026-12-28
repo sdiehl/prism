@@ -1,0 +1,17 @@
+import Control.Fresh (run_fresh)
+import Data.Name (Binder, fresh_binder)
+
+type Space = Space
+
+fn pair() : (Binder(Space), Binder(Space)) =
+  run_fresh(\() -> (fresh_binder("x"), fresh_binder("x")))
+
+fn main() =
+  let (a, b) = pair()
+  let renamed = { a | hint = "renamed" }
+  let answer =
+    if a == renamed && not(a == b) && a < b then
+      42
+    else
+      0
+  println(answer)

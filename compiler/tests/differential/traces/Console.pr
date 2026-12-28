@@ -1,0 +1,14 @@
+effect Ask
+  ask() : Int
+
+fn action() =
+  let x = ask()
+  print(x)
+  prim_read_int()
+
+fn main() =
+  let n =
+    handle action() with
+      ask() resume k => k(1) + k(2)
+      return value => value
+  println(n)

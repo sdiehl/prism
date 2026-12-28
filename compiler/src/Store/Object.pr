@@ -1,0 +1,777 @@
+-- | Read the definition envelope used by prism-core-hash-v2. Keep wire
+-- positions distinct from semantic component classes. Reject unsupported
+-- node kinds instead of trusting a digest embedded in an object.
+import Control.State (State, get, put, run_state, eval_state)
+import Common.Refusal (Refusal, reject, attempt)
+import Wire (Bytes, bytes_of_buf, wire_tag, bytes_buf)
+import Data.Bytes (bytes_length, bytes_index, bytes_slice, bytes_to_string)
+import Common.Content (framed)
+import Semantic.Group (GroupMember, addresses, group_scheme)
+import Data.List (..)
+import Data.Foldable (length)
+import Data.Map (map_empty, map_insert, map_lookup, map_size)
+import Data.Set (set_from_list, set_to_list)
+import Data.String (str_join, split)
+import Store.Tags (float_tags, builtin_tags)
+import Data.Maybe (unwrap_or)
+
+-- | The semantic addressing scheme, independent of the disk layout.
+pub let scheme = group_scheme
+
+let digest_width = 64
+
+let radix = 128
+
+let max_digits = 10
+
+let word_bytes = 8
+
+let byte_base = 256
+
+let max_nodes = 65536
+
+let max_members = 128
+
+let max_fields = 4096
+
+let max_depth = 256
+
+let max_expansion = 1048576
+
+let max_text = 262144
+
+let max_object = 16777216
+
+let def_kind = 1
+
+-- | Verified addresses in wire order and the selected member's direct calls.
+pub type Definition = Definition {
+  target: Int,
+  members: List(String),
+  outgoing: List(String),
+  contracts: List(String)
+}
+
+type Field = Varint(Int) | Bits(Int) | Utf8(String)
+
+type Cursor = Cursor { bytes: Bytes, pos: Int, fields: Option(List(Field)) }
+
+-- Re-encoding is opt-in. The ordinary read path retains no wire trace.
+fn record_field(field : Field) : Unit ! {State(Cursor)} =
+  let c = get()
+  match c.fields of
+    None => ()
+    Some(xs) => put({ c | fields = Some(Cons(field, xs)) })
+
+type Piece
+  = Text(String)
+  | Operation(String)
+  | Clauses(List((String, Piece)))
+  | Bound(Int)
+  | Peer(Int)
+  | External(String)
+  | Child(Node, Int)
+
+type Node = Node {
+  value: Bool,
+  parts: List(Piece),
+  depth: Int,
+  weight: Int,
+  needed: Int
+}
+
+type Table = Table { nodes: Map(Int, Node), group: Int, deps: List(String) }
+
+type Member = Member { slot: Int, header: String, meta: String, body: Node }
+
+fn hex_digit(c) =
+  c >= ord('0') && c <= ord('9') || c >= ord('a') && c <= ord('f')
+
+fn hex_tail(s : String, offset : Int) : Bool =
+  if offset == digest_width then
+    true
+  else
+    hex_digit(byte_at(s, offset)) && hex_tail(s, offset + 1)
+
+-- | Validate before any digest becomes a path component.
+pub fn valid_digest(s : String) = byte_len(s) == digest_width && hex_tail(s, 0)
+
+fn take_byte() : Int ! {State(Cursor), Refusal} =
+  let cursor = get()
+  if cursor.pos >= bytes_length(cursor.bytes) then
+    reject("truncated object")
+  put({ cursor | pos = cursor.pos + 1 })
+  bytes_index(cursor.bytes, cursor.pos)
+
+fn digits(scale : Int, count : Int) : Int ! {State(Cursor), Refusal} =
+  if count >= max_digits then
+    reject("oversized integer")
+  let b = take_byte()
+  if count == max_digits - 1 && b > 1 then
+    reject("oversized integer")
+  if b < radix then
+    if count > 0 && b == 0 then
+      reject("overlong integer")
+    scale * b
+  else
+    scale * (b - radix) + digits(scale * radix, count + 1)
+
+fn number() =
+  let n = digits(1, 0)
+  record_field(Varint(n))
+  n
+
+fn bounded(limit : Int) =
+  let n = number()
+  if n > limit then
+    reject("object field out of bounds")
+  n
+
+fn string_field() : String ! {State(Cursor), Refusal} =
+  let n = bounded(max_text)
+  let cursor = get()
+  let end = cursor.pos + n
+  if end > bytes_length(cursor.bytes) then
+    reject("truncated string")
+  let raw = bytes_slice(cursor.bytes, cursor.pos, n)
+  put({ cursor | pos = end })
+  match bytes_to_string(raw) of
+    Some(s) =>
+      record_field(Utf8(s))
+      s
+    None => reject("invalid UTF-8")
+
+fn hashes(n : Int) : List(String) ! {State(Cursor), Refusal} =
+  if n == 0 then
+    []
+  else
+    let h = string_field()
+    if not(valid_digest(h)) then
+      reject("bad external hash")
+    Cons(h, hashes(n - 1))
+
+-- | A reference to a slot in the dependency vector.
+pub let external_ref = 2
+
+fn reference(t : Table) =
+  match number() of
+    0 => Bound(bounded(max_nodes))
+    1 => Peer(bounded(t.group - 1))
+    r if r == external_ref =>
+      let i = bounded(length(t.deps) - 1)
+      let Some(h) = nth(i, t.deps) else reject("bad dependency")
+      External(h)
+    3 => Text("%g{framed(string_field())}")
+    _ => reject("unknown reference tag")
+
+fn read_node(t : Table, value : Bool) =
+  let i = bounded(max_nodes)
+  match map_lookup(i, t.nodes) of
+    Some(n) if n.value == value => n
+    _ => reject("invalid child index or kind")
+
+fn operand(t) = Child(read_node(t, true), 0)
+
+fn comp(t, binders) = Child(read_node(t, false), binders)
+
+fn arguments(t : Table, n : Int) : List(Piece) ! {State(Cursor), Refusal} =
+  if n == 0 then
+    [Text("]")]
+  else
+    Cons(operand(t), arguments(t, n - 1))
+
+fn take_args(t, count) = take(count, arguments(t, count))
+
+fn vector(t) = Cons(Text("["), arguments(t, bounded(max_fields)))
+
+fn pattern_fields(n : Int) : (String, Int) ! {State(Cursor), Refusal} =
+  if n == 0 then
+    ("", 0)
+  else
+    let bit = bounded(1)
+    let (rest, count) = pattern_fields(n - 1)
+    (concat(if bit == 0 then "_" else "v", rest), bit + count)
+
+-- | Nominal pattern tag.
+pub let ctor_pattern = 2
+
+-- | Nominal constructor value tag.
+pub let constructor_tag = 9
+
+-- | Tuple pattern discriminator.
+pub let tuple_pattern = 3
+
+-- | Definition wire tag for variable nodes.
+pub let variable_tag = 0
+
+-- | Definition wire tag for integer nodes.
+pub let integer_tag = 1
+
+-- | Definition wire tag for boolean nodes.
+pub let boolean_tag = 5
+
+-- | Definition wire tag for unit nodes.
+pub let unit_tag = 6
+
+-- | Definition wire tag for text nodes.
+pub let text_tag = 7
+
+-- | Definition wire tag for thunk nodes.
+pub let thunk_tag = 8
+
+-- | Definition wire tag for tuple nodes.
+pub let tuple_tag = 10
+
+-- | Definition wire tag for return nodes.
+pub let return_tag = 11
+
+-- | Definition wire tag for bind nodes.
+pub let bind_tag = 12
+
+-- | Definition wire tag for force nodes.
+pub let force_tag = 13
+
+-- | Definition wire tag for lambda nodes.
+pub let lambda_tag = 14
+
+-- | Definition wire tag for apply nodes.
+pub let apply_tag = 15
+
+-- | Definition wire tag for conditional nodes.
+pub let conditional_tag = 16
+
+-- | Definition wire tag for primitive nodes.
+pub let primitive_tag = 17
+
+-- | Definition wire tag for call nodes.
+pub let call_tag = 18
+
+-- | Definition wire tag for io nodes.
+pub let io_tag = 19
+
+-- | Definition wire tag for error nodes.
+pub let error_tag = 20
+
+-- | Definition wire tag for case nodes.
+pub let case_tag = 21
+
+-- | Definition wire tag for unary nodes.
+pub let unary_tag = 22
+
+-- | Definition wire tag for perform nodes.
+pub let perform_tag = 23
+
+-- | Definition wire tag for handler nodes.
+pub let handler_tag = 24
+
+-- | Definition wire tag for mask nodes.
+pub let mask_tag = 25
+
+-- | Definition wire tag for builtin nodes.
+pub let builtin_tag = 26
+
+-- | Definition wire tag for finally nodes.
+pub let finally_tag = 38
+
+-- | Definition wire tag for negate nodes.
+pub let negate_tag = 34
+
+let unboxed_tuple_tag = 35
+
+-- | Signed integers use the low bit for sign.
+pub let zigzag_base = 2
+
+fn read_pattern() =
+  match number() of
+    0 => ("_w", 0)
+    1 => ("_v", 1)
+    tag if tag == ctor_pattern || tag == tuple_pattern =>
+      let name =
+        if tag == ctor_pattern then
+          "_c{framed(string_field())}"
+        else
+          "_t"
+      let (fields, n) = pattern_fields(bounded(max_fields))
+      ("{name}[{fields}]", n)
+    _ => reject("invalid pattern")
+
+fn arms(t : Table, n : Int) : List(Piece) ! {State(Cursor), Refusal} =
+  if n == 0 then
+    [Text("\}")]
+  else
+    let (text, count) = read_pattern()
+    Text(text) :: comp(t, count) :: arms(t, n - 1)
+
+-- | Primitive opcodes in wire order.
+pub let prims =
+  [
+      "Add",
+      "Sub",
+      "Mul",
+      "Div",
+      "Rem",
+      "Eq",
+      "Ne",
+      "Lt",
+      "Le",
+      "Gt",
+      "Ge",
+      "Addf",
+      "Subf",
+      "Mulf",
+      "Divf",
+      "Eqf",
+      "Nef",
+      "Ltf",
+      "Lef",
+      "Gtf",
+      "Gef",
+    ]
+
+fn signed() =
+  let bits = number()
+  if mod(bits, zigzag_base) == 0 then
+    bits / zigzag_base
+  else
+    -(bits / zigzag_base) - 1
+
+-- Float identity commits to every bit of the little-endian payload.
+fn float_bits(n : Int) : Int ! {State(Cursor), Refusal} =
+  if n == 0 then
+    0
+  else
+    let low = take_byte()
+    low + byte_base * float_bits(n - 1)
+
+-- | Console and random opcodes in wire order.
+pub let io_tags =
+  [
+      "Print",
+      "PrintF",
+      "PrintS",
+      "PrintNl",
+      "ReadInt",
+      "ReadLine",
+      "Rand",
+      "Srand",
+    ]
+
+-- | Negation operand types in wire order.
+pub let neg_tags = ["Int", "I64", "Float"]
+
+let record_tag = 36
+
+fn token(tags) =
+  let Some(op) = nth(bounded(length(tags) - 1), tags)
+  else
+    reject("invalid opcode")
+  op
+
+fn labels(n : Int) : List(String) ! {State(Cursor), Refusal} =
+  if n == 0 then
+    []
+  else
+    Cons(string_field(), labels(n - 1))
+
+fn fields(t : Table, n : Int) : List(Piece) ! {State(Cursor), Refusal} =
+  if n == 0 then
+    [Text("\}")]
+  else
+    Text(framed(string_field())) :: operand(t) :: fields(t, n - 1)
+
+fn clauses(
+  t : Table,
+  n : Int
+) : List((String, Piece)) ! {State(Cursor), Refusal} =
+  if n == 0 then
+    []
+  else
+    let name = string_field()
+    let arity = bounded(max_fields)
+    let body = comp(t, arity + 1)
+    Cons((name, body), clauses(t, n - 1))
+
+fn read_handler(t, cleanup) =
+  let body = comp(t, 0)
+  let binder = bounded(1)
+  if bounded(1) /= binder then
+    reject("incomplete handler return")
+  let ret =
+    if binder == 1 then
+      [Text("R"), comp(t, 1)]
+    else
+      [Text("N")]
+  let ops = Clauses(clauses(t, bounded(max_fields)))
+  let fin =
+    if cleanup then
+      [Text("F"), comp(t, 0)]
+    else
+      []
+  Text("<Handle>") :: body :: append(ret, Cons(ops, fin))
+
+-- The tag numbers are the append-only Rust codec table.
+fn pieces(t : Table, tag : Int) =
+  match tag of
+    n if n == variable_tag => [Text("v"), reference(t)]
+    n if n == integer_tag => [Text("i{signed()};")]
+    2 => [Text("j{signed()};")]
+    3 => [Text("u{number()};")]
+    4 =>
+      let bits = float_bits(word_bytes)
+      record_field(Bits(bits))
+      [Text("f{bits};")]
+    n if n == boolean_tag => [Text("o{bounded(1)};")]
+    n if n == unit_tag => [Text("n")]
+    n if n == text_tag => [Text("s{framed(string_field())}")]
+    n if n == thunk_tag => [Text("t"), comp(t, 0)]
+    n if n == constructor_tag =>
+      let name = string_field()
+      let ordinal = number()
+      Cons(Text("c{framed(name)}/{ordinal};"), vector(t))
+    n if n == tuple_tag => Cons(Text("p"), vector(t))
+    _ => computation_parts(t, tag)
+
+fn computation_parts(t : Table, tag : Int) =
+  match tag of
+    n if n == return_tag => [Text("<Return>"), operand(t)]
+    n if n == bind_tag => [Text("<Bind>"), comp(t, 0), comp(t, 1)]
+    n if n == force_tag => [Text("<Force>"), operand(t)]
+    n if n == lambda_tag =>
+      let count = bounded(max_fields)
+      [Text("<Lam>{count};"), comp(t, count)]
+    n if n == apply_tag => Text("<App>") :: comp(t, 0) :: vector(t)
+    n if n == conditional_tag =>
+      [Text("<If>"), operand(t), comp(t, 0), comp(t, 0)]
+    _ => operation_parts(t, tag)
+
+fn operation_parts(t : Table, tag : Int) =
+  match tag of
+    n if n == primitive_tag =>
+      let Some(op) = nth(number(), prims) else reject("invalid primitive")
+      [Text("<Prim>{framed(op)}"), operand(t), operand(t)]
+    n if n == call_tag => Text("<Call>") :: reference(t) :: vector(t)
+    n if n == io_tag =>
+      let name = token(io_tags)
+      Cons(Text("<{name}>"), take_args(t, bounded(max_fields)))
+    n if n == error_tag => [Text("<Error>"), operand(t)]
+    n if n == case_tag =>
+      Text("<Case>") :: operand(t) :: Text("\{") :: arms(t, bounded(max_fields))
+    n if n == unary_tag =>
+      [Text("<FloatBuiltin>{framed(token(float_tags))}"), operand(t)]
+    _ => effect_parts(t, tag)
+
+fn effect_parts(t : Table, tag : Int) =
+  match tag of
+    n if n == perform_tag =>
+      Text("<Do>") :: Operation(string_field()) :: vector(t)
+    n if n == handler_tag => read_handler(t, false)
+    n if n == mask_tag =>
+      let names = sort_by(\(a, b) -> cmp(a, b), labels(bounded(max_fields)))
+      [Text("<Mask>{str_join("", map(framed, names))}"), comp(t, 0)]
+    n if n == builtin_tag =>
+      Cons(Text("<StrBuiltin>{framed(token(builtin_tags))}"), vector(t))
+    27 => [Text("<Dup>"), operand(t)]
+    28 => [Text("<Drop>"), operand(t)]
+    29 => [Text("<WithReuse>"), operand(t), comp(t, 1)]
+    30 => [Text("<Reuse>"), reference(t), operand(t)]
+    31 => [Text("<RefNew>"), operand(t)]
+    32 => [Text("<RefGet>"), operand(t)]
+    33 => [Text("<RefSet>"), operand(t), operand(t)]
+    n if n == negate_tag => [Text("<Neg>{framed(token(neg_tags))}"), operand(t)]
+    35 => Cons(Text("P"), vector(t))
+    36 => Cons(Text("R\{"), fields(t, bounded(max_fields)))
+    n if n == finally_tag => read_handler(t, true)
+    37 => [Text("<UnboxedProject>"), operand(t), Text(framed(string_field()))]
+    _ => reject("unsupported definition tag {tag}")
+
+fn account(n : Node, piece : Piece) : Node =
+  match piece of
+    Child(k, bound) =>
+      { n
+      | depth = max(n.depth, k.depth + 1)
+      , weight = n.weight + k.weight
+      , needed = max(n.needed, k.needed - bound)
+      }
+    Operation(name) => { n | weight = n.weight + byte_len(name) + digest_width }
+    Clauses(ops) =>
+      foldl(
+          \(acc, pair) -> account(account(acc, Operation(fst(pair))), snd(pair)),
+          n,
+          ops,
+        )
+    Bound(i) =>
+      { n | needed = max(n.needed, i + 1), weight = n.weight + digest_width }
+    Text(s) => { n | weight = n.weight + byte_len(s) }
+    _ => { n | weight = n.weight + digest_width }
+
+fn table(t : Table, i : Int, count : Int) : Table ! {State(Cursor), Refusal} =
+  if i == count then
+    t
+  else
+    let tag = number()
+    let parts = pieces(t, tag)
+    let empty =
+      Node {
+        value = tag <= tuple_tag || tag == unboxed_tuple_tag || tag == record_tag,
+        parts = parts,
+        depth = 1,
+        weight = 1,
+        needed = 0
+      }
+    let n = foldl(account, empty, parts)
+    if n.depth > max_depth || n.weight > max_expansion then
+      reject("excessive DAG expansion")
+    table({ t | nodes = map_insert(i, n, t.nodes) }, i + 1, count)
+
+fn members(t : Table, i : Int) : List(Member) ! {State(Cursor), Refusal} =
+  if i == t.group then
+    []
+  else
+    let arity = bounded(max_fields)
+    let dict = bounded(arity)
+    let meta = string_field()
+    let root = read_node(t, false)
+    if root.needed > arity then
+      reject("unbound variable index")
+    let m = Member {
+      slot = i,
+      header = "fn{arity}d{dict};",
+      meta = meta,
+      body = root
+    }
+    Cons(m, members(t, i + 1))
+
+fn parse(address : String) : (Int, List(Member)) ! {State(Cursor), Refusal} =
+  if string_field() /= scheme then
+    reject("unknown object scheme")
+  if number() /= def_kind then
+    reject("not a definition")
+  if string_field() /= address then
+    reject("object address mismatch")
+  parse_group()
+
+fn parse_group() =
+  let group = bounded(max_members)
+  let target = bounded(group - 1)
+  let deps = hashes(bounded(max_fields))
+  let t = table(
+      Table { nodes = map_empty, group = group, deps = deps },
+      0,
+      bounded(max_nodes),
+    )
+  let ms = members(t, 0)
+  let cursor = get()
+  if cursor.pos /= bytes_length(cursor.bytes) then
+    reject("trailing object bytes")
+  (target, ms)
+
+-- Keep shared nodes until after the reader has charged their expanded size.
+-- Canonical state ids follow traversal order, independently for each member.
+-- Handler names are all interned before sorting and visiting clause bodies.
+let separator = 64
+
+fn canonical_op(name : String) : String ! {State(Map(String, Int))} =
+  match split(separator, name) of
+    verb :: _ :: rest if (verb == "get" || verb == "set") && not(is_nil(rest)) =>
+      let idx = unwrap_or("", last(rest))
+      let ids = get()
+      let id = unwrap_or(map_size(ids), map_lookup(idx, ids))
+      put(map_insert(idx, id, ids))
+      "{verb}@#{id}"
+    _ => name
+
+fn render(
+  piece : Piece,
+  ranks : Map(Int, Int)
+) : String ! {State(Map(String, Int))} =
+  match piece of
+    Operation(name) => framed(canonical_op(name))
+    Clauses(ops) =>
+      let named = map(\(p) -> (canonical_op(fst(p)), snd(p)), ops)
+      let ordered = sort_by(\(a, b) -> cmp(fst(a), fst(b)), named)
+      let bodies =
+        map(\(p) -> concat(framed(fst(p)), render(snd(p), ranks)), ordered)
+      concat("\{", concat(str_join("", bodies), "\}"))
+    Text(text) => text
+    Bound(i) => "%b{i};"
+    Peer(i) =>
+      match map_lookup(i, ranks) of
+        None => "%r?"
+        Some(rank) => "%r{rank};"
+    External(h) => "%h{h};"
+    Child(n, _) => str_join("", map(\(p) -> render(p, ranks), n.parts))
+
+fn body(m : Member, ranks) =
+  concat(
+      m.header,
+      eval_state(map_empty, \() -> render(Child(m.body, 0), ranks)),
+    )
+
+fn outgoing(piece : Piece, addresses : List(String)) : List(String) =
+  match piece of
+    Clauses(ops) => concat_map(\(p) -> outgoing(snd(p), addresses), ops)
+    External(h) => [h]
+    Peer(i) => [unwrap_or("", nth(i, addresses))]
+    Child(n, _) => concat_map(\(p) -> outgoing(p, addresses), n.parts)
+    _ => []
+
+fn member_ids(ms : List(Member)) =
+  let cost = foldl(\(n, m) -> n + m.body.weight + byte_len(m.meta), 0, ms)
+  if cost * length(ms) > max_object then
+    reject("excessive group cost")
+  let ids = addresses(
+      map(
+          \(m) -> GroupMember { slot = m.slot, meta = m.meta, encode_body = \(ranks) -> body(m, ranks) },
+          ms,
+        ),
+    )
+  ids
+
+fn verify(address : String, target : Int, ms : List(Member)) =
+  let ids = member_ids(ms)
+  if nth(target, ids) /= Some(address) then
+    reject("semantic digest mismatch")
+  let Some(m) = nth(target, ms) else reject("invalid target")
+  Definition {
+    target = target,
+    members = ids,
+    contracts = map(\(member_) -> member_.meta, ms),
+    outgoing = set_to_list(set_from_list(outgoing(Child(m.body, 0), ids)))
+  }
+
+fn checked(address, bytes, fields) =
+  if bytes_length(bytes) > max_object then
+    reject("oversized object")
+  let ((target, ms), cursor) = run_state(
+      Cursor { bytes = bytes, pos = 0, fields = fields },
+      \() -> parse(address),
+    )
+  (verify(address, target, ms), cursor.fields)
+
+-- | Only return an object whose target has the requested semantic address.
+pub fn decode_definition(address : String, bytes : Bytes) =
+  attempt(\() -> fst(checked(address, bytes, None)))
+
+fn little_endian(out : Buf, n : Int, left : Int) : Buf =
+  if left == 0 then
+    out
+  else
+    little_endian(buf_push(out, mod(n, byte_base)), n / byte_base, left - 1)
+
+fn write_field(out, field) =
+  match field of
+    Varint(n) => buf_cat(out, bytes_buf(wire_tag(n)))
+    Bits(n) => little_endian(out, n, word_bytes)
+    Utf8(s) => buf_append_str(out, s)
+
+-- | Re-emit a verified definition in its original node and dependency order.
+-- This never writes the store or constructs a new graph identity.
+pub fn reencode_definition(address, bytes) =
+  attempt() fn
+    let (_, fields) = checked(address, bytes, Some([]))
+    let Some(xs) = fields else reject("missing wire trace")
+    bytes_of_buf(foldl(write_field, buf_empty(), reverse(xs)))
+
+-- | Canonical unsigned field and length-prefixed UTF-8 field.
+pub fn integer_field(n : Int) = bytes_buf(wire_tag(n))
+
+-- | Prefix a UTF-8 field with its encoded byte count.
+pub fn text_field(s : String) = buf_append_str(integer_field(byte_len(s)), s)
+
+-- | Recover addresses from the same checked node table used by the reader.
+-- The count and target precede the common group payload in each envelope.
+pub fn seal_group(count : Int, payload : Buf) =
+  if count < 1 || buf_len(payload) > max_object then
+    reject("invalid group size")
+  let prefix = integer_field(count)
+  let sample = buf_cat(buf_cat(prefix, integer_field(0)), payload)
+  let (_, ms) = eval_state(
+      Cursor { bytes = bytes_of_buf(sample), pos = 0, fields = None },
+      parse_group,
+    )
+  let ids = member_ids(ms)
+  let header = buf_cat(text_field(scheme), integer_field(def_kind))
+  map(
+      \((h, slot)) -> (h, buf_cat(buf_cat(buf_cat(buf_cat(header, text_field(h)), prefix), integer_field(slot)), payload)),
+      zip(ids, range(0, count)),
+    )
+
+-- | Import an unaddressed recursive group. Compute the member identity from
+-- the checked DAG, without reading an expected digest from the envelope.
+pub fn identify_member(bytes : Bytes) =
+  attempt() fn
+    if bytes_length(bytes) > max_object then
+      reject("oversized group")
+    let (target, ms) =
+      eval_state(Cursor { bytes = bytes, pos = 0, fields = None }, parse_group)
+    let Some(address) = nth(target, member_ids(ms))
+    else
+      reject("missing member")
+    let Some(m) = nth(target, ms) else reject("missing contract")
+    (address, m.meta)
+
+-- | Fixed width little endian length framing used by migration identities.
+pub fn sized_text(out, s : String) =
+  buf_append_str(little_endian(out, byte_len(s), word_bytes), s)
+
+let certificate_kind = 4
+
+let lineage_claim = 3
+
+let replay_claim = 2
+
+let max_evidence = 64
+
+fn evidence_rows(n : Int) =
+  if n == 0 then
+    []
+  else
+    let key = string_field()
+    let value = string_field()
+    Cons((key, value), evidence_rows(n - 1))
+
+fn read_certificate(subject) =
+  if string_field() /= scheme || number() /= certificate_kind then
+    reject("invalid certificate envelope")
+  if string_field() /= subject then
+    reject("sidecar digest mismatch")
+  let claim = number()
+  if string_field() /= scheme then
+    reject("foreign certificate scheme")
+  let compiler = string_field()
+  let rows = evidence_rows(bounded(max_evidence))
+  let c = get()
+  if c.pos /= bytes_length(c.bytes) || compiler == "" then
+    reject("corrupt certificate")
+  if claim == lineage_claim then
+    ("lineage-verified", compiler, rows)
+  elif claim == replay_claim then
+    ("replay-verified", compiler, rows)
+  else
+    reject("unrecognized lineage claim")
+
+-- | Validate the bounded envelope and bind its claim to the supplied bytes.
+pub fn lineage_claim_of(bytes, subject) =
+  attempt() fn
+    eval_state(Cursor { bytes = bytes, pos = 0, fields = None }) fn
+      read_certificate(subject)
+
+-- | Distinguish a completed rehash from an independently replayed run.
+pub fn lineage_bytes(subject, compiler, replayed, rows : List((String, String))) =
+  let header = [
+      text_field(scheme),
+      integer_field(certificate_kind),
+      text_field(subject),
+      integer_field(if replayed then replay_claim else lineage_claim),
+      text_field(scheme),
+      text_field(compiler),
+      integer_field(length(rows)),
+    ]
+  foldl(
+      buf_cat,
+      buf_empty(),
+      append(
+          header,
+          concat_map(\((k, v)) -> [text_field(k), text_field(v)], rows),
+        ),
+    )

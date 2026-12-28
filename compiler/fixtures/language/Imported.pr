@@ -1,0 +1,8 @@
+import Prompt (query)
+
+fn main() =
+  let answer =
+    handle query() with
+      query() resume k => k(42)
+      return x => x
+  println(answer)

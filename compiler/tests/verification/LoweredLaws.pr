@@ -1,0 +1,96 @@
+import Lowered (..)
+import Lowered.Verify (verify)
+import Data.Map (map_empty)
+import Test (expect_equal)
+
+let word = Immediate(tagged(5))
+
+let read = Yield(NamedLocal("x"))
+
+let lifted = Lifted { id = 2, captures = ["x"], params = ["y"], body = read }
+
+let closure = Closure(2, ["x"])
+
+fn program(body) =
+  let layout =
+    Layout {
+      word = 8,
+      header = 8,
+      tag = 0,
+      static_cell = 0,
+      string_tag = 0,
+      math = map_empty,
+      builtins = map_empty,
+      runtime = []
+    }
+  let f = Entry { name = "f", params = ["x"], body = body }
+  Program {
+    layout = layout,
+    entries = [f],
+    lambdas = [lifted],
+    applications = [0, 1],
+    strings = [("a", 0)]
+  }
+
+fn check(b) = result(program(b))
+
+test fn dispatch_and_captures() =
+  let call =
+    \(xs) -> Bind(Yield(closure), "g", Apply(Yield(NamedLocal("g")), xs))
+  expect_equal(Ok(true), check(call([word])))
+  expect_equal(Err("application expected 1 words, got 0"), check(call([])))
+  expect_equal(Err("unknown closure 3"), check(Yield(Product(1, None, [
+      Closure(3, []),
+    ]))))
+  expect_equal(
+      Err("closure 2 captures expected 1 words, got 0"),
+      check(Yield(Closure(2, []))),
+    )
+  expect_equal(Err("unbound local z"), check(Yield(Closure(2, ["z"]))))
+  let p = program(call([word]))
+  expect_equal(
+      Err("missing application dispatcher 1"),
+      result({ p | applications = [] }),
+    )
+  expect_equal(
+      Err("duplicate closure"),
+      result({ p | lambdas = [lifted, lifted] }),
+    )
+
+test fn lexical_boundaries() =
+  let z = Yield(NamedLocal("z"))
+  expect_equal(Err("unbound local z"), check(Bind(z, "z", read)))
+  expect_equal(Err("unbound local z"), check(Inspect(word, [
+      (VariableArm("z"), z),
+      (DefaultArm, z),
+    ])))
+  expect_equal(
+      Err("unbound local z"),
+      check(BinaryOp("Add", Borrowed("z"), Owned(word))),
+    )
+  expect_equal(Ok(true), check(Bind(read, "x", read)))
+  let p = program(read)
+  expect_equal(
+      Err("unbound local z"),
+      result({ p | lambdas = [{ lifted | body = z }] }),
+    )
+
+test fn tables_and_direct_calls() =
+  expect_equal(Ok(true), check(Direct("f", [TextLiteral(0)])))
+  expect_equal(Err("unknown literal 1"), check(Direct("f", [TextLiteral(1)])))
+  expect_equal(Err("unknown entry g"), check(Direct("g", [])))
+  expect_equal(Err("f expected 1 words, got 0"), check(Direct("f", [])))
+
+test fn local_layout_evidence() =
+  let block = Product(4, None, [word])
+  let inspect = \(slots) -> Inspect(block, [(Fields(Some(3), []), read), (Fields(Some(4), slots), read)])
+  expect_equal(Ok(true), check(inspect([None])))
+  expect_equal(Err("constructor 4 expected 1 words, got 0"), check(inspect([])))
+  expect_equal(Ok(true), check(Bind(inspect([None]), "y", Inspect(Product(4, None, []), [
+      (Fields(Some(4), []), read),
+    ]))))
+
+fn result(p) =
+  match verify(p) of
+    Ok(_) => Ok(true)
+    Err(msg) => Err(msg)

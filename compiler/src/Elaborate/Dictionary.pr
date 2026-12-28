@@ -1,0 +1,638 @@
+-- | A single-method dictionary is a typed closure. Ord also passes its
+-- Eq superclass so equality keeps the instance's own semantics.
+import Control.Fresh (Fresh)
+import Core (..)
+import Common.Distinct (distinct)
+import Data.List (..)
+import Data.String (str_slice)
+import Data.Map (map_from_list, map_lookup)
+import Data.Foldable (length, elem)
+import Data.Name (bound_name)
+import Elaborate.Build (
+  comp, bind_result, operands, suspend, widen_closure, pure_bool, pure_int,
+  pure_text
+)
+import Elaborate.Types (core_type, instantiation, bound_at, call_arguments)
+import Infer.Environment (Goal)
+import Common.Refusal (Refusal, reject, attempt)
+
+-- | A class method passed as dictionary evidence. A custom method keeps
+-- its parameter and result types, open at the class variable.
+pub type DictMethod
+  = EqualTo
+  | CompareTo
+  | Render
+  | Display
+  | Custom(String, String, List(CoreType), CoreType, List(CoreEffect))
+  deriving (Eq)
+
+let class_id : Int = -1
+
+-- | Stands for the instance type in the signature of a custom method.
+pub let class_variable : CoreType = TParam(class_id)
+
+-- | A method required at a particular Core type.
+pub type Need = Need(DictMethod, CoreType) deriving (Eq)
+
+-- | A provider of class evidence and its prerequisites.
+pub type Rule = Rule {
+  method: DictMethod,
+  receiver: CoreType,
+  name: String,
+  owner: String,
+  standby: Bool,
+  vars: List(Int),
+  needs: List(Need),
+  shape: Option(Shape)
+}
+
+-- | The signature of the function behind a rule: its row variables, its
+-- type as a closure with no latent row, and the row it performs.
+pub type Shape = Shape {
+  rows: List(Int),
+  declared: CoreType,
+  latent: List(CoreEffect)
+}
+
+-- | Preserve source order and keep every candidate, including standby
+-- providers. Custom methods still compare their full typed signatures.
+pub type RuleIndex = RuleIndex {
+  all_rules: List(Rule),
+  equality: List(Rule),
+  ordering: List(Rule),
+  renderers: List(Rule),
+  displays: List(Rule),
+  custom_rules: List(Rule)
+}
+
+-- | Build once per scope, shared by handwritten and derived bodies.
+pub fn index_rules(rs : List(Rule)) =
+  RuleIndex {
+    all_rules = rs,
+    equality = filter(\(r) -> r.method == EqualTo, rs),
+    ordering = filter(\(r) -> r.method == CompareTo, rs),
+    renderers = filter(\(r) -> r.method == Render, rs),
+    displays = filter(\(r) -> r.method == Display, rs),
+    custom_rules = filter(
+        \(r) -> match r.method of { Custom(_, _, _, _, _) => true, _ => false },
+        rs,
+      )
+  }
+
+fn candidates_for(rs : RuleIndex, m : DictMethod) =
+  match m of
+    EqualTo => rs.equality
+    CompareTo => rs.ordering
+    Render => rs.renderers
+    Display => rs.displays
+    Custom(_, _, _, _, _) => rs.custom_rules
+
+-- | The available instances and local evidence parameters.
+pub type EvidenceScope = EvidenceScope {
+  params: List((Need, Local)),
+  rules: RuleIndex,
+  picks: List((Need, String))
+}
+
+-- A named instance answers the needs of the call that names it and no
+-- need that arises while that answer is built.
+fn unpicked(env : EvidenceScope) : EvidenceScope = { env | picks = [] }
+
+-- | The method a class answers without a prelude instance, when Core
+-- builds its implementation directly.
+pub fn builtin_method(cls : String) : Option(DictMethod) =
+  if cls == "Eq" then
+    Some(EqualTo)
+  elif cls == "Ord" then
+    Some(CompareTo)
+  elif cls == "Show" then
+    Some(Render)
+  else
+    None
+
+fn custom_needs(
+  rules : List(Rule),
+  g : Goal,
+  t : CoreType
+) : List(Need) ! {Refusal} =
+  let methods = concat_map(
+      \(r) -> match r.method of { Custom(cls, _, _, _, _) if cls == g.cls => [r.method], _ => [] },
+      rules,
+    )
+  if is_nil(methods) then
+    reject("unsupported dictionary {g.cls}")
+  map(
+      \(m) -> Need(m, t),
+      foldr(
+          \(m, rest) -> Cons(m, filter(\(other) -> not(m == other), rest)),
+          [],
+          methods,
+        ),
+    )
+
+-- | Expand a class goal into the methods needed by its caller.
+pub fn obligations(rules : List(Rule), g : Goal) : List(Need) ! {Refusal} =
+  let t = core_type(g.arg)
+  match builtin_method(g.cls) of
+    -- An ordering decides equality too.
+    Some(CompareTo) => [Need(CompareTo, t), Need(EqualTo, t)]
+    Some(m) => [Need(m, t)]
+    None => custom_needs(rules, g, t)
+
+-- A class A.B@C makes both A.key and A.B.key visible to importers.
+-- Slice only at ASCII separators, even when the owner contains Unicode.
+fn qualified(cls : String, key : String, method : DictMethod, i : Int) =
+  if i == byte_len(cls) then
+    []
+  else
+    let c = byte_at(cls, i)
+    if c == ord('.') || c == ord('@') then
+      let owner = str_slice(cls, 0, i)
+      Cons(("{owner}.{key}", method), qualified(cls, key, method, i + 1))
+    else
+      qualified(cls, key, method, i + 1)
+
+fn spellings(r : Rule) =
+  match r.method of
+    Custom(cls, key, _, _, _) =>
+      Cons((key, r.method), qualified(cls, key, r.method, 0))
+    _ => []
+
+-- | Index spellings once per module. The first rule wins each collision.
+pub fn method_index(rules : List(Rule)) =
+  map_from_list(reverse(concat_map(spellings, rules)))
+
+-- | Resolve a source method name against the available rules.
+pub fn named_method(
+  methods : Map(String, DictMethod),
+  name : String
+) : Option(DictMethod) =
+  if name == "eq" then
+    Some(EqualTo)
+  elif name == "cmp" then
+    Some(CompareTo)
+  elif name == "show" then
+    Some(Render)
+  else
+    map_lookup(name, methods)
+
+-- | Find a method of a named class among the available rules.
+pub fn class_method(
+  rules : List(Rule),
+  cls : String,
+  name : String
+) : Option(DictMethod) =
+  match (filter(
+        \(r) -> match r.method of { Custom(c, key, _, _, _) => c == cls && key == name, _ => false },
+        rules,
+      )) of
+    r :: _ => Some(r.method)
+    [] => None
+
+-- | The instance type selected by the argument and result types of a call.
+pub fn receiver_of(
+  m : DictMethod,
+  args : List(CoreType),
+  result : CoreType
+) : Option(CoreType) =
+  match m of
+    Custom(_, _, params, answer, _) =>
+      bound_at(class_id, append(zip(params, args), [(answer, result)]))
+    _ =>
+      match args of
+        t :: _ => Some(t)
+        [] => None
+
+-- | The function type of a method specialized to its receiver. It
+-- quantifies the variables the method declares besides the class's own.
+pub fn method_type(m : DictMethod, t : CoreType) =
+  match m of
+    EqualTo => TFunction([], [t, t], TBool, [])
+    CompareTo => TFunction([], [t, t], TInt, [])
+    Custom(_, _, params, result, row) =>
+      let (types, rows) = method_variables(m)
+      replace_types(
+          [(class_id, t)],
+          TFunction(append(types, rows), params, result, row),
+        )
+    Render | Display => TFunction([], [t], TString, [])
+
+-- | The type and row variables a method quantifies by itself.
+pub fn method_variables(m : DictMethod) : (List(Int), List(Int)) =
+  match m of
+    Custom(_, _, params, result, row) =>
+      let whole = TFunction([], params, result, row)
+      (
+          filter(
+              \(id) -> not(id == class_id),
+              distinct(type_parameters(whole)),
+            ),
+          distinct(open_tails(whole)),
+        )
+    _ => ([], [])
+
+-- | Whether a method has variables of its own to instantiate at each use.
+pub fn is_generic(m : DictMethod) : Bool =
+  let (types, rows) = method_variables(m)
+  not(is_nil(types) && is_nil(rows))
+
+-- | Name a custom method by its class and key, numbering the variables of
+-- its signature by position so every instance spells the method alike.
+pub fn custom_method(
+  named : (String, String),
+  params : List(CoreType),
+  result : CoreType,
+  row : List(CoreEffect)
+) : DictMethod =
+  let (types, rows) = method_variables(Custom("", "", params, result, row))
+  let fresh = \(offset, ids) -> zip(ids, map(\(i) -> class_id - 1 - offset - i, indices(ids)))
+  let renamed = specialize_type(
+      map(\(p) -> (fst(p), TParam(snd(p))), fresh(0, types)),
+      map(\(p) -> (fst(p), [OpenTail(snd(p))]), fresh(length(types), rows)),
+      TFunction([], params, result, row),
+    )
+  match renamed of
+    TFunction(_, ps, r, effects) =>
+      Custom(fst(named), snd(named), ps, r, effects)
+    _ => Custom(fst(named), snd(named), params, result, row)
+
+fn indices(xs : List(a)) : List(Int) =
+  reverse(foldl(\(seen, _) -> Cons(length(seen), seen), [], xs))
+
+-- | Allocate a local parameter for one dictionary obligation.
+pub fn evidence_param(n : Need) : (Need, Local) ! {Fresh} =
+  let Need(m, t) = n
+  (n, local("method", TThunk(method_type(m, t))))
+
+fn choose(c : Comp, yes : Comp, no : Comp) : Comp ! {Fresh} =
+  let b = local("condition", TBool)
+  bind_result(c, b, comp(yes.result, IfThenElse(use_local(b), yes, no)))
+
+-- | Sequence and concatenate two string computations.
+pub fn join_parts(a : Comp, b : Comp) : Comp ! {Fresh, Refusal} =
+  operands([a, b], \(vs) -> comp(TString, BuiltinCall(join_text(), vs)))
+
+-- | Render a sequence of parts with separators and delimiters.
+pub fn delimited(
+  start : String,
+  bits : List(Comp),
+  stop : String
+) : Comp ! {Fresh, Refusal} =
+  match bits of
+    [] => pure_text(concat(start, stop))
+    first :: more =>
+      let inside = foldl(
+          \(a, b) -> join_parts(a, join_parts(pure_text(", "), b)),
+          first,
+          more,
+        )
+      join_parts(pure_text(start), join_parts(inside, pure_text(stop)))
+
+-- The runtime rendering shared by Show and console output.
+fn scalar_text(t : CoreType, v : Value) : Option(Comp) =
+  let shown = \(name) -> Some(comp(TString, BuiltinCall(runtime(name, [t], TString), [v])))
+  match t of
+    TInt => shown("ShowInt")
+    TBool =>
+      Some(comp(TString, IfThenElse(v, pure_text("true"), pure_text("false"))))
+    TFloat => shown("ShowFloat")
+    TUnit => Some(pure_text("()"))
+    _ =>
+      if t == char_type then
+        shown("ShowChar")
+      elif t == long_type then
+        shown("ShowI64")
+      elif t == word_type then
+        shown("ShowU64")
+      else
+        None
+
+-- Console output ignores Show instances except for the element
+-- separator of a list, a quoted nested string and an abstract type.
+fn display(
+  env : EvidenceScope,
+  t : CoreType,
+  vs : List(Value)
+) : Comp ! {Fresh, Refusal} =
+  match t of
+    TString | TParam(_) => invoke(env, Need(Render, t), vs)
+    TData(name, [_]) if name == "List" =>
+      let [(r, ts)] = matching(env.rules.renderers, Render, t, None)
+      else
+        reject("unsupported instance {show(t)}")
+      let needs =
+        map(\(n) -> match n of { Need(_, at) => Need(Display, at) }, r.needs)
+      let args = dictionaries(unpicked(env), zip(r.vars, ts), needs)
+      comp(TString, Direct(r.name, ts, [], append(args, vs), []))
+    _ => reject("unsupported instance {show(t)}")
+
+-- A data type with no Show instance renders as the console prints it.
+fn structural(
+  env : EvidenceScope,
+  t : CoreType,
+  vs : List(Value)
+) : Comp ! {Fresh, Refusal} =
+  match t of
+    TData(_, _) => invoke(env, Need(Display, t), vs)
+    _ => reject("unsupported instance {show(t)}")
+
+fn primitive_method(
+  env : EvidenceScope,
+  n : Need,
+  vs : List(Value)
+) : Comp ! {Fresh, Refusal} =
+  match (n, vs) of
+    (Need(EqualTo, t), [x, y]) if t == char_type =>
+      comp(TBool, IntPrim(IntEq, AsInt(x), AsInt(y)))
+    (Need(EqualTo, TInt), [x, y]) => comp(TBool, IntPrim(IntEq, x, y))
+    (Need(EqualTo, TBool), [x, y]) =>
+      comp(
+          TBool,
+          IfThenElse(
+              x,
+              comp(TBool, Return(y)),
+              comp(TBool, IfThenElse(y, pure_bool(false), pure_bool(true))),
+            ),
+        )
+    (Need(EqualTo, TString), _) => comp(TBool, BuiltinCall(same_text(), vs))
+    (Need(CompareTo, TInt), [x, y]) =>
+      choose(
+          comp(TBool, IntPrim(IntLt, x, y)),
+          pure_int(-1),
+          choose(comp(TBool, IntPrim(IntGt, x, y)), pure_int(1), pure_int(0)),
+        )
+    (Need(CompareTo, TBool), [x, y]) =>
+      comp(
+          TInt,
+          IfThenElse(
+              x,
+              comp(TInt, IfThenElse(y, pure_int(0), pure_int(1))),
+              comp(TInt, IfThenElse(y, pure_int(-1), pure_int(0))),
+            ),
+        )
+    (Need(CompareTo, TString), _) => comp(TInt, BuiltinCall(compare_text(), vs))
+    (Need(m, TTuple(ts)), [v]) if m == Render || m == Display =>
+      let xs = map(\(t) -> local("field", t), ts)
+      let bits = map(\(x) -> invoke(env, Need(m, x.ty), [use_local(x)]), xs)
+      comp(TString, Switch(v, [(Split(xs), delimited("(", bits, ")"))]))
+    (Need(m, t), [v]) if m == Render || m == Display =>
+      match scalar_text(t, v) of
+        Some(c) => c
+        None =>
+          if m == Display then
+            display(env, t, vs)
+          else
+            structural(env, t, vs)
+    (Need(_, t), _) => reject("unsupported instance {show(t)}")
+
+-- | Call a method using the evidence in scope.
+pub fn invoke(
+  env : EvidenceScope,
+  n : Need,
+  vs : List(Value)
+) : Comp ! {Fresh, Refusal} =
+  match filter(\(pair) -> fst(pair) == n, env.params) of
+    (_, x) :: _ =>
+      let TThunk(f) = x.ty else reject("invalid evidence")
+      let TFunction(_, _, result, _) = f
+      else
+        reject("invalid dictionary method")
+      comp(result, App(comp(f, Force(use_local(x))), vs))
+    [] =>
+      let Need(m, t) = n
+      let candidates = matching(candidates_for(env.rules, m), m, t, None)
+      match candidates of
+        [] => primitive_method(env, n, vs)
+        [found] => provided(env, found, n, vs)
+        _ => reject("ambiguous method")
+
+fn provided(
+  env : EvidenceScope,
+  found : (Rule, List(CoreType)),
+  n : Need,
+  vs : List(Value)
+) : Comp ! {Fresh, Refusal} =
+  let (r, ts) = found
+  let Need(m, t) = n
+  let args = dictionaries(unpicked(env), zip(r.vars, ts), r.needs)
+  let TFunction(_, _, result, row) = method_type(m, t)
+  else
+    reject("invalid method")
+  comp(result, Direct(r.name, ts, [], append(args, vs), row))
+
+-- | Call a method that has variables of its own, at the types one use
+-- gives them. The use is the result type and the row observed there.
+pub fn invoke_at(
+  env : EvidenceScope,
+  n : Need,
+  inputs : List(Comp),
+  use : (CoreType, List(CoreEffect))
+) : Comp ! {Fresh, Refusal} =
+  let Need(m, t) = n
+  let (answer, observed) = use
+  let actual =
+    TThunk(TFunction([], map(\(c : Comp) -> c.result, inputs), answer, []))
+  match filter(\(pair) -> fst(pair) == n, env.params) of
+    (_, x) :: _ => held_call(n, x, inputs, (actual, observed))
+    [] =>
+      match matching(candidates_for(env.rules, m), m, t, None) of
+        [(r, _)] => instance_call(env, r, inputs, (actual, observed))
+        [] => reject("unsupported instance {show(t)}")
+        _ => reject("ambiguous method")
+
+-- A generic method held as evidence is instantiated where it is called.
+fn held_call(
+  n : Need,
+  x : Local,
+  inputs : List(Comp),
+  use : (CoreType, List(CoreEffect))
+) : Comp ! {Fresh, Refusal} =
+  let Need(m, t) = n
+  let TFunction(_, params, result, row) = method_type(m, t)
+  else
+    reject("invalid method")
+  let (ids, tails) = method_variables(m)
+  let (types, rows) = call_arguments(
+      ids,
+      tails,
+      (TThunk(TFunction([], params, result, [])), fst(use)),
+      row,
+      snd(use),
+    )
+  let chosen = specialize_type(
+      zip(ids, types),
+      zip(tails, rows),
+      TFunction([], params, result, row),
+    )
+  let TFunction(_, wanted, out, _) = chosen else reject("invalid method")
+  let held =
+    Var(bound_name(x.binder), TThunk(chosen), append(types, map(TRow, rows)))
+  operands(zip_with(widen_closure, wanted, inputs)) fn(vs)
+    comp(out, App(comp(chosen, Force(held)), vs))
+
+fn instance_call(
+  env : EvidenceScope,
+  r : Rule,
+  inputs : List(Comp),
+  use : (CoreType, List(CoreEffect))
+) : Comp ! {Fresh, Refusal} =
+  let Some(shape) = r.shape else reject("unsupported method {r.name}")
+  let (types, rows) = call_arguments(
+      r.vars,
+      shape.rows,
+      (shape.declared, fst(use)),
+      shape.latent,
+      snd(use),
+    )
+  let sub = zip(r.vars, types)
+  let tails = zip(shape.rows, rows)
+  let args = dictionaries(unpicked(env), sub, r.needs)
+  let TThunk(TFunction(_, wanted, out, _)) =
+    specialize_type(sub, tails, shape.declared)
+  else
+    reject("invalid method")
+  operands(zip_with(widen_closure, wanted, inputs)) fn(vs)
+    comp(
+        out,
+        Direct(
+            r.name,
+            types,
+            rows,
+            append(args, vs),
+            substitute_row(sub, tails, shape.latent),
+          ),
+      )
+
+-- | Call a method through the instance the source names. A method that
+-- instance does not define is found the ordinary way.
+pub fn invoke_from(
+  env : EvidenceScope,
+  named : (Need, String),
+  vs : List(Value)
+) : Comp ! {Fresh, Refusal} =
+  let (n, owner) = named
+  let Need(m, t) = n
+  match matching(candidates_for(env.rules, m), m, t, Some(owner)) of
+    [found] => provided(env, found, n, vs)
+    _ => invoke(unpicked(env), n, vs)
+
+-- A rule answers a named request when it belongs to that instance, and an
+-- unnamed one unless another instance was declared canonical in its place.
+fn offered(r : Rule, pick : Option(String)) : Bool =
+  match pick of
+    None => not(r.standby)
+    Some(name) => r.owner == name
+
+fn matching(
+  rs : List(Rule),
+  m : DictMethod,
+  t : CoreType,
+  pick : Option(String)
+) : List((Rule, List(CoreType))) =
+  let r :: rest = rs else []
+  let tail = matching(rest, m, t, pick)
+  if r.method == m && offered(r, pick) && same_head(r.receiver, t) then
+    -- A method with variables of its own binds them at each use, and its
+    -- receiver fixes only the variables of the instance.
+    let held =
+      if is_generic(m) then
+        receiver_variables(r)
+      else
+        r.vars
+    match attempt(\() -> instantiation(held, r.receiver, t)) of
+      Ok(ts) => Cons((r, ts), tail)
+      Err(_) => tail
+  else
+    tail
+
+fn receiver_variables(r : Rule) : List(Int) =
+  let named = append(type_parameters(r.receiver), open_tails(r.receiver))
+  filter(\(id) -> elem(id, named), r.vars)
+
+fn same_head(a : CoreType, b : CoreType) =
+  match (a, b) of
+    (TData(x, _), TData(y, _)) => x == y
+    (TTuple(_), TTuple(_)) | (TParam(_), _) => true
+    _ => a == b
+
+fn dictionary(
+  env : EvidenceScope,
+  sub : List((Int, CoreType)),
+  need : Need
+) : Value ! {Fresh, Refusal} =
+  let Need(m, base) = need
+  let t = replace_types(sub, base)
+  let n = Need(m, t)
+  let picked = filter(\(pair) -> fst(pair) == need, env.picks)
+  match (picked, filter(\(pair) -> fst(pair) == n, env.params)) of
+    ([], (_, x) :: _) => use_local(x)
+    _ =>
+      let TFunction(ids, args, result, row) = method_type(m, t)
+      else
+        reject("invalid method")
+      let xs = map(\(arg) -> local("arg", arg), args)
+      let body =
+        match picked of
+          (_, name) :: _ => invoke_from(env, (n, name), map(use_local, xs))
+          [] =>
+            if is_nil(ids) then
+              invoke(unpicked(env), n, map(use_local, xs))
+            else
+              invoke_at(unpicked(env), n, map(\(x : Local) -> comp(x.ty, Return(use_local(x))), xs), (
+                  result,
+                  row,
+                ))
+      let Return(v) = suspend(ids, xs, body).node
+      else
+        reject("expected closure")
+      v
+
+-- | Build the evidence arguments required at a call site.
+pub fn dictionaries(
+  env : EvidenceScope,
+  sub : List((Int, CoreType)),
+  needs : List(Need)
+) : List(Value) ! {Fresh, Refusal} =
+  map(\(n) -> dictionary(env, sub, n), needs)
+
+-- | Lower an operator through the chosen instance.
+pub fn comparison(
+  env : EvidenceScope,
+  op : IntOp,
+  t : CoreType,
+  vs : List(Value)
+) : Comp ! {Fresh, Refusal} =
+  match op of
+    IntEq => invoke(env, Need(EqualTo, t), vs)
+    IntNe =>
+      choose(
+          invoke(env, Need(EqualTo, t), vs),
+          pure_bool(false),
+          pure_bool(true),
+        )
+    IntLt | IntGt | IntLe | IntGe =>
+      let c = invoke(env, Need(CompareTo, t), vs)
+      let x = local("ordering", TInt)
+      bind_result(c, x, comp(TBool, IntPrim(op, use_local(x), IntVal(0))))
+    _ =>
+      let (cls, name) =
+        match op of
+          IntAdd => ("Num", "plus")
+          IntSub => ("Num", "minus")
+          IntMul => ("Num", "times")
+          IntDiv => ("Div", "quotient")
+          _ => ("Div", "modulo")
+      method_call(env, cls, name, t, vs)
+
+-- | Call a method of a named class at one instance type.
+pub fn method_call(
+  env : EvidenceScope,
+  cls : String,
+  name : String,
+  t : CoreType,
+  vs : List(Value)
+) : Comp ! {Fresh, Refusal} =
+  let Some(m) = class_method(env.rules.all_rules, cls, name)
+  else
+    reject("unsupported dictionary {cls}")
+  invoke(env, Need(m, t), vs)

@@ -194,3 +194,17 @@
 .prism-chip.prism-copied::before {
   opacity: 1;
 }
+
+.prism-editor {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  padding: 1em;
+  font: 0.9em/1.5 var(--mono-font, monospace);
+  tab-size: 2;
+  color: var(--fg);
+  background: var(--code-bg, var(--bg));
+  border: 1px solid var(--links);
+  border-radius: 4px;
+}
+pre[data-prism-run][hidden] { display: none; }

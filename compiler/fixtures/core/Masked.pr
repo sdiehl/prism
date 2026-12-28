@@ -1,0 +1,13 @@
+effect Read
+  get_int() : Int
+
+fn run(f : () -> Int ! {Read | e}) : Int ! { | e} =
+  handle f() with
+    get_int() resume k => k(41)
+    return x => x
+
+fn log_read() =
+  println(1)
+  get_int() + 1
+
+fn main() = println(run(log_read))

@@ -1,7 +1,5 @@
 import { createElement, Github, Play } from "lucide";
-import init, { core_ir, diagnostics, dump, dump_hir, fmt, tokens } from "../pkg/prism.js";
 import { exampleMeta, examples } from "./examples.js";
-import { createRunner } from "./runner.js";
 import "./styles.css";
 
 interface Diag {
@@ -64,7 +62,7 @@ let diags: Diag[] = [];
 // step with the textarea.
 function paint(): void {
   const text = src.value;
-  const toks: Tok[] = ready ? JSON.parse(tokens(text)) : [];
+  const toks = colors;
   const marks = diags.filter((d) => d.e > d.s);
   const cuts = [
     ...new Set([
@@ -136,168 +134,94 @@ function sync(): void {
   gutter.style.transform = `translateY(${-src.scrollTop}px)`;
 }
 
-// The checked-HIR fixture (`dump hir`): per-declaration schemes and effect rows
-// plus the per-node checker facts. The bridge prepends the prelude so a snippet
-// type-checks, so the browser strips it back out for display the same way the
-// Core IR view does: prelude declarations drop by name, and prelude node facts
-// drop by a metavar-normalized multiset subtraction against the prelude-only
-// fixture (node ids and metavar numbering shift when user code is present, but a
-// node's fact is stable once its type/row metavars are canonicalized).
-const HIR_FIXTURE_SCHEMA = "prism-hir-fixture-v2";
-interface HirDeclJ {
-  name: string;
-  scheme: string;
-  effects: string[];
-}
-interface HirNodeJ {
-  res?: unknown;
-  evidence?: string[];
-  lane?: string;
-  ty?: string;
-  handler_residual?: HirHandlerResidualJ;
-}
-interface HirHandlerResidualJ {
-  forwarded_operations: string[];
-  forwarded_effects: string[];
-  residual_operations: string[];
-  residual_effects: string[];
-  open_row: boolean;
-}
-interface HirFixture {
-  schema: typeof HIR_FIXTURE_SCHEMA;
-  decls: HirDeclJ[];
-  nodes: Record<string, HirNodeJ>;
-}
-const META = /\?r?\d+/g;
-const isMeta = (s: string | undefined): boolean => s !== undefined && /^\?r?\d+$/.test(s);
-const nodeSig = (n: HirNodeJ): string =>
-  JSON.stringify([
-    n.res ?? null,
-    n.evidence ?? null,
-    n.lane ?? null,
-    (n.ty ?? "").replace(META, "?"),
-    n.handler_residual ?? null,
-  ]);
-
-// The prelude projection, computed once from `dump_hir("")` (empty user source):
-// the set of prelude declaration names and the multiset of prelude node facts.
-let preludeNames: Set<string> | null = null;
-let preludeNodes: Map<string, number> | null = null;
-function ensurePrelude(): void {
-  if (preludeNames || !ready) return;
-  preludeNames = new Set();
-  preludeNodes = new Map();
-  try {
-    const p = JSON.parse(dump_hir("")) as HirFixture;
-    if (p.schema !== HIR_FIXTURE_SCHEMA) throw new Error(`incompatible HIR schema: ${p.schema}`);
-    for (const d of p.decls) preludeNames.add(d.name);
-    for (const k of Object.keys(p.nodes)) {
-      const s = nodeSig(p.nodes[k]);
-      preludeNodes.set(s, (preludeNodes.get(s) ?? 0) + 1);
-    }
-  } catch {
-    // dump_hir returned a diagnostic rather than JSON; leave the prelude sets
-    // empty so the raw fixture still renders (unstripped) instead of failing.
-  }
-}
-function showRes(res: unknown): string {
-  const r = res as { kind?: string; ctor?: string; index?: number; arity?: number };
-  if (r && r.kind === "field") return `field ${r.ctor}.${r.index}/${r.arity}`;
-  if (r && r.kind === "unboxed") return `unboxed .${r.index}/${r.arity}`;
-  return JSON.stringify(res);
-}
-function showHandlerResidual(residual: HirHandlerResidualJ): string {
-  const forwarded = [
-    ...residual.forwarded_operations,
-    ...residual.forwarded_effects.map((effect) => `${effect}.*`),
-  ];
-  const remaining = [
-    ...residual.residual_operations,
-    ...residual.residual_effects.map((effect) => `${effect}.*`),
-  ];
-  const open = residual.open_row ? " | _" : "";
-  return `forward={${forwarded.join(", ")}} residual={${remaining.join(", ")}${open}}`;
-}
-// Render the prelude-stripped HIR of the current source: the user declarations
-// with their schemes and effect rows, then the checker facts recorded on the
-// user's own nodes.
-function renderHir(): string {
-  const raw = dump_hir(src.value);
-  if (raw.startsWith("error")) return strip(raw);
-  let fix: HirFixture;
-  try {
-    fix = JSON.parse(raw) as HirFixture;
-  } catch {
-    return strip(raw);
-  }
-  if (fix.schema !== HIR_FIXTURE_SCHEMA) {
-    return `error: incompatible HIR fixture schema ${String(fix.schema)} (expected ${HIR_FIXTURE_SCHEMA})`;
-  }
-  ensurePrelude();
-  const names = preludeNames ?? new Set<string>();
-  const decls = fix.decls
-    .filter((d) => !names.has(d.name))
-    .map((d) => {
-      // The scheme already renders a function's latent effect row on its arrow;
-      // only surface the declaration's own row when the scheme doesn't end in
-      // one (e.g. a top-level effectful value binding), to avoid duplication.
-      const hasRow = /! \{[^}]*\}\s*$/.test(d.scheme);
-      const eff = d.effects.length && !hasRow ? `  ! {${d.effects.join(", ")}}` : "";
-      return `${d.name} : ${d.scheme}${eff}`;
-    });
-  const budget = new Map(preludeNodes ?? new Map<string, number>());
-  const facts: string[] = [];
-  for (const k of Object.keys(fix.nodes).sort((a, b) => Number(a) - Number(b))) {
-    const n = fix.nodes[k];
-    const s = nodeSig(n);
-    const left = budget.get(s) ?? 0;
-    if (left > 0) {
-      budget.set(s, left - 1); // a prelude node, absorbed
-      continue;
-    }
-    // Only surface nodes carrying a substantive checker fact: a resolution, a
-    // dictionary evidence chain, numeric lane, or handler residual. Nodes whose
-    // sole fact is a bare `ty=` (the literal-node type rows) are dropped as
-    // noise; the type is then shown only as context alongside one of the
-    // substantive facts.
-    const lane = n.lane ? `lane=${n.lane}` : "";
-    const res = n.res ? `res=${showRes(n.res)}` : "";
-    const ev = n.evidence?.length ? `ev=${n.evidence.join(", ")}` : "";
-    const residual = n.handler_residual ? `handler=${showHandlerResidual(n.handler_residual)}` : "";
-    if (!lane && !res && !ev && !residual) continue;
-    const parts: string[] = [];
-    if (n.ty && !isMeta(n.ty)) parts.push(`ty=${n.ty}`);
-    for (const p of [lane, res, ev, residual]) if (p) parts.push(p);
-    facts.push(`#${k}  ${parts.join("  ")}`);
-  }
-  const out = ["-- Declarations", decls.length ? decls.join("\n") : "(no top-level declarations)"];
-  if (facts.length) out.push("", `-- Checker facts (${facts.length} nodes)`, facts.join("\n"));
-  return out.join("\n");
-}
-
-// The right column is a single slot shared by two mutually-exclusive panels.
-// "sigs" reuses `dump` (top-level type signatures) in the shared `#sigs` pane.
-// "showir" swaps in the fixed HIR-over-Core split: the top pane always shows the
-// checked HIR, the bottom pane the fully lowered CBPV core. Only one panel shows
-// at a time; clicking the active view's button hides it. Panels only repopulate
-// while open, and track edits.
 type Panel = "sigs" | "showir" | null;
-function paintPre(pre: HTMLPreElement, r: string): void {
-  pre.textContent = r;
-  pre.className = `out${r.startsWith("error") ? " err" : ""}`;
+type Operation = "tokens" | "format" | "types" | "check" | "core" | "hir";
+type Answer = { code: number; stdout: string; stderr: string };
+interface Finding {
+  code: string;
+  message: string;
+  severity?: string;
+  primary?: { file: string; start: number; end: number; line: number; column: number };
 }
 let panel: Panel = null;
-function refreshIr(): void {
-  if (panel !== "showir" || !ready) return;
-  paintPre(irHir, renderHir() || "(no declarations)");
-  paintPre(irCore, strip(core_ir(src.value)) || "(no functions)");
+let colors: Tok[] = [];
+let version = 0;
+let view = 0;
+
+// Prism locations count UTF-8 bytes. The DOM and textarea count UTF-16 units.
+function offsets(text: string): number[] {
+  const result = [0];
+  let at = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const n = cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    for (let i = 1; i < n; i++) result.push(at);
+    at += ch.length;
+    result.push(at);
+  }
+  return result;
 }
-function refreshSigs(): void {
-  if (!ready || panel !== "sigs") return;
-  const r = strip(dump(src.value));
-  sigs.textContent = r || "(no top-level declarations)";
-  sigs.className = `out${r.startsWith("error") ? " err" : ""}`;
+
+function diagnostics(reply: Answer, text: string, pos: number[]): Diag[] {
+  const raw = reply.stderr || reply.stdout;
+  if (!raw.trim()) return [];
+  let findings: Finding[];
+  try {
+    findings = JSON.parse(raw);
+  } catch {
+    findings = [{ code: "error", message: raw }];
+  }
+  return findings.map((d) => {
+    const site = d.primary;
+    const local = site?.file === "Main.pr";
+    const s = local ? (pos[site.start] ?? 0) : 0;
+    const e = local ? (pos[site.end] ?? s) : s;
+    const line = local ? site.line : 1;
+    return {
+      s,
+      e,
+      line,
+      col: site?.column ?? 1,
+      endLine: line + text.slice(s, e).split("\n").length - 1,
+      endCol: 0,
+      kind: d.severity === "warning" || d.code?.startsWith("W") ? "Warning" : "Error",
+      msg: [local ? "" : site?.file, d.code, d.message].filter(Boolean).join(" "),
+    };
+  });
 }
+
+async function refreshPanel() {
+  const id = ++view;
+  if (!ready || !panel) return;
+  const source = src.value;
+  const panels: [Operation, HTMLPreElement][] =
+    panel === "sigs"
+      ? [["types", sigs]]
+      : [
+          ["hir", irHir],
+          ["core", irCore],
+        ];
+  for (const [, pane] of panels) pane.textContent = "Checking…";
+  for (const [op, pane] of panels) {
+    try {
+      const modules = await packageSources();
+      const worker = await inspector;
+      if (id !== view) return;
+      const reply = await worker.inspect(op, source, modules);
+      if (id !== view) return;
+      let text = strip(reply.stderr || reply.stdout);
+      if (op === "core" && !reply.code) {
+        const core = JSON.parse(text);
+        text = core.functions.map((f: { tokens: unknown[] }) => f.tokens.join(" ")).join("\n\n");
+      }
+      pane.textContent = text || "(no declarations)";
+      pane.className = reply.code ? "out err" : "out";
+    } catch (error) {
+      if (id === view) pane.textContent = String(error);
+    }
+  }
+}
+
 function setPanel(next: Panel): void {
   if (!ready) return;
   panel = next;
@@ -306,42 +230,151 @@ function setPanel(next: Panel): void {
   mainEl.classList.toggle("show-ir", next === "showir");
   dumpBtn.classList.toggle("active", next === "sigs");
   showirBtn.classList.toggle("active", next === "showir");
-  refreshSigs();
-  refreshIr();
+  void refreshPanel();
 }
 
 let timer = 0;
 function recheck(): void {
-  diags = ready ? JSON.parse(diagnostics(src.value)) : [];
+  const id = ++version;
+  const text = src.value;
+  colors = [];
+  diags = [];
   buildErrLines();
   paint();
-  refreshSigs();
-  refreshIr();
+  window.clearTimeout(timer);
+  view++;
+  if (!ready) return;
+  const pos = offsets(text);
+  void lexer
+    .then(async (worker) => {
+      if (version !== id) return;
+      const result = await worker.inspect("tokens", text);
+      if (version !== id || result.code) return;
+      const spans: [number, number, string][] = JSON.parse(result.stdout);
+      colors = spans.map(([a, b, c]) => ({ s: pos[a], e: pos[b], c }));
+      paint();
+    })
+    .catch((error) => {
+      if (id === version) show(String(error));
+    });
+  timer = window.setTimeout(async () => {
+    void refreshPanel();
+    try {
+      const modules = await packageSources();
+      const worker = await checker;
+      if (version !== id) return;
+      const reply = await worker.inspect("check", text, modules);
+      if (version !== id) return;
+      diags = diagnostics(reply, text, pos);
+      buildErrLines();
+      paint();
+    } catch (error) {
+      if (id === version) show(String(error));
+    }
+  }, 250);
 }
 function onEdit(): void {
-  paint();
-  window.clearTimeout(timer);
-  timer = window.setTimeout(recheck, 140);
+  cancelRun();
+  recheck();
 }
 
-let warm = false;
-const submit = createRunner(
-  () => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
-  () => {
-    warm = true;
-    if (ready && out.textContent === WARMING) out.textContent = "Ready.";
-  },
-  (text) => {
-    runBtn.disabled = false;
-    show(text);
-  },
-);
-const WARMING = "Warming interpreter...";
-function runProgram(): void {
-  if (!ready || !submit(src.value)) return;
+async function bookRunner() {
+  const url = new URL("../pkg/runner.mjs", document.baseURI);
+  const { createRunner, compatibilityMessage } = await import(/* @vite-ignore */ url.href);
+  const message = compatibilityMessage?.();
+  if (message) throw new Error(message);
+  return createRunner(90000) as {
+    run(
+      source: string,
+      modules?: Record<string, string>,
+    ): Promise<{
+      code: number;
+      stdout: string;
+      stderr: string;
+    }>;
+    inspect(op: Operation, source: string, modules?: Record<string, string>): Promise<Answer>;
+    precompile(source: string): Promise<{ code: number }>;
+    cancelPrecompile(): void;
+    stop(): void;
+  };
+}
+
+// Each channel supersedes only its own stale request. A keystroke cannot
+// interrupt a format or evict the execution worker's prepared module.
+const execution = bookRunner();
+const lexer = bookRunner();
+const checker = bookRunner();
+const inspector = bookRunner();
+const formatter = bookRunner();
+let packageName = new URLSearchParams(location.hash.slice(1)).get("package");
+async function packageSources(): Promise<Record<string, string>> {
+  if (!packageName) return {};
+  if (!/^[\w-]+$/.test(packageName)) throw new Error("Invalid package name");
+  const response = await fetch(`../pkg/modules/${packageName}.json`);
+  if (!response.ok) throw new Error(`Missing package ${packageName}`);
+  return response.json();
+}
+
+const stopBtn = document.createElement("button");
+stopBtn.textContent = "Stop";
+stopBtn.hidden = true;
+stopBtn.onclick = cancelRun;
+runBtn.after(stopBtn);
+let revision = 0;
+function prepareSelection(): void {
+  if (!ready || !sel.value || packageName || src.value !== examples[sel.value]) return;
+  const source = src.value;
+  const id = revision;
+  execution
+    .then(async (runner) => {
+      if (id !== revision) return;
+      // Speculation must never execute user code or replace the console.
+      const result = await runner.precompile(source);
+      if (id === revision && !result.code) runBtn.title = "Compiled and ready to run";
+    })
+    .catch(() => {
+      // Run retries and reports errors through the normal console.
+    });
+}
+
+function cancelRun(): void {
+  if (!ready) return;
+  runBtn.title = "";
+  if (!runBtn.disabled) {
+    revision++;
+    execution.then((runner) => runner.cancelPrecompile());
+    return;
+  }
+  revision++;
+  stopBtn.hidden = true;
+  execution.then((runner) => runner.stop());
+  runBtn.disabled = false;
+  show("Cancelled");
+}
+async function runProgram(): Promise<void> {
+  if (!ready || runBtn.disabled) return;
   out.textContent = "Running...";
   out.className = "out dim";
   runBtn.disabled = true;
+  stopBtn.hidden = false;
+  const id = ++revision;
+  const source = src.value;
+  try {
+    const runner = await execution;
+    const modules = await packageSources();
+    if (id !== revision) return;
+    const result = await runner.run(source, modules);
+    if (id !== revision) return;
+    show(result.stdout + result.stderr || "(no output)");
+    if (result.code) out.classList.add("err");
+  } catch (error) {
+    if (id === revision) show(`error: ${error}`);
+  } finally {
+    if (id === revision) {
+      runBtn.disabled = false;
+      stopBtn.hidden = true;
+    }
+  }
 }
 
 const names = exampleMeta.map((example) => example.id);
@@ -388,33 +421,51 @@ sel.value = shared != null ? "" : start;
 src.value = shared ?? examples[start] ?? "";
 sel.onchange = () => {
   if (sel.value === "") return;
+  cancelRun();
+  packageName = null;
   src.value = examples[sel.value] ?? "";
-  out.textContent = "";
+  if (ready) out.textContent = "";
   recheck();
+  prepareSelection();
 };
 
-init().then(() => {
-  ready = true;
-  if (!out.classList.contains("err")) out.textContent = warm ? "Ready." : WARMING;
-  runBtn.disabled = false;
-  fmtBtn.disabled = false;
-  dumpBtn.disabled = false;
-  showirBtn.disabled = false;
-  recheck();
-});
+Promise.all([execution, lexer, checker, inspector, formatter])
+  .then(() => {
+    ready = true;
+    if (!out.classList.contains("err")) out.textContent = "Ready.";
+    runBtn.disabled = false;
+    fmtBtn.disabled = false;
+    dumpBtn.disabled = false;
+    showirBtn.disabled = false;
+    recheck();
+    prepareSelection();
+  })
+  .catch((error) => {
+    out.setAttribute("role", "alert");
+    show(`error: ${error instanceof Error ? error.message : error}`);
+  });
 
 runBtn.onclick = runProgram;
 dumpBtn.onclick = () => setPanel(panel === "sigs" ? null : "sigs");
 showirBtn.onclick = () => setPanel(panel === "showir" ? null : "showir");
-fmtBtn.onclick = () => {
-  if (!ready) return;
-  const r = strip(fmt(src.value));
-  if (r.startsWith("error")) {
-    show(r);
-  } else {
-    src.value = r;
-    out.textContent = "";
-    recheck();
+fmtBtn.onclick = async () => {
+  const id = version;
+  const source = src.value;
+  fmtBtn.disabled = true;
+  try {
+    const reply = await (await formatter).inspect("format", source);
+    if (id !== version) return;
+    if (reply.code) show(reply.stderr);
+    else {
+      cancelRun();
+      src.value = reply.stdout;
+      out.textContent = "";
+      recheck();
+    }
+  } catch (error) {
+    if (id === version) show(String(error));
+  } finally {
+    fmtBtn.disabled = false;
   }
 };
 

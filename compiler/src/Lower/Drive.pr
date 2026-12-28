@@ -1,0 +1,192 @@
+-- | A suspended or completed step is itself a machine instruction.
+-- Save data frames for sequencing and queue suffixes. Only a user
+-- handler needs an arbitrary packet consumer.
+import Data.List (map)
+import Lower.Terms (
+  WordValue, WStack, WConstructor, Instruction, Complete, RequestStep,
+  TailTransfer, WithConsumer, WithNext, RunArrow, Packet, SavedFrame,
+  HandlerFrame, NextFrame, SuffixFrame, StopFrame, IgnoreWord, Term, Issue, ref,
+  ret, bound, invoke, closure, call, select, alternative, fields_named, entry
+)
+
+let loop_name = "$lower.drive"
+
+-- | The driver alone consumes a command and a saved stack.
+pub fn is_driver(name) = name == loop_name
+
+type CommandLayout = CommandLayout(String, Int, Int)
+
+let pair_fields = 2
+
+let apply_fields = 3
+
+let suspension_fields = 5
+
+let returned = CommandLayout("$lower.returned", 0, 1)
+
+let suspended = CommandLayout("$lower.suspended", 1, suspension_fields)
+
+let transfer_tag = 2
+
+let transfer = CommandLayout("$lower.transfer", transfer_tag, 1)
+
+let install_tag = 3
+
+let install = CommandLayout("$lower.install", install_tag, pair_fields)
+
+let sequence_tag = 4
+
+let sequence = CommandLayout("$lower.bind", sequence_tag, pair_fields)
+
+let apply_arrow_tag = 5
+
+let apply_arrow = CommandLayout("$lower.apply", apply_arrow_tag, apply_fields)
+
+let handler_frame_tag = 6
+
+let handler_frame =
+  CommandLayout("$lower.handler", handler_frame_tag, pair_fields)
+
+let next_frame_tag = 7
+
+let next_frame = CommandLayout("$lower.next", next_frame_tag, pair_fields)
+
+let suffix_tag = 8
+
+let suffix = CommandLayout("$lower.suffix", suffix_tag, pair_fields)
+
+let stop_tag = 9
+
+let stop = CommandLayout("$lower.stop", stop_tag, 0)
+
+fn layout(l) =
+  let CommandLayout(name, tag, arity) = l
+  (name, tag, arity)
+
+-- | Layouts checked by the post-effect reader.
+pub fn layouts() =
+  map(layout, [
+      returned,
+      suspended,
+      transfer,
+      install,
+      sequence,
+      apply_arrow,
+      handler_frame,
+      next_frame,
+      suffix,
+      stop,
+    ])
+
+fn make(l, fields) =
+  let CommandLayout(name, tag, _) = l
+  WConstructor(name, tag, fields, None)
+
+-- | The physical layout is introduced only at the representation boundary.
+pub fn instruction_word(cmd : Instruction) =
+  match cmd of
+    Complete(v) => make(returned, [v])
+    RequestStep(p) =>
+      make(suspended, [p.operation, p.arguments, p.skip, p.queue, p.abort])
+    TailTransfer(a) => make(transfer, [closure([], a)])
+    WithConsumer(a, consumer) => make(install, [closure([], a), consumer])
+    WithNext(a, x, b) => make(sequence, [closure([], a), closure([x], b)])
+    RunArrow(f, answer, rest) => make(apply_arrow, [f, answer, rest])
+
+-- | Each stack shape has its own tag, independent of user constructors.
+pub fn frame_word(frame : SavedFrame) =
+  match frame of
+    HandlerFrame(f, stack) => make(handler_frame, [f, stack])
+    NextFrame(f, stack) => make(next_frame, [f, stack])
+    SuffixFrame(q, stack) => make(suffix, [q, stack])
+    StopFrame => make(stop, [])
+
+fn arm(l, names, body) =
+  let CommandLayout(name, _, _) = l
+  alternative(fields_named(name, names), body)
+
+-- | Complete without allocating a suspension payload.
+pub fn done(v : WordValue) = Issue(Complete(v))
+
+-- | Suspend with an immutable queue and the existing cleanup obligation.
+pub fn pending(op, args, skip, resume, abort) =
+  Issue(
+      RequestStep(
+          Packet {
+            operation = op,
+            arguments = args,
+            skip = skip,
+            queue = resume,
+            abort = abort
+          },
+        ),
+    )
+
+-- | Eliminate a delivered packet at a prompt.
+pub fn packet(v, complete, dispatch) =
+  select(v, [
+      arm(returned, ["value"], complete),
+      arm(suspended, ["op", "args", "skip", "resume", "abort"], dispatch),
+    ])
+
+-- | A tail transfer leaves the current continuation unchanged.
+pub fn jump(action : Term) = Issue(TailTransfer(action))
+
+-- | Install a packet consumer before evaluating the action.
+pub fn push(action : Term, consumer : WordValue) =
+  Issue(WithConsumer(action, consumer))
+
+-- | Save the continuation itself, without a second closure to call it.
+pub fn chain(action : Term, x : String, body : Term) =
+  Issue(WithNext(action, x, body))
+
+-- | Pass the answer directly to a queued arrow and remember the suffix.
+pub fn arrow() = Issue(RunArrow(ref("arrow"), ref("answer"), ref("rest")))
+
+fn again(action, stack) =
+  bound(action, "command", call(loop_name, [ref("command"), stack]))
+
+fn pop(sequence_name, append_name) =
+  let step = ref("instruction")
+  let rest = ref("rest")
+  select(ref("stack"), [
+      arm(
+          next_frame,
+          ["next", "rest"],
+          again(call(sequence_name, [step, ref("next")]), rest),
+        ),
+      arm(
+          suffix,
+          ["remaining", "rest"],
+          again(call(append_name, [step, ref("remaining")]), rest),
+        ),
+      arm(
+          handler_frame,
+          ["consumer", "rest"],
+          again(invoke(ref("consumer"), [step]), rest),
+        ),
+      arm(stop, [], ret(step)),
+    ])
+
+-- Materialize the saved frame before applying the action. Its two fields
+-- fit the consumed instruction, so reuse need not cross an opaque call.
+fn save_frame(build : (WordValue, WordValue) -> SavedFrame, action) =
+  let saved = WStack(build(ref("frame"), ref("stack")))
+  bound(ret(saved), "pending", again(action, ref("pending")))
+
+-- | Each transition returns to the same tail loop, including queue replay.
+pub fn driver_entry(sequence_name, append_name) =
+  let stack = ref("stack")
+  let action = invoke(ref("action"), [])
+  entry(loop_name, ["instruction", "stack"], select(ref("instruction"), [
+      arm(sequence, ["action", "frame"], save_frame(NextFrame, action)),
+      arm(transfer, ["action"], again(action, stack)),
+      arm(apply_arrow, ["arrow", "answer", "frame"], save_frame(SuffixFrame, invoke(ref("arrow"), [
+          ref("answer"),
+        ]))),
+      arm(install, ["action", "frame"], save_frame(HandlerFrame, action)),
+      alternative(IgnoreWord, pop(sequence_name, append_name)),
+    ]))
+
+-- | Run until no pending consumer remains.
+pub fn drive(action : Term) = again(action, WStack(StopFrame))

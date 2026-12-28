@@ -1,0 +1,18 @@
+effect Choice
+  choose() : Int
+
+fn action() =
+  var value := 3
+  value := value + 4
+  println(value)
+  let delta = choose()
+  value := value + delta
+  println(value)
+  value
+
+fn main() =
+  let result =
+    handle action() with
+      choose() resume k => k(2) * 10 + k(1)
+      return x => x
+  println(result)

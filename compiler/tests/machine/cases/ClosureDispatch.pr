@@ -1,0 +1,27 @@
+-- Each arm captures a heap cell. Calls through the parameter exercise the
+-- arity-one dispatcher and share a capture across applications.
+type Box = Box(Int)
+
+fn get(b : Box) =
+  let Box(n) = b
+  n
+
+fn choose(i : Int, b : Box) : (Int) -> Int =
+  match i of
+    0 => \(x) -> get(b) + x
+    1 => \(x) -> get(b) + x + 1
+    2 => \(x) -> get(b) + x + 2
+    3 => \(x) -> get(b) + x + 3
+    4 => \(x) -> get(b) + x + 4
+    5 => \(x) -> get(b) + x + 5
+    _ => \(x) -> get(b) + x + 6
+
+fn twice(f : (Int) -> Int) = f(f(0))
+
+fn run(i : Int, b : Box) : Int =
+  if i < 0 then
+    0
+  else
+    twice(choose(i, b)) + run(i - 1, b)
+
+fn main() = println(run(6, Box(10)))

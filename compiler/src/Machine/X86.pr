@@ -1,0 +1,196 @@
+-- | System V AMD64 instruction encoding. The selector reserves RAX and
+-- RCX for binary operations, CL for shifts, and XMM0 and XMM1 for doubles.
+-- lint: allow-file(L0108)
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Machine.Object (Octets, Linked, CallSite, JumpSite, AddressSite, Rel32)
+import Machine.Select (Asm, issue_item)
+import Common.Refusal (Refusal, reject)
+
+-- | Append fixed instruction bytes.
+pub fn bytes(bs : List(Int)) : Unit ! {Asm} = issue_item(Octets(bs))
+
+-- REX.W, with R extending ModRM.reg and B extending ModRM.r/m.
+fn rex(reg : Int, rm : Int) = 0x48 + 4 * (reg / 8) + rm / 8
+
+fn fields(reg : Int, rm : Int) = 8 * (reg % 8) + rm % 8
+
+-- | Register to register MOV.
+pub fn mov(dst : Int, src : Int) : Unit ! {Asm} =
+  if dst /= src then
+    bytes([rex(src, dst), 0x89, 0xc0 + fields(src, dst)])
+
+fn little(n : Int, size : Int) : List(Int) =
+  if size == 0 then
+    []
+  else
+    n % 256 :: little(n / 256, size - 1)
+
+-- | MOVABS preserves the entire word, including floating point bit patterns.
+pub fn constant(dst : Int, n : Int) : Unit ! {Asm, Refusal} =
+  let modulus = 18446744073709551616
+  if n + 9223372036854775808 < 0 || n >= modulus then
+    reject("a constant wider than a word")
+  let u =
+    if n < 0 then
+      n + modulus
+    else
+      n
+  bytes(rex(0, dst) :: 0xb8 + dst % 8 :: little(u, 8))
+
+-- | Encode a base plus disp32. RSP and R12 require a no-index SIB.
+pub fn memory(
+  load : Bool,
+  reg : Int,
+  base : Int,
+  offset : Int
+) : Unit ! {Asm, Refusal} =
+  if offset < 0 || offset >= 2147483648 then
+    reject("unsupported x86 memory offset {offset}")
+  let disp = little(offset, 4)
+  let suffix =
+    if base % 8 == 4 then
+      0x24 :: disp
+    else
+      disp
+  let op =
+    if load then
+      0x8b
+    else
+      0x89
+  bytes(rex(reg, base) :: op :: 0x80 + fields(reg, base) :: suffix)
+
+-- | Reserve stack space, touching each full page before the next step.
+pub fn reserve(n : Int) : Unit ! {Asm, Refusal} =
+  if n >= 16777216 then
+    reject("a frame larger than sixteen megabytes")
+  elif n > 0 then
+    bytes(0x48 :: 0x81 :: 0xec :: little(min(n, 4096), 4))
+    if n >= 4096 then
+      bytes([0x48, 0x89, 0x04, 0x24])
+      reserve(n - 4096)
+
+-- | RIP-relative LEA of a symbol in this unit.
+pub fn address(dst : Int, name : String) : Unit ! {Asm} =
+  bytes([rex(dst, 5), 0x8d, fields(dst, 5)])
+  issue_item(Linked(0, AddressSite, name))
+
+-- | CALL or tail JMP with a linker-resolved rel32.
+pub fn transfer(name : String, tail_jump : Bool) : Unit ! {Asm} =
+  if tail_jump then
+    bytes([0xe9])
+    issue_item(Linked(0, JumpSite, name))
+  else
+    bytes([0xe8])
+    issue_item(Linked(0, CallSite, name))
+
+-- | JMP to a label in this function.
+pub fn jump(label : String) : Unit ! {Asm} =
+  bytes([0xe9])
+  issue_item(Rel32(label))
+
+-- | Near conditional branch. No short-branch relaxation is needed.
+pub fn branch(condition : Int, label : String) : Unit ! {Asm} =
+  bytes([0x0f, 0x80 + condition])
+  issue_item(Rel32(label))
+
+-- | MOVQ from a general register to an SSE register.
+pub fn to_double(xmm : Int, src : Int) : Unit ! {Asm} =
+  bytes([0x66, rex(xmm, src), 0x0f, 0x6e, 0xc0 + fields(xmm, src)])
+
+-- | MOVQ from XMM0 to RAX.
+pub fn from_double() : Unit ! {Asm} = bytes([0x66, 0x48, 0x0f, 0x7e, 0xc0])
+
+fn pair() =
+  to_double(0, 0)
+  to_double(1, 1)
+
+fn scalar(op : Int) =
+  pair()
+  bytes([0xf2, 0x0f, op, 0xc1])
+  from_double()
+
+-- | Combine RAX and RCX, leaving the result in RAX.
+pub fn binary(op : BinOp) : Unit ! {Asm} =
+  match op of
+    Add => bytes([0x48, 0x01, 0xc8])
+    Sub => bytes([0x48, 0x29, 0xc8])
+    BitAnd => bytes([0x48, 0x21, 0xc8])
+    BitOr => bytes([0x48, 0x09, 0xc8])
+    BitXor => bytes([0x48, 0x31, 0xc8])
+    ShiftLeft => bytes([0x48, 0xd3, 0xe0])
+    ShiftRight => bytes([0x48, 0xd3, 0xf8])
+    FloatAdd => scalar(0x58)
+    FloatSub => scalar(0x5c)
+    FloatMul => scalar(0x59)
+    FloatDiv => scalar(0x5e)
+
+-- SSE2 is sufficient. Use libm for rounding, including ties away from zero.
+fn rounding(name : String) =
+  to_double(0, 0)
+  transfer(name, false)
+  from_double()
+
+-- | Operate on RAX, preserving the bit representation between operations.
+pub fn unary(op : UnOp) : Unit ! {Asm, Refusal} =
+  match op of
+    FloatNeg => bytes([0x48, 0x0f, 0xba, 0xf8, 63])
+    FloatAbs => bytes([0x48, 0x0f, 0xba, 0xf0, 63])
+    FloatSqrt =>
+      to_double(0, 0)
+      bytes([0xf2, 0x0f, 0x51, 0xc0])
+      from_double()
+    FloatFloor => rounding("floor")
+    FloatCeil => rounding("ceil")
+    FloatRound => rounding("round")
+    FloatTrunc => rounding("trunc")
+    IntToFloat =>
+      bytes([0xf2, 0x48, 0x0f, 0x2a, 0xc0])
+      from_double()
+    FloatToInt =>
+      to_double(0, 0)
+      -- CVTTSD2SI returns INT64_MIN on either overflow and on NaN.
+      -- Compare the original double with 2^63. CMOVAE saturates positive
+      -- overflow, CMOVP returns zero for NaN, negative overflow is correct.
+      bytes([0xf2, 0x48, 0x0f, 0x2c, 0xc0])
+      constant(1, 0x43e0000000000000)
+      to_double(1, 1)
+      bytes([0x31, 0xd2, 0x66, 0x0f, 0x2e, 0xc1])
+      constant(1, 9223372036854775807)
+      bytes([0x48, 0x0f, 0x43, 0xc1, 0x48, 0x0f, 0x4a, 0xc2])
+
+-- | CMP RAX, RCX.
+pub fn cmp_words() : Unit ! {Asm} = bytes([0x48, 0x39, 0xc8])
+
+fn flag(cc : Int) = bytes([0x0f, 0x90 + cc, 0xc0])
+
+fn integer(cc : Int) =
+  cmp_words()
+  flag(cc)
+
+fn ordered(swapped : Bool, cc : Int) =
+  pair()
+  bytes([0x66, 0x0f, 0x2e, if swapped then 0xc8 else 0xc1])
+  flag(cc)
+
+-- | UCOMISD sets ZF and PF together on NaN. Test parity separately for
+-- equality. JA and JAE both reject unordered pairs, even after swapping.
+pub fn compare(t : Test) : Unit ! {Asm} =
+  match t of
+    Equal => integer(4)
+    NotEqual => integer(5)
+    Less => integer(12)
+    LessEqual => integer(14)
+    Greater => integer(15)
+    GreaterEqual => integer(13)
+    FloatEqual =>
+      ordered(false, 4)
+      bytes([0x0f, 0x9b, 0xc2, 0x20, 0xd0])
+    FloatNotEqual =>
+      ordered(false, 5)
+      bytes([0x0f, 0x9a, 0xc2, 0x08, 0xd0])
+    FloatGreater => ordered(false, 7)
+    FloatGreaterEqual => ordered(false, 3)
+    FloatLess => ordered(true, 7)
+    FloatLessEqual => ordered(true, 3)
+  bytes([0x0f, 0xb6, 0xc0])

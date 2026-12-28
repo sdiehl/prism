@@ -1,0 +1,92 @@
+-- | Rules a file is rejected by on its declarations alone, before any body
+-- | is checked.
+import Syntax.Ast (..)
+import Data.List (map, filter, concat_map, reverse, append, is_nil)
+import Data.Foldable (elem, find)
+import Data.String (str_join)
+import Reports.Problem (located)
+import Infer.Kinds (kind_faults)
+
+-- The effect names held back for a capability the language does not ship.
+let reserved_effects : List((String, String)) =
+  [("Preempt", "the concurrency preemption seam")]
+
+fn reserved_effect(i : Item) : List(String) =
+  match i of
+    IEffect { name = name, .. } =>
+      map(
+          \(p) -> "effect `{name}` is a reserved name (reserved for {snd(p)})",
+          filter(\(p) -> fst(p) == name, reserved_effects),
+        )
+    _ => []
+
+-- An alias reaches the aliases its labels name. A label with arguments is
+-- an effect, never an alias.
+fn alias_edges(i : Item) : List((String, List(String))) =
+  match i of
+    IEffAlias { name = name, labels = labels, .. } =>
+      [
+          (
+              name,
+              map(
+                  \(l : EffLabel) -> l.name,
+                  filter(\(l : EffLabel) -> is_nil(l.args), labels),
+                ),
+            ),
+        ]
+    _ => []
+
+-- The path that returns to a name already on it, or nothing when every
+-- path from `name` ends.
+fn cycle_from(
+  name : String,
+  path : List(String),
+  graph : List((String, List(String)))
+) : List(String) =
+  if elem(name, path) then
+    reverse(Cons(name, path))
+  else
+    match find(\(p) -> fst(p) == name, graph) of
+      None => []
+      Some((_, next)) => first_cycle(next, Cons(name, path), graph)
+
+fn first_cycle(
+  names : List(String),
+  path : List(String),
+  graph : List((String, List(String)))
+) : List(String) =
+  match names of
+    [] => []
+    n :: rest =>
+      match cycle_from(n, path, graph) of
+        [] => first_cycle(rest, path, graph)
+        found => found
+
+fn alias_cycle(items : List(Item)) : List(String) =
+  let graph = concat_map(alias_edges, items)
+  match first_cycle(map(fst, graph), [], graph) of
+    [] => []
+    path =>
+      let walked = str_join(" -> ", path)
+      ["effect alias cycle: {walked}"]
+
+-- | Every reason the declarations of a file are rejected as written.
+pub fn declaration_faults(items : List(Item)) : List(String) =
+  append(
+      concat_map(reserved_effect, items),
+      append(alias_cycle(items), kind_faults(items)),
+    )
+
+-- | Report the declaration where the cyclic walk starts.
+pub fn alias_problem(items : List(Item)) =
+  let graph = concat_map(alias_edges, items)
+  match first_cycle(map(fst, graph), [], graph) of
+    name :: _ =>
+      match (find(
+            \(i) -> match i of { IEffAlias { name = n, .. } => n == name, _ => false },
+            items,
+          )) of
+        Some(IEffAlias { span = at, .. }) =>
+          Some(located("E6001", "cyclic effect alias {name}", "", at))
+        _ => None
+    [] => None

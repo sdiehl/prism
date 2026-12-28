@@ -1,0 +1,57 @@
+$ reference test --help
+status Proc.Exited(0)
+stdout:
+Discover and run `test fn` declarations
+
+Usage: prism test [OPTIONS] [FILE] [FILTER]
+
+Arguments:
+  [FILE]    A `.pr` file or project to test (defaults to the current project)
+  [FILTER]  Substring filter over logical test IDs
+
+Options:
+      --exact                           Match FILTER as a complete logical ID
+      --list                            Discover and print matching tests without running
+      --no-run                          Compile the selected test targets without executing
+      --format <FMT>                    Output format: human or json [default: human]
+      --show-output                     Show captured output for successful tests too
+      --seed <SEED>                     Set the base seed for generated properties
+      --case <CASE>                     Generate only this zero-based case in the seeded stream
+      --shrink-path <SHRINK_PATH>       Verify a dot-separated path of child indices, or root
+      --max-steps <MAX_STEPS>           Bound interpreter transitions per test, including generation and shrinking (default 10,000,000)
+      --timeout <SECONDS>               Stop a test after this many wall-clock seconds (default 60)
+      --fail-if-no-tests                Make an empty selection a command failure
+      --tag <TAG>                       Run only tests carrying TAG (repeatable; any listed tag selects)
+      --junit <PATH>                    Also write a `JUnit` XML report to PATH
+      --watch                           Keep the compiler session alive and re-run tests when sources change
+  -O, --opt [<LEVEL>]                   Core optimizer level (0-2; bare -O is highest)
+      --passes <SPEC>                   Explicit pass list, overriding -O (see docs)
+      --backend-opt <LEVEL>             Native-backend optimization level for emitted code (0-3, s, z)
+      --direct-object                   Emit native objects through LLVM in-process and skip `ThinLTO`
+      --scheduler <POLICY>              Default cooperative scheduler policy (cooperative or lifo)
+      --no-erase-newtypes               Disable the newtype-erasure pass
+      --no-specialize                   Disable the dictionary-specialization pass
+      --no-ho-spec                      Disable the higher-order-specialization pass
+      --no-simplify                     Disable the simplifier pass
+      --no-inline                       Disable the inliner pass
+      --no-cse                          Disable the scalar-CSE pass
+      --fuse                            Force stream fusion of pull-Sequence pipelines below -O2 (on at -O2)
+      --no-fuse                         Disable the stream-fusion pass
+      --core-lint                       Run Core Lint between optimization passes
+      --verify-opt                      Compare supported definitions before and after every late optimization pass
+      --opt-stats                       Print per-pass rewrite counts to stderr
+      --compiler-stats                  Print compiler-query hit, miss, and write counts
+      --explain-cache                   Explain native artifact cache decisions after a build
+      --query-threads <N>               Worker count for independent compiler queries
+      --time-compile                    Emit one timing row per compiler phase to stderr
+      --verbose                         Print detailed diagnostics; watch builds include impact and timing
+      --deny-warnings                   Fail a compile that reports any warning
+      --no-warn-shadowing               Silence warnings for bindings that hide other names in scope
+      --no-compiler-cache               Disable the persistent compiler artifact cache
+      --dump-core <SINK>                Dump Core after each pass to SINK (stdout, stderr, or a directory)
+      --warn-dupes[=<LEVEL>]            Flag your own definitions sharing a behavior hash: `warn` reports them, `strict` fails the build (bare `--warn-dupes` is `warn`; off by default)
+      --warn-stdlib-dupes[=<LEVEL>]     Flag a definition that reimplements a standard-library function: `warn` (default) reports it, `strict` fails the build, `off` silences it
+      --warn-prelude-capture[=<LEVEL>]  Flag a definition taking a name the prelude already opened: `warn` (default) reports it, `strict` fails the build, `off` silences it
+  -h, --help                            Print help
+
+stderr:

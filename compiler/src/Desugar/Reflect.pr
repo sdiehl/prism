@@ -1,0 +1,54 @@
+-- | Quote the written declaration before expanding any of its own quotations.
+import Data.List (map, reverse, take_while, drop)
+import Data.String (..)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Syntax.Format (format)
+import Syntax.Walk (expr_children, expr_rebuild)
+import Desugar.Place (redeclared)
+
+fn render(text : String, span : Span) =
+  let before = str_slice(text, 0, span.lo)
+  let lines = drop(1, reverse(split(ord('\n'), before)))
+  let comments =
+    reverse(take_while(\(line) -> starts_with("--", trim(line)), lines))
+  let body = str_slice(text, span.lo, span.hi)
+  match format("{str_join("\n", comments)}\n{body}") of
+    Ok(s) => Some(trim(s))
+    Err(_) => None
+
+fn quote(text, items, kind, name) =
+  match items of
+    [] => None
+    IDecl { decl = d, declkind = _, vis = _, dep = _ } :: _ if kind == "fn" && name == d.name =>
+      render(text, d.span)
+    IData {
+      nt = _,
+      name = n,
+      params = _,
+      param_kinds = _,
+      ctors = _,
+      derivs = _,
+      span = span,
+      vis = _,
+      dep = _,
+    } :: _ if kind == "type" && name == n =>
+      render(text, span)
+    _ :: rest => quote(text, rest, kind, name)
+
+fn splice(text, items, e : Sp(Expr)) =
+  match e.node of
+    EReflect(kind, name) =>
+      match quote(text, items, kind, name) of
+        Some(s) => Sp { node = EStr(s), span = e.span, synth = true }
+        None => e
+    _ => expr_rebuild(e, map(\(x) -> splice(text, items, x), expr_children(e)))
+
+-- | Replace quotations using the original items, including self-quotations.
+pub fn splice_quotes(text, items) =
+  if contains("reflect", text) then
+    let rewrite =
+      \(d : Decl) -> Decl { ..d, body = splice(text, items, d.body) }
+    map(\(item) -> redeclared(rewrite, item), items)
+  else
+    items

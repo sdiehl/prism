@@ -1,0 +1,19 @@
+type Direction = Left | Right
+
+fn flip(d : Direction) =
+  let side =
+    match d of
+      Left => Right
+      Right => Left
+  match side of
+    Left => 11
+    Right => 22
+
+fn observe(n : Int) =
+  println(n)
+  n
+
+fn main() =
+  println(flip(Left))
+  println(flip(Right))
+  println(observe(7) * 0)

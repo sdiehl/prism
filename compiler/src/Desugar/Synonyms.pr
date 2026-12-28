@@ -1,0 +1,174 @@
+-- | Type synonyms written in the headers of a module: constructor fields,
+-- | operation signatures and class method types.
+import Syntax.Ast (..)
+import Data.List (map, zip, filter, partition)
+import Data.Foldable (length, find)
+
+type Synonym = Synonym { name: String, params: List(String), body: Ty }
+
+fn synonym_of(i : Item) : List(Synonym) @ bounded_stack =
+  match i of
+    ISynonym { name = name, params = params, ty = ty, .. } =>
+      [Synonym { name = name, params = params, body = ty }]
+    _ => []
+
+fn synonym_argument(name : String, actual : List((String, Ty))) : Ty =
+  match find(\(p : (String, Ty)) -> fst(p) == name, actual) of
+    Some((_, ty)) => ty
+    None => TyVar(name)
+
+-- Replace the parameters of a synonym body by the written arguments.
+fn synonym_applied(t : Ty, actual : List((String, Ty))) : Ty =
+  let visit = \(a) -> synonym_applied(a, actual)
+  match t of
+    TyVar(n) => synonym_argument(n, actual)
+    TyCon(n, args) => TyCon(n, map(visit, args))
+    TyApp(n, args) => TyApp(n, map(visit, args))
+    TyTuple(ts) => TyTuple(map(visit, ts))
+    TyUnboxedTuple(ts) => TyUnboxedTuple(map(visit, ts))
+    TyUsage(body, facts) => TyUsage(visit(body), facts)
+    TyFun(ps, r, ret) =>
+      TyFun(map(visit, ps), synonym_applied_row(r, actual), visit(ret))
+    TyForall(vs, body) =>
+      TyForall(
+          vs,
+          synonym_applied(
+              body,
+              filter(
+                  \(p : (String, Ty)) -> find(\(v) -> v == fst(p), vs) == None,
+                  actual,
+                ),
+            ),
+        )
+    TyRowLit(r) => TyRowLit(synonym_applied_row(r, actual))
+    TyShape(r) => TyShape(synonym_applied_row(r, actual))
+    _ => t
+
+fn synonym_applied_row(r : Row, actual : List((String, Ty))) : Row =
+  { r
+  | labels = map(
+        \(l : EffLabel) -> { l | args = map(\(a) -> synonym_applied(a, actual), l.args) },
+        r.labels,
+      )
+  }
+
+-- A synonym leaves the scope while its own body is expanded, so a cycle
+-- stops at the name instead of looping.
+fn synonym_free(t : Ty, known : List(Synonym)) : Ty =
+  let visit = \(a) -> synonym_free(a, known)
+  match t of
+    TyCon(n, args) =>
+      let actual = map(visit, args)
+      let (found, rest) = partition(\(s : Synonym) -> s.name == n, known)
+      match found of
+        [s] if length(s.params) == length(actual) =>
+          synonym_free(synonym_applied(s.body, zip(s.params, actual)), rest)
+        _ => TyCon(n, actual)
+    TyApp(n, args) => TyApp(n, map(visit, args))
+    TyTuple(ts) => TyTuple(map(visit, ts))
+    TyUnboxedTuple(ts) => TyUnboxedTuple(map(visit, ts))
+    TyUsage(body, facts) => TyUsage(visit(body), facts)
+    TyFun(ps, r, ret) =>
+      TyFun(map(visit, ps), synonym_free_row(r, known), visit(ret))
+    TyForall(vs, body) => TyForall(vs, visit(body))
+    TyRowLit(r) => TyRowLit(synonym_free_row(r, known))
+    TyShape(r) => TyShape(synonym_free_row(r, known))
+    _ => t
+
+fn synonym_free_row(r : Row, known : List(Synonym)) : Row =
+  { r
+  | labels = map(
+        \(l : EffLabel) -> { l | args = map(\(a) -> synonym_free(a, known), l.args) },
+        r.labels,
+      )
+  }
+
+fn synonym_free_field(f : CField, known : List(Synonym)) : CField =
+  { f | ty = synonym_free(f.ty, known) }
+
+fn synonym_free_ctor(c : Ctor, known : List(Synonym)) : Ctor =
+  match c.shape of
+    CPositional(ts) =>
+      { c | shape = CPositional(map(\(t) -> synonym_free(t, known), ts)) }
+    CRecord(fs) =>
+      { c | shape = CRecord(map(\(f) -> synonym_free_field(f, known), fs)) }
+
+fn synonym_free_op(op : EffOp, known : List(Synonym)) : EffOp =
+  { op
+  | params = map(\(t) -> synonym_free(t, known), op.params)
+  , ret = synonym_free(op.ret, known)
+  }
+
+fn synonym_free_item(i : Item, known : List(Synonym)) : Item =
+  match i of
+    IData {
+      nt = nt,
+      name = name,
+      params = params,
+      param_kinds = kinds,
+      ctors = ctors,
+      derivs = derivs,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      IData {
+        nt = nt,
+        name = name,
+        params = params,
+        param_kinds = kinds,
+        ctors = map(\(c) -> synonym_free_ctor(c, known), ctors),
+        derivs = derivs,
+        span = span,
+        vis = vis,
+        dep = dep
+      }
+    IEffect {
+      name = name,
+      params = params,
+      ops = ops,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      IEffect {
+        name = name,
+        params = params,
+        ops = map(\(op) -> synonym_free_op(op, known), ops),
+        span = span,
+        vis = vis,
+        dep = dep
+      }
+    IClass {
+      name = name,
+      param = param,
+      supers = supers,
+      methods = methods,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      IClass {
+        name = name,
+        param = param,
+        supers = supers,
+        methods = map(\(m : Method) -> { m | ty = synonym_free(m.ty, known) }, methods),
+        span = span,
+        vis = vis,
+        dep = dep
+      }
+    _ => i
+
+-- | Expand the synonyms of a module wherever one of its headers names them.
+pub fn clear_synonyms(items : List(Item)) : List(Item) =
+  match concat_synonyms(items) of
+    [] => items
+    known => map(\(i) -> synonym_free_item(i, known), items)
+
+fn concat_synonyms(items : List(Item)) : List(Synonym) =
+  match items of
+    [] => []
+    i :: rest =>
+      match synonym_of(i) of
+        [s] => Cons(s, concat_synonyms(rest))
+        _ => concat_synonyms(rest)

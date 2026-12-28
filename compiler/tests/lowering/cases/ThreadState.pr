@@ -1,0 +1,23 @@
+effect Register
+  fetch() : Int
+  replace(Int) : Unit
+
+fn advance(n : Int) : Int ! {Register} =
+  if n == 0 then
+    fetch() + 1
+  else
+    replace(fetch() + 3)
+    advance(n - 1)
+
+fn run(initial, n) =
+  let apply =
+    handle advance(n) with
+      replace(x) resume k => \(_old) -> k(())(x)
+      fetch() resume k => \(x) -> k(x)(x)
+      return answer => \(x) -> (answer, x)
+  apply(initial)
+
+fn main() =
+  let (answer, final) = run(6, 12)
+  println(answer)
+  println(final)

@@ -1,0 +1,8 @@
+fn apply_after(f : (Int) -> Int, x : Int) =
+  let y = x + 1
+  let z = y + 1
+  f(z + 1)
+
+fn main() =
+  let offset = 2
+  println(apply_after(\(n) -> n + offset, 37))

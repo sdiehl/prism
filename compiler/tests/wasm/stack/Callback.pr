@@ -1,0 +1,8 @@
+-- expect: 1
+fn spin(n : Int, k : (Int) -> Int) : Int =
+  if n == 0 then
+    k(0)
+  else
+    spin(n - 1, \(x) -> x + n)
+
+fn main() = println(show(spin(50000000, \(x) -> x)))

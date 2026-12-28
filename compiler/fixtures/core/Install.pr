@@ -1,0 +1,12 @@
+effect Config
+  width() : Int
+
+fn main() =
+  let x =
+    handle width() + width() with
+      val width =
+        println(1)
+        21
+      return v => v
+      finally => println(2)
+  println(x)

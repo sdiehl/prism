@@ -1,0 +1,520 @@
+-- | Checked expression witnesses and positional constructor layouts.
+import Core (..)
+import Data.Graph (graph_from_edges, graph_reachable)
+import Data.Set (set_member, set_from_list)
+import Data.List (..)
+import Data.Name (bound_name, name_id)
+import Data.Foldable (length, elem, all)
+import Infer.Annotation (unique_strings)
+import Infer.HIR (Term, CheckedBody, retyped)
+import Infer.Environment (CtorInfo)
+import Infer.Instance (Inferred)
+import Common.Refusal (Refusal, reject)
+import Solve (..)
+import Syntax.Ast (..)
+
+-- | Rebuild a typed expression from the inference evidence.
+pub fn checked_term(body : CheckedBody, rows : List(Int)) : Term =
+  let info = body.info
+  -- A private state handler may return a closure carrying its enclosing
+  -- ambient tail. Specialize its witnesses along with the public signature.
+  let closed =
+    filter(\(b) -> not(elem(name_id(bound_name(b)), rows)), info.scheme.rowvars)
+  let sub = foldl(
+      \(s, b) -> subst_row(s, bound_name(b), row_closed([])),
+      subst_empty,
+      closed,
+    )
+  let term =
+    if is_nil(closed) then
+      body.body
+    else
+      retyped(\(ty) -> apply_v(sub, ty), body.body)
+  specialize_terms(term)
+
+-- | Non-lambda lets are evaluated once. Recover the concrete use of any
+-- locally generalized payload (for example a phantom namespace).
+pub fn occurrences(key : String, e : Term) : List(VTy) =
+  match e.expr.node of
+    EVar(n) if key == n => [e.ty]
+    _ => concat_map(\(c) -> occurrences(key, c), e.children)
+
+-- The variables a local binding generalized: types, then rows.
+type Generalized = Generalized { types: List(Int), rows: List(Int) }
+
+fn collect_pair(s : Subst, p : (VTy, VTy), ids : Generalized) : Subst =
+  match p of
+    (VVar(v), actual) if elem(name_id(v), ids.types) => subst_ty(s, v, actual)
+    (VCon(_, xs), VCon(_, ys)) | (VTuple(xs), VTuple(ys)) =>
+      foldl(\(acc, q) -> collect_pair(acc, q, ids), s, zip(xs, ys))
+    (VThunk(a), VThunk(b)) => collect_comp(s, (a, b), ids)
+    (VRow(declared), VRow(used)) => collect_tail(s, declared, used, ids)
+    _ => s
+
+-- A generalized tail stands for the labels its use adds and the tail
+-- that use ends in.
+fn collect_tail(
+  s : Subst,
+  declared : Solve.Row,
+  used : Solve.Row,
+  ids : Generalized
+) : Subst =
+  let inner = foldl(
+      \(acc, l) -> collect_label(acc, l, used.labels, ids),
+      s,
+      declared.labels,
+    )
+  match declared.tail of
+    TailVar(v) if elem(name_id(v), ids.rows) =>
+      let known = map(\(l) -> l.name, declared.labels)
+      let added = filter(\(l) -> not(elem(l.name, known)), used.labels)
+      subst_row(inner, v, { used | labels = added })
+    _ => inner
+
+-- A generalized type may appear only as the argument of a label.
+fn collect_label(
+  s : Subst,
+  declared : Label,
+  used : List(Label),
+  ids : Generalized
+) : Subst =
+  match filter(\(l) -> l.name == declared.name, used) of
+    l :: _ =>
+      foldl(
+          \(acc, q) -> collect_pair(acc, q, ids),
+          s,
+          zip(declared.args, l.args),
+        )
+    [] => s
+
+fn collect_comp(s : Subst, p : (CTy, CTy), ids : Generalized) : Subst =
+  match p of
+    (CFun(xs, a), CFun(ys, b)) =>
+      collect_comp(
+          foldl(\(acc, q) -> collect_pair(acc, q, ids), s, zip(xs, ys)),
+          (a, b),
+          ids,
+        )
+    (CRet(x, declared), CRet(y, used)) =>
+      collect_tail(collect_pair(s, (x, y), ids), declared, used, ids)
+    _ => s
+
+fn apply_term(s : Subst, t : Term) : Term =
+  { t
+  | ty = apply_v(s, t.ty)
+  , children = map(\(child) -> apply_term(s, child), t.children)
+  }
+
+-- Core binds row variables only at a declaration, so a row generalized
+-- at a local binding takes the row of its use, or closes when unused.
+fn specialize_terms(t : Term) : Term =
+  let children = map(specialize_terms, t.children)
+  match (t.expr.node, children) of
+    (ELet(key, _, _), [rhs, body]) =>
+      let once =
+        match rhs.expr.node of
+          ELam(_, _) => false
+          _ => true
+      { t | children = [specialize_let(key, once, (rhs, body)), body] }
+    _ => { t | children = children }
+
+fn specialize_let(key : String, once : Bool, parts : (Term, Term)) =
+  let (rhs, body) = parts
+  match rhs.scheme of
+    Some(scheme) if not(is_nil(scheme.rowvars)) || once && not(is_nil(scheme.tyvars)) =>
+      let types =
+        if once then
+          scheme.tyvars
+        else
+          []
+      let ids = Generalized {
+        types = map(\(b) -> name_id(bound_name(b)), types),
+        rows = map(\(b) -> name_id(bound_name(b)), scheme.rowvars)
+      }
+      let unused = foldl(
+          \(s, b) -> subst_row(s, bound_name(b), row_closed([])),
+          foldl(
+              \(s, b) -> subst_ty(s, bound_name(b), VUnit),
+              subst_empty,
+              types,
+            ),
+          scheme.rowvars,
+        )
+      let s = foldl(
+          \(s, t) -> collect_pair(s, (rhs.ty, t), ids),
+          unused,
+          occurrences(key, body),
+        )
+      apply_term(s, rhs)
+    _ => rhs
+
+-- | Collect the type variables of a scheme.
+pub fn variables(s : Scheme) : List(Int) =
+  map(\(b) -> name_id(bound_name(b)), s.tyvars)
+
+-- | Translate a solved row into Core labels.
+pub fn effect_row(row : Solve.Row) : List(CoreEffect) ! {Refusal} =
+  let labels = ordered_row(
+      map(\(l) -> NamedEffect(l.name, map(core_type, l.args)), row.labels),
+    )
+  match row.tail of
+    TailVar(n) => append(labels, [OpenTail(name_id(n))])
+    _ => labels
+
+-- | Translate a solved type into its Core representation.
+pub fn core_type(t : VTy) : CoreType ! {Refusal} =
+  match t of
+    VInt => TInt
+    VFloat => TFloat
+    VString => TString
+    VTuple(xs) => TTuple(map(core_type, xs))
+    VUnit => TUnit
+    VBool => TBool
+    VNat(n) => TNat(n)
+    -- Any remaining unsolved local payload has no caller-visible
+    -- constraint. Choose a closed witness for the private instantiation.
+    VMeta(_) => TUnit
+    VVar(key) => TParam(name_id(key))
+    VCon(name, args) => TData(name, map(core_type, args))
+    VThunk(CFun(args, CRet(ret, row))) =>
+      TThunk(
+          TFunction([], map(core_type, args), core_type(ret), effect_row(row)),
+        )
+    -- Usage facts constrain the source program and are checked there.
+    -- Core carries the value type alone.
+    VUsage(body, _) => core_type(body)
+    VRow(row) => TRow(effect_row(row))
+    VApp(head, args) => apply_type(core_type(head), map(core_type, args))
+    -- A universally quantified ambient tail can be instantiated at the
+    -- empty row. Call sites widen the resulting closure where necessary.
+    VRowForall(b, body) =>
+      core_type(
+          apply_v(subst_row(subst_empty, bound_name(b), row_closed([])), body),
+        )
+    VForall(b, body) =>
+      match core_type(body) of
+        TThunk(TFunction(ids, args, result, row)) =>
+          TThunk(
+              TFunction(Cons(name_id(bound_name(b)), ids), args, result, row),
+            )
+        _ => reject("unsupported Core type {show_vty(t)}")
+    _ => reject("unsupported Core type {show_vty(t)}")
+
+-- A parameter no type binds stands for a row when a row binds it.
+fn type_arg(
+  id : Int,
+  bindings : List((Int, CoreType)),
+  rows : List((Int, List(CoreEffect)))
+) : CoreType ! {Refusal} =
+  match bindings of
+    [] =>
+      match filter(\(p) -> fst(p) == id, rows) of
+        (_, row) :: _ => TRow(row)
+        [] => reject("missing type argument")
+    (key, ty) :: rest =>
+      if key == id then
+        ty
+      else
+        type_arg(id, rest, rows)
+
+-- Recover the substitution from a solved occurrence of a declared scheme.
+-- No fresh metavariables or unification are needed at this boundary.
+fn label_pairs(left : List(CoreEffect), right : List(CoreEffect)) =
+  match left of
+    NamedEffect(n, ts) :: rest =>
+      match (filter(
+            \(l) -> match l of { NamedEffect(k, _) => n == k, _ => false },
+            right,
+          )) of
+        NamedEffect(_, us) :: _ =>
+          append(zip(ts, us), label_pairs(rest, residual(right, [
+              NamedEffect(n, us),
+            ])))
+        _ => []
+    _ => []
+
+fn bindings_of(pair : (CoreType, CoreType)) : List((Int, CoreType)) =
+  match pair of
+    (TParam(id), actual) => [(id, actual)]
+    (TData(_, xs), TData(_, ys)) => concat_map(bindings_of, zip(xs, ys))
+    (TTuple(xs), TTuple(ys)) => concat_map(bindings_of, zip(xs, ys))
+    (TThunk(x), TThunk(y)) => bindings_of((x, y))
+    (TFunction(_, xs, a, left), TFunction(_, ys, b, right)) =>
+      let values = concat_map(bindings_of, zip(Cons(a, xs), Cons(b, ys)))
+      append(values, concat_map(bindings_of, label_pairs(left, right)))
+    (TRow(left), TRow(right)) =>
+      concat_map(bindings_of, label_pairs(left, right))
+    (TApply(head, xs), TData(name, ys)) if length(xs) <= length(ys) =>
+      let (held, rest) = split_at(length(ys) - length(xs), ys)
+      append(
+          bindings_of((head, TData(name, held))),
+          concat_map(bindings_of, zip(xs, rest)),
+        )
+    (TApply(head, xs), TApply(other, ys)) if length(xs) <= length(ys) =>
+      let (held, rest) = split_at(length(ys) - length(xs), ys)
+      append(
+          bindings_of((head, apply_type(other, held))),
+          concat_map(bindings_of, zip(xs, rest)),
+        )
+    _ => []
+
+-- | What a use puts in place of one variable of a declared type, read from
+-- the first position that mentions the variable.
+pub fn bound_at(id : Int, pairs : List((CoreType, CoreType))) : Option(CoreType) =
+  match filter(\(p) -> fst(p) == id, concat_map(bindings_of, pairs)) of
+    (_, t) :: _ => Some(t)
+    [] => None
+
+-- | Recover the substitution at a polymorphic use.
+pub fn instantiation(
+  ids : List(Int),
+  declared : CoreType,
+  actual : CoreType
+) : List(CoreType) ! {Refusal} =
+  let types = recovered(ids, declared, actual)
+  if not(same_type(bind_parameters(ids, types, declared), actual)) then
+    reject("inconsistent function instantiation")
+  types
+
+-- | The arguments a use suggests, before the use is checked against them.
+-- An operand may still perform less than the position it fills declares.
+pub fn recovered(
+  ids : List(Int),
+  declared : CoreType,
+  actual : CoreType
+) : List(CoreType) ! {Refusal} =
+  let bindings = bindings_of((declared, actual))
+  let rows = row_bindings((replace_types(bindings, declared), actual))
+  map(\(id) -> type_arg(id, bindings, rows), ids)
+
+-- Infer a quantified tail from a callback after removing precisely the
+-- labels written in its domain. Check the entire substituted signature so
+-- repeated uses of the same row cannot acquire different instantiations.
+fn row_bindings(pair : (CoreType, CoreType)) : List((Int, List(CoreEffect))) =
+  match pair of
+    (TData(_, xs), TData(_, ys)) | (TTuple(xs), TTuple(ys)) =>
+      concat_map(row_bindings, zip(xs, ys))
+    (TThunk(x), TThunk(y)) => row_bindings((x, y))
+    (TFunction(_, xs, x, left), TFunction(_, ys, y, right)) =>
+      let inner = concat_map(row_bindings, zip(Cons(x, xs), Cons(y, ys)))
+      bind_tail(left, right, inner)
+    (TRow(left), TRow(right)) => bind_tail(left, right, [])
+    (TApply(_, xs), TData(_, ys)) | (TApply(_, xs), TApply(_, ys)) if length(xs) <= length(ys) =>
+      concat_map(row_bindings, zip(xs, drop(length(ys) - length(xs), ys)))
+    _ => []
+
+fn bind_tail(
+  left : List(CoreEffect),
+  right : List(CoreEffect),
+  inner : List((Int, List(CoreEffect)))
+) =
+  match reverse(left) of
+    OpenTail(id) :: rest => Cons((id, residual(right, reverse(rest))), inner)
+    _ => inner
+
+-- | Only rows observable through a value parameter or the result belong
+-- to the calling convention. An ambient-only tail specializes to empty.
+pub fn value_rows(types : List(CoreType)) =
+  concat_map(\(t) -> map(fst, row_bindings((t, t))), types)
+
+-- | The rows a handler clause fixes by how its body uses each parameter.
+pub fn used_rows(
+  names : List(String),
+  declared : List(CoreType),
+  body : Term
+) : List((Int, List(CoreEffect))) ! {Refusal} =
+  concat_map(
+      \(p) -> match occurrences(fst(p), body) of { use :: _ => row_bindings((snd(p), core_type(use))), [] => [] },
+      zip(names, declared),
+    )
+
+fn accepts(pair : (CoreType, CoreType)) =
+  match pair of
+    (TThunk(TFunction([], xs, x, a)), TThunk(TFunction([], ys, y, b))) =>
+      xs == ys && x == y && is_nil(residual(b, a))
+    _ => same_type(fst(pair), snd(pair))
+
+fn fits(want : CoreType, got : CoreType) =
+  match (want, got) of
+    (TThunk(TFunction([], xs, x, [])), TThunk(TFunction([], ys, y, []))) =>
+      length(xs) == length(ys) && x == y && all(accepts, zip(xs, ys))
+    _ => same_type(want, got)
+
+-- | Spell the named variables of a declared type the way a written type
+-- spells them. A variable the written type does not fix keeps its name.
+pub fn respelled(
+  named : (List(Int), List(Int)),
+  declared : CoreType,
+  written : CoreType
+) : CoreType =
+  let (ids, tails) = named
+  let types = bindings_of((declared, written))
+  let rows = row_bindings((declared, written))
+  let type_at = \(id) -> match filter(\(p) -> fst(p) == id, types) of { (_, t) :: _ => t, [] => TParam(id) }
+  let row_at = \(id) -> match filter(\(p) -> fst(p) == id, rows) of { (_, r) :: _ => r, [] => [OpenTail(id)] }
+  specialize_type(
+      zip(ids, map(type_at, ids)),
+      zip(tails, map(row_at, tails)),
+      declared,
+    )
+
+fn demanded(available : List((Int, List(CoreEffect))), id : Int) =
+  foldl(
+      \(row, p) -> if fst(p) == id then append(row, residual(snd(p), row)) else row,
+      [],
+      available,
+    )
+
+-- | Infer type arguments from the operands and result of a call.
+pub fn call_arguments(
+  ids : List(Int),
+  rows : List(Int),
+  signature : (CoreType, CoreType),
+  latent : List(CoreEffect),
+  observed : List(CoreEffect)
+) : (List(CoreType), List(List(CoreEffect))) ! {Refusal} =
+  let (declared, actual) = signature
+  let bindings = append(
+      bindings_of(signature),
+      concat_map(bindings_of, label_pairs(latent, observed)),
+    )
+  let types = map(\(id) -> type_arg(id, bindings, []), ids)
+  let sub = zip(ids, types)
+  let available = row_bindings((replace_types(sub, declared), actual))
+  -- Operands that share a row variable may perform different effects.
+  -- The variable stands for all of them, and each operand is widened to it.
+  let effects = map(\(id) -> demanded(available, id), rows)
+  if (not(fits(specialize_type(sub, zip(rows, effects), declared), actual))) then
+    reject("inconsistent function instantiation")
+  (types, effects)
+
+-- | The rows the operands alone demand of a call, with the result type
+-- they give it. The checker ties a callee's open row to the caller's
+-- ambient effects, which is wider than a pure use needs and would put it
+-- on the effectful calling convention. A row no parameter mentions, or a
+-- result the wider type cannot stand for, keeps the checked instantiation.
+pub fn least_rows(
+  h : (List(Int), List(CoreType), CoreType),
+  sub : List((Int, CoreType)),
+  held : List(CoreType),
+  checked : (List(List(CoreEffect)), CoreType)
+) : (List(List(CoreEffect)), CoreType) =
+  let (tails, params, declared) = h
+  let (wide, ty) = checked
+  let seen = value_rows(params)
+  let available = concat_map(
+      row_bindings,
+      zip(map(\(t) -> replace_types(sub, t), params), held),
+    )
+  let least = zip_with(
+      \(id, row) -> if elem(id, seen) then demanded(available, id) else row,
+      tails,
+      wide,
+    )
+  let result = specialize_type(sub, zip(tails, least), declared)
+  if not(least == wide) && accepts((ty, result)) then
+    (least, result)
+  else
+    (wide, ty)
+
+-- A parameter is written once in the result type of a constructor.
+fn parameter(t : VTy) : List((Int, Bool)) =
+  match t of
+    VVar(key) => [(name_id(key), false)]
+    VRow(row) =>
+      match row.tail of
+        TailVar(key) => [(name_id(key), true)]
+        _ => []
+    _ => []
+
+fn parameters(s : Scheme) : List((Int, Bool)) =
+  match s.body of
+    VThunk(CFun(_, CRet(VCon(_, args), _))) => concat_map(parameter, args)
+    VCon(_, args) => concat_map(parameter, args)
+    _ => []
+
+fn variant(info : CtorInfo, tag : Int) : Variant ! {Refusal} =
+  let fields =
+    match info.scheme.body of
+      VThunk(CFun(args, _)) => map(core_type, args)
+      VCon(_, _) => []
+      _ => reject("unsupported constructor {info.name}")
+  Variant {
+    origin = None,
+    symbol = info.symbol,
+    name = info.name,
+    labels = info.fields,
+    tag = tag,
+    parent = info.parent,
+    params = map(fst, parameters(info.scheme)),
+    fields = fields
+  }
+
+-- | Build a positional layout for a data declaration.
+pub fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
+  let cs = filter(\(c) -> c.parent == name, ctors)
+  let first :: _ = cs else reject("no layout for {name}")
+  let params = parameters(first.scheme)
+  DataDef {
+    name = name,
+    params = map(fst, params),
+    rows = map(fst, filter(snd, params)),
+    variants = zip_with(variant, cs, range(0, length(cs)))
+  }
+
+fn names(t : VTy) : List(String) =
+  match t of
+    VTuple(xs) => concat_map(names, xs)
+    VCon(n, args) => Cons(n, concat_map(names, args))
+    VThunk(CFun(args, CRet(ret, row))) =>
+      concat_map(
+          names,
+          Cons(ret, append(args, concat_map(\(l) -> l.args, row.labels))),
+        )
+    _ => []
+
+-- | Collect the layouts visible to this module.
+pub fn layouts(
+  owned : List(CtorInfo),
+  ctors : List(CtorInfo),
+  infos : List(Inferred)
+) : List(DataDef) ! {Refusal} =
+  let declared = unique_strings(map(\(c) -> c.parent, owned))
+  -- Include imported types even when their only use is a field of
+  -- another imported type. Recursive declarations form cycles here.
+  let root = "$layouts"
+  let used = concat_map(
+      \(i) -> append(names(i.scheme.body), concat_map(\(node) -> names(snd(node)), i.nodes)),
+      infos,
+    )
+  let starts = map(\(n) -> (root, n), unique_strings(append(declared, used)))
+  let edges =
+    concat_map(\(c) -> map(\(n) -> (c.parent, n), names(c.scheme.body)), ctors)
+  let needed = set_from_list(
+      graph_reachable(graph_from_edges(append(starts, edges)), root),
+    )
+  let available = unique_strings(map(\(c) -> c.parent, ctors))
+  map(
+      \(n) -> layout(n, ctors),
+      filter(\(n) -> set_member(n, needed), available),
+    )
+
+-- | Look up a constructor in the available layouts.
+pub fn variant_named(
+  data : List(DataDef),
+  ty : CoreType,
+  key : String
+) : Option(Variant) =
+  match ty of
+    TData(owner, _) => find_variant(filter(\(d) -> d.name == owner, data), key)
+    _ => None
+
+-- A constructor of a type that keeps its constructors private is one only
+-- the compiler names, as an `@` before its symbol.
+fn find_variant(data : List(DataDef), key : String) : Option(Variant) =
+  match (filter(
+        \(v) -> v.name == key || v.symbol == key || "@{v.symbol}" == key,
+        concat_map(\(d) -> d.variants, data),
+      )) of
+    [v] => Some(v)
+    _ => None

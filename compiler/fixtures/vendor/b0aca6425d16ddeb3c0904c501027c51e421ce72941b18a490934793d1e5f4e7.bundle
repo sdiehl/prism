@@ -1,0 +1,6 @@
+prism-source-bundle	v2
+scheme	prism-core-hash-v2
+package	solid	0.1.0	MIT
+std	2414c22454659e543b6056090eae0175fb1c56f2bb10462cd56b70d5f85749da
+5	35
+Solidpub fn volume(w, h, d) = w * h * d

@@ -1,0 +1,46 @@
+-- | Emit LLVM for a program the reference compiler captured after effect lowering.
+import LLVM.Print (render)
+import Lowered.Wire (read_lowered, read_post_effect)
+import Ownership.Pipeline (own)
+import Backend.Emit (emit_module)
+import Backend.Native (native, Link)
+
+fn prepare(mode, text) =
+  if mode == "lowered" then
+    read_lowered(text)
+  else
+    let pair = read_post_effect(text)?
+    let (raw, pure) = pair
+    own(mode, raw, pure)
+
+fn load(mode, path) =
+  let p = prepare(mode, read_file(path))?
+  emit_module(p)
+
+fn explicit_mode(argv) =
+  match argv of
+    [path] => ["lowered", path]
+    [cmd, path, obj, out, rt, libm, cc] if cmd == "native" =>
+      [cmd, "lowered", path, obj, out, rt, libm, cc]
+    _ => argv
+
+fn process(argv) =
+  match explicit_mode(argv) of
+    [mode, path] =>
+      let m = load(mode, path)?
+      print(render(m))
+      Ok(())
+    [cmd, mode, path, obj, out, rt, libm, cc] if cmd == "native" =>
+      let m = load(mode, path)?
+      native(m, Link { obj = obj, out = out, rt = rt, libm = libm, cc = cc })
+    _ =>
+      Err(
+          "usage: emit [MODE] FILE | emit native [MODE] FILE OBJECT OUT RUNTIME LIBM CC",
+        )
+
+fn main() =
+  match process(args()) of
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)
+    Ok(_) => ()

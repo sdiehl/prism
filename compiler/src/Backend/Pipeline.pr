@@ -1,0 +1,57 @@
+-- | Shared by the standalone compiler and the capture replay driver.
+import Json (JObj, JBool, decode, json_error_message)
+import Lowered.Wire (lift_program)
+import Runtime.Layout (runtime_layout)
+import Common.Refusal (attempt)
+import Ownership.Pipeline (with_conventions)
+import LLVM.Print (render)
+import Backend.Emit (emit_module)
+import Proc (command, collect, run_proc, Feed, NoInput)
+import Data.List (append)
+import Backend.Link (release_flags, link_result)
+
+-- | Validate the lowered worker response before native ownership analysis.
+pub fn analyzed_program(mode, document) =
+  let parsed =
+    match decode(document) of
+      Ok(tree) => Ok(tree)
+      Err(e) => Err(json_error_message(e))
+  let lowered = parsed?
+  let raw = attempt(\() -> lift_program(runtime_layout(), lowered))?
+  match lowered of
+    JObj(xs) =>
+      match assoc_get(xs, "late") of
+        None => with_conventions(mode, raw, false)
+        Some(JBool(enabled)) => with_conventions(mode, raw, enabled)
+        _ => Err("invalid late optimization policy")
+    _ => Err("expected lowered program")
+
+-- | Drop analysis data before emitting code.
+pub fn verified_program(mode, document) =
+  let result = analyzed_program(mode, document)?
+  Ok(fst(result))
+
+-- | Render the same program inspected by ownership queries.
+pub fn emit_native_ir(mode, document) =
+  let checked = verified_program(mode, document)?
+  let llvm = emit_module(checked)?
+  Ok(render(llvm))
+
+-- | Pass LLVM either through stdin or from an explicit saved artifact.
+pub fn link_ir(runtime : String, out, cc, opt, input) =
+  let (paths, feed) =
+    match input of
+      None => (["{out}.ll"], NoInput)
+      Some(ir) => (["-x", "ir", "-", "-x", "none"], Feed(buf_of_string(ir)))
+  let libraries = [
+      "{runtime}/libprism_rt.a",
+      "{runtime}/libprism_libm.a",
+      "-lm",
+      "-pthread",
+      "-o",
+      out,
+    ]
+  let flags = "-Wno-override-module" :: opt :: append(release_flags(cc, opt), append(paths, libraries))
+  let cmd = command(cc, flags)
+  let output = run_proc(\() -> collect({ cmd | input = feed }))
+  link_result(cc, output)

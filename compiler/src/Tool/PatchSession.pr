@@ -1,0 +1,185 @@
+-- | File-oriented patch commands and the corresponding JSON-lines protocol.
+import Common.Refusal (attempt)
+import Driver.Worker (artifact_within)
+import Filesystem (run_filesystem)
+import Semantic.Patch (live_query, apply, commit, discard)
+import Tool.Behavior (behavior)
+import Tool.Semantic (author)
+import Tool.Packages (store_path)
+import Tool.Patch (settled)
+import Tool.Atomic (publish_text)
+import Tool.Host (ensure_dir)
+import Tool.Execution (stdin_text)
+import Store.Object (scheme)
+import Tool.Evidence (field, packet)
+import Json (Json, JStr, JObj, JNull, JBool, encode)
+import Data.String (trim)
+
+let protocol = "prism-patch-protocol-v1"
+
+-- | The entry and package search order stay fixed for the session.
+pub type PatchContext = PatchContext {
+  worker: String,
+  lib: String,
+  entry: String,
+  roots: List(String)
+}
+
+fn live(session : PatchContext, verb, name, body) =
+  let file = session.entry
+  let source = read_file(file)
+  let text = artifact_within(
+      session.worker,
+      "semantic-bundle",
+      file,
+      session.lib,
+      session.roots,
+    )?
+  if read_file(file) /= source then
+    Err("source changed during patch query")
+  elif verb == "create" then
+    author(text, name, body)
+  else
+    attempt(\() -> live_query(text, source, name, verb == "fetch"))
+
+fn mutate(file, verb, body) =
+  let root = store_path()
+  if getenv("PRISM_LOCKED_INDEX") /= "{root}/index" then
+    Err("patch writes require a locked store")
+  else
+    let version = "{root}/VERSION"
+    let init =
+      if not(file_exists(version)) && verb == "apply" then
+        publish_text(version, "{scheme}\nprism-store-v1\n")
+      else
+        Ok(())
+    let _ready = init?
+    ensure_dir("{root}/objects")?
+    let key = settled(file)
+    attempt() fn
+      run_filesystem() fn
+        if verb == "apply" then
+          apply(root, file, key, body)
+        elif verb == "commit" then
+          commit(root, file, key)
+        else
+          discard(root, file, key)
+
+fn submit_patch(session : PatchContext, verb, request) =
+  let JObj(fields) = field(request, "patch") else Err("missing patch")
+  let body = encode(JObj(fields))
+  if verb == "behavior" then
+    behavior(
+        session.worker,
+        (session.entry, session.lib, session.roots),
+        body,
+        field(request, "corpus"),
+      )
+  else
+    mutate(session.entry, "apply", body)
+
+fn query_patch(session : PatchContext, verb, request) =
+  let JStr(name) = field(request, "target") else Err("missing target")
+  if verb == "create" then
+    let JStr(text) = field(request, "replacement")
+    else
+      Err("missing replacement")
+    live(session, verb, name, text)
+  else
+    live(session, verb, name, "")
+
+fn dispatch(session : PatchContext, request : Json) =
+  let JStr(tag) = field(request, "protocol") else Err("invalid-request")
+  let JStr(verb) = field(request, "verb") else Err("missing verb")
+  if tag /= protocol then
+    Err("foreign-protocol")
+  elif verb == "fetch" || verb == "create" || verb == "impact" then
+    query_patch(session, verb, request)
+  elif verb == "discard" || verb == "commit" then
+    mutate(session.entry, verb, "")
+  elif verb == "apply" || verb == "submit" || verb == "behavior" then
+    submit_patch(session, verb, request)
+  else
+    Err("unknown-verb")
+
+fn response(id, result) =
+  let (ok, payload) =
+    match result of
+      Ok(doc) => (true, doc)
+      Err(reason) =>
+        (
+            false,
+            JObj([
+                ("format", JStr("prism-patch-refusal-v1")),
+                ("code", JStr(reason)),
+                ("message", JStr(reason)),
+              ]),
+          )
+  println(encode(JObj([
+      ("id", id),
+      ("protocol", JStr(protocol)),
+      ("ok", JBool(ok)),
+      ("payload", payload),
+    ])))
+
+fn serve(session : PatchContext) : Result(Unit, String) ! {IO, Env, FileSystem, Console} =
+  let line = read_line()
+  if line == "" then
+    Ok(())
+  else
+    if trim(line) /= "" then
+      match packet(line) of
+        Err(_) => response(JNull, Err("invalid-request"))
+        Ok(request) =>
+          let result =
+            match dispatch(session, request) of
+              Err(msg) => Err(msg)
+              Ok(text) => packet(text)
+          response(field(request, "id"), result)
+    serve(session)
+
+fn contents(path : String) =
+  if path == "-" then
+    stdin_text()
+  elif file_exists(path) then
+    Ok(read_file(path))
+  else
+    Err("missing patch input {path}")
+
+fn from_cli(
+  session : PatchContext,
+  verb : String,
+  operand : String,
+  extra : String
+) =
+  if verb == "behavior" then
+    let patch = contents(operand)?
+    let data = contents(extra)?
+    let doc = packet(data)?
+    behavior(
+        session.worker,
+        (session.entry, session.lib, session.roots),
+        patch,
+        doc,
+      )
+  elif verb == "create" then
+    let body = contents(extra)?
+    live(session, verb, operand, body)
+  elif verb == "fetch" || verb == "impact" then
+    live(session, verb, operand, "")
+  elif verb == "apply" then
+    let body = contents(operand)?
+    mutate(session.entry, verb, body)
+  elif verb == "commit" || verb == "discard" then
+    mutate(session.entry, verb, "")
+  else
+    Err("unknown patch verb")
+
+-- | CLI reads artifacts from disk. Protocol requests carry the same objects inline.
+pub fn patch_session(session, verb, operand, extra) =
+  if verb == "serve" then
+    serve(session)
+  else
+    let text = from_cli(session, verb, operand, extra)?
+    println(text)
+    Ok(())

@@ -1,0 +1,536 @@
+-- | Translate a verified machine module into a WebAssembly module.
+-- Reuse locals in large functions to stay within engine limits.
+-- lint: allow-file(L0108)
+import Machine.Scan (Bank, Home, Hardware, Spill, allocate, home)
+import Machine.IR (
+  Value, Reg, Imm, Symbol, Class, Word, Double, Void, UnOp, FloatNeg, FloatAbs,
+  FloatSqrt, FloatFloor, FloatCeil, FloatRound, FloatTrunc, IntToFloat,
+  FloatToInt, Passing, Loan, Transfer, callee_name, Inst, Copy, Binary, Unary,
+  Compare, Load, Store, Call, Guard, Term, Return, Jump, Branch, Switch,
+  TailCall, Recur, Unreachable, Block, Function, Extern, Module, defined,
+  consecutive
+)
+import Machine.Wasm as W
+import Machine.Wasm.Structure (
+  Scope, order, scope, following, distance, outermost, ends
+)
+import Machine.Object (assemble)
+import Lower.Twin (far)
+import Backend.Mangle (extended)
+import Common.Refusal (Refusal, reject)
+import Data.List (append, concat_map, foldl, map, range, replicate, zip)
+import Data.Foldable (any, length)
+import Data.Map (
+  map_empty, map_from_list, map_insert, map_lookup, map_size, map_map_values
+)
+
+-- | The module every import comes from.
+pub let host : String = "runtime"
+
+let allocator = "malloc"
+
+let retain = "prism_rc_inc"
+
+let discard = "prism_rc_dec"
+
+-- Native stack that recursion may use before it moves to the driver, in
+-- bytes. Such programs run in 160 KB of V8 stack, a sixth of its default.
+let deepest = 131072
+
+let slot = 8
+
+let local_limit = 50000
+
+let compact_threshold = 4096
+
+-- What an engine saves for a frame beside its locals.
+let overhead = 64
+
+-- What the symbols of one module stand for.
+type Space = Space {
+  functions: Map(String, Int),
+  constants: Map(String, Int),
+  twins: Map(String, Twin),
+  depth: Int
+}
+
+-- The entry that runs a recursive function on the driver, how it takes its
+-- parameters, and how the function itself takes them.
+type Twin = Twin { entry: String, passing: List((Passing, Passing)) }
+
+type Frame = Frame {
+  name: String,
+  space: Space,
+  locals: Map(Int, Int),
+  weight: Option(Int)
+}
+
+fn local(fr : Frame, r : Int) : Int ! {Refusal} =
+  match map_lookup(r, fr.locals) of
+    Some(i) => i
+    None => reject("{fr.name}: %{r} has no local")
+
+fn target(fr : Frame, name : String) : Int ! {Refusal} =
+  match map_lookup(name, fr.space.functions) of
+    Some(i) => i
+    None => reject("{fr.name}: no function {name}")
+
+-- Constants lie at fixed offsets from a base chosen when the module starts.
+fn value(out : Buf, fr : Frame, v : Value) : Buf ! {Refusal} =
+  match v of
+    Reg(r) => W.indexed(out, 0x20, local(fr, r))
+    Imm(n) => W.constant(out, n)
+    Symbol(s) =>
+      match map_lookup(s, fr.space.constants) of
+        Some(offset) =>
+          buf_push(W.constant(W.indexed(out, 0x23, 0), offset), 0x7c)
+        None => reject("{fr.name}: {s} is not a constant")
+
+fn values(out : Buf, fr : Frame, vs : List(Value)) : Buf ! {Refusal} =
+  match vs of
+    [] => out
+    v :: rest => values(value(out, fr, v), fr, rest)
+
+fn assign(out : Buf, fr : Frame, d : Int) : Buf ! {Refusal} =
+  W.indexed(out, 0x21, local(fr, d))
+
+fn double(out : Buf, fr : Frame, v : Value) : Buf ! {Refusal} =
+  W.bytes(value(out, fr, v), W.as_double)
+
+fn operands(out, fr, floats, a, b) : Buf ! {Refusal} =
+  if floats then
+    double(double(out, fr, a), fr, b)
+  else
+    value(value(out, fr, a), fr, b)
+
+-- Truncate, then step away from zero when the lost part is at least one
+-- half. The step takes the sign of the operand, which keeps negative zero.
+fn round(out : Buf, fr : Frame, a : Value) : Buf ! {Refusal} =
+  let whole = buf_push(double(out, fr, a), 0x9d)
+  let lost = W.bytes(double(double(whole, fr, a), fr, a), [0x9d, 0xa1, 0x99])
+  let half = W.bytes(buf_push(lost, 0x44), [
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0xe0,
+      0x3f,
+    ])
+  W.bytes(double(W.bytes(half, [0x66, 0xb8]), fr, a), [0xa6, 0xa0])
+
+fn unary(out : Buf, fr : Frame, op : UnOp, a : Value) : Buf ! {Refusal} =
+  match op of
+    IntToFloat => W.bytes(value(out, fr, a), [0xb9, 0xbd])
+    -- Saturate at both ends and send every other failure to zero.
+    FloatToInt => W.bytes(double(out, fr, a), [0xfc, 0x06])
+    FloatRound => W.bytes(round(out, fr, a), W.as_word)
+    FloatAbs => W.bytes(double(out, fr, a), [0x99, 0xbd])
+    FloatNeg => W.bytes(double(out, fr, a), [0x9a, 0xbd])
+    FloatCeil => W.bytes(double(out, fr, a), [0x9b, 0xbd])
+    FloatFloor => W.bytes(double(out, fr, a), [0x9c, 0xbd])
+    FloatTrunc => W.bytes(double(out, fr, a), [0x9d, 0xbd])
+    FloatSqrt => W.bytes(double(out, fr, a), [0x9f, 0xbd])
+
+fn arguments(
+  out : Buf,
+  fr : Frame,
+  xs : List((Class, Value))
+) : Buf ! {Refusal} =
+  match xs of
+    [] => out
+    (Double, v) :: rest => arguments(double(out, fr, v), fr, rest)
+    (_, v) :: rest => arguments(value(out, fr, v), fr, rest)
+
+-- Alignment is a hint, given as a power of two.
+fn access(out : Buf, op : Int, offset : Int) : Buf ! {Refusal} =
+  if offset < 0 then
+    reject("unsupported wasm memory offset {offset}")
+  W.unsigned(W.bytes(out, [op, 3]), offset)
+
+-- Only an even nonzero word is a cell.
+fn guard_cell(
+  out : Buf,
+  fr : Frame,
+  name : String,
+  a : Value
+) : Buf ! {Refusal} =
+  let cell = W.bytes(value(out, fr, a), [0x42, 0x01, 0x83, 0x50])
+  let nonzero = W.bytes(value(cell, fr, a), [0x50, 0x45, 0x71, 0x04, 0x40])
+  buf_push(W.indexed(value(nonzero, fr, a), 0x10, target(fr, name)), 0x0b)
+
+fn invoke(out : Buf, fr : Frame, name : String, xs) : Buf ! {Refusal} =
+  W.indexed(arguments(out, fr, xs), 0x10, target(fr, name))
+
+-- The two entries can disagree on who releases an argument.
+fn settle(
+  out : Buf,
+  fr : Frame,
+  counter : String,
+  want : (Passing, Passing),
+  rows : List(((Class, Value), (Passing, Passing)))
+) : Buf ! {Refusal} =
+  match rows of
+    [] => out
+    ((_, v), passing) :: rest =>
+      let next =
+        if passing == want then
+          guard_cell(out, fr, counter, v)
+        else
+          out
+      settle(next, fr, counter, want, rest)
+
+fn move_depth(out : Buf, fr : Frame, op : Int, weight : Int) : Buf =
+  let old = W.indexed(out, 0x23, fr.space.depth)
+  W.indexed(buf_push(W.constant(old, weight), op), 0x24, fr.space.depth)
+
+-- Recursion counts the stack it uses and leaves it before it runs out.
+fn descend(
+  out,
+  fr : Frame,
+  weight,
+  recursive : (String, Twin),
+  xs
+) : Buf ! {Refusal} =
+  let (name, twin) = recursive
+  let rows = zip(xs, twin.passing)
+  let used = W.constant(W.indexed(out, 0x23, fr.space.depth), deepest)
+  let far = settle(
+      W.bytes(used, [0x55, 0x04, 0x7e]),
+      fr,
+      retain,
+      (Loan, Transfer),
+      rows,
+    )
+  let stepped = invoke(far, fr, twin.entry, xs)
+  let settled = settle(stepped, fr, discard, (Transfer, Loan), rows)
+  let near = move_depth(buf_push(settled, 5), fr, 0x7c, weight)
+  let back = move_depth(invoke(near, fr, name, xs), fr, 0x7d, weight)
+  buf_push(back, 0x0b)
+
+fn inst(out : Buf, fr : Frame, i : Inst) : Buf ! {Refusal} =
+  match i of
+    Copy(d, a) => assign(value(out, fr, a), fr, d)
+    Binary(d, op, a, b) =>
+      let (floats, code) = W.binary(op)
+      let done = buf_push(operands(out, fr, floats, a, b), code)
+      assign(if floats then W.bytes(done, W.as_word) else done, fr, d)
+    Unary(d, op, a) => assign(unary(out, fr, op, a), fr, d)
+    Compare(d, t, a, b) =>
+      let (floats, code) = W.compare(t)
+      assign(W.bytes(operands(out, fr, floats, a, b), [code, 0xad]), fr, d)
+    Load(d, a, offset) => assign(access(value(out, fr, a), 0x29, offset), fr, d)
+    Store(a, b, offset) => access(value(value(out, fr, b), fr, a), 0x37, offset)
+    Call(d, callee, xs, returned) =>
+      let name = callee_name(callee)
+      let called =
+        match (fr.weight, map_lookup(name, fr.space.twins)) of
+          (Some(weight), Some(twin)) =>
+            descend(out, fr, weight, (name, twin), xs)
+          _ => invoke(out, fr, name, xs)
+      let word =
+        if returned == Double then
+          W.bytes(called, W.as_word)
+        else
+          called
+      match (d, returned) of
+        (Some(r), _) => assign(word, fr, r)
+        (None, Void) => word
+        (None, _) => buf_push(word, 0x1a)
+    Guard(name, a) => guard_cell(out, fr, name, a)
+
+fn insts(out : Buf, fr : Frame, body : List(Inst)) : Buf ! {Refusal} =
+  match body of
+    [] => out
+    i :: rest => insts(inst(out, fr, i), fr, rest)
+
+fn jump(out : Buf, s : Scope, l : String, next) : Buf ! {Refusal} =
+  if next == Some(l) then
+    out
+  else
+    W.indexed(out, 0x0c, distance(s, l))
+
+fn table(out : Buf, s : Scope, cases : List((Int, String))) : Buf ! {Refusal} =
+  match cases of
+    [] => out
+    (_, l) :: rest => table(W.unsigned(out, distance(s, l)), s, rest)
+
+fn chain(
+  out : Buf,
+  fr : Frame,
+  s : Scope,
+  v : Value,
+  cases : List((Int, String))
+) : Buf ! {Refusal} =
+  match cases of
+    [] => out
+    (k, l) :: rest =>
+      let test = buf_push(W.constant(value(out, fr, v), k), 0x51)
+      chain(W.indexed(test, 0x0d, distance(s, l)), fr, s, v, rest)
+
+-- A table index has 32 bits, so range check the whole word first.
+fn switch(
+  out : Buf,
+  fr : Frame,
+  s : Scope,
+  v,
+  arms : (String, List((Int, String)))
+) : Buf ! {Refusal} =
+  let (other, cases) = arms
+  match cases of
+    (low, _) :: _ if consecutive(cases, low) =>
+      let index = \(b) -> buf_push(W.constant(value(b, fr, v), low), 0x7d)
+      let size = length(cases)
+      let outside = buf_push(W.constant(index(out), size), 0x5a)
+      let inside = index(W.indexed(outside, 0x0d, distance(s, other)))
+      let entries =
+        table(W.indexed(buf_push(inside, 0xa7), 0x0e, size), s, cases)
+      W.unsigned(entries, distance(s, other))
+    _ => W.indexed(chain(out, fr, s, v, cases), 0x0c, distance(s, other))
+
+fn rebind(out : Buf, n : Int) : Buf =
+  if n == 0 then
+    out
+  else
+    rebind(W.indexed(out, 0x21, n - 1), n - 1)
+
+fn term(out : Buf, fr : Frame, s : Scope, t : Term, next) : Buf ! {Refusal} =
+  match t of
+    Return(a) => buf_push(value(out, fr, a), 0x0f)
+    Jump(l) => jump(out, s, l, next)
+    Branch(a, yes, no) if next == Some(yes) =>
+      let zero = buf_push(value(out, fr, a), 0x50)
+      if yes == no then
+        out
+      else
+        W.indexed(zero, 0x0d, distance(s, no))
+    Branch(a, yes, no) =>
+      let test = W.bytes(value(out, fr, a), [0x42, 0x00, 0x52])
+      jump(W.indexed(test, 0x0d, distance(s, yes)), s, no, next)
+    Switch(a, other, cases) => switch(out, fr, s, a, (other, cases))
+    TailCall(_, name, xs) =>
+      W.indexed(values(out, fr, xs), 0x12, target(fr, name))
+    Recur(xs) =>
+      let bound = rebind(values(out, fr, xs), length(xs))
+      W.indexed(bound, 0x0c, outermost(s))
+    Unreachable => buf_push(out, 0)
+
+fn blocks(
+  out : Buf,
+  fr : Frame,
+  s : Scope,
+  bs : List(Block)
+) : Buf ! {Refusal} =
+  match bs of
+    [] => out
+    b :: rest =>
+      let ending = ends(s, b.label)
+      let here =
+        if ending then
+          { s | ended = s.ended + 1 }
+        else
+          s
+      let start =
+        if ending then
+          buf_push(out, 0x0b)
+        else
+          out
+      let body = insts(start, fr, b.body)
+      blocks(term(body, fr, here, b.term, following(rest)), fr, here, rest)
+
+fn number(table : Map(Int, Int), r : Int) : Map(Int, Int) =
+  match map_lookup(r, table) of
+    Some(_) => table
+    None => map_insert(r, map_size(table), table)
+
+fn result(i : Inst) : List(Int) =
+  match defined(i) of
+    Some(d) => [d]
+    None => []
+
+fn assigned(b : Block) : List(Int) = concat_map(result, b.body)
+
+-- Parameters are the first locals.
+fn numbered(params : List(Int), bs : List(Block)) : Map(Int, Int) =
+  foldl(number, foldl(number, map_empty, params), concat_map(assigned, bs))
+
+-- Engines limit each function to 50,000 locals. Large generated dispatchers
+-- have many independent arms, so reuse locals once their intervals expire.
+-- Scan assigns the first homes in register order. Permute those homes back
+-- to argument order for entry and Recur.
+fn compact(f : Function, bs : List(Block), direct : Map(Int, Int)) =
+  let count = map_size(direct)
+  if count < compact_threshold then
+    (direct, count)
+  else
+    let bank = Bank { first = 0, last = local_limit - 1, temporaries = [] }
+    let plan = allocate({ f | blocks = bs }, count, bank)
+    if plan.spills > 0 then
+      (direct, count)
+    else
+      let args_ = map(\(r) -> index_of_home(home(plan, r)), f.params)
+      let permutation = map_from_list(zip(args_, range(0, length(f.params))))
+      (map_map_values(\(h) -> renumber(h, permutation), plan.homes), plan.saved)
+
+fn renumber(h : Home, permutation : Map(Int, Int)) =
+  match map_lookup(index_of_home(h), permutation) of
+    Some(n) => n
+    None => index_of_home(h)
+
+fn index_of_home(h : Home) =
+  match h of
+    Hardware(r) => r
+    Spill(r) => r
+
+fn body(space : Space, f : Function) : Buf ! {Refusal} =
+  let bs = order(f)
+  let (locals, count) = compact(f, bs, numbered(f.params, bs))
+  if count > local_limit then
+    reject("{f.name} needs {count} WebAssembly locals")
+  let extra = count - length(f.params)
+  let declared =
+    if extra == 0 then
+      W.unsigned(buf_empty(), 0)
+    else
+      buf_push(W.unsigned(W.unsigned(buf_empty(), 1), extra), 0x7e)
+  let s = scope(bs)
+  let opened = foldl(
+      \(out, _) -> W.bytes(out, [0x02, 0x40]),
+      W.bytes(declared, [0x03, 0x40]),
+      range(0, s.size),
+    )
+  let weight =
+    match map_lookup(f.name, space.twins) of
+      Some(_) => Some(slot * count + overhead)
+      None => None
+  let fr =
+    Frame { name = f.name, space = space, locals = locals, weight = weight }
+  W.bytes(blocks(opened, fr, s, bs), [0x0b, 0x00, 0x0b])
+
+fn bodies(space : Space, fs : List(Function)) : List(Buf) ! {Refusal} =
+  match fs of
+    [] => []
+    f :: rest =>
+      let first = body(space, f)
+      first :: bodies(space, rest)
+
+-- Copy the constants into storage of their own and remember its address.
+fn placement(allocate : Int, size : Int) : Buf =
+  let stored = W.indexed(
+      W.indexed(W.constant(W.unsigned(buf_empty(), 0), size), 0x10, allocate),
+      0x24,
+      0,
+    )
+  let span =
+    W.signed(W.bytes(W.indexed(stored, 0x23, 0), [0x41, 0x00, 0x41]), size)
+  W.bytes(span, [0xfc, 0x08, 0x00, 0x00, 0xfc, 0x09, 0x00, 0x0b])
+
+fn arity(f : Function) : Int = length(f.params)
+
+fn indices(names : List(String), start : Int) : List((String, Int)) =
+  zip(names, range(start, start + length(names)))
+
+fn words(n : Int) = (replicate(n, Word), Word)
+
+fn exported(space : Space, name : String) : (String, Int) ! {Refusal} =
+  match map_lookup(name, space.functions) of
+    Some(i) => (name, i)
+    None => reject("no function {name} to export")
+
+fn each_export(space, names : List(String)) =
+  match names of
+    [] => []
+    n :: rest =>
+      let first = exported(space, n)
+      first :: each_export(space, rest)
+
+-- The memory is 64 bit and as large as the runtime made it.
+fn imported(out : Buf, row : Option((String, Int))) : Buf =
+  let entry = \(name) -> W.name(W.name(out, host), name)
+  match row of
+    None => W.bytes(entry("memory"), [0x02, 0x04, 0x00])
+    Some((name, kind)) => W.indexed(entry(name), 0, kind)
+
+fn export(out : Buf, row : (String, Int)) : Buf =
+  W.indexed(W.name(out, fst(row)), 0, snd(row))
+
+fn anchor(out : Buf, _placed) : Buf =
+  W.bytes(out, [0x7e, 0x01, 0x42, 0x00, 0x0b])
+
+-- A lowered program has a second entry only for recursion worth counting.
+fn twins(fs : List(Function)) : Map(String, Twin) =
+  let known = map_from_list(map(\(f : Function) -> (f.name, f), fs))
+  map_from_list(concat_map(\(f) -> twin(known, f), fs))
+
+fn twin(known : Map(String, Function), f : Function) : List((String, Twin)) =
+  let entry = extended(f.name, far)
+  match map_lookup(entry, known) of
+    None => []
+    Some(far) =>
+      let passing = zip(f.convention.passing, far.convention.passing)
+      [(f.name, Twin { entry = entry, passing = passing })]
+
+fn needed(m : Module, name : String) : List(Extern) =
+  if any(\(e : Extern) -> e.name == name, m.externs) then
+    []
+  else
+    [Extern { name = name, result = Void, params = [Word] }]
+
+-- | Encode a module that exports the named functions. Function types are
+-- numbered by arity, then come the start function and the externals.
+pub fn module_bytes(m : Module, exports : List(String)) : Buf ! {Refusal} =
+  let data = assemble([], m.constants)
+  let size = buf_len(data.constants)
+  let storage =
+    if size == 0 then
+      []
+    else
+      [Extern { name = allocator, result = Word, params = [Word] }]
+  let paired = twins(m.functions)
+  let counted = map_size(paired) > 0
+  let counters =
+    if counted then
+      append(needed(m, retain), needed(m, discard))
+    else
+      []
+  let imports = append(m.externs, append(counters, storage))
+  let foreign = map(\(e : Extern) -> e.name, imports)
+  let own = map(\(f : Function) -> f.name, m.functions)
+  let outside = length(foreign)
+  let space = Space {
+    functions = map_from_list(append(indices(foreign, 0), indices(own, outside))),
+    constants = map_from_list(data.data),
+    twins = paired,
+    depth = if size == 0 then 0 else 1
+  }
+  let start = outside + length(own)
+  let widest = foldl(max, 0, map(arity, m.functions))
+  let types = append(
+      map(words, range(0, widest + 1)),
+      ([], Void) :: map(\(e : Extern) -> (e.params, e.result), imports),
+    )
+  let code = bodies(space, m.functions)
+  let entries = each_export(space, exports)
+  let placed =
+    if size == 0 then
+      []
+    else
+      [placement(outside - 1, size)]
+  let typed = W.section(W.header(), 1, types, W.signature)
+  let rows = None :: map(Some, indices(foreign, widest + 2))
+  let linked = W.section(typed, 2, rows, imported)
+  let kinds = append(map(arity, m.functions), map(\(_) -> widest + 1, placed))
+  let declared = W.section(linked, 3, kinds, W.unsigned)
+  let globals = append(map(\(_) -> (), placed), if counted then [()] else [])
+  let based = W.section(declared, 6, globals, anchor)
+  let shown = W.section(based, 7, entries, export)
+  let started =
+    if size == 0 then
+      shown
+    else
+      let run = W.sized(buf_push(shown, 8), W.unsigned(buf_empty(), start))
+      W.bytes(run, [0x0c, 0x01, 0x01])
+  let coded = W.section(started, 0x0a, append(code, placed), W.sized)
+  W.section(coded, 0x0b, placed) fn(out, _)
+    W.sized(buf_push(out, 1), data.constants)

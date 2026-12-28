@@ -1,0 +1,133 @@
+-- | The capture format is independent of the in-memory control flow.
+import Lower.Verify (contents)
+import Lower.Drive (instruction_word, frame_word)
+import Lower.Terms (
+  target, WordValue, WStack, Issue, WUnit, WLocal, WInt, WBool, WText, WLong,
+  WUnsigned, WTuple, WConstructor, WMobile, WLambda, IgnoreWord, BindWord,
+  SplitWords, MatchWords, Term, Give, SequenceTerm, NamedCall, ForceWord,
+  ApplyTerm, Decide, BranchOn, Arithmetic, NegInt, NegLong, NegReal, MathOp,
+  PortOp, RuntimeOp, MakeCell, ReadCell, WriteCell, FailWith, Definition,
+  ModuleBody
+)
+import Lower.Fields (
+  slot, node, term, ref, number, ret, tuple, call, cond, binary, select
+)
+import Lower.Analysis (direct, route)
+import Core (CoreFn)
+import Optimize.Evidence (reason)
+import Json (Json, JStr, JInt, JBool, JObj, JArr)
+import Data.List (map)
+import Data.Foldable (elem)
+
+fn route_row(facts, stepped : List(String), f : CoreFn) =
+  let why =
+    match route(facts, f.name) of
+      None => JStr("forced general")
+      Some(d) =>
+        if elem(f.name, stepped) then
+          JStr("trampoline")
+        else
+          reason(d)
+  (
+      target(f.name),
+      JObj([
+          ("definition", JStr(f.name)),
+          (
+              "route",
+              JStr(if direct(facts, f.name) then "direct" else "general"),
+            ),
+          ("reason", why),
+        ]),
+    )
+
+fn pattern_doc(p) =
+  match p of
+    IgnoreWord => JStr("Wild")
+    BindWord(x) => ref(x)
+    SplitWords(xs) => term("Tuple", map(JStr, xs))
+    MatchWords(n, xs) => term("Ctor", [JStr(n), JArr(map(slot, xs))])
+
+fn operand(w : WordValue) : Json =
+  match w of
+    WStack(frame) => operand(frame_word(frame))
+    WUnit => JStr("Unit")
+    WLocal(x) => ref(x)
+    WInt(n) => number(n)
+    WBool(b) => node("Bool", JBool(b))
+    WText(s) => node("Str", JStr(s))
+    WLong(n) => node("I64", JInt(n))
+    WUnsigned(n) => node("U64", JInt(n))
+    WTuple(xs) => tuple(map(operand, xs))
+    WConstructor(n, tag, xs, origin) =>
+      let product = term("Ctor", [JStr(n), JInt(tag), JArr(map(operand, xs))])
+      match origin of
+        None => product
+        Some((owner, lo, hi)) =>
+          term("Located", [JStr(owner), JInt(lo), JInt(hi), product])
+    WMobile(kinds, body) =>
+      term("Mobile", [
+          JObj(map(\(p) -> (fst(p), JStr(snd(p))), kinds)),
+          action(body),
+        ])
+    WLambda(params, body) =>
+      node("Thunk", term("Lam", [JArr(map(JStr, params)), action(body)]))
+
+-- Retain the flat sequence encoding for large saved functions.
+fn binds(t : Term) : List(Json) =
+  match t of
+    SequenceTerm(a, x, b) => action(a) :: JStr(x) :: binds(b)
+    _ => [action(t)]
+
+fn action(t : Term) : Json =
+  match t of
+    Issue(cmd) => action(Give(instruction_word(cmd)))
+    Give(v) => ret(operand(v))
+    SequenceTerm(_, _, _) => term("Binds", binds(t))
+    NamedCall(f, xs) => call(f, map(operand, xs))
+    ForceWord(v) => node("Force", operand(v))
+    ApplyTerm(f, xs) => term("App", [action(f), JArr(map(operand, xs))])
+    Decide(c, a, b) => cond(operand(c), action(a), action(b))
+    BranchOn(v, arms) =>
+      let branches =
+        map(\(pair) -> JArr([pattern_doc(fst(pair)), action(snd(pair))]), arms)
+      select(operand(v), branches)
+    Arithmetic(op, a, b) => binary(op, operand(a), operand(b))
+    NegInt(a) => term("Neg", [JStr("Int"), operand(a)])
+    NegReal(a) => term("Neg", [JStr("Float"), operand(a)])
+    NegLong(a) => term("Neg", [JStr("I64"), operand(a)])
+    MathOp(op, x) => term("FloatBuiltin", [JStr(op), operand(x)])
+    PortOp(op, xs) => term("Io", [JStr(op), JArr(map(operand, xs))])
+    RuntimeOp(op, xs) => term("StrBuiltin", [JStr(op), JArr(map(operand, xs))])
+    MakeCell(v) => node("RefNew", operand(v))
+    ReadCell(v) => node("RefGet", operand(v))
+    WriteCell(x, v) => term("RefSet", [operand(x), operand(v)])
+    FailWith(v) => node("Error", operand(v))
+
+fn definition(d) =
+  let Definition(name, params, body) = d
+  JObj([
+      ("name", JStr(name)),
+      ("params", JArr(map(JStr, params))),
+      ("body", action(body)),
+      ("dict_arity", JInt(0)),
+    ])
+
+fn layout(row) =
+  let (name, tag, n) = row
+  (name, JArr([JInt(tag), JInt(n)]))
+
+-- | Serialize only at a requested capture or analysis boundary.
+pub fn document(lowered, late, history, selected) =
+  let (checked, facts) = lowered
+  let ModuleBody(cs, bodies) = contents(checked)
+  let fields = [
+      ("late", JBool(late)),
+      ("constructors", JObj(map(layout, cs))),
+      ("core", JObj([("fns", JArr(map(definition, bodies)))])),
+    ]
+  match history of
+    [] => JObj(fields)
+    _ =>
+      let (fs, stepped) = selected
+      let routes = map(\(f) -> route_row(facts, stepped, f), fs)
+      JObj(("analysis", JArr(history)) :: ("routes", JObj(routes)) :: fields)

@@ -1,0 +1,5 @@
+fn main() =
+  var cell := 7
+  let f = \(cell) -> transact let _ = fail() in cell else cell
+  println(f(42))
+  println(cell)

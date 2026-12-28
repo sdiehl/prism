@@ -1,0 +1,4 @@
+type P = P { x: Int }
+fn main() =
+  match P { x = 3 } of
+    P { typo = 1, .. } => println(0)

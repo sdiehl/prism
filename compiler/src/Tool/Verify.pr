@@ -1,0 +1,91 @@
+-- | Check contracts, call sites and termination measures through the selected external SMT solver.
+import Proc (run_proc, command, collect, check, text, Capture, Feed)
+import Verify.Packet (decode_queries, Obligation)
+import Data.String (trim, ends_with, split, str_join)
+import Data.List (map, reverse, foldl)
+import Data.Foldable (elem)
+
+let timeout_ms = 10000
+
+let capture_bytes = 65536
+
+fn discharge(solver : String, query : Obligation) =
+  let flags =
+    if ends_with("z3", solver) then
+      ["-in", "-smt2"]
+    elif ends_with("cvc5", solver) then
+      ["--lang", "smt2"]
+    else
+      []
+  let base = command(solver, flags)
+  let capture = Capture(capture_bytes)
+  let cmd = { base | input = Feed(buf_of_string(query.script)), deadline_ms = Some(timeout_ms), stdout_policy = capture, stderr_policy = capture }
+  let result = run_proc(\() -> collect(cmd))
+  let Ok(out) = check(result) else Err("{solver} failed: {show(result.status)}")
+  let Some(answer) = text(out) else Err("invalid solver response")
+  match trim(answer) of
+    x if x == "unsat" => Ok(true)
+    x if x == "sat" => Ok(false)
+    _ => Err("{query.label}: inconclusive response from {solver}: {answer}")
+
+fn discharge_all(solvers, q : Obligation, previous) =
+  match solvers of
+    [] =>
+      match previous of
+        Some(true) => Ok(())
+        Some(false) if q.ranking =>
+          Err("{q.label}: pending (failed ranking argument)")
+        Some(false) => Err("{q.label}: refuted by solver (counterexample)")
+        None => Err("missing solver")
+    first :: rest =>
+      let answer = discharge(first, q)?
+      match previous of
+        Some(prior) if prior /= answer => Err("{q.label}: solver disagreement")
+        _ => discharge_all(rest, q, Some(answer))
+
+fn verify_all(solvers, queries, failures) =
+  match queries of
+    [] => failures
+    q :: rest =>
+      match discharge_all(solvers, q, None) of
+        Ok(_) =>
+          println("{q.label}: verified by {str_join(", ", solvers)}")
+          verify_all(solvers, rest, failures)
+        Err(why) => why :: failures
+
+fn verify_batch(solvers, failed, batch) =
+  match batch of
+    Err(why) => why :: failed
+    Ok(queries) => verify_all(solvers, queries, failed)
+
+fn report(solvers, batches) =
+  let visit = \(failed, batch) -> verify_batch(solvers, failed, batch)
+  match foldl(visit, [], batches) of
+    [] => Ok(())
+    failures => Err(str_join("\n", reverse(failures)))
+
+-- | Only invoke solvers on a frontend-checked source snapshot.
+pub fn verify_file(
+  payload : String,
+  solver : String,
+  names : String,
+  agreement : Bool
+) =
+  let choices =
+    if names == "" then
+      [solver]
+    else
+      map(trim, split(ord(','), names))
+  let first :: _ = choices else Err("missing solver")
+  if elem("", choices) then
+    Err("empty solver name")
+  else
+    verify_selected(payload, if agreement then choices else [first])
+
+fn verify_selected(payload : String, solvers) =
+  let batches = decode_queries(payload)?
+  match batches of
+    [] =>
+      println("no contracts or termination measures to verify")
+      Ok(())
+    _ => report(solvers, batches)

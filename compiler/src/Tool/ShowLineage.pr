@@ -1,0 +1,568 @@
+-- | Read only the supplied sidecar. Rendering never opens paths named in it.
+import Data.Bytes (read_bytes, bytes_to_string)
+import Data.Sha256 (sha256_hex)
+import Tool.Lineage (run_graph)
+import Tool.Atomic (publish_bytes)
+import Store.Object (lineage_bytes, lineage_claim_of, scheme)
+import Stage0 (compiler_version)
+import Tool.Package (folder)
+import Proc (Capture, max_capture, command, run_proc, collect, check)
+import Data.Foldable (any, all, elem, length)
+import Data.Map (
+  map_from_list, map_lookup, map_empty, map_insert, map_lookup_default,
+  map_to_list
+)
+import Data.List (concat_map, filter_map, map, filter, is_nil, foldl, sort_by)
+import Data.String (starts_with, str_join, ends_with, str_slice)
+import Json (JArr, JStr, JObj, JInt, JNull, encode)
+import Tool.Evidence (field, packet)
+
+fn value(doc, key) =
+  match field(doc, key) of
+    JStr(s) => s
+    JNull => "-"
+    other => encode(other)
+
+-- | Resolve current and legacy sidecars.
+pub fn sidecar(file : String) =
+  if ends_with(".prl", file) || ends_with(".plineage", file) then
+    file
+  elif file_exists("{file}.prl") then
+    "{file}.prl"
+  else
+    "{file}.plineage"
+
+fn valid_node(node) =
+  match ((field(node, "id"), field(node, "kind"), field(node, "payload"))) of
+    (JStr(_), JStr(_), JObj(_)) => true
+    _ => false
+
+fn valid_edge(edge) =
+  match (field(edge, "from"), field(edge, "to"), field(edge, "kind")) of
+    (JStr(_), JStr(_), JStr(_)) => true
+    _ => false
+
+fn row(r) = "  {value(r, "key")} = {value(r, "value")}\n"
+
+fn render(node) =
+  let kind = value(node, "kind")
+  let payload = field(node, "payload")
+  let get = \(key) -> value(payload, key)
+  let hash = "{get("digest_scheme")}:{get("digest")} ({get("bytes")} bytes)"
+  match kind of
+    _ if kind == "request" =>
+      "lineage {get("path")}\nwhy: artifact exists because `{get("kind")}` produced `{get("entry")}` with the recorded inputs\n"
+    _ if ends_with("-root", kind) =>
+      "{get("role")}: kind={get("artifact_kind")} scheme={get("scheme")} root={get("root")} name={get("name")} origin={get("origin")}\n"
+    _ if kind == "compiler-identity" =>
+      match field(payload, "rows") of
+        JArr(rows) => "compiler:\n{str_join("", map(row, rows))}"
+        _ => ""
+    _ if kind == "artifact" => "  {get("kind")} {get("path")} {hash}\n"
+    _ if kind == "docs-generator" => "docs-generator: {get("format")}\n"
+    _ if kind == "doctest" =>
+      "doctest: {get("location")} {get("output_scheme")}:{get("output_digest")}\n"
+    _ => render_run(kind, get, hash)
+
+fn render_run(kind, get : (String) -> String, hash : String) =
+  match kind of
+    _ if kind == "argv" => "argv: {get("args")}\n"
+    _ if kind == "env-read" =>
+      "env-read: {get("name")} = {get("value_scheme")}:{get("value_digest")}\n"
+    _ if kind == "input-file" => "input-file: {get("path")} {hash}\n"
+    _ if kind == "file-write" =>
+      "file-write: {get("path")} [{get("mode")}] {hash}\n"
+    _ if kind == "trace" =>
+      "trace: {get("scheme")}:{get("hash")} ({get("events")} events)\n"
+    _ if kind == "stdout" => "stdout: {hash}\n"
+    _ if kind == "cache-summary" =>
+      "cache: enabled={get("enabled")} hit={get("objects_hit")} written={get("objects_written")}\n"
+    _ => ""
+
+fn section(nodes, kinds) =
+  let selected = filter(\(n) -> elem(value(n, "kind"), kinds), nodes)
+  let heading =
+    if kinds == ["artifact"] && not(is_nil(selected)) then
+      "artifacts:\n"
+    else
+      ""
+  "{heading}{str_join("", map(render, selected))}"
+
+fn human(nodes) =
+  let groups = [
+      ["request"],
+      ["source-root", "stdlib-root", "package-root"],
+      ["compiler-identity"],
+      ["argv"],
+      ["env-read"],
+      ["input-file"],
+      ["file-write"],
+      ["trace"],
+      ["stdout"],
+      ["docs-generator"],
+      ["doctest"],
+      ["artifact"],
+      ["cache-summary"],
+    ]
+  str_join("", map(\(kinds) -> section(nodes, kinds), groups))
+
+-- | Accept explicit lineage files or the artifact they accompany.
+pub fn show_lineage(file, json) =
+  let name = sidecar(file)
+  if not(file_exists(name)) then
+    Err("no lineage for {file}")
+  else
+    let text = read_file(name)
+    let (doc, nodes, _) = graph(text)?
+    render_document(doc, nodes, json)
+
+fn graph(text) =
+  let doc = packet(text)?
+  let JArr(nodes) = field(doc, "nodes") else Err("missing lineage nodes")
+  let JArr(edges) = field(doc, "edges") else Err("missing lineage edges")
+  if (value(doc, "format") /= "prism-lineage-graph-v1"
+      || not(all(valid_node, nodes))
+      || not(all(valid_edge, edges))) then
+    Err("invalid lineage graph")
+  elif (not(elem(value(doc, "variant"), ["docs", "build", "run", "world"]))) then
+    Err("unsupported lineage variant")
+  else
+    Ok((doc, nodes, edges))
+
+fn render_document(doc, nodes, json) =
+  if json then
+    println(encode(doc))
+    Ok(())
+  elif value(doc, "variant") == "world" then
+    print(world(nodes))
+    Ok(())
+  else
+    print(human(nodes))
+    Ok(())
+
+let prefix_size = 16
+
+fn number(doc, key) =
+  match field(doc, key) of
+    JInt(n) => n
+    _ => -1
+
+fn span_of(spans, state) =
+  let payload = field(state, "payload")
+  let branch = number(payload, "branch")
+  let tick = number(payload, "tick")
+  let (lo, hi, dims) =
+    map_lookup_default(branch, (tick, tick, value(payload, "dims")), spans)
+  map_insert(branch, (min(lo, tick), max(hi, tick), dims), spans)
+
+fn branch_line(pair : (Int, (Int, Int, String))) =
+  let (branch, (lo, hi, dims)) = pair
+  let label =
+    if branch == 0 then
+      "main"
+    else
+      "branch {branch}"
+  "  {label}: ticks {lo}..{hi} on a {dims} grid\n"
+
+fn fork_key(node) =
+  let p = field(node, "payload")
+  (number(p, "parent_branch"), number(p, "fork_tick"))
+
+fn fork_line(node) =
+  let (branch, tick) = fork_key(node)
+  let extra =
+    if value(field(node, "payload"), "perturbed") == "true" then
+      " (poked one cell)"
+    else
+      ""
+  "  from branch {branch} at tick {tick}{extra}\n"
+
+fn rule(node) = value(field(node, "payload"), "rule")
+
+fn law_line(node) =
+  let h = value(node, "id")
+  "  {rule(node)} {str_slice(h, 0, min(prefix_size, str_len(h)))}\n"
+
+fn titled(label : String, rows) =
+  if is_nil(rows) then
+    ""
+  else
+    "{label}:\n{str_join("", rows)}"
+
+fn world(nodes) =
+  let of_kind = \(k) -> filter(\(n) -> value(n, "kind") == k, nodes)
+  let states = of_kind("world-state")
+  let laws = sort_by(\(x, y) -> cmp(rule(x), rule(y)), of_kind("world-law"))
+  let branches = map_to_list(foldl(span_of, map_empty, states))
+  let forks =
+    sort_by(\(x, y) -> cmp(fork_key(x), fork_key(y)), of_kind("world-fork"))
+  str_join("", [
+      "lineage world timeline ({length(states)} states)\n",
+      titled("laws", map(law_line, laws)),
+      titled("branches", map(branch_line, branches)),
+      titled("forks", map(fork_line, forks)),
+    ])
+
+fn recorded(file) =
+  let name = sidecar(file)
+  if not(file_exists(name)) then
+    Err("no lineage for {file}")
+  else
+    let raw = read_bytes(name)
+    let Some(text) = bytes_to_string(raw) else Err("invalid lineage text")
+    let (_, nodes, edges) = graph(text)?
+    let valid = \(n) -> value(n, "kind") /= "file-write" || elem(value(field(n, "payload"), "mode"), ["write", "append", "remove"])
+    if not(all(valid, nodes)) then
+      Err("invalid file-write mode")
+    else
+      let request = request_of(nodes, edges)?
+      Ok((request, raw))
+
+fn request_of(nodes, edges) =
+  let requests = filter(\(n) -> value(n, "kind") == "request", nodes)
+  match requests of
+    [request] => Ok((request, nodes, edges))
+    _ => Err("expected one lineage request")
+
+fn materialized(n) =
+  let k = value(n, "kind")
+  k == "input-file"
+    || k == "artifact"
+    || k == "trace" && value(field(n, "payload"), "digest_scheme") == "blake3"
+    || k == "file-write" && value(field(n, "payload"), "mode") == "write"
+
+fn verify_files(dir, files) =
+  match files of
+    [] => Ok(())
+    n :: rest =>
+      let p = field(n, "payload")
+      let JStr(path) = field(p, "path") else Err("missing file path")
+      let cmd =
+        command("{getenv("PRISM_HOME")}/bin/store-host", ["regular", dir, path])
+      let output =
+        run_proc(\() -> collect({ cmd | stdout_policy = Capture(max_capture) }))
+      let Ok(data) = check(output) else Err("unsafe or missing file {path}")
+      if (value(p, "digest_scheme") /= "blake3"
+          || number(p, "bytes") /= buf_len(data)
+          || value(p, "digest") /= buf_hash(data)) then
+        Err("lineage digest mismatch for {path}")
+      else
+        verify_files(dir, rest)
+
+-- | Rehash materialized outputs and inputs, without replaying writes.
+pub fn verify_lineage(file, cert) =
+  let ((_, nodes, _), raw) = recorded(file)?
+  let files = filter(materialized, nodes)
+  verify_files(folder(sidecar(file)), files)?
+  println(
+      "lineage verified: {length(files)} file(s) rehash to the recorded digests",
+    )
+  if cert == "" then
+    Ok(())
+  elif file_exists(cert) then
+    Err("refusing to overwrite {cert}")
+  else
+    let evidence = rehash_rows(nodes)
+    publish_bytes(
+        cert,
+        lineage_bytes(subject(raw), compiler_version, false, evidence),
+      )
+
+fn subject(bytes) = "sha256:{sha256_hex(bytes)}"
+
+fn fingerprint(nodes) =
+  match filter(\(n) -> value(n, "kind") == "compiler-identity", nodes) of
+    n :: _ => value(field(n, "payload"), "fingerprint")
+    [] => ""
+
+fn rehash_rows(nodes) =
+  let skipped = filter(
+      \(n) -> value(n, "kind") == "file-write" && not(materialized(n)),
+      nodes,
+    )
+  [
+      ("compiler-fingerprint", fingerprint(nodes)),
+      ("files-rehashed", show(length(filter(materialized, nodes)))),
+      ("writes-skipped", show(length(skipped))),
+    ]
+
+fn replay_rows(nodes) =
+  let of_kind = \(k) -> filter(\(n) -> value(n, "kind") == k, nodes)
+  let [trace] = of_kind("trace") else Err("missing trace")
+  let [output] = of_kind("stdout") else Err("missing stdout")
+  let t = field(trace, "payload")
+  Ok([
+      ("trace-digest", "{value(t, "scheme")}:{value(t, "hash")}"),
+      ("compiler-fingerprint", fingerprint(nodes)),
+      ("trace-events", value(t, "events")),
+      ("stdout-bytes", value(field(output, "payload"), "bytes")),
+      ("input-files", show(length(of_kind("input-file")))),
+    ])
+
+-- Sidecar paths are untrusted. Apply the same no-symlink containment
+-- rule as rehashing before invoking the trace-only worker.
+fn local_file(dir : String, name : String) =
+  let prefix = "{dir}/"
+  let rel =
+    if starts_with(prefix, name) then
+      str_slice(name, byte_len(prefix), byte_len(name))
+    else
+      name
+  let cmd =
+    command("{getenv("PRISM_HOME")}/bin/store-host", ["regular", dir, rel])
+  let result =
+    run_proc(\() -> collect({ cmd | stdout_policy = Capture(max_capture) }))
+  let Ok(_) = check(result) else Err("unsafe or missing replay file {name}")
+  Ok("{dir}/{rel}")
+
+fn replay_inputs(nodes) =
+  let select = \(kind) -> filter(\(n) -> value(n, "kind") == kind, nodes)
+  let [trace] = select("trace") else Err("expected one native trace")
+  let [args_node] = select("argv") else Err("missing recorded arguments")
+  let JArr(words) = field(field(args_node, "payload"), "args")
+  else
+    Err("invalid recorded arguments")
+  let argv =
+    filter_map(\(arg) -> match arg of { JStr(w) => Some(w), _ => None }, words)
+  Ok((value(field(trace, "payload"), "path"), argv))
+
+fn replay_paths(dir, request, trace_path) =
+  let entry = value(field(request, "payload"), "entry")
+  -- An absolute entry is provenance only. Replay its colocated copy,
+  -- checked against the trace pin, never the original absolute path.
+  let local_entry =
+    if starts_with("/", entry) then
+      str_slice(entry, byte_len(folder(entry)) + 1, byte_len(entry))
+    else
+      entry
+  let source = local_file(dir, local_entry)?
+  let path = local_file(dir, trace_path)?
+  Ok((entry, source, path))
+
+fn replay_graph(file, request, nodes, reexecute) =
+  let dir = folder(sidecar(file))
+  let (trace_path, argv) = replay_inputs(nodes)?
+  let (entry, source, path) = replay_paths(dir, request, trace_path)?
+  let output = reexecute(source, path)?
+  run_graph(entry, path, sidecar(file), argv, output)
+
+fn certify_replay(cert : String, nodes, raw) =
+  let rows = replay_rows(nodes)?
+  let saved =
+    if cert /= "" then
+      if file_exists(cert) then
+        Err("refusing to overwrite {cert}")
+      else
+        publish_bytes(
+            cert,
+            lineage_bytes(subject(raw), compiler_version, true, rows),
+          )
+    else
+      Ok(())
+  finish_replay(saved)
+
+-- | Reexecute a recorded run and optionally certify the matching graph.
+pub fn replay_lineage(file, cert, reexecute) =
+  let ((request, nodes, _), raw) = recorded(file)?
+  let Some(body) = bytes_to_string(raw) else Err("invalid lineage text")
+  let original = packet(body)?
+  let regenerated = replay_graph(file, request, nodes, reexecute)?
+  if encode(original) /= regenerated then
+    Err("replay disagrees with recorded inputs, trace or stdout")
+  else
+    certify_replay(cert, nodes, raw)
+
+fn finish_replay(result) =
+  result?
+  println("lineage verified by replay")
+  Ok(())
+
+-- | Check the binding and evidence, never execute the recorded program.
+pub fn check_certificate(cert, file) =
+  if not(file_exists(cert)) then
+    Err("missing certificate")
+  else
+    let ((_, nodes, _), raw) = recorded(file)?
+    let (claim, compiler, rows) = lineage_claim_of(read_bytes(cert), subject(raw))?
+    let expected =
+      if claim == "lineage-verified" then
+        let checked =
+          verify_files(folder(sidecar(file)), filter(materialized, nodes))
+        match checked of
+          Ok(_) => Ok(rehash_rows(nodes))
+          Err(msg) => Err(msg)
+      else
+        replay_rows(nodes)
+    let fields = expected?
+    if fields /= rows then
+      Err("certificate evidence mismatch")
+    else
+      println("certificate ok: {claim}@{scheme} by {compiler}")
+      Ok(())
+
+fn selector(n) =
+  let k = value(n, "kind")
+  if k == "stdout" then
+    "stdout"
+  elif elem(k, ["artifact", "file-write", "input-file"]) then
+    value(field(n, "payload"), "path")
+  else
+    ""
+
+fn choose(nodes, wanted) =
+  let outputs = filter(
+      \(n) -> selector(n) /= "" && (wanted == "" || selector(n) == wanted),
+      nodes,
+    )
+  let priority = \(n) -> (value(n, "kind") /= "stdout", selector(n), value(n, "kind") == "input-file")
+  match sort_by(\(a, b) -> cmp(priority(a), priority(b)), outputs) of
+    n :: _ => Ok(n)
+    [] => Err("no recorded output {wanted}")
+
+fn ranked(p) = (value(p, "name"), value(p, "path"), value(p, "root"))
+
+fn explanation(selected, request, nodes) =
+  let group = \(k) -> sort_by(\(a, b) -> cmp(ranked(a), ranked(b)), map(\(n) -> field(n, "payload"), filter(\(n) -> value(n, "kind") == k, nodes)))
+  let one = \(k) -> match group(k) of { p :: _ => p, [] => JNull }
+  JObj([
+      (
+          "selected",
+          JObj([
+              ("kind", field(selected, "kind")),
+              ("payload", field(selected, "payload")),
+            ]),
+        ),
+      ("request", field(request, "payload")),
+      ("source", one("source-root")),
+      ("stdlib", one("stdlib-root")),
+      ("packages", JArr(group("package-root"))),
+      ("argv", one("argv")),
+      ("env_reads", JArr(group("env-read"))),
+      ("input_files", JArr(group("input-file"))),
+      ("trace", one("trace")),
+      ("compiler", one("compiler-identity")),
+      ("artifacts", JArr(group("artifact"))),
+      ("file_writes", JArr(group("file-write"))),
+    ])
+
+fn relation(n) =
+  let k = value(n, "kind")
+  if k == "compiler-identity" || k == "docs-generator" then
+    "identified-by"
+  elif elem(k, ["artifact", "file-write", "trace", "stdout"]) then
+    "produced"
+  else
+    "input"
+
+-- | Only follow edges belonging to the selected output's producer.
+pub fn why_lineage(file, wanted, json) =
+  let ((request, nodes, edges), _) = recorded(file)?
+  let linked = \(n) -> any(\(e) -> value(e, "from") == value(request, "id") && value(e, "to") == value(n, "id") && value(e, "kind") == relation(n), edges)
+  let connected = filter(linked, nodes)
+  let selected = choose(connected, wanted)?
+  if json then
+    println(encode(explanation(selected, request, connected)))
+  else
+    let p = field(request, "payload")
+    println("why {value(selected, "kind")} {selector(selected)}")
+    println("  produced by {value(p, "kind")} of {value(p, "entry")}")
+    print(human(connected))
+  Ok(())
+
+-- Logical identity lines up changed paths even when all content hashes move.
+let logical_keys =
+  [
+      ("request", "Request", ""),
+      ("source-root", "SourceRoot", ""),
+      ("stdlib-root", "StdlibRoot", ""),
+      ("compiler-identity", "Compiler", ""),
+      ("argv", "Argv", ""),
+      ("trace", "Trace", ""),
+      ("stdout", "Stdout", ""),
+      ("cache-summary", "CacheSummary", ""),
+      ("package-root", "PackageRoot", "name"),
+      ("artifact", "Artifact", "path"),
+      ("input-file", "InputFile", "path"),
+      ("file-write", "FileWrite", "path"),
+      ("env-read", "EnvRead", "name"),
+      ("diagnostic", "Diagnostic", "message"),
+      ("world-law", "WorldLaw", "rule"),
+      ("world-state", "WorldState", "branch"),
+      ("world-fork", "WorldFork", "parent_branch"),
+      ("docs-generator", "DocsGenerator", ""),
+      ("doctest", "Doctest", "location"),
+    ]
+
+fn logical_name(kind, attr, payload) =
+  let label = value(payload, attr)
+  if kind == "world-state" then
+    "{label}@{value(payload, "tick")}"
+  elif kind == "world-fork" then
+    "{label}@{value(payload, "fork_tick")}"
+  elif kind == "package-root" && label == "-" then
+    value(payload, "root")
+  else
+    label
+
+fn member_key(kind, tag, attr, n) =
+  let name = logical_name(kind, attr, field(n, "payload"))
+  let key =
+    if attr == "" then
+      JStr(tag)
+    else
+      JObj([(tag, JStr(name))])
+  (name, (key, field(n, "id")))
+
+fn logical_group(nodes, info) =
+  let (kind, tag, attr) = info
+  let matching = filter(\(n) -> value(n, "kind") == kind, nodes)
+  let member = \(n) -> member_key(kind, tag, attr, n)
+  map(snd, map_to_list(map_from_list(map(member, matching))))
+
+fn logical_rows(nodes) =
+  concat_map(\(info) -> logical_group(nodes, info), logical_keys)
+
+fn changed_entry(pair, prior, mode : String) =
+  let (key, h) = pair
+  let entry = JObj([("key", key), ("digest", h)])
+  match map_lookup(encode(key), prior) of
+    None if mode == "only" => Some(entry)
+    Some(old) if mode == "preserved" && encode(old) == encode(h) => Some(entry)
+    Some(old) if mode == "moved" && encode(old) /= encode(h) =>
+      Some(JObj([("key", key), ("old", old), ("new", h)]))
+    _ => None
+
+fn changes(rows, other, mode : String) =
+  let prior = map_from_list(map(\((k, h)) -> (encode(k), h), other))
+  filter_map(\(pair) -> changed_entry(pair, prior, mode), rows)
+
+fn aligned(file) =
+  let ((_, nodes, _), _) = recorded(file)?
+  let known =
+    \(n) -> any(\((kind, _, _)) -> value(n, "kind") == kind, logical_keys)
+  if all(known, nodes) then
+    Ok(logical_rows(nodes))
+  else
+    Err("unsupported lineage node")
+
+-- | Compare recorded receipts without performing any guest operations.
+pub fn lineage_diff(before, after, json) =
+  let left = aligned(before)?
+  let right = aligned(after)?
+  let groups = [
+      ("preserved", changes(right, left, "preserved")),
+      ("moved", changes(right, left, "moved")),
+      ("added", changes(right, left, "only")),
+      ("removed", changes(left, right, "only")),
+    ]
+  if json then
+    Ok(println(encode(JObj(map(\((key, rows)) -> (key, JArr(rows)), groups)))))
+  else
+    Ok(
+        println(
+            str_join(
+                "\n",
+                map(\((key, rows)) -> "{key}: {length(rows)}", groups),
+              ),
+          ),
+      )

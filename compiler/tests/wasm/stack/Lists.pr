@@ -1,0 +1,6 @@
+-- expect: 999999000000
+import Data.List (foldl, map, range)
+
+fn main() =
+  let doubled = map(\(x) -> x * 2, range(0, 1000000))
+  println(show(foldl(\(a, x) -> a + x, 0, doubled)))

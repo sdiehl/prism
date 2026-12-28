@@ -1,0 +1,12 @@
+$ reference check --nosuch
+status Proc.Exited(2)
+stdout:
+
+stderr:
+error: unexpected argument '--nosuch' found
+
+  tip: to pass '--nosuch' as a value, use '-- --nosuch'
+
+Usage: prism check [OPTIONS] [FILE]
+
+For more information, try '--help'.

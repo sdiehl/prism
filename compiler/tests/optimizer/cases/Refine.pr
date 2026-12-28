@@ -1,0 +1,14 @@
+fn select_path(flag : Bool, n : Int) =
+  if flag then
+    if flag then
+      n + 0
+    else
+      100 / n
+  elif flag then
+    200 / n
+  else
+    n * 1
+
+fn main() =
+  println(select_path(true, 0))
+  println(select_path(false, 0))

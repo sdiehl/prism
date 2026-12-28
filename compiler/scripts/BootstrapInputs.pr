@@ -1,0 +1,141 @@
+-- | Rebuild the offline package lock and the library source pin using only
+-- the predecessor's standard library. Inputs and outputs are separate trees.
+import Syntax.Identity (surface_identity)
+import Syntax.Source (SourceFile)
+import Syntax.Codec (SurfaceDoc, surface_schema)
+import Syntax.Parse (parse_source)
+import Data.Blake3 (digest_hex, hash_text)
+import Data.Sha256 (sha256_text)
+import Data.String (split, str_join)
+import Data.List (map, filter, sort_by, concat_map)
+import Data.Map (map_lookup, map_empty, map_insert, map_size)
+import Control.State (State, get, put, run_state)
+import Json (Json, JObj, JArr, JInt, decode, encode)
+import Data.Foldable (all, elem)
+import Project (Dependency, Local)
+import Project.Toml (project_of_toml)
+import Project.Vendor (bundle_of_text, module_file)
+
+let scheme = "prism-core-hash-v2"
+
+let newline = 10
+
+let tab = 9
+
+fn abort_inputs(msg : String) =
+  eprintln(msg)
+  exit(1)
+
+fn entries(path : String) =
+  filter(\(s) -> s /= "", split(newline, read_file(path)))
+
+fn source(dir : String, name : String) =
+  let Some(file) = module_file(name) else abort_inputs("invalid module {name}")
+  read_file("{dir}/{file}")
+
+-- Bundles share one flat source root. Every local edge must be pinned
+-- separately and point to the corresponding sibling in the frozen input.
+fn bundled(names : List(String), dep : Dependency) =
+  match dep.source of
+    Local { path = path } => elem(dep.name, names) && path == "../{dep.name}"
+    _ => false
+
+fn bundle(
+  dir : String,
+  dest : String,
+  std : String,
+  name : String,
+  names : List(String)
+) =
+  let root = "{dir}/packages/{name}"
+  let Ok(p) = project_of_toml(read_file("{root}/prism.toml"))
+  else
+    abort_inputs("invalid package {name}")
+  if (p.name /= name || not(all(\(d) -> bundled(names, d), p.dependencies))) then
+    abort_inputs("expected a closed package {name}")
+  let header = "prism-source-bundle\tv2\nscheme\t{scheme}\npackage\t{name}\t{p.version}\t{p.license}\nstd\t{std}\n"
+  let modules = map(
+      \(m) -> let text = source("{root}/src", m) in "{byte_len(m)}\t{byte_len(text)}\n{m}{text}",
+      entries("{root}/modules"),
+    )
+  let body = concat(header, str_join("", modules))
+  let Ok(_) = bundle_of_text(body) else abort_inputs("invalid bundle {name}")
+  let pin = digest_hex(hash_text(body))
+  write_file("{dest}/{pin}.bundle", body)
+  "{name}\t{scheme}\t{pin}\thash {pin}\n"
+
+-- A separate domain for the checked source closure. A library's syntax
+-- includes instance methods and private declarations that dead-code
+-- elimination would otherwise discard. Erase spans before hashing.
+fn module_row(name : String, text : String) =
+  let Ok(items) = parse_source(text) else abort_inputs("cannot parse {name}")
+  let source = SourceFile { digest = "", text = text }
+  let doc = SurfaceDoc {
+    schema = surface_schema(),
+    compiler = "",
+    source = source,
+    items = items
+  }
+  let Ok(body) = surface_identity(doc) else abort_inputs("cannot encode {name}")
+  "{name}\t{digest_hex(hash_text(body))}"
+
+-- Scheme packets share one supply for type and row names. Only Nat carries
+-- a literal integer. Number binders and occurrences together per declaration.
+fn normalize_ids(j : Json) : Json ! {State(Map(Int, Int))} =
+  match j of
+    JObj([(tag, _)]) if tag == "Nat" => j
+    JInt(id) =>
+      let ids = get()
+      match map_lookup(id, ids) of
+        Some(i) => JInt(i)
+        None =>
+          let i = map_size(ids)
+          put(map_insert(id, i, ids))
+          JInt(i)
+    JArr(xs) => JArr(map(normalize_ids, xs))
+    JObj(xs) => JObj(map(\((k, v)) -> (k, normalize_ids(v)), xs))
+    _ => j
+
+fn signature_row(line : String) =
+  let [name, packet] = split(tab, line) else abort_inputs("invalid scheme line")
+  let Ok(j) = decode(packet) else abort_inputs("invalid scheme packet")
+  let (body, _) = run_state(map_empty, \() -> normalize_ids(j))
+  ["{name}\t{digest_hex(hash_text(encode(body)))}"]
+
+fn library_root(dir : String, dest : String, prelude : String) =
+  let modules = entries("{dir}/modules")
+  let rows =
+    map(\(name) -> module_row(name, source("{dir}/lib/std", name)), modules)
+  let entries_ = str_join("\n", Cons(module_row("<prelude>", prelude), rows))
+  let schemes = entries("{dest}/library.schemes")
+  let signatures = sort_by(cmp, concat_map(signature_row, schemes))
+  let abi = "prism.checked-schemes/1\n{str_join("\n", signatures)}\n"
+  write_file("{dest}/library.abi", abi)
+  let schema = "prism.checked-library/2"
+  let inventory = "@schemes\t{digest_hex(hash_text(abi))}\n{entries_}"
+  let root = digest_hex(hash_text("{schema}\n{inventory}\n"))
+  write_file("{dest}/library.index", "{schema}\t{root}\n{inventory}\n")
+  root
+
+fn main() =
+  let [dir, dest, published] = args()
+  else
+    abort_inputs("expected source output published-root")
+  let files = entries("{dir}/imports")
+  let hashes =
+    map(\(name) -> "{name}:{sha256_text(source("{dir}/lib/std", name))}", files)
+  let raw = read_file("{dir}/lib/prelude.pr")
+  let checked = library_root(dir, dest, raw)
+  let std =
+    if published == "" then
+      checked
+    else
+      published
+  let pin = sha256_text("{str_join("", hashes)}prelude:{sha256_text(raw)}")
+  write_file("{dest}/pin", pin)
+  let names = entries("{dir}/packages/list")
+  let locks = map(\(name) -> bundle(dir, dest, std, name, names), names)
+  write_file(
+      "{dest}/prism.lock",
+      "prism-lock\tv2\nstd\t{scheme}\t{std}\n{str_join("", locks)}",
+    )

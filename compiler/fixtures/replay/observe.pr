@@ -1,0 +1,8 @@
+fn main() =
+  let name = read_line()
+  println("héllo {name}")
+  eprint("warn: a:b\n")
+  println(show(prim_args_count()))
+  println(show(prim_file_exists("input.txt")))
+  println(prim_read_file("input.txt"))
+  println(show(prim_rand()))

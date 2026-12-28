@@ -1,0 +1,149 @@
+import Core (..)
+import Control.Fresh (Fresh, run_fresh)
+import Data.Name (bound_name)
+import Test (expect_equal)
+
+fn entry(body : Comp) : CoreFn =
+  CoreFn {
+    rows = [],
+    variables = [],
+    name = "main",
+    params = [],
+    row = [],
+    body = body
+  }
+
+fn int_result(n : CompNode) : Comp = Comp { result = TInt, node = n }
+
+fn literal(x : Int) : Comp = int_result(Return(IntVal(x)))
+
+fn shadow_case() : CoreFn ! {Fresh} =
+  let outer = local("x", TInt)
+  let inner = local("x", TBool)
+  let select = int_result(
+      IfThenElse(
+          use_local(inner),
+          int_result(Return(use_local(outer))),
+          literal(0),
+        ),
+    )
+  let flag = Comp { result = TBool, node = Return(BoolVal(true)) }
+  let body = int_result(Bind(flag, inner, select))
+  entry(int_result(Bind(literal(1), outer, body)))
+
+test fn shadowing_preserves_outer_reference() =
+  expect_equal(Ok(TInt), verify_function(run_fresh(shadow_case)))
+
+test fn binder_is_not_visible_in_its_rhs() =
+  let x = run_fresh(\() -> local("x", TInt))
+  let read = int_result(Return(use_local(x)))
+  expect_equal(
+      Err(Unbound(bound_name(x.binder))),
+      verify_function(entry(int_result(Bind(read, x, read)))),
+    )
+
+test fn duplicate_parameter_identity_is_invalid() =
+  let x = run_fresh(\() -> local("x", TInt))
+  let f =
+    CoreFn {
+      rows = [],
+      variables = [],
+      name = "f",
+      params = [x, x],
+      row = [],
+      body = literal(1)
+    }
+  expect_equal(Err(ReusedBinder(bound_name(x.binder))), verify_function(f))
+
+test fn check_suspended_body_before_force() =
+  let bad = int_result(Return(BoolVal(false)))
+  let body = int_result(Force(Thunk(bad)))
+  expect_equal(Err(WrongType(TInt, TBool)), verify_function(entry(body)))
+
+test fn a_thunk_is_not_a_nullary_function() =
+  let delayed = Comp { result = TThunk(TInt), node = Return(Thunk(literal(1))) }
+  expect_equal(
+      Err(ExpectedFunction(TThunk(TInt))),
+      verify_function(entry(int_result(App(delayed, [])))),
+    )
+
+fn double_fn() : Comp ! {Fresh} =
+  let x = local("x", TInt)
+  let add = int_result(IntPrim(IntAdd, use_local(x), use_local(x)))
+  Comp { result = TFunction([], [TInt], TInt, []), node = Lam([], [x], add) }
+
+test fn closure_checks_argument_types_and_arity() =
+  let f = run_fresh(double_fn)
+  expect_equal(Ok(TInt), verify_function(entry(int_result(App(f, [
+      IntVal(4),
+    ])))))
+  expect_equal(Err(WrongArity), verify_function(entry(int_result(App(f, [])))))
+  expect_equal(Err(WrongType(TInt, TBool)), verify_function(entry(int_result(App(f, [
+      BoolVal(true),
+    ])))))
+
+test fn wrong_local_witness_is_rejected() =
+  let x = run_fresh(\() -> local("x", TInt))
+  let read =
+    Comp { result = TBool, node = Return(Var(bound_name(x.binder), TBool, [])) }
+  let f =
+    CoreFn {
+      rows = [],
+      variables = [],
+      name = "f",
+      params = [x],
+      row = [],
+      body = read
+    }
+  expect_equal(Err(WrongType(TInt, TBool)), verify_function(f))
+
+test fn both_branches_must_agree() =
+  let no = Comp { result = TUnit, node = Return(UnitVal) }
+  let body = int_result(IfThenElse(BoolVal(true), literal(1), no))
+  expect_equal(Err(WrongType(TInt, TUnit)), verify_function(entry(body)))
+
+test fn force_needs_a_suspension() =
+  expect_equal(
+      Ok(TInt),
+      verify_function(entry(int_result(Force(Thunk(literal(2)))))),
+    )
+  expect_equal(
+      Err(ExpectedThunk(TInt)),
+      verify_function(entry(int_result(Force(IntVal(2))))),
+    )
+
+test fn callback_row_must_be_bound() =
+  let ty = TThunk(TFunction([], [TInt], TInt, [OpenTail(1)]))
+  let x = run_fresh(\() -> local("callback", ty))
+  let f = entry(literal(0))
+  let with_param = { f | params = [x] }
+  expect_equal(Err(InvalidRow([OpenTail(1)])), verify_function(with_param))
+  expect_equal(Ok(TInt), verify_function({ with_param | rows = [1] }))
+
+test fn call_cannot_invent_an_effect() =
+  let target = entry(literal(0))
+  let caller =
+    entry(int_result(Direct("main", [], [], [], [NamedEffect("IO", [])])))
+  expect_equal(
+      Err(WrongRow([NamedEffect("IO", [])], [])),
+      verify_in([target], caller),
+    )
+
+test fn duplicate_and_unknown_signatures() =
+  let f = entry(literal(1))
+  expect_equal(Err(DuplicateFunction("main")), verify_in([f, f], f))
+  expect_equal(
+      Err(UnknownFunction("missing")),
+      verify_in([f], entry(int_result(Direct("missing", [], [], [], [])))),
+    )
+
+test fn bind_rows_match_independent_suffixes() =
+  let io = NamedEffect("IO", [])
+  let state = NamedEffect("State", [TInt])
+  let step = int_result(Direct("step", [], [], [], [state, io]))
+  let last = int_result(Direct("end", [], [], [], [io]))
+  let x = run_fresh(\() -> local("x", TInt))
+  let tail = int_result(Bind(step, x, last))
+  let chain = int_result(Bind(last, x, tail))
+  expect_equal([effects_of(chain), effects_of(tail)], bind_rows(chain))
+  expect_equal([], bind_rows(last))

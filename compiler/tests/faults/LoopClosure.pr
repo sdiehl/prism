@@ -1,0 +1,14 @@
+fn main() =
+  loop
+    let stop = \() -> break
+    stop()
+  println(1)
+  var n := 0
+  loop
+    let leave = \() -> break
+    let skip = \() -> continue
+    n += 1
+    if n < 2 then
+      skip()
+    leave()
+  println(n)

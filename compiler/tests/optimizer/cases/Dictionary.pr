@@ -1,0 +1,6 @@
+import Data.Foldable (all)
+import Data.List (is_nil)
+
+fn main() =
+  let rows = [[], [1]]
+  println(all(\(xs : List(Int)) -> is_nil(xs), rows))

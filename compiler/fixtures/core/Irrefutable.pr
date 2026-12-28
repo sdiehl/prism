@@ -1,0 +1,6 @@
+fn classify(n : Int) : Int =
+  match n of
+    0 => 0
+    x if true => x + 1
+
+fn main() = println(classify(5) + classify(0))

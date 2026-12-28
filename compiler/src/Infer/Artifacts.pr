@@ -1,0 +1,504 @@
+-- | Check exported Rust artifacts and report independent schemes and coverage.
+
+import Common.Refusal (Refusal, attempt, reject)
+import Data.Result (map_result)
+import Frontend.Resolve (ModuleSource)
+import Control.Fresh (Fresh, gensym, run_fresh)
+import Data.Set (set_from_list)
+import Test (expect_equal)
+import Data.List (..)
+import Data.String (str_join)
+import Syntax.Ast (..)
+import Runtime.Primitives (primitive_types)
+import Syntax.Codec (
+  CodecError, decode_resolved, decode_surface, decode_tc_input,
+  codec_error_message
+)
+import Syntax.Resolved (ResolvedDoc, RFunction, rnode_count)
+import Syntax.Source (Span)
+import Syntax.TcInput (TcInputDoc)
+import Solve (..)
+import Json (Json, JArr, JObj, JStr, decode)
+import Infer.Environment (
+  want_t1_binding, CtorInfo, EnvEntry, scoped, BCells, BPending, BTypes,
+  lookup_scheme, string_member, indexed_globals
+)
+import Infer.Annotation (
+  annotation_scope, item_decls, item_data, FieldScope, ctor_infos, ctor_env,
+  op_env, operation_table
+)
+import Infer.Eligibility (unsupported_tc_error, refusal)
+import Infer.Instance (Proof, Inferred)
+import Infer.Expression (generated_call, state_lambda)
+import Infer.Declaration (
+  scheme_contract, wire_scheme, components, check_components, support_solutions,
+  publish_solution
+)
+import Infer.Module (
+  imported_names, imported_scope, module_names, module_instances,
+  instance_items, prelude_values, infer_modules, class_methods, primitive_env,
+  with_failure
+)
+
+-- The argument slots the Rust CLI fills with each exported artifact.
+let arg_tc_input : Int = 0
+
+let arg_resolved : Int = 1
+
+let arg_surface : Int = 2
+
+let arg_prelude : Int = 3
+
+let arg_builtins : Int = 4
+
+type Unsupported = Unsupported {
+  function_name: String,
+  kind: String,
+  span: Span,
+  reason: String,
+  nodes: Int
+}
+
+type ShadowFact = ShadowFact {
+  name: String,
+  problem: String,
+  wire: String,
+  constraints: List(String),
+  rules: List(String),
+  proofs: List(Proof)
+}
+
+type Workbench = Workbench {
+  facts: List(ShadowFact),
+  unsupported: List(Unsupported),
+  supported_nodes: Int,
+  total_nodes: Int
+}
+
+-- Use the indexes only for lookups. The declaration list orders the report.
+type ReportIndex = ReportIndex {
+  resolved: HashMap(RFunction),
+  inputs: HashMap(Unit),
+  solutions: HashMap(Result(Inferred, TcError))
+}
+
+-- List lookup took the first binding. hm_from_list keeps the last.
+fn first_index(pairs : List((String, a))) : HashMap(a) =
+  hm_from_list(reverse(pairs))
+
+fn report_index(
+  resolved : ResolvedDoc,
+  input : TcInputDoc,
+  solutions : List((String, Result(Inferred, TcError)))
+) : ReportIndex =
+  ReportIndex {
+    resolved = first_index(map(\(f) -> (f.name, f), resolved.functions)),
+    inputs = hm_from_list(map(\(f) -> (f.name, ()), input.functions)),
+    solutions = first_index(solutions)
+  }
+
+fn inferred_member(
+  name : String,
+  index : ReportIndex
+) : Result(Inferred, TcError) =
+  match hm_lookup(index.solutions, name) of
+    Some(value) => value
+    None => Err(Mismatch(want_t1_binding, name))
+
+type ReportContext = ReportContext {
+  index: ReportIndex,
+  ctors: List(CtorInfo),
+  operations: List((String, String))
+}
+
+-- A checker disagreement counts as supported. Only a known limitation
+-- excludes the declaration's nodes from the supported total.
+fn classify_decl(
+  d : Decl,
+  ctx : ReportContext
+) : Result(ShadowFact, (String, Span, String)) =
+  if not(hm_member(ctx.index.inputs, d.name)) then
+    Err(("artifact-join", d.span, "missing tc-input function"))
+  else
+    match refusal(d) of
+      Some(reason) => Err(reason)
+      None => classify_solution(d, ctx)
+
+fn classify_solution(
+  d : Decl,
+  ctx : ReportContext
+) : Result(ShadowFact, (String, Span, String)) =
+  match inferred_member(d.name, ctx.index) of
+    Ok(info) =>
+      Ok(
+          ShadowFact {
+            name = d.name,
+            problem = "",
+            wire = wire_scheme(info.scheme),
+            constraints = info.constraints,
+            rules = info.rules,
+            proofs = info.proofs
+          },
+        )
+    Err(err) =>
+      match unsupported_tc_error(err, ctx.ctors, ctx.operations) of
+        Some((kind, reason)) => Err((kind, d.body.span, reason))
+        None =>
+          Ok(
+              ShadowFact {
+                name = d.name,
+                problem = "<checker-error {err}>",
+                wire = "null",
+                constraints = [],
+                rules = [],
+                proofs = []
+              },
+            )
+
+fn record_decl(report : Workbench, d : Decl, ctx : ReportContext) : Workbench =
+  match hm_lookup(ctx.index.resolved, d.name) of
+    None => report
+    Some(resolved) =>
+      let nodes = rnode_count(resolved.body)
+      let counted = { report | total_nodes = report.total_nodes + nodes }
+      match classify_decl(d, ctx) of
+        Ok(fact) =>
+          { counted
+          | facts = Cons(fact, report.facts)
+          , supported_nodes = report.supported_nodes + nodes
+          }
+        Err((kind, span, reason)) =>
+          let miss =
+            Unsupported {
+              function_name = d.name,
+              kind = kind,
+              span = span,
+              reason = reason,
+              nodes = nodes
+            }
+          { counted | unsupported = Cons(miss, report.unsupported) }
+
+fn check_decls(decls : List((Decl, Bool)), ctx : ReportContext) : Workbench =
+  let empty = Workbench {
+    facts = [],
+    unsupported = [],
+    supported_nodes = 0,
+    total_nodes = 0
+  }
+  let report = foldl(\(acc, p) -> record_decl(acc, fst(p), ctx), empty, decls)
+  { report
+  | facts = reverse(report.facts)
+  , unsupported = reverse(report.unsupported)
+  }
+
+type Interfaces = Interfaces {
+  primitives: List((String, Ty)),
+  cells: List((String, Json)),
+  owner: String,
+  world: Json
+}
+
+let module_packet_width = 2
+
+fn read_modules(
+  i : Int,
+  count : Int
+) : Result(List(ModuleSource), String) ! {Env, FileSystem} =
+  if i == count then
+    Ok([])
+  elif i + 1 >= count then
+    Err("missing module syntax")
+  else
+    let path = artifact(i)
+    match decode_surface(artifact(i + 1)) of
+      Err(e) => Err("{path}: {codec_error_message(e)}")
+      Ok(doc) =>
+        let source = ModuleSource { path = path, items = doc.items }
+        map_result(
+            \(rest) -> Cons(source, rest),
+            read_modules(i + module_packet_width, count),
+          )
+
+fn unique_instances(items : List(Item), seen : List(String)) : List(Item) =
+  match items of
+    [] => []
+    item :: rest =>
+      match item of
+        IInstance { name = name, .. } =>
+          if string_member(name, seen) then
+            unique_instances(rest, seen)
+          else
+            Cons(item, unique_instances(rest, Cons(name, seen)))
+        _ => unique_instances(rest, seen)
+
+fn check_artifacts(
+  tc_input_text : String,
+  resolved_text : String,
+  surface_text : String,
+  support : (String, List(ModuleSource), Interfaces)
+) : Result(Workbench, String) =
+  attempt() fn
+    decode_workbench(tc_input_text, resolved_text, surface_text, support)
+
+fn decoded(label : String, result : Result(a, CodecError)) : a ! {Refusal} =
+  match result of
+    Ok(value) => value
+    Err(err) => reject("{label}: {codec_error_message(err)}")
+
+fn decode_workbench(
+  tc_input_text : String,
+  resolved_text : String,
+  surface_text : String,
+  support : (String, List(ModuleSource), Interfaces)
+) : Workbench ! {Refusal} =
+  let (prelude_text, modules, primitives) = support
+  let input = decoded("tc-input", decode_tc_input(tc_input_text))
+  let resolved = decoded("resolved-syntax", decode_resolved(resolved_text))
+  let surface = decoded("surface-syntax", decode_surface(surface_text))
+  if not(surface.source.text == resolved.source.text) then
+    reject("artifact source mismatch")
+  let prelude = decoded("prelude", decode_surface(prelude_text))
+  run_fresh() fn
+    build_workbench(
+        surface.items,
+        (prelude.items, modules, primitives),
+        resolved,
+        input,
+      )
+
+fn support_env(
+  decls : List((Decl, Bool)),
+  ctors : List(CtorInfo),
+  base : List(EnvEntry)
+) : List(EnvEntry) ! {Fresh} =
+  foldl(publish_solution, base, support_solutions(decls, ctors, base))
+
+fn packet_signatures(entries : List((String, Json))) : Result(List((String, String)), String) =
+  match entries of
+    [] => Ok([])
+    (name, JStr(text)) :: rest =>
+      map_result(\(xs) -> Cons((name, text), xs), packet_signatures(rest))
+    _ => Err("invalid primitive interface")
+
+-- The driver supplies only the implicit wrapper selected by desugaring.
+-- Its declaration and the action are checked like any other application.
+fn wrap_entry(pair : (Decl, Bool), world : Json) : (Decl, Bool) ! {Fresh} =
+  let (d, constant) = pair
+  match world of
+    JStr(name) if d.name == "main" =>
+      let body = generated_call(name, [state_lambda(gensym("@"), d.body)])
+      (Decl { ..d, body = body }, constant)
+    _ => pair
+
+fn solve_decls(
+  decls : List((Decl, Bool)),
+  env : List(EnvEntry),
+  ctors : List(CtorInfo)
+) : List((String, Result(Inferred, TcError))) ! {Fresh} =
+  -- Later declarations shadow imports even before inference publishes
+  -- their schemes. The set is shared across components, never enumerated.
+  let pending = set_from_list(map(\(p) -> fst(p).name, decls))
+  check_components(
+      components(decls),
+      Cons(BPending(pending), indexed_globals(env)),
+      ctors,
+    )
+
+fn build_workbench(
+  items : List(Item),
+  support : (List(Item), List(ModuleSource), Interfaces),
+  resolved : ResolvedDoc,
+  input : TcInputDoc
+) : Workbench ! {Fresh} =
+  let (prelude, modules, interfaces) = support
+  let imported =
+    if interfaces.owner == "" then
+      imported_names(items, modules)
+    else
+      module_names(
+          ModuleSource { path = interfaces.owner, items = items },
+          modules,
+        )
+  let local = ctor_infos(
+      items,
+      FieldScope {
+        annotations = annotation_scope(items),
+        declarations = item_data(append(items, prelude))
+      },
+      imported,
+    )
+  let operations = operation_table(items)
+  let wired = ctor_infos(
+      prelude,
+      FieldScope {
+        annotations = annotation_scope(prelude),
+        declarations = item_data(prelude)
+      },
+      [],
+    )
+  let instances = unique_instances(
+      concat_map(\(m) -> module_instances(m, modules), modules),
+      [],
+    )
+  let evidence = append(
+      instances,
+      append(
+          concat_map(\(item) -> instance_items([], item), item_data(prelude)),
+          prelude,
+        ),
+    )
+  let initial = with_failure(primitive_env(interfaces.primitives, [
+      BCells(interfaces.cells),
+    ]))
+  let base = support_env(
+      item_decls(prelude),
+      wired,
+      Cons(
+          scoped(evidence),
+          class_methods(prelude, ctor_env(wired, op_env(prelude, initial))),
+        ),
+    )
+  let first = infer_modules(modules, wired, base)
+  let (implicit, _) = imported_scope(prelude, first)
+  let missing = filter(
+      \(pair) -> lookup_scheme(fst(pair).name, base) == None,
+      item_decls(prelude),
+    )
+  let retry =
+    support_env(missing, wired, Cons(scoped(evidence), append(implicit, base)))
+  let declared = append(prelude_values(retry), prelude_values(base))
+  -- Prelude helpers such as sort need an implicit import. Resolve them
+  -- before checking modules which use the helper in their own bodies.
+  let extra = prelude_values(retry)
+  let exports =
+    if is_nil(extra) then
+      first
+    else
+      infer_modules(modules, wired, append(extra, base))
+  let (values, opened) = imported_scope(items, exports)
+  let outer = append(declared, append(values, append(implicit, base)))
+  let derived =
+    concat_map(\(item) -> instance_items([], item), item_data(items))
+  let ctors = append(local, append(opened, wired))
+  let env = op_env(
+      items,
+      ctor_env(
+          local,
+          Cons(
+              scoped(append(items, append(derived, evidence))),
+              class_methods(items, Cons(BTypes(imported), outer)),
+            ),
+        ),
+    )
+  let decls =
+    map(\(pair) -> wrap_entry(pair, interfaces.world), item_decls(items))
+  let solutions = solve_decls(decls, env, ctors)
+  check_decls(
+      decls,
+      ReportContext {
+        index = report_index(resolved, input, solutions),
+        ctors = ctors,
+        operations = operations
+      },
+    )
+
+fn print_unsupported(rows : List(Unsupported)) : Unit ! {IO} =
+  match rows of
+    [] => ()
+    row :: rest =>
+      println(
+          "UNSUPPORTED\t{row.function_name}\t{row.kind}\t{row.span.lo}\t{row.span.hi}\t{row.nodes}\t{row.reason}",
+        )
+      print_unsupported(rest)
+
+fn print_proofs(name : String, proofs : List(Proof)) : Unit ! {IO} =
+  match proofs of
+    [] => ()
+    p :: rest =>
+      println(
+          "USE\t{name}\t{p.at}\t{p.target}\t{str_join(";", p.dictionaries)}",
+        )
+      print_proofs(name, rest)
+
+fn print_facts(facts : List(ShadowFact)) : Unit ! {IO} =
+  match facts of
+    [] => ()
+    fact :: rest =>
+      println(
+          "FACT\t{fact.name}\t{fact.problem}\t{fact.wire}\t{str_join(";", fact.constraints)}\t{str_join(";", fact.rules)}",
+        )
+      print_proofs(fact.name, fact.proofs)
+      print_facts(rest)
+
+test fn report_index_preserves_first_binding_and_aliases() =
+  let original = first_index([("x", 1), ("x", 2)])
+  let changed = hm_insert(original, "x", 3)
+  expect_equal((Some(1), Some(3)), (
+      hm_lookup(original, "x"),
+      hm_lookup(changed, "x"),
+    ))
+
+-- The interpreter receives artifact text directly. Native processes receive
+-- paths because a syntax tree can exceed the operating system argument limit.
+let artifact_files : String = "--artifact-files"
+
+fn artifact(index : Int) =
+  if arg(arg_tc_input) == artifact_files then
+    read_file(arg(index + 1))
+  else
+    arg(index)
+
+-- | Check the supplied artifact against the independent frontend.
+pub fn run_artifacts() =
+  let count =
+    if arg(arg_tc_input) == artifact_files then
+      args_count() - 1
+    else
+      args_count()
+  match read_modules(arg_builtins + 1, count) of
+    Err(e) => println("ERROR\t{e}")
+    Ok(modules) =>
+      match decode(artifact(arg_builtins)) of
+        Ok(JArr([JObj(entries), JObj(cells), world])) =>
+          check_module(modules, entries, cells, world, "")
+        Ok(JArr([JObj(entries), JObj(cells), world, JStr(owner)])) =>
+          check_module(modules, entries, cells, world, owner)
+        _ => println("ERROR\tinvalid primitive table")
+
+fn check_module(
+  modules : List(ModuleSource),
+  entries : List((String, Json)),
+  cells : List((String, Json)),
+  world : Json,
+  owner : String
+) =
+  let parsed =
+    match packet_signatures(entries) of
+      Err(msg) => Err(msg)
+      Ok(signatures) => primitive_types(signatures)
+  match parsed of
+    Ok(types) =>
+      check_target(
+          modules,
+          Interfaces {
+            primitives = types,
+            cells = cells,
+            world = world,
+            owner = owner
+          },
+        )
+    Err(e) => println("ERROR\t{e}")
+
+fn check_target(modules : List(ModuleSource), primitives : Interfaces) =
+  match (check_artifacts(artifact(arg_tc_input), artifact(arg_resolved), artifact(arg_surface), (
+        artifact(arg_prelude),
+        modules,
+        primitives,
+      ))) of
+    Err(message) => println("ERROR\t{message}")
+    Ok(report) =>
+      println("BOOTSTRAP\t5\t{scheme_contract()}")
+      println("COVERAGE\t{report.supported_nodes}\t{report.total_nodes}")
+      print_unsupported(report.unsupported)
+      print_facts(report.facts)
+      println("END")

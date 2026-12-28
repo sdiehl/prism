@@ -1,0 +1,3 @@
+fn main() =
+  let f = \(v : NoSuchType) -> v
+  println(1)

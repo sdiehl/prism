@@ -1,0 +1,9 @@
+fn mark(n : Int) =
+  println(n)
+  n
+
+fn main() =
+  mark(1)
+  let x = mark(2)
+  let y = mark(2)
+  println(x + y)

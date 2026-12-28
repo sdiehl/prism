@@ -1,0 +1,97 @@
+"""Run trusted compiler comparisons against a locally installed image."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+PRISM = ROOT.parent / "prism"
+PACKAGE = PRISM / "packages/compiler-differential"
+CORPUS = PRISM / "tests/fixtures/compiler-differential"
+TARGET = ROOT / "target"
+
+
+def execution_cases():
+    # The entropy and Quickcheck fixtures print invariants, never random samples.
+    tier = PRISM / "tests/fixtures/tier_cross"
+    yield from sorted(tier.glob("*.pr"))
+    for name in ("num_int_div", "num_fixed_wrap", "num_float_ieee", "shadow_prelude",
+                 "shadowed_field_binder", "fixed_ints", "str_view", "bytes_view",
+                 "float_prec", "string_edges"):
+        yield PRISM / "tests/cases/run" / (name + ".pr")
+
+
+def executable_corpus():
+    # Use exactly the tracked, non-filesystem programs. Reject stale rows and
+    # additions until the corresponding corpus inventory has been reviewed.
+    table = ROOT / "tests/differential/corpus.tsv"
+    entries = [PRISM / line.split("\t")[0] for line in table.read_text().splitlines()
+               if line.startswith("tests/cases/run/")]
+    fixtures = PRISM / "tests/cases/run"
+    # The execution-only teleport fixture is absent from the bridge inventory.
+    entries.append(fixtures / "teleport.pr")
+    excluded = {"fs.pr", "fs_bytes.pr", "read_bad_utf8.pr"}
+    eligible = {p for p in fixtures.glob("*.pr") if p.name not in excluded}
+    if not eligible or set(entries) != eligible or len(entries) != len(eligible):
+        sys.exit("Executable corpus disagrees with tests/differential/corpus.tsv")
+    return entries
+
+
+def status(results):
+    # A crashed runner must fail the job even if another probe succeeded.
+    if 1 in results:
+        return 1
+    return 2 if any(results) else 0
+
+
+def main():
+    compiler, mode, *args = sys.argv[1:]
+    left = Path(compiler).resolve(strict=True)
+    right = Path(os.environ.get("PRISM_HOST", TARGET / "standalone/bin/prism")).absolute()
+    if not right.is_file():
+        sys.exit("Run just standalone first or set PRISM_HOST to the installed driver.")
+    if not PACKAGE.is_dir():
+        sys.exit("The sibling Prism checkout must include compiler-differential.")
+    if mode == "dogfood":
+        return subprocess.call(["sh", PACKAGE / "tests/dogfood.sh", left, right, ROOT / "src"])
+    TARGET.mkdir(exist_ok=True)
+    runner = TARGET / "compare"
+    subprocess.run([left, PACKAGE / "src/Main.pr", "-o", runner], check=True, stdout=sys.stderr)
+    env = dict(os.environ, DIFF_CORPUS=str(TARGET / "regressions"))
+
+    def trial(relation, *params):
+        return subprocess.call([runner, relation, left, right, *params], env=env)
+
+    if mode == "replay":
+        return trial(mode, CORPUS)
+    if mode in ("sweep", "routes", "effects"):
+        cases = list(execution_cases()) if mode == "sweep" else executable_corpus()
+        if mode == "sweep" and not any(p.parent.name == "tier_cross" for p in cases):
+            sys.exit("Missing execution fixtures")
+        with ThreadPoolExecutor(3) as pool:
+            relation = "run" if mode == "sweep" else mode
+            options = args if mode == "routes" else ["0"]
+            results = list(pool.map(lambda p: trial(relation, p, *options), cases))
+        if 1 in results:
+            # A reduced source can end without a newline.
+            print(file=sys.stderr)
+        for p, code in zip(cases, results):
+            if code:
+                print("disagreement" if code == 1 else "blocked", p, file=sys.stderr)
+        print(f"{results.count(0)}/{len(cases)} execution cases matched")
+        return status(results)
+    if mode != "campaign":
+        return trial(mode, *args)
+    seed, count = args
+    print(f"seed={seed} count={count}", flush=True)
+    # These fixtures terminate for every integer replacement. Never pick arbitrary user code.
+    results = [trial("generate", count, seed)]
+    for source in ("Choice", "Abort", "Shadowed", "Cell"):
+        print(f"mutating {source}", flush=True)
+        results.append(trial("mutate", ROOT / "fixtures/core" / (source + ".pr")))
+    return status(results)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

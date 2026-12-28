@@ -1,0 +1,116 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Prism documentation integration</title>
+<body>
+<script type="module">
+const report = body => fetch("/", {method: "POST", body: JSON.stringify(body)});
+const frame = document.body.appendChild(document.createElement("iframe"));
+async function load(url) {
+  await new Promise(resolve => { frame.onload = resolve; frame.src = url; });
+  return frame.contentDocument;
+}
+async function until(read) {
+  const end = performance.now() + 25000;
+  while (!read()) {
+    if (performance.now() > end) throw new Error("Timeout: " + read);
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+}
+function assert(ok, message) {
+  if (!ok) throw new Error(message);
+  return report({name: message, code: 0});
+}
+try {
+  const doc = await load("stdlib/path.html");
+  const code = [...doc.querySelectorAll("code.run")].find(c => c.textContent.includes("mappend("));
+  if (!code) throw new Error("Missing Path example");
+  await assert(code.querySelector(".hljs-string"), "highlight");
+  const span = code.querySelector(".prism-type-span[data-type]");
+  span.focus();
+  await assert(doc.querySelector('[role="tooltip"]')?.textContent.includes(span.dataset.type), "hover");
+  const bar = code.closest("pre").nextElementSibling;
+  const output = bar.nextElementSibling;
+  const run = bar.querySelector("button");
+  run.click();
+  await until(() => !run.disabled);
+  await assert(output.textContent.trim() === "true", "Path result: " + output.textContent);
+  bar.querySelector(".prism-edit").click();
+  const editor = bar.previousElementSibling;
+  await assert(editor.value.includes("import Path"), "prepared source");
+  editor.value = 'fn main() = println("edited 漢")';
+  editor.dispatchEvent(new Event("input"));
+  run.click();
+  await until(() => !run.disabled);
+  await assert(output.textContent.trim() === "edited 漢", "edited source");
+  editor.value = "fn main() : Int = true";
+  editor.dispatchEvent(new Event("input"));
+  run.click();
+  await until(() => !run.disabled);
+  await assert(output.textContent.includes("E1022"), "edited diagnostic");
+  const app = await load("play/");
+  const runApp = app.getElementById("run");
+  await until(() => !runApp.disabled);
+  await until(() => app.querySelector("#hl span"));
+  await assert(app.querySelector("#examples option[value=factorial]") && app.querySelector("#hl span"), "playground UI");
+  runApp.click();
+  const cancel = runApp.nextElementSibling;
+  await until(() => !cancel.hidden && cancel.textContent === "Stop");
+  cancel.click();
+  await assert(!runApp.disabled && cancel.hidden && app.getElementById("out").textContent === "Cancelled", "stop");
+  runApp.click();
+  await until(() => !runApp.disabled);
+  const factorial = app.getElementById("out").textContent;
+  await assert(factorial.trim().startsWith("120"), "factorial: " + factorial);
+  const examples = app.getElementById("examples");
+  examples.value = "pendulum";
+  examples.dispatchEvent(new Event("change"));
+  await until(() => runApp.title === "Compiled and ready to run");
+  await assert(!app.getElementById("out").textContent, "select compiles without output");
+  const start = performance.now();
+  runApp.click();
+  await until(() => !runApp.disabled);
+  await assert(app.getElementById("out").textContent.includes("step 300 tip="),
+    "prepared pendulum click to output (ms): " + (performance.now() - start));
+  examples.value = "vectors";
+  examples.dispatchEvent(new Event("change"));
+  runApp.click();
+  await until(() => !runApp.disabled);
+  const vectors = app.getElementById("out").textContent;
+  await assert(vectors.trim() === [
+    "u = V(1, 2, 2)",
+    "v = V(3, 0, 4)",
+    "dot(u, v) = 11",
+    "cross(u, v) = V(8, 2, -6)",
+    "l2 norm of u = 3",
+    "l1 norm of u = 5",
+  ].join("\n"), "Vector algebra: " + vectors);
+  const button = id => app.getElementById(id).click();
+  const edit = app.getElementById("src");
+  edit.value = "-- 漢😀\nfn main() : Int = true";
+  edit.dispatchEvent(new Event("input"));
+  await until(() => app.querySelector("#hl .squig"));
+  await assert(app.querySelector("#hl .squig").textContent === "true", "UTF-16 error range");
+  edit.value = "fn main()=42";
+  edit.dispatchEvent(new Event("input"));
+  button("fmt");
+  await until(() => edit.value.includes(" = 42"));
+  await assert(edit.value.trim() === "fn main() = 42", "format");
+  button("dump");
+  await until(() => app.getElementById("sigs").textContent.includes("Int"));
+  button("showir");
+  await until(() => app.getElementById("ir-core").textContent.includes("main"));
+  await assert(app.getElementById("ir-hir").textContent.includes("Int"), "checked HIR and Core");
+  const pkg = await load("packages/semver/semver.html");
+  const link = pkg.querySelector(".prism-run-open");
+  const play = await load(link.href);
+  await until(() => !play.getElementById("run").disabled);
+  play.getElementById("run").click();
+  await until(() => !play.getElementById("run").disabled);
+  const text = play.getElementById("out").textContent;
+  await assert(text.trim() === "2", "package editor: " + text);
+} catch (e) {
+  await report({name: String(e), code: 1});
+} finally {
+  await report(null);
+}
+</script>

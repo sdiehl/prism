@@ -17,7 +17,7 @@
 // A `language-prism` block with none of these classes (e.g. built without the
 // preprocessor) falls back to a plain Run button.
 (function () {
-  var workerUrl = new URL("../pkg/worker.js", document.currentScript.src);
+  var playground = new URL("../play/", document.currentScript.src);
   var ready;
 
   var ICON_RUN =
@@ -29,14 +29,11 @@
   var ICON_CROSS =
     '<svg class="prism-run-ico" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
 
-  // All runnable examples on a page share a warm worker and one spare.
-  // Resolve relative to the theme script even on nested package pages.
+  // One worker per page. Each evaluation gets a fresh runtime.
   function loadRunner() {
     if (!ready) {
-      ready = import("../pkg/runner.js").then(function (m) {
-        return m.createSnippetRunner(function () {
-          return new Worker(workerUrl, { type: "module" });
-        }, pageModules());
+      ready = import("../pkg/runner.mjs").then(function (m) {
+        return m.createSnippetRunner(null, pageModules());
       }).catch(function (error) {
         ready = undefined;
         throw error;
@@ -49,7 +46,12 @@
     var bytes = new TextEncoder().encode(source);
     var bin = "";
     for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return "play/#code=" + encodeURIComponent(btoa(bin));
+    var params = new URLSearchParams({code: btoa(bin)});
+    var packagePage = location.pathname.match(/\/packages\/([\w-]+)\//);
+    if (packagePage && document.querySelector("script.prism-modules")) {
+      params.set("package", packagePage[1]);
+    }
+    return playground.href + "#" + params;
   }
 
   // Generated stdlib examples carry the hidden setup and module import used by
@@ -172,17 +174,54 @@
     output.hidden = true;
 
     if (!ghost) {
-      if (!ready) loadRunner().catch(function () {}); // A click retries a failed preload.
+      var edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "prism-run-btn prism-edit";
+      edit.textContent = "Edit";
+      bar.insertBefore(edit, open);
+      var editor, revision = 0;
+      function current() { return editor ? editor.value : source; }
+      function changed() {
+        revision++;
+        output.hidden = true;
+        open.href = playgroundHref(current());
+      }
+      edit.addEventListener("click", function () {
+        if (editor) {
+          editor.remove();
+          editor = null;
+          code.parentNode.hidden = false;
+          edit.textContent = "Edit";
+        } else {
+          editor = document.createElement("textarea");
+          editor.className = "prism-editor";
+          editor.setAttribute("aria-label", "Prism source");
+          editor.spellcheck = false;
+          editor.value = source;
+          editor.rows = Math.min(30, Math.max(4, source.split("\n").length));
+          editor.addEventListener("input", changed);
+          editor.addEventListener("keydown", function (event) {
+            if ((event.ctrlKey || event.metaKey) && event.key === "Enter") runBtn.click();
+          });
+          code.parentNode.hidden = true;
+          bar.before(editor);
+          editor.focus();
+          edit.textContent = "Reset";
+        }
+        changed();
+      });
       runBtn.addEventListener("click", function () {
+        var submitted = current(), version = revision;
         runBtn.disabled = true;
         runLabel.textContent = "Running";
         output.hidden = false;
         output.textContent = "";
         output.classList.remove("prism-run-err");
         loadRunner().then(function (execute) {
-          return execute(source);
+          return execute(submitted);
         }).then(
           function (result) {
+            if (version !== revision) output.hidden = true;
             var isErr = /^error:/.test(result);
             output.textContent = result === "" ? "(no output)" : result;
             output.classList.toggle("prism-run-err", isErr);

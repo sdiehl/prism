@@ -1,0 +1,321 @@
+import Data.Blake3 (digest_hex, hash_text)
+import Data.Foldable (any)
+import Data.List (filter, map)
+import Data.String (ends_with, starts_with, str_join)
+import Project (..)
+import Tool.Package (
+  Kept, Member, Target, described, kept, manifest_in, members, settled,
+  sources_near, target, unpacked, written
+)
+import Test (expect_equal)
+
+fn package(name : String, deps : List(Dependency)) : Project =
+  { project(name, "0.1.0") | dependencies = deps }
+
+fn manifest_of(dir : String) : String = "{dir}/prism.pr"
+
+fn recorded(
+  table : List((String, Project)),
+  file : String
+) : Result(Project, String) =
+  match filter(\(row) -> manifest_of(fst(row)) == file, table) of
+    row :: _ => Ok(snd(row))
+    [] => Err("{file}: unreadable")
+
+fn named(cwd : String, base : String, rel : String) : Result(String, String) =
+  if ends_with(".pr", rel) then
+    Err("{rel} is not a directory")
+  elif starts_with("/", rel) then
+    Ok(rel)
+  elif base /= "." then
+    Ok("{base}/{rel}")
+  elif rel == "." then
+    Ok(cwd)
+  else
+    Ok("{cwd}/{rel}")
+
+fn text_at(files : List((String, String)), file : String) : Option(String) =
+  match filter(\(row) -> fst(row) == file, files) of
+    row :: _ => Some(snd(row))
+    [] => None
+
+-- A disk holding one package per row of `table` and one file per row of
+-- `files`, asked from the directory `cwd`. `lay` answers for unpacking.
+fn on_shelf(
+  cwd : String,
+  table : List((String, Project)),
+  files : List((String, String)),
+  lay,
+  action
+) =
+  handle action() with
+    manifest_in(dir) resume k =>
+      if any(\(row) -> fst(row) == dir, table) then
+        k(Some(manifest_of(dir)))
+      else
+        k(None)
+    described(file) resume k => k(recorded(table, file))
+    settled(base, rel) resume k => k(named(cwd, base, rel))
+    written(file) resume k => k(text_at(files, file))
+    unpacked(dir, laid) resume k => k(lay(dir, laid))
+    return value => value
+
+-- A disk holding one package per row, asked from the directory `cwd`.
+fn on_table(cwd : String, table : List((String, Project)), action) =
+  on_shelf(cwd, table, [], \(_dir, _laid) -> Ok(()), action)
+
+fn dep_line(dep : (String, String)) : String = "dep\t{fst(dep)}\t{snd(dep)}\n"
+
+-- The text of a bundle of the package `name`, made against the standard
+-- library `runtime`, pinning `deps` and holding the one module `held`.
+fn bundle(
+  name : String,
+  runtime : String,
+  deps : List((String, String)),
+  held : String
+) : String =
+  let source = "let x = 1"
+  let pins = str_join("", map(dep_line, deps))
+  "prism-source-bundle\tv2\nscheme\tprism-core-hash-v2\npackage\t{name}\t0.1.0\tMIT\nstd\t{runtime}\n{pins}{byte_len(held)}\t{byte_len(source)}\n{held}{source}"
+
+fn lock_line(row : (String, String)) : String =
+  "{fst(row)}\tprism-core-hash-v2\t{snd(row)}\thash {snd(row)}"
+
+fn digest(text : String) : String = digest_hex(hash_text(text))
+
+fn pin(name : String, text : String) : Dependency =
+  pinned_dependency(name, "prism-core-hash-v2:{digest(text)}")
+
+fn lock(rows : List((String, String))) : String =
+  str_join("\n", Cons("prism-lock\tv2", map(lock_line, rows)))
+
+fn shelved(dir : String, text : String) : (String, String) =
+  ("{dir}/vendor/{digest(text)}.bundle", text)
+
+fn loud(dir : String, laid : List((String, String))) : Result(Unit, String) =
+  Err("{dir} gets {str_join(", ", map(fst, laid))}")
+
+fn quiet(_dir : String, _laid : List((String, String))) : Result(Unit, String) =
+  Ok(())
+
+fn dirs(found : Result(List(Member), String)) : Result(List(String), String) =
+  match found of
+    Ok(ms) => Ok(map(\(m : Member) -> m.dir, ms))
+    Err(reason) => Err(reason)
+
+fn diamond() : List((String, Project)) =
+  [
+      (
+          "/w/app",
+          package("app", [
+              path_dependency("b", "/w/b"),
+              path_dependency("a", "../a"),
+            ]),
+        ),
+      ("/w/app/../a", package("a", [path_dependency("c", "/w/c")])),
+      ("/w/b", package("b", [path_dependency("c", "/w/c")])),
+      ("/w/c", package("c", [])),
+    ]
+
+test fn a_shared_dependency_is_searched_once_in_name_order() =
+  expect_equal(
+      Ok(["/w/app", "/w/app/../a", "/w/c", "/w/b"]),
+      dirs(on_table("/w/app", diamond(), \() -> members("/w/app"))),
+    )
+
+test fn a_dependency_cycle_is_refused() =
+  let table = [
+      ("/w/a", package("a", [path_dependency("b", "/w/b")])),
+      ("/w/b", package("b", [path_dependency("a", "/w/a")])),
+    ]
+  expect_equal(
+      Err("dependency cycle through `/w/a`, `/w/b`"),
+      dirs(on_table("/w/a", table, \() -> members("/w/a"))),
+    )
+
+test fn a_fault_names_the_dependencies_it_lies_under() =
+  let table = [
+      ("/w/app", package("app", [path_dependency("geo", "/w/geo")])),
+      ("/w/geo", package("geo", [path_dependency("util", "/w/gone")])),
+    ]
+  expect_equal(
+      Err(
+          "dependency `geo`: dependency `util`: no `prism.pr` or `prism.toml` in /w/gone",
+        ),
+      dirs(on_table("/w/app", table, \() -> members("/w/app"))),
+    )
+
+test fn a_dependency_from_git_or_with_a_malformed_pin_is_refused() =
+  let asked = \(dep) -> dirs(on_table("/w/app", [("/w/app", package("app", [dep]))], \() -> members("/w/app")))
+  expect_equal([Err("dependency far requires a locked git release"), Err("dependency `far`: prism-core-hash-v2:ABCD is not a pin to a lowercase digest"), Err("dependency `far`: abcd is not a pin to a lowercase digest")], [
+      asked(git_dependency("far", "https://example.com/far", "v1")),
+      asked(pinned_dependency("far", "prism-core-hash-v2:ABCD")),
+      asked(pinned_dependency("far", "abcd")),
+    ])
+
+test fn a_pinned_package_is_unpacked_and_searched_last() =
+  let far = bundle("far", "ab12", [], "Far.Away")
+  let table = [
+      (
+          "/w/app",
+          package("app", [path_dependency("geo", "/w/geo"), pin("far", far)]),
+        ),
+      ("/w/geo", package("geo", [])),
+    ]
+  let files = [
+      ("/w/app/prism.lock", lock([("far", digest(far))])),
+      shelved("/w/app", far),
+    ]
+  let home = "/w/app/target/vendor/{digest(far)}"
+  expect_equal([Ok(Target("/w/app/src/main.pr", ["/w/geo/src", home])), Err("{home} gets Far/Away.pr")], [
+      on_shelf("/w/app", table, files, quiet, \() -> target("")),
+      on_shelf("/w/app", table, files, loud, \() -> target("")),
+    ])
+  expect_equal(
+      Ok(["/w/app/src", "/w/geo/src", home]),
+      on_shelf(
+          "/w",
+          table,
+          files,
+          quiet,
+          \() -> sources_near("/w/app/tests/t.pr"),
+        ),
+    )
+
+test fn a_pin_must_stand_in_the_lock_and_its_bundle_hash_to_it() =
+  let far = bundle("far", "ab12", [], "Far")
+  let other = bundle("far", "ab12", [], "Other")
+  let table = [("/w/app", package("app", [pin("far", far)]))]
+  let locked = ("/w/app/prism.lock", lock([("far", digest(far))]))
+  let built = \(files) -> dirs(on_shelf("/w/app", table, files, quiet, \() -> members("/w/app")))
+  expect_equal([Err("dependency `far` is not pinned in prism.lock"), Err("dependency `far` is pinned to {digest(other)} in prism.lock but {digest(far)} in the manifest"), Err("dependency `far` of `/w/app` wants {digest(far)}, which is not available offline: no bundle for it in a `vendor` directory"), Err("dependency `far` is pinned to {digest(far)}, but /w/app/vendor/{digest(far)}.bundle hashes to {digest(other)}"), Ok(["/w/app"])], [
+      built([shelved("/w/app", far)]),
+      built([
+          ("/w/app/prism.lock", lock([("far", digest(other))])),
+          shelved("/w/app", far),
+        ]),
+      built([locked]),
+      built([locked, ("/w/app/vendor/{digest(far)}.bundle", other)]),
+      built([locked, shelved("/w/app", far)]),
+    ])
+
+fn deep(runtime : String) : String = bundle("deep", runtime, [], "Deep")
+
+fn far(runtime : String) : String =
+  bundle("far", "ab12", [("deep", digest(deep(runtime)))], "Far")
+
+-- What a build of a package pinning `far` under `name` searches, `deep`
+-- having been bundled against `runtime`.
+fn seen(runtime : String, name : String) : Result(List(String), String) =
+  let table = [("/w/app", package("app", [pin(name, far(runtime))]))]
+  let files = [
+      ("/w/app/prism.lock", lock([(name, digest(far(runtime)))])),
+      shelved("/w/app", far(runtime)),
+      shelved("/w/app", deep(runtime)),
+    ]
+  on_shelf("/w/app", table, files, quiet, \() -> sources_near(""))
+
+test fn the_pins_of_a_bundle_are_followed_and_held_to_one_library() =
+  expect_equal([Ok(["/w/app/src", "/w/app/target/vendor/{digest(far("ab12"))}", "/w/app/target/vendor/{digest(deep("ab12"))}"]), Err("package `deep` was bundled against standard library cd34, but this build uses ab12; bundle it again with `prism pkg vendor deep <DIR>`"), Err("dependency `near` of `/w/app` wants {digest(far("ab12"))}, which holds package `far`")], [
+      seen("ab12", "far"),
+      seen("cd34", "far"),
+      seen("ab12", "near"),
+    ])
+
+test fn a_package_reached_by_path_is_not_also_pinned() =
+  let far = bundle("far", "ab12", [], "Far")
+  let table = [
+      (
+          "/w/app",
+          package("app", [
+              path_dependency("far", "/w/far"),
+              path_dependency("geo", "/w/geo"),
+            ]),
+        ),
+      ("/w/far", package("far", [])),
+      ("/w/geo", package("geo", [pin("far", far)])),
+    ]
+  expect_equal(
+      Err(
+          "package `far` is wanted at more than one pin: a local path, {digest(far)}",
+        ),
+      dirs(
+          on_shelf(
+              "/w/app",
+              table,
+              [shelved("/w/geo", far)],
+              quiet,
+              \() -> members("/w/app"),
+            ),
+        ),
+    )
+
+test fn a_target_is_a_package_a_file_in_one_or_a_loose_file() =
+  let table = [
+      ("/w/app", package("app", [path_dependency("geo", "/w/geo")])),
+      ("/w/geo", package("geo", [])),
+    ]
+  let aim = \(cwd, source) -> on_table(cwd, table, \() -> target(source))
+  expect_equal([Ok(Target("/w/app/src/main.pr", ["/w/geo/src"])), Ok(Target("/w/app/src/main.pr", ["/w/geo/src"])), Ok(Target("/w/app/tests/t.pr", ["/w/app/src", "/w/geo/src"])), Ok(Target("/w/loose/x.pr", [])), Ok(Target("src/Main.pr", [])), Err("no `prism.pr` or `prism.toml` in /w/loose")], [
+      aim("/w/app", ""),
+      aim("/w", "/w/app"),
+      aim("/w", "/w/app/tests/t.pr"),
+      aim("/w", "/w/loose/x.pr"),
+      aim("/w/loose", ""),
+      aim("/w", "/w/loose"),
+    ])
+
+test fn tests_see_the_package_above_them_and_its_dependencies() =
+  let table = [
+      ("/w/app", package("app", [path_dependency("geo", "/w/geo")])),
+      ("/w/geo", package("geo", [])),
+    ]
+  let seen = \(cwd, path) -> on_table(cwd, table, \() -> sources_near(path))
+  expect_equal([Ok(["/w/app/src", "/w/geo/src"]), Ok(["/w/app/src", "/w/geo/src"]), Ok([])], [
+      seen("/w/app", ""),
+      seen("/w", "/w/app/tests/t.pr"),
+      seen("/w", "/w/loose"),
+    ])
+
+test fn a_copy_keeps_the_paths_between_packages() =
+  let table = [
+      (
+          "/w/tools/app",
+          package("app", [path_dependency("llvm", "/w/kit/llvm")]),
+        ),
+      ("/w/kit/llvm", package("llvm", [])),
+    ]
+  let copy = \(dir) -> on_table("/w", table, \() -> kept(dir))
+  expect_equal([Ok([Kept("/w/tools/app", "tools/app", "/w/tools/app/prism.pr", "src", []), Kept("/w/kit/llvm", "kit/llvm", "/w/kit/llvm/prism.pr", "src", [])]), Ok([Kept("/w/kit/llvm", "", "/w/kit/llvm/prism.pr", "src", [])]), Ok([])], [
+      copy("/w/tools/app"),
+      copy("/w/kit/llvm"),
+      copy("/w/loose"),
+    ])
+
+test fn a_copy_carries_the_lock_and_the_bundles_each_package_serves() =
+  let far = bundle("far", "ab12", [], "Far")
+  let deep = bundle("deep", "ab12", [], "Deep")
+  let table = [
+      (
+          "/w/app",
+          package("app", [path_dependency("geo", "/w/geo"), pin("far", far)]),
+        ),
+      ("/w/geo", package("geo", [pin("deep", deep)])),
+    ]
+  let files = [
+      ("/w/app/prism.lock", lock([("far", digest(far))])),
+      shelved("/w/app", far),
+      shelved("/w/geo", deep),
+    ]
+  expect_equal(
+      Ok([
+          Kept("/w/app", "app", "/w/app/prism.pr", "src", [
+              "prism.lock",
+              "vendor/{digest(far)}.bundle",
+            ]),
+          Kept("/w/geo", "geo", "/w/geo/prism.pr", "src", [
+              "vendor/{digest(deep)}.bundle",
+            ]),
+        ]),
+      on_shelf("/w", table, files, quiet, \() -> kept("/w/app")),
+    )

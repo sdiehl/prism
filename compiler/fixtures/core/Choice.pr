@@ -1,0 +1,9 @@
+effect Choice
+  choose() : Bool
+
+fn main() =
+  let n =
+    handle if choose() then 17 else 25 with
+      choose() resume k => k(true) + k(false)
+      return x => x
+  println(n)

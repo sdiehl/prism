@@ -1,0 +1,245 @@
+-- | A step holds either the result or a suspended operation. The resume
+-- queue is persistent. Only the obligation to clean up a discarded
+-- continuation needs a mutable flag.
+import Lower.Drive (
+  done, pending, packet, chain, push, arrow, driver_entry, drive
+)
+import Lower.Terms (
+  Term, WordValue, WText, FailWith, ReadCell, WriteCell, MakeCell, RuntimeOp,
+  fields_named, IgnoreWord, ref, number, flag, unit, ret, tuple, bound, invoke,
+  closure, call, cond, binary, unpack, entry, select, alternative
+)
+
+let sequence_name = "$lower.sequence"
+
+let resume_name = "$lower.resume"
+
+let append_name = "$lower.append"
+
+-- prism_taq_uncons returns either an empty queue view or a head and tail.
+let more_name = "$lower.queue_cons"
+
+let queue_fields = 2
+
+-- | Nonempty view of the runtime continuation queue.
+pub let queue_layout = (more_name, 1, queue_fields)
+
+let cleanup_name = "$lower.ensure"
+
+let guard_name = "$lower.guard"
+
+-- | Suspend with an identity resumption and no cleanup debt.
+pub fn perform(id : Int, vs : List(WordValue), cleanup : Bool) =
+  pending(
+      number(id),
+      tuple(unit :: vs),
+      number(0),
+      unit,
+      if cleanup then closure([], done(unit)) else unit,
+    )
+
+-- | Attach a finalizer outside the handler boundary.
+pub fn ensure(a : Term, finalizer : WordValue) =
+  push(a, closure(["step"], call(cleanup_name, [ref("step"), finalizer])))
+
+-- | Distinguish helper contracts without exposing their internal names.
+pub type Helper
+  = Sequence
+  | ResumeQueue
+  | AppendQueue
+  | Ensure
+  | Guard
+
+-- | User functions have ordinary source parameters.
+pub fn helper(name) =
+  if name == sequence_name then
+    Some(Sequence)
+  elif name == resume_name then
+    Some(ResumeQueue)
+  elif name == append_name then
+    Some(AppendQueue)
+  elif name == cleanup_name then
+    Some(Ensure)
+  elif name == guard_name then
+    Some(Guard)
+  else
+    None
+
+let snoc = "TaqSnoc"
+
+let queue_concat = "TaqConcat"
+
+-- | Only these runtime operations produce a continuation queue.
+pub fn builds_queue(op) = op == snoc || op == queue_concat
+
+fn queue_op(name, args) = RuntimeOp(name, args)
+
+fn resume_with(answer) = call(resume_name, [answer, ref("resume")])
+
+fn resumed() = resume_with(ref("answer"))
+
+-- Handler boundaries wrap the captured segment as a single arrow. Only
+-- adjacent binds are joined, so frames cannot move across a prompt.
+fn wrap(skip, k, abort) =
+  bound(
+      queue_op(snoc, [unit, closure(["answer"], k)]),
+      "wrapped",
+      pending(ref("op"), ref("args"), skip, ref("wrapped"), abort),
+    )
+
+fn propagate(k, abort) = wrap(ref("skip"), k, abort)
+
+fn extend(op, next) =
+  bound(
+      queue_op(op, [ref("resume"), next]),
+      "combined",
+      pending(
+          ref("op"),
+          ref("args"),
+          ref("skip"),
+          ref("combined"),
+          ref("abort"),
+        ),
+    )
+
+-- | Deliver a packet to the same helper as a popped continuation frame.
+pub fn continue_packet(step, consumer) = call(sequence_name, [step, consumer])
+
+fn sequence_body() =
+  let k = ref("next")
+  packet(ref("step"), invoke(k, [ref("value")]), extend(snoc, k))
+
+-- Consume one arrow. If it suspends, splice the untouched suffix onto
+-- its new queue in constant time instead of replaying every pending bind.
+fn resume_body() =
+  let more = fields_named(more_name, ["arrow", "rest"])
+  bound(queue_op("TaqUncons", [ref("queue")]), "view", select(ref("view"), [
+      alternative(more, arrow()),
+      alternative(IgnoreWord, done(ref("answer"))),
+    ]))
+
+fn append_body() =
+  let rest = ref("remaining")
+  packet(
+      ref("step"),
+      call(resume_name, [ref("value"), rest]),
+      extend(queue_concat, rest),
+    )
+
+fn guarded(a, armed, fin) =
+  push(a, closure(["step"], call(guard_name, [ref("step"), armed, fin])))
+
+fn cleanup_body(guard : Bool) =
+  let fin = ref("finish")
+  let normal = chain(invoke(fin, []), "ignored", done(ref("value")))
+  let abandoned = closure([], ensure(invoke(ref("abort"), []), fin))
+  let later =
+    if guard then
+      guarded(resumed(), ref("armed"), fin)
+    else
+      ensure(resumed(), fin)
+  let run = packet(ref("step"), normal, propagate(later, abandoned))
+  -- Once resumed, this clause can never owe abandonment again. Test at
+  -- every suspension, including after a forwarded request comes back.
+  -- User finalizers are unconditional and never take this shortcut.
+  if guard then
+    bound(
+        ReadCell(ref("armed")),
+        "owed",
+        cond(ref("owed"), run, ret(ref("step"))),
+      )
+  else
+    run
+
+-- | Shared sequencing and unwinding code for the whole module.
+pub fn helpers(cleanup : Bool) =
+  let base = [
+      driver_entry(sequence_name, append_name),
+      entry(resume_name, ["answer", "queue"], resume_body()),
+      entry(append_name, ["step", "remaining"], append_body()),
+      entry(sequence_name, ["step", "next"], sequence_body()),
+      entry(cleanup_name, ["step", "finish"], cleanup_body(false)),
+    ]
+  if cleanup then
+    entry(guard_name, ["step", "armed", "finish"], cleanup_body(true)) :: base
+  else
+    base
+
+-- | A handler receives itself as an argument so a resumed continuation
+-- reinstalls this exact handler, without a self-referential heap cell.
+pub fn install(action : Term, complete : Term, dispatch : Term) =
+  let driver =
+    closure(["driver", "packet"], packet(ref("packet"), complete, dispatch))
+  push(action, closure(["initial"], bound(ret(driver), "loop", invoke(ref("loop"), [
+      ref("loop"),
+      ref("initial"),
+    ]))))
+
+-- | Invoke the original continuation and reinstall the exact same handler.
+pub fn resume_now(answer : WordValue) =
+  push(resume_with(answer), closure(["later"], invoke(ref("driver"), [
+      ref("driver"),
+      ref("later"),
+    ])))
+
+fn deep() = resume_now(ref("answer"))
+
+-- | Reinstall this handler on resumption of a forwarded request.
+pub fn forward(skip : WordValue) = wrap(skip, deep(), ref("abort"))
+
+-- | Test the resolved operation identity.
+pub fn matching(id : Int, yes : Term, no : Term) =
+  bound(
+      binary("Eq", ref("op"), number(id)),
+      "matches",
+      cond(ref("matches"), yes, no),
+    )
+
+-- | State clauses hand a transformer to the caller. Its intermediate
+-- return does not abandon the pending segment. A closed program without
+-- finalizers has no cleanup to perform on any abandonment.
+pub fn caught(params : List(String), k : String, body : Term, guard_abort : Bool) =
+  let enter =
+    if not(guard_abort) then
+      bound(ret(closure(["answer"], deep())), k, body)
+    else
+      let resume = closure(
+          ["answer"],
+          bound(WriteCell(ref("armed"), flag(false)), "ignored", deep()),
+        )
+      let abandon = closure(
+          [],
+          bound(
+              ReadCell(ref("armed")),
+              "owed",
+              cond(ref("owed"), invoke(ref("abort"), []), done(unit)),
+            ),
+        )
+      bound(
+          MakeCell(flag(true)),
+          "armed",
+          bound(ret(resume), k, guarded(body, ref("armed"), abandon)),
+        )
+  accept(params, enter)
+
+-- | Apply masks before entering either kind of operation clause.
+pub fn accept(params : List(String), enter : Term) =
+  let pass =
+    bound(binary("Sub", ref("skip"), number(1)), "less", forward(ref("less")))
+  bound(
+      binary("Eq", ref("skip"), number(0)),
+      "here",
+      cond(ref("here"), unpack(ref("args"), "pad" :: params, enter), pass),
+    )
+
+-- | Reject an operation that escapes the entry point.
+pub fn finish(action : Term) =
+  bound(
+      drive(action),
+      "packet",
+      packet(
+          ref("packet"),
+          ret(ref("value")),
+          FailWith(WText("unhandled operation")),
+        ),
+    )

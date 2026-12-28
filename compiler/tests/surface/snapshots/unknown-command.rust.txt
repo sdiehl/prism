@@ -1,0 +1,6 @@
+$ reference nosuch
+status Proc.Exited(1)
+stdout:
+
+stderr:
+IO Error[E7600]: No such file or directory (os error 2)

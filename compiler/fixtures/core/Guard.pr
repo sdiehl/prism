@@ -1,0 +1,11 @@
+fn allow_it(n : Int) =
+  println(n)
+  n > 1
+
+fn main() =
+  let x =
+    match Some(1) of
+      Some(y) if allow_it(y) => 0
+      Some(y) if allow_it(y + 1) => y + 41
+      _ => 3
+  println(x)

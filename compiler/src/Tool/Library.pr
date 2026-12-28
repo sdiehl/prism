@@ -1,0 +1,147 @@
+-- | A single ordered source inventory for documentation and indexing.
+import Frontend.Resolve (read_sources, Search, ModuleSource)
+import Frontend.Parser (parse_source_items)
+import Data.Foldable (any)
+import Driver.Worker (artifact_within)
+import Tool.Host (setting)
+import Tool.Sources (source_files)
+import Tool.Execution (scratch)
+import Tool.Package (Target, folder)
+import Data.String (str_slice, split, str_join, starts_with)
+import Data.List (map, filter, filter_map, append, reverse)
+import Data.Map (map_from_list_with)
+import Json (decode, JArr, JStr)
+
+-- | One source with its import name and paths on disk and within the library.
+pub type Source = Source {
+  name: String,
+  file: String,
+  relative: String,
+  raw: String
+}
+
+-- | Ordered sources and the worker settings used to resolve them.
+pub type Library = Library {
+  worker: String,
+  lib: String,
+  roots: List(String),
+  units: List(Source),
+  standard: Bool
+}
+
+fn unit(base : String, file : String) =
+  let prefix = "{base}/"
+  let rel =
+    if starts_with(prefix, file) then
+      str_slice(file, byte_len(prefix), byte_len(file))
+    else
+      file
+  let name = str_join(
+      ".",
+      split(ord('/'), str_slice(rel, 0, byte_len(rel) - byte_len(".pr"))),
+    )
+  Source { name = name, file = file, relative = rel, raw = read_file(file) }
+
+-- | Load the standard library, one project file or its whole source tree.
+pub fn library(standard, target : Target, many) =
+  let home = getenv("PRISM_HOME")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  if standard then
+    let base = "{lib}/std"
+    let files = source_files([base])?
+    let prelude = Source {
+      name = "Base",
+      file = "{lib}/prelude.pr",
+      relative = "prelude.pr",
+      raw = read_file("{lib}/prelude.pr")
+    }
+    Ok(
+        Library {
+          worker = worker,
+          lib = lib,
+          roots = [],
+          standard = true,
+          units = prelude :: map(\(file) -> unit(base, file), files)
+        },
+      )
+  elif not(file_exists(target.entry)) then
+    Err("no such source {target.entry}")
+  else
+    let base = folder(target.entry)
+    let files =
+      if many then
+        source_files([base])
+      else
+        Ok([target.entry])
+    let paths = files?
+    let items = map(\(file) -> unit(base, file), paths)
+    Ok(
+        Library {
+          worker = worker,
+          lib = lib,
+          roots = base :: target.roots,
+          standard = false,
+          units = items
+        },
+      )
+
+-- | Run the worker on a probe importing every non-prelude module.
+pub fn imported(lib : Library, mode) =
+  scratch() fn(dir)
+    let modules =
+      filter(\(m : Source) -> not(lib.standard && m.name == "Base"), lib.units)
+    let imports =
+      str_join("\n", map(\(m : Source) -> "import {m.name}", modules))
+    let file = "{dir}/LibraryProbe.pr"
+    write_file(file, "{imports}\nfn main() = ()\n")?
+    artifact_within(lib.worker, mode, file, lib.lib, lib.roots)
+
+fn signature(line) =
+  match decode(line) of
+    Ok(JArr([JStr(owner), JStr(name), JStr(sig), _])) =>
+      Some((owner, "{name} : {sig}"))
+    _ => None
+
+-- | Ask for all the installed modules in one worker invocation.
+pub fn signatures(lib : Library) =
+  let report = imported(lib, "reference")?
+  let rows = filter_map(signature, split(ord('\n'), report))
+  match rows of
+    [] => Err("no standard library signatures")
+    _ =>
+      let inputs = map(\(p) -> (fst(p), [snd(p)]), rows)
+      Ok(map_from_list_with(append, inputs))
+
+-- | Reuse the resolver's search order. Only project modules belong in the
+-- source projection. Unrelated neighbors and the standard library stay out.
+pub fn project_units(
+  file : String,
+  raw : String,
+  roots : List(String)
+) : Result(List(Source), String) ! {Env, FileSystem} =
+  let items = parse_source_items(raw)?
+  let lib = setting("PRISM_LIB", "{getenv("PRISM_HOME")}/lib")
+  let graph = read_sources(
+      (file, raw),
+      Search { library = lib, packages = roots },
+      items,
+      [],
+    )?
+  let imported_unit = \(triple) -> imported_unit_in(graph.modules, triple)
+  let units = filter_map(imported_unit, reverse(graph.files))
+  Ok(units)
+
+fn imported_unit_in(modules : List(ModuleSource), triple) =
+  let (key, path_name, text) = triple
+  if any(\(m : ModuleSource) -> m.path == key, modules) then
+    Some(
+        Source {
+          name = key,
+          file = path_name,
+          relative = path_name,
+          raw = text
+        },
+      )
+  else
+    None

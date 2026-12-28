@@ -1,0 +1,287 @@
+import Solve (Scheme)
+import Core.Evaluate (Datum)
+import Core (CoreFn, CoreSignature)
+-- Inference covers bodies. Imports and declaration headers have separate
+-- diagnostics so that a module with no functions cannot hide a failure.
+import Reports.Problem (Problem)
+import Data.List (..)
+import Data.Foldable (length)
+import Data.Map (map_from_list, map_insert, map_lookup, map_to_list)
+import Driver.Policy (Level, Route)
+import Syntax.Ast (..)
+
+-- | A live CEK value has both an inference scheme and a checked Core signature.
+pub type LiveBinding = LiveBinding { scheme: Scheme, signature: CoreSignature }
+
+-- | Inputs to an incremental query. Retained bodies belong to this declaration set.
+pub type LiveContext = LiveContext {
+  values: Map(String, Datum),
+  slots: Map(String, LiveBinding),
+  retained: Map(String, CoreFn),
+  mode: ReportMode,
+  deferred: Bool
+}
+
+-- | Whether a body checked, failed or used unsupported syntax.
+pub type Verdict
+  = Checked
+  | Rejected(String)
+  | Located(Problem)
+  | Skipped(String, String)
+  | MissingBinding(String)
+
+-- | The result for one declaration at a source offset.
+pub type Finding = Finding { name: String, offset: Int, verdict: Verdict }
+
+-- | Select the output of a frontend run.
+pub type ReportMode
+  = ParseOnly
+  | CheckOnly
+  | CheckJson
+  | CheckSlice(List(String))
+  | ShowTypes
+  | CheckCoverage
+  | ShowSchemes
+  | Interfaces
+  | Reference
+  | CheckProofs
+  | EmitCore
+  | SessionCore(Bool)
+  | SessionValue
+  | Identify(String)
+  | SemanticIndex(Bool)
+  | SemanticBundle(List((String, String)), List(String))
+  | TraceEffect(String, String)
+  | EmitTrace
+  | EmitPlan(Level, Bool)
+  | EmitOptimized
+  | EmitSelected(Level)
+  | AllocationSites(Level, Route)
+  | EmitNative(Level, Route, Bool)
+  | EmitMachine(Level, Route, Bool)
+  | CoreCoverage
+  | ObserveEntry
+  | DocCheck
+  | DocRun
+  | EmitHir
+  | DeferredRun(ReportMode)
+  | EmitBrowser
+  | RunExample
+  | StepRuler
+  | Timeline(String)
+  | ConfigProfile(String, String, Int, String, List((String, String)))
+  | ConfigRefusal(String, String, List((String, String)))
+  | EmitConfig
+  deriving (Eq)
+
+-- | Only the incremental checker consumes per-declaration interfaces.
+pub fn is_slice(mode : ReportMode) =
+  match mode of
+    CheckSlice(_) => true
+    _ => false
+
+-- | Whether a run links the program and elaborates it to Core.
+pub fn elaborates(mode : ReportMode) : Bool =
+  not(
+      mode == ParseOnly
+        || mode == CheckOnly
+        || mode == DocCheck
+        || mode == CheckJson
+        || is_slice(mode)
+        || mode == ShowTypes
+        || mode == CheckCoverage
+        || mode == ShowSchemes
+        || mode == CheckProofs
+        || mode == Interfaces
+        || mode == Reference,
+    )
+
+-- | Coverage and module errors for a single source file.
+pub type Audit = Audit {
+  schemes: List(String),
+  owner: String,
+  findings: List(Finding),
+  headers: List((String, Int, String)),
+  issues: List(String)
+}
+
+-- | Rendered output and whether it covers the requested input.
+pub type Report = Report {
+  scheme: Option(Scheme),
+  functions: List(CoreFn),
+  text: String,
+  complete: Bool
+}
+
+-- | Attach a verdict to the declaration that produced it.
+pub fn finding(d : Decl, verdict : Verdict) : Finding =
+  Finding { name = d.name, offset = d.span.lo, verdict = verdict }
+
+-- A type, effect or class contributes a header, not an inferred value.
+-- Keep its location visible without inflating the count of checked bodies.
+fn header(i : Item) : List((String, Int, String)) =
+  match i of
+    IData { name = n, span = pos, .. } => [(n, pos.lo, "data")]
+    IEffect { name = n, span = pos, .. } => [(n, pos.lo, "effect")]
+    IClass { name = n, span = pos, .. } => [(n, pos.lo, "class")]
+    IInstance { name = n, span = pos, .. } => [(n, pos.lo, "instance")]
+    IError { name = n, span = pos, .. } => [(n, pos.lo, "error")]
+    IEffAlias { name = n, span = pos, .. } => [(n, pos.lo, "effect alias")]
+    ISynonym { name = n, span = pos, .. } => [(n, pos.lo, "type alias")]
+    ICanonical { name = n, span = pos, .. } => [(n, pos.lo, "canonical")]
+    IStable { name = n, span = pos, .. } => [(n, pos.lo, "stable")]
+    IImport { .. } | IDecl { .. } | IPattern { .. } => []
+
+fn header_line(owner : String, h : (String, Int, String)) : String =
+  let (name, offset, kind) = h
+  "{owner}\t{name}\t{offset}\theader\t{kind}"
+
+fn body_count(i : Item) : Int =
+  match i of
+    IInstance { decls = ds, .. } => length(ds)
+    IDecl { .. } => 1
+    _ => 0
+
+fn patterns(i : Item) : List(Finding) =
+  match i of
+    IPattern { name = n, span = pos, .. } =>
+      [
+          Finding {
+            name = n,
+            offset = pos.lo,
+            verdict = Skipped("pattern", "pattern body inference unavailable")
+          },
+        ]
+    _ => []
+
+-- | Account for each body and preserve module errors.
+pub fn audit(
+  owner : String,
+  items : List(Item),
+  findings : List(Finding),
+  issues : List(String)
+) : Audit =
+  let expected = foldl(\(n, i) -> n + body_count(i), 0, items)
+  let actual = length(findings)
+  let errors =
+    if expected == actual then
+      issues
+    else
+      Cons("expected {expected} declarations, saw {actual}", issues)
+  Audit {
+    schemes = [],
+    owner = owner,
+    headers = concat_map(header, items),
+    findings = append(findings, concat_map(patterns, items)),
+    issues = errors
+  }
+
+type Counts = Counts { checked: Int, rejected: Int, skipped: Int, errors: Int }
+
+fn add(c : Counts, f : Finding) : Counts =
+  match f.verdict of
+    Checked => { c | checked = c.checked + 1 }
+    Rejected(_) | Located(_) => { c | rejected = c.rejected + 1 }
+    Skipped(_, _) | MissingBinding(_) => { c | skipped = c.skipped + 1 }
+
+fn counts(m : Audit) : Counts =
+  foldl(
+      add,
+      Counts {
+        checked = 0,
+        rejected = 0,
+        skipped = 0,
+        errors = length(m.issues)
+      },
+      m.findings,
+    )
+
+fn combine(a : Counts, b : Counts) : Counts =
+  Counts {
+    checked = a.checked + b.checked,
+    rejected = a.rejected + b.rejected,
+    skipped = a.skipped + b.skipped,
+    errors = a.errors + b.errors
+  }
+
+fn summary(name : String, c : Counts) : String =
+  let total = c.checked + c.rejected + c.skipped
+  "{name}\t{c.checked}\t{c.rejected}\t{c.skipped}\t{total}\t{c.errors}"
+
+fn detail(owner : String, f : Finding) : String =
+  let key = "{owner}\t{f.name}\t{f.offset}"
+  match f.verdict of
+    Checked => "{key}\tchecked\t"
+    Located(p) => "{key}\trejected\t{p.message}"
+    Rejected(msg) => "{key}\trejected\t{msg}"
+    MissingBinding(n) => "{key}\tskipped\tmissing binding {n}"
+    Skipped(kind, msg) => "{key}\tskipped\t{kind}: {msg}"
+
+fn details(m : Audit) : List(String) =
+  append(
+      map(\(msg) -> "{m.owner}\t-\t-\terror\t{msg}", m.issues),
+      append(
+          map(\(h) -> header_line(m.owner, h), m.headers),
+          map(\(f) -> detail(m.owner, f), m.findings),
+        ),
+    )
+
+fn bump(index : Map(String, Int), key : String) : Map(String, Int) =
+  match map_lookup(key, index) of
+    None => map_insert(key, 1, index)
+    Some(n) => map_insert(key, n + 1, index)
+
+fn reason(index : Map(String, Int), f : Finding) : Map(String, Int) =
+  match f.verdict of
+    Checked => index
+    Rejected(_) | Located(_) => bump(index, "rejected")
+    MissingBinding(_) => bump(index, "missing binding")
+    Skipped(kind, _) => bump(index, kind)
+
+fn reasons(index : Map(String, Int), m : Audit) : Map(String, Int) =
+  foldl(reason, index, m.findings)
+
+fn blocker(index : Map(String, Int), f : Finding) : Map(String, Int) =
+  match f.verdict of
+    MissingBinding(name) => bump(index, name)
+    _ => index
+
+fn blocked(index : Map(String, Int), m : Audit) : Map(String, Int) =
+  foldl(blocker, index, m.findings)
+
+-- | Render per-module counts followed by the combined totals.
+pub fn render_coverage(modules : List(Audit)) : Report =
+  let rows = map(counts, modules)
+  let totals = foldl(
+      combine,
+      Counts { checked = 0, rejected = 0, skipped = 0, errors = 0 },
+      rows,
+    )
+  let breakdown = map(\(p) -> summary(fst(p).owner, snd(p)), zip(modules, rows))
+  let causes = map_to_list(foldl(reasons, map_from_list([]), modules))
+  let labels = map(\(p) -> "{fst(p)}\t{snd(p)}", causes)
+  let bindings = map_to_list(foldl(blocked, map_from_list([]), modules))
+  let blockers = map(\(p) -> "{fst(p)}\t{snd(p)}", bindings)
+  let lines = concat_map(\(xs) -> xs, [
+      ["Module\tDeclaration\tByte\tStatus\tReason"],
+      concat_map(details, modules),
+      ["", "Missing binding\tDirect failures"],
+      blockers,
+      ["", "Reason\tCount"],
+      labels,
+      ["", "Module\tChecked\tRejected\tSkipped\tTotal\tErrors"],
+      breakdown,
+      [summary("TOTAL", totals)],
+    ])
+  Report {
+    scheme = None,
+    functions = [],
+    text = string_of_buf(foldl(append_line, buf_empty(), lines)),
+    complete = totals.rejected + totals.skipped + totals.errors == 0
+  }
+
+fn append_line(buf : Buf, line : String) : Buf =
+  if buf_len(buf) == 0 then
+    buf_append_str(buf, line)
+  else
+    buf_append_str(buf_append_str(buf, "\n"), line)

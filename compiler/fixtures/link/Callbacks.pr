@@ -1,0 +1,7 @@
+import Data.List (map)
+
+fn main() =
+  let xs = [(40, 2)]
+  let first = map(Some, map(fst, xs))
+  let second = map(snd, xs)
+  println(match (first, second) of { (Some(a) :: _, b :: _) => a + b, _ => 0 })

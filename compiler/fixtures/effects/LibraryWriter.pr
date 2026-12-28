@@ -1,0 +1,9 @@
+import Control.Writer (Writer, tell, exec_writer)
+
+fn write_two() : Unit ! {Writer(Int)} =
+  tell(4)
+  tell(2)
+
+fn main() =
+  let xs = exec_writer(write_two)
+  println(match xs of { a :: b :: _ => a * 10 + b, _ => 0 })

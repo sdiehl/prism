@@ -1,0 +1,12 @@
+-- | Dictionary arguments are thunks. Follow their calls too when linking
+-- the transitive closure of imported methods.
+import Core (..)
+import Data.Traversal (collect_map)
+
+-- | Collect static call targets for linking.
+pub fn direct_calls(c : Comp) : List(String) = collect_map(call_target, c)
+
+fn call_target(c : Comp) : Option(String) =
+  match c.node of
+    Direct(name, _, _, _, _) => Some(name)
+    _ => None

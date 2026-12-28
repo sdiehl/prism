@@ -1,0 +1,12 @@
+type Tree = Leaf(Int) | Node(List(Tree)) deriving (Traverse)
+
+fn step(t : Tree) =
+  match t of
+    Leaf(n) =>
+      println(n)
+      Leaf(n + 1)
+    other => other
+
+fn main() =
+  let t = traverse_children(Node([Leaf(10), Leaf(30)]), step)
+  println(match t of { Node(Leaf(a) :: Leaf(b) :: _) => a + b, _ => 0 })

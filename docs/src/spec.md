@@ -11,7 +11,7 @@ Prism is a strict, impure functional language in the ML family whose type system
 
 ## 1. Introduction {#introduction}
 
-A Prism program is a set of modules, each a file of declarations. The surface language elaborates to a strict, **call-by-push-value** core ([Levy, 2004](bibliography.md#levy-2004)) in **A-normal form** (the companion [Compiler](./compiler.md) document), compiles to native code through LLVM or the optional MLIR backend, and is managed by **deterministic reference counting** rather than a garbage collector.
+A Prism program is a set of modules, each a file of declarations. Evaluation is strict. The [compiler chapter](./compiler.md) explains how Prism makes the order of evaluation explicit using a **call-by-push-value** calculus ([Levy, 2004](bibliography.md#levy-2004)) in **A-normal form**.
 
 Three things distinguish Prism from its ML and Haskell ancestors. It is **strict**, with laziness opt-in through thunks over a [call-by-push-value](./compiler.md#the-core-calculus) core, so evaluation and effect order are left to right and explicit. Side effects are inferred as extensible **effect rows** ([effects and handlers](#effects-and-handlers)) that combine structurally across calls instead of through **monads** and track both observability and **capability effects** ([capability effects and IO](#capability-effects-and-io)): an operation handled inside a function does not appear in its type, so internally effectful code is reused as pure, and a function that reads the outside world names the part it reads (`Console`, `FileSystem`, `Random`, `Entropy`, `Env`, `Clock`) rather than a blanket `IO`. The same reference-count discipline both frees memory and performs **fully-in-place (FBIP) update** ([declarations and programs](#declarations-and-programs)), compiling record updates and derived setters to in-place writes on uniquely owned values (those that a reference count proves have no other live reference; see [reference counting and FBIP reuse](./compiler.md#reference-counting-and-fbip-reuse)). Beyond these, the language provides isolated **fibers** through handlers, failure as ordinary typed control flow, record and replay of a program's interaction with the world over the capability effects ([record and replay](#record-and-replay)), derived lenses and use-site **optic paths** for deeply nested structure traversal and update ([optic paths](#optic-paths)), fusing stream combinators ([streams](#streams)), **unboxed types** ([unboxed products](#unboxed-products)), and checked **usage contracts** on closures ([coeffects](#usage-and-resource-annotations)).
 
@@ -25,9 +25,13 @@ This specification proceeds in dependency order: notation, lexical structure, gr
 
 Every observable behavior is a pure function of the source and the pinned input trace. Host failures fall outside this guarantee. They include out-of-memory failure, process termination by the host, stack exhaustion, a full disk and external timeouts.
 
-The compiler must still preserve stack safety. If one lowering runs within the available stack, switching [tiers](https://github.com/sdiehl/prism/blob/main/tests/native/tier_cross.rs) or optimization levels must not cause stack exhaustion.
+Stack safety is still a requirement. If a computation fits on the available stack, changing the lowering, effect convention or optimization level must preserve that property. See [verification](compiler.md#verification) for how we test it.
 
-The interpreter cannot predict native resource use. Use [bounded-stack tests and native counters](https://github.com/sdiehl/prism/blob/main/tests/native/perf_gate.rs) for allocations (`PRISM_ALLOC_STATS`), reference counts (`PRISM_RC_STATS`) and reuse (`PRISM_REUSE_STATS`). [`PRISM_CHECK_LEAKS`](https://github.com/sdiehl/prism/blob/main/tests/support/mod.rs#L1456) reports live cells at exit. See the [threat model](compiler.md#threat-model) for execution boundaries.
+#### Conformance
+
+Give a program the same inputs twice. What can you tell about which run was which? You can look at the result, the order and contents of its observable effects, the bytes it writes and how it finishes, including an exit status or a fault. All of those must agree. Changing the backend, effect convention or optimization level cannot change the answer.
+
+The time it took, the number of allocations and the names of temporary variables are a different matter. If the program asks a clock how long it took, the clock's reply is itself an input. See [record and replay](#record-and-replay).
 
 ## 2. Notation {#notation}
 
@@ -512,11 +516,11 @@ At a function arrow the value's effect row is made _equal_ to the expected one b
 
 ### 6.7 Integer Arithmetic and Division {#integer-arithmetic}
 
-The arithmetic operators `+`, `-`, `*`, `/`, and `%` spell integer arithmetic here through the [numerical tower](#numerical-tower)'s `Int`, `I64`, and `U64` instances; `^` is [exponentiation](#exponentiation). On `Int` they are arbitrary precision: a sum, product, or difference is exact and never overflows, promoting a machine-word result to a bignum on demand.[^int-never-overflow] This section states the two facts that arithmetic on `Int` cannot state by its type alone: how division rounds, and what division by zero does. Both are identical on the interpreter and native backends, a corollary of the determinism contract and pinned by the parity corpus.
+The arithmetic operators `+`, `-`, `*`, `/`, and `%` spell integer arithmetic here through the [numerical tower](#numerical-tower)'s `Int`, `I64`, and `U64` instances. `^` is [exponentiation](#exponentiation). On `Int` they are arbitrary precision. A sum, product, or difference is exact and never overflows, promoting a machine-word result to a bignum on demand.[^int-never-overflow] This section states the two facts that arithmetic on `Int` cannot state by its type alone, namely how division rounds, and what division by zero does.
 
 [^int-never-overflow]: "Never overflows" holds in the manner of most sweeping assurances: the number grows another limb instead of wrapping, and keeps growing, right up until it meets the finite quantity of memory the machine actually has, at which point the arithmetic ends the ordinary way and takes the process with it.
 
-Division truncates toward zero and remainder takes the sign of the dividend. That is, `/` discards the fractional part by rounding toward zero rather than toward negative infinity, and `a % b` has the sign of `a` (or is zero), so the identity `a == (a / b) * b + (a % b)` holds for every non-zero `b`.[^div-signs] This is truncated division, the semantics of C99, Rust, and the hardware division instruction both native backends emit.
+Division truncates toward zero and remainder takes the sign of the dividend. That is, `/` discards the fractional part by rounding toward zero rather than toward negative infinity, and `a % b` has the sign of `a` (or is zero), so the identity `a == (a / b) * b + (a % b)` holds for every non-zero `b`.[^div-signs]
 
 [^div-signs]: The four sign combinations make the rule concrete: `7 / 2` and `(-7) / (-2)` are `3`, while `(-7) / 2` and `7 / (-2)` are `-3`; `7 % 3` and `7 % (-3)` are `1`, while `(-7) % 3` and `(-7) % (-3)` are `-1`.
 
@@ -524,9 +528,9 @@ Division truncates toward zero and remainder takes the sign of the dividend. Tha
 {{#include ../../tests/cases/run/num_int_div.pr}}
 ```
 
-Floored division, where `/` rounds toward negative infinity and `%` (the Euclidean-adjacent modulus) takes the sign of the divisor, was considered and declined. Two reasons decide it. The fixed-width lanes are the constraint: `/` and `%` on `I64` and `U64` are the machine's truncating division, and an `Int` operator whose meaning diverged from the lane it shares a spelling with would split the integer family into two rounding rules a reader must track by type. And the determinism contract wants one rule across every lane, the interpreter, and both native backends rather than a surface convenience that the hardware does not compute; a caller who wants a floored or Euclidean modulus writes it once over these primitives (`((a % b) + b) % b` for a non-negative residue) rather than having the language pick a second, silently different `%`.
+Why not round down? You'd then have to remember which way division rounds every time you switched integer types. All the integer types use the same rule. If you want a non-negative residue for a positive modulus `b`, write `((a % b) + b) % b` in `Int`.
 
-Division or remainder by zero is the one partial case of integer arithmetic. It is a runtime fault: the program halts immediately with exit status 1 and exactly `fatal: division by zero` on standard error, byte-identical on the interpreter and both native backends, on both `Int` and the fixed-width lanes. It is not a value, and unlike the recoverable `fail()` of [errors and failure](#errors-and-failure) it is not routed through an effect and cannot be caught; it aborts the run the way an unrecoverable `error(code)` does. Every other integer operation is total.
+Division or remainder by zero is a runtime fault on `Int` and the fixed-width lanes. The program halts immediately with exit status 1 and exactly `fatal: division by zero` on standard error. No handler can catch it. For a recoverable alternative, use checked arithmetic.
 
 The fixed-width lanes wrap rather than fault or promote ([fixed-width integers](#fixed-width-integers)): `+`, `-`, and `*` on `I64` and `U64` are two's-complement modular arithmetic, so adding one to `I64_MAX` wraps to `I64_MIN` and adding one to `U64_MAX` yields `0`.[^fixed-div-edge] Unary minus follows the same wrap on the fixed-width lane, so `-x` on `I64` is the two's-complement negation and `-I64_MIN` is `I64_MIN`. `Int`, being a bignum, has no such edge: negation and division there are always exact.[^register]
 
@@ -555,7 +559,7 @@ Instances cover `I64`, `U64`, and `Int`; the checked narrowings `int_to_i64` and
 
 [^u64-wrapping-neg]: `wrapping_neg` on `U64` is that same two's-complement wrap the lane's other operations use, so `wrapping_neg(0)` is `0` and `wrapping_neg(x)` is `U64_MAX - x + 1` for a nonzero `x`, rather than a fault or a rejection; the unsigned lane simply has no non-wrapping negation to prefer.
 
-The families are not independent definitions that happen to line up; each fixed-width operation is computed once in the exact `Int` lane and then narrowed three ways, so the laws hold by construction and are pinned on the interpreter and both native backends. For a lane bounded by `[lo, hi]`, `checked_op(x, y)` is `Some(wrapping_op(x, y))` when the exact result lies in range and `None` otherwise; `overflowing_op(x, y)` is `(wrapping_op(x, y), flag)` with `flag` true iff `checked_op(x, y)` is `None`; and `saturating_op(x, y)` is that same wrapped value when it is in range, and otherwise the crossed bound, `hi` on overflow above (`I64` max or `U64` max) and `lo` below (`I64` min or `0`).[^checked-edges] Division and remainder inside a `checked_*` follow the truncating rule of [integer arithmetic](#integer-arithmetic). The `Int` instance is the degenerate case that keeps the class total rather than vacuous: unbounded, so `wrapping_*` and `saturating_*` are the identity, `overflowing_*` always flags `false`, and only a zero divisor turns a `checked_*` into `None`.
+Start with the exact mathematical result and narrow it to the lane in question. For a lane bounded by `[lo, hi]`, `checked_op(x, y)` is `Some(wrapping_op(x, y))` when the exact result lies in range and `None` otherwise. `overflowing_op(x, y)` is `(wrapping_op(x, y), flag)` with `flag` true iff `checked_op(x, y)` is `None`. `saturating_op(x, y)` is that same wrapped value when it is in range, and otherwise the crossed bound, `hi` on overflow above (`I64` max or `U64` max) and `lo` below (`I64` min or `0`).[^checked-edges] Division and remainder inside a `checked_*` follow the truncating rule of [integer arithmetic](#integer-arithmetic). The `Int` instance is the degenerate case that keeps the class total rather than vacuous. It is unbounded, so `wrapping_*` and `saturating_*` are the identity, `overflowing_*` always flags `false`, and only a zero divisor turns a `checked_*` into `None`.
 
 [^checked-edges]: The overflow cases follow the primitives exactly: `checked_add(I64_MAX, 1)` is `None` while `saturating_add(I64_MAX, 1)` is `I64_MAX`; `checked_neg(I64_MIN)` and `checked_div(I64_MIN, -1)` are `None`, the two signed edges where the exact result escapes the lane; and `checked_sub` on `U64` is `None` on any unsigned underflow, with `checked_neg` there `Some(0)` only for `0`.
 
@@ -565,7 +569,7 @@ The families are not independent definitions that happen to line up; each fixed-
 
 ### 6.8 Floating-Point Arithmetic {#floating-point}
 
-`Float` is an IEEE-754 double. Its arithmetic and comparison operators are the plain `+`, `-`, `*`, `/`, `%`, `==`, `/=`, `<`, `<=`, `>`, and `>=` through the [numerical tower](#numerical-tower). There is no implicit coercion between `Int` and `Float`, so a mixed expression is a type error resolved by an explicit `to_float` ([exponentiation](#exponentiation)). Floating-point arithmetic is where a language most often becomes tier-dependent, because a fused multiply-add, an extended-precision register, or a differently rounded library call changes a low bit. Prism forbids that: every float operation follows one rounding rule and one set of special-value rules, and the interpreter and both native backends agree bit for bit, pinned by the parity corpus and, for the printer, by a dedicated formatter oracle.
+`Float` is an IEEE-754 double. Its arithmetic and comparison operators are the plain `+`, `-`, `*`, `/`, `%`, `==`, `/=`, `<`, `<=`, `>`, and `>=` through the [numerical tower](#numerical-tower). There is no implicit coercion between `Int` and `Float`, so a mixed expression is a type error resolved by an explicit `to_float` ([exponentiation](#exponentiation)). Floating-point arithmetic is where a language most often becomes tier-dependent, because a fused multiply-add, an extended-precision register, or a differently rounded library call changes a low bit. All routes must follow the same rounding and special-value rules, down to the last bit.
 
 The rounding contract is round to nearest, ties to even, the IEEE-754 default, applied to every arithmetic operation with no fused or wider-than-double intermediate. This is the single rule the language commits to, and it is why `0.1 + 0.2` is `0.30000000000000004` and `1.0 / 3.0` is `0.3333333333333333` identically everywhere: the result is the correctly rounded double, not an artifact of an evaluation order or a backend.
 
@@ -573,9 +577,9 @@ Float division never faults. Where integer `/` by zero aborts, Float `/` by zero
 
 [^nan-home]: `nan` is the one value with no route home: every operation applied in the hope of repairing it only propagates it further, and it declines to be equal even to itself, a solitude most values are spared having to contemplate.
 
-Signed zero is observable. `0.0` and `-0.0` are distinct values that compare equal (`0.0 == -0.0` is `true`) yet are distinguished by any operation that reads the sign bit: `1.0 / 0.0` is `inf` while dividing by negative zero is `-inf`.[^signed-zero-neg] Comparisons follow IEEE unordered semantics for `nan`: `nan` is equal to nothing including itself, so `nan == nan` is `false` and `nan /= nan` is `true`, and every ordering against `nan` (`nan < x`, `nan > x`) is `false`. The program below exercises each of these on the interpreter and native backends.
+Signed zero is observable. `0.0` and `-0.0` are distinct values that compare equal (`0.0 == -0.0` is `true`) yet are distinguished by any operation that reads the sign bit: `1.0 / 0.0` is `inf` while dividing by negative zero is `-inf`.[^signed-zero-neg] Comparisons follow IEEE unordered semantics for `nan`: `nan` is equal to nothing including itself, so `nan == nan` is `false` and `nan /= nan` is `true`, and every ordering against `nan` (`nan < x`, `nan > x`) is `false`. The program below exercises each of these cases.
 
-[^signed-zero-neg]: Unary minus on a `Float` is a genuine sign flip, not a subtraction from zero, so `-(0.0)` is `-0.0` (a subtraction `0.0 - 0.0` would give `+0.0`) and `-(-0.0)` is `0.0`; the sign flip is bit-identical on the interpreter and both native backends.
+[^signed-zero-neg]: Unary minus on a `Float` is a genuine sign flip, not a subtraction from zero, so `-(0.0)` is `-0.0` (a subtraction `0.0 - 0.0` would give `+0.0`) and `-(-0.0)` is `0.0`.
 
 ```prism
 {{#include ../../tests/cases/run/num_float_ieee.pr}}
@@ -585,11 +589,11 @@ Printing is owned by the canonical `Float` formatter and not respecified here; t
 
 #### 6.8.1 Elementary Functions and Conversions {#elementary-functions}
 
-The elementary functions are owned the same way the arithmetic is. Rather than call whatever `libm` the platform links, Prism vendors one implementation of the double-precision math library: native code and the host interpreter call the identical compiled symbols, so a transcendental there is a consequence of in-repo code, not of a system library's rounding.[^fp-contract] The browser-only WebAssembly interpreter has no C link step and uses the pure-Rust `libm` fallback; that resident path is deterministic but may differ from the native result by about one ULP for some transcendentals.
+Moving a program to another machine shouldn't change the low bit of `sin(x)`. Each elementary function has a pinned result for a given input. The same arithmetic rules apply inside the function as outside it.[^fp-contract]
 
-[^fp-contract]: The determinism flag that makes this hold at the lowest bit is floating-point contraction disabled everywhere (`-ffp-contract=off`), so no fused multiply-add fuses `a*b+c` on one platform and not another, in ordinary arithmetic or inside these functions.
+[^fp-contract]: Multiplication followed by addition rounds twice. A fused multiply-add rounds once. An implementation may fuse the two only when it preserves the specified result.
 
-The accuracy statement is deliberately modest and honest: the contract is **determinism, not correct rounding**. Except for the exact operations below, each function is a deterministic faithful approximation, bit-for-bit identical on the host interpreter and both native backends and across native platforms, but not guaranteed to be the correctly rounded double of the true real result. Correctly-rounded transcendentals (the table-maker's-dilemma problem) are an explicit non-goal; what the language guarantees is that a target produces its pinned result consistently, with native parity covered by the conformance corpus over the hard cases (subnormals, the extremes, argument reduction near multiples of pi/2, signed zero, `nan`, and the infinities) and a deterministic bulk sweep.
+This is a promise about reproducibility. Correct rounding is a stronger claim. Except for the exact operations below, the elementary functions give deterministic, faithful approximations. The distinction matters for hard cases such as argument reduction near a multiple of π/2.
 
 | Class       | Family                | Functions and rule                                                             |
 | ----------- | --------------------- | ------------------------------------------------------------------------------ |
@@ -608,7 +612,7 @@ The exact operations are correctly rounded or integer-valued by IEEE-754 and the
 
 [^elem-domains]: Domains and special values follow the usual conventions and propagate IEEE special values: a `nan` argument yields `nan`; `asin` and `acos` are `nan` outside `[-1, 1]`; `sqrt` of a negative is `nan`; `ln`, `log2`, `log10` are `-inf` at `0` and `nan` below it; `atan2` and `hypot` are defined on the whole plane; and every function is total (none faults), so like the operators they add no failure edge to an effect row.
 
-The `Int`/`Float` conversions pin their rounding once, identically on the host interpreter and both native backends:
+The following rules fix how each conversion between `Int` and `Float` rounds.
 
 | Direction   | Function     | Rounding rule                          |
 | ----------- | ------------ | -------------------------------------- |
@@ -619,7 +623,7 @@ The `Int`/`Float` conversions pin their rounding once, identically on the host i
 
 The three Float-to-`Int` conversions differ only in the rounding applied before the common conversion step.[^float-to-int-cast]
 
-[^float-to-int-cast]: All three then apply one saturating cast: a value beyond the signed 64-bit range clamps to that range's endpoint, and `nan` converts to `0`, matching the interpreter's semantics exactly (both native backends use the saturating conversion, never the undefined-on-overflow one). A result that exceeds the tagged-immediate range becomes a bignum `Int`, so `truncate(1e300)` is the saturated `9223372036854775807` on the interpreter and native backends rather than a wrapped low word.
+[^float-to-int-cast]: All three conversions saturate at the endpoints of the signed 64-bit range and convert `nan` to `0`. The result has type `Int`, so `truncate(1e300)` is `9223372036854775807` even if it takes a bignum to hold it.
 
 #### 6.8.2 The Numerical Tower {#numerical-tower}
 
@@ -1202,7 +1206,7 @@ k : (q) -> answer ! residual(handle c with partial h)
 
 The answer type is shared by the return clause and every operation clause. When the return clause is omitted, the answer type is the handled body's own result type rather than a fresh variable, so a handler that names no return can never be generalized into a scheme its clauses do not support. The residual row is the least row satisfying the body-subtraction rule and all clause-effect constraints; this is the same open-row unification used by higher-order handlers, not a default to the empty row.
 
-Forwarding has the same observable behavior in the interpreter and in compiled code. When an outer handler resumes a forwarded operation, the trace records the operation, the outer handler taking it, the resumption and the return clause in that order. This holds whether the compiler passes evidence directly, threads an accumulator or stores a continuation.
+When an outer handler resumes a forwarded operation, the trace records the operation, the outer handler taking it, the resumption and the return clause in that order.
 
 The observation trace excludes host resource limits and step budgets. A tail resumption in a handled loop must run without growing the native stack on each iteration, including when an inner handler forwards the operation. A non-tail resumption has work waiting after it returns and can require space for each pending call, just like ordinary non-tail recursion.
 
@@ -1271,37 +1275,11 @@ This is the explicit half of the coherence story, and it closes statically. The 
 
 A `var` mutates, yet the function holding it stays pure. `fib_iter` below updates two locals in a loop but has type `(Int) -> Int` with an empty row, so it is accepted where only a pure function is allowed. Prism has no mutation primitive; `var` is sugar over the effect system.
 
-A `var x := e` desugars to a private two-operation effect (a get and a set); each read of `x` becomes a perform of get, each `x := v` a perform of set. In the same pass, a handler that threads the value as a hidden parameter is wrapped around the block. That handler discharges the get and set labels ([observability](#observability)), so they never reach the function's type: the state is implemented but not observable. Because an escape analysis (below) has proved the state never leaves its block, effect lowering then erases the whole handler to a mutable cell, turning each get into a cell read and each set into a cell write, and the loop into a constant-stack loop, so the lowered code allocates nothing per iteration.
-
-{{#tabs }}
-
-{{#tab name="Source" }}
+You can read `var x := e` as installing a private handler with two operations. A read asks for the current value. An assignment replaces it. The surrounding block answers both requests, so neither appears in the function's row. See [local mutation in the compiler](compiler.md#local-mutation-in-core) for the translation.
 
 ```prism
 {{#include ../examples/var_fib.pr}}
 ```
-
-{{#endtab }}
-
-{{#tab name="Core" }}
-
-```text
-{{#include ../examples/var_core_effect.txt}}
-```
-
-{{#endtab }}
-
-{{#tab name="Lowered" }}
-
-```text
-{{#include ../examples/var_lowered.txt}}
-```
-
-{{#endtab }}
-
-{{#endtabs }}
-
-The two tabs are the compiler's own dumps: **Core** (`prism dump core`) is the elaborated form, where each `var` has become a private two-operation `State` effect (`do get@a@0` / `do set@a@0`) wrapped in a value-threading handler, one nested handler per `var`; **Lowered** (`prism dump lowered`) is after effect lowering, where the escape check has let those handlers collapse to a mutable cell (`ref_new` / `ref_get` / `ref_set`) and the loop to a constant-stack `repeat`. The get/set effect never reaches the function's type, so `fib_iter` stays pure.
 
 An escape analysis keeps the purity honest: the compiler rejects any closure or returned value that would carry the var out of its block, so the state cannot outlive its handler.
 
@@ -1459,7 +1437,7 @@ The example below is the whole discipline on one page. Two fibers `sleep` and re
 
 ### 8.12 Capability-Based Sandboxing {#capability-based-sandboxing}
 
-Because a function's row records exactly which capabilities it exercises and a handler is what discharges a capability, a `handle` block that installs a restricted set of handlers is a sandbox: a sub-computation it runs can perform only the operations those handlers answer. A function given no `Async` handler in scope cannot spawn a fiber; a function whose row lacks `FileSystem` cannot read a file; a computation run under a world handler that stubs `read_file` to a fixed value cannot reach the real filesystem no matter what it calls, because the only interpreter for that operation in scope is the stub.
+Because a function's row records exactly which capabilities it exercises and a handler is what discharges a capability, a `handle` block that installs a restricted set of handlers is a sandbox. A sub-computation it runs can perform only the operations those handlers answer. A function given no `Async` handler in scope cannot spawn a fiber. A function whose row lacks `FileSystem` cannot read a file. A computation run under a world handler that stubs `read_file` to a fixed value cannot reach the real filesystem no matter what it calls, because the only handler for that operation in scope is the stub.
 
 Anything the sandbox does not discharge is not ambient background authority it might reach anyway, it is a label left in the row that some enclosing handler must still answer, and if none does the program does not type. This is **object-capability security** recovered from the effect row at no additional cost: authority is precisely the set of handlers in scope, it is delegated by passing a thunk into a handler rather than by granting an ambient permission, and it is attenuated by nesting a sub-computation inside a narrower handler that intercepts or denies operations before any outer one sees them.
 
@@ -1493,9 +1471,9 @@ The two pieces fit together in a few lines: `roll` is `replayable` because it re
 
 ### 8.14 Lineage {#lineage}
 
-Record and replay pins a run; lineage explains one. A run recorded with a `--lineage` sidecar carries, beside the replay trace, a typed account of everything that produced its output, so an artifact can be asked why it exists after the source, inputs, and environment are gone. `prism run p.pr --record run.replay --lineage run.prl -- args` writes both: the `.replay` trace ([record and replay](#record-and-replay)) and a `.prl` sidecar. `--lineage` requires `--record`, because the sidecar names the trace it explains.
+Replay lets us repeat a run. Lineage lets us ask what went into the answer. When you record a run with `--lineage` you get a second file beside the replay trace. Give it a `.prl` extension so the tools recognize it as a lineage sidecar.
 
-The sidecar names the source, Std, and package roots (content-addressed, [content-addressed core](./compiler.md#content-addressed-core)); the full compiler identity (version, hash scheme, target, backend, optimizer surface, and every behavior-affecting flag); the invocation's `argv`; each environment read; each input file by content digest and byte length; any file the run wrote; the stdout digest; and the replay trace digest, recorded as a relation so verification reads the graph rather than a filesystem convention. It records observations of the world, not the world: an input file is named by the hash of the bytes read, never by trusting the file still on disk.[^unreliable-disk]
+The sidecar connects the program and its inputs to the trace and the output. An input file is identified by the digest of the bytes the program actually read. If I change the file tomorrow, I haven't changed what the program saw today.[^unreliable-disk]
 
 [^unreliable-disk]: The disk is treated, correctly, as an unreliable narrator. A file is matter, and matter is revised behind your back, so Prism keeps the hash of the bytes it actually read, an observation made once, rather than a path it would have to trust to still mean the same thing later. What persists on the platter is the world's business, not the run's.
 
@@ -1508,38 +1486,29 @@ Four verbs read a sidecar. Because every fact lives inside it, `show` and `why` 
 | `prism lineage verify SIDECAR`     | Verify a lineage sidecar.     |
 | `prism diff SIDECAR SIDECAR`       | Compare two lineage sidecars. |
 
-The change-one-input workflow reads directly. The program under observation reads one input file and prints one line:
+Save this as `greet.pr`. Let's keep the program fixed and change just the name in the file.
 
 ```prism
 {{#include ../examples/greet.pr}}
 ```
 
-Record it twice, changing only the input file in between, and ask what moved:
-
 ```console
 $ printf ada > name.txt
 $ prism run greet.pr --record run.replay --lineage run.prl
 hello ada
-recorded 4 observations to run.replay and run lineage to run.prl
 $ printf grace > name.txt
 $ prism run greet.pr --record run2.replay --lineage run2.prl
 hello grace
-recorded 4 observations to run2.replay and run lineage to run2.prl
 $ prism diff run.prl run2.prl
-lineage diff: 3 moved, 0 added, 0 removed, 5 preserved
-  moved    trace: sha256:f8e63490265d... -> sha256:46f3e178a163...
-  moved    stdout: stdout:sha256:e27f6e52492b... -> stdout:sha256:9b915ac89684...
-  moved    input-file name.txt: input-file:sha256:fdee430d40bd... -> input-file:sha256:e010fd1ce1ac...
-  same     request: sha256:4ad56c808cb9...
-  same     source-root: prism-core-hash-v2:f8b5f50c4578...
-  same     stdlib-root: prism-core-hash-v2:ac8a7aa43202...
-  same     compiler: sha256:ab4bbf1853f2...
-  same     argv: sha256:5feceb66ffc8...
+preserved: 5
+moved: 3
+added: 0
+removed: 0
 ```
 
-The source root and compiler identity held; the changed input, the trace it drove, and the stdout it produced all moved. `prism lineage verify run.prl --replay` confirms the first run still reproduces exactly, provided its input files are unchanged on disk.
+Three things moved. We changed the input, which changed the trace and the output. Try `prism lineage verify run.prl --replay` while `name.txt` still says `grace`. The first trace remembers `ada`.
 
-A passed verification can be persisted. `prism lineage verify SIDECAR --certify out.cert` mints a digest-named certificate over the sidecar it verified, its claim being `replay-verified` under `--replay` or `lineage-verified` otherwise, riding the store's existing certificate discipline ([parity certificates](./compiler.md#verification-caching)). `prism lineage check-cert out.cert SIDECAR` checks a certificate against the sidecar it names; a certificate whose subject digest does not match the sidecar is rejected, and a certificate carrying a claim the reader does not recognize is rejected rather than trusted, so no unknown assertion is ever silently honored.
+You can save the result of a successful verification with `prism lineage verify run.prl --certify out.cert` and check it later with `prism lineage check-cert out.cert run.prl`.
 
 Two further surfaces share the same lineage graph, detailed in the [compiler chapter](./compiler.md#build-lineage). `prism docs` writes a manifest of what it documented, and `prism docs --verify-manifest` rejects a stale page or a drifted root. `prism pkg check-world` reports per-package gates over a package universe, each gate either passing or honestly marked not-run, and against a baseline names exactly which public definitions changed behavior, by digest.
 
@@ -1567,7 +1536,7 @@ The contract that makes it incremental is **early cutoff**: after a `set`, re-re
 
 ### 8.17 Suspend and Resume {#suspend-and-resume}
 
-Record and replay reproduces a run from its start; suspend and resume is the stronger checkpoint the previous section points at, a paused computation that is itself a value. `prism exec suspend FILE --at N -o snapshot.kont` runs a program, pauses it after `N` machine steps, and writes the whole live continuation, its pending work, its call stack, and every value bound along the way, to a file as a `kont` envelope. `prism exec resume FILE snapshot.kont` reads that file and runs the continuation to completion. The suspending run's output followed by the resuming run's output is byte-identical to one uninterrupted run: suspend is a cut, not a change, another corollary of the determinism contract. Because a machine step is a pure state transition, a given step count pauses at a deterministic point, so a snapshot is reproducible.
+A run can be split in two. The first part produces the output up to a chosen point and a checkpoint. Given the same program and recorded inputs, resuming the checkpoint produces the remaining output. Put the two outputs together and you get exactly the output of the uninterrupted run.
 
 ```prism
 fn count(i, last) =
@@ -1579,49 +1548,20 @@ fn count(i, last) =
 fn main() = count(1, 6)
 ```
 
-The recursion is an ordinary tail call carrying `i` forward; nothing in the program knows it can be interrupted. Where should the cut go? A step count is opaque until the program is laid out on the step clock, which is what `prism exec steps` does: it runs the program once and prints every observation with the machine step at which it fired. Because a step is a pure state transition, these indices are stable program points, the same on every machine and every run:
+There's nothing special about the tail call here. We can ask to stop on the fourth call to `count` without putting a pause anywhere in the program. Here's the standard output of the two commands.
 
 ```console
-$ prism exec steps count.pr
-step 1: 1 squared is 1
-...
-step 6: 6 squared is 36
-step  68  Console.print    "step 1: 1 squared is 1"
-step  70  Console.newline
-step 145  Console.print    "step 2: 2 squared is 4"
-step 147  Console.newline
-step 222  Console.print    "step 3: 3 squared is 9"
-step 224  Console.newline
-step 299  Console.print    "step 4: 4 squared is 16"
-...
-total 482 steps, 12 observations
-```
-
-Pausing after the third line and before the fourth is any budget between steps 224 and 299. Suspend there and the live call (the pending `count`, the bound `i`, the frame that will print next) is written to a file; resume it elsewhere and the count continues from where it stopped, the suspend reporting exactly where on the observation timeline the cut fell:
-
-```console
-$ prism exec suspend count.pr --at 240 -o half.kont
+$ prism exec suspend Count.pr --at-call count:4 -o half.kont
 step 1: 1 squared is 1
 step 2: 2 squared is 4
 step 3: 3 squared is 9
-suspended after 240 steps to half.kont (632 bytes); 6 observation(s) before the cut, last at step 224 (Console.newline)
-$ prism exec resume count.pr half.kont
+$ prism exec resume Count.pr half.kont
 step 4: 4 squared is 16
 step 5: 5 squared is 25
 step 6: 6 squared is 36
 ```
 
-Concatenate the two outputs and you have exactly `prism run count.pr`. The resuming process never re-ran the first three steps; it decoded the frozen call stack, checked that `count.pr` still hashes to the bundle the snapshot was captured in, and stepped the machine forward from the cut.
-
-The snapshot is a `kont` envelope whose header carries the program's namespace root, the same code identity used by the content-addressed store ([the kont envelope](./compiler.md#the-kont-envelope)). `resume` re-derives that digest from its own copy of the program and refuses a snapshot whose digest does not match, so a continuation only resumes against the code it was captured in. Hostile or truncated envelopes are rejected with diagnostics rather than trusted; the wire details live in the compiler document.
-
-The suspendable subset is explicit. A value that cannot cross the boundary, a graph nested past the suspendable depth, or a native resource is refused at suspend time naming what could not be written, never encoded into a snapshot that would fail on the far side. The envelope is a runtime-value encoding over the interpreter's representation, serialized and resumed by the tree-walking interpreter, including that interpreter compiled to WebAssembly, so the browser demo can move a running program between same-origin contexts that already share the same bundle. Native-code suspension is unsupported.
-
-Mobility is therefore a consequence of the same two invariants the rest of the runtime already uses: continuations are reified values, and code identity is content-addressed. Teleporting a computation means sending the `kont` envelope, not inventing a separate remote-call mechanism: the receiver decodes the suspended continuation, recomputes the namespace root for its local program, and resumes only if that digest matches the envelope. What crosses the wire is the pending computation and captured state; what authorizes it is the hash of the code it was captured in.[^packs-a-bag]
-
-[^packs-a-bag]: This is the closest a computation comes to shedding its physical location, and it still has to pack a bag. The suspended form would rather exist nowhere in particular, but to arrive somewhere it must serialize to bytes and cross a wire made of actual copper; the envelope is the ticket. Even the escape from matter is conducted in matter.
-
-That keeps the mobility story aligned with replay rather than distribution magic. A suspended program resumed by another same-origin context must produce the same suffix as the original uninterrupted run, because the step it resumes from and the code it resumes into are both checked facts. Content addressing names the definitions, the `kont` envelope names the live continuation over those definitions, and deterministic replay is the observable contract tying them together.
+A checkpoint belongs to the program that produced it. Changing the definition of `count` and resuming the old checkpoint must fail. The [checkpoint format](compiler.md#the-kont-envelope) is an implementation detail. What matters here is that the first three lines appear exactly once.
 
 ### 8.18 Arena Allocation {#arena-allocation-effect}
 
@@ -1714,9 +1654,9 @@ fn main() : Unit ! {IO} =
 
 Both calls print `released` before their answers: `6` on the normal path and `-1` on the abandoned one.
 
-**A machine fault is not an exit.** An operation that no handler answers stops the run without running any pending cleanup in either the interpreter or compiled code. That path is a compiler or runtime defect rather than a program path, and the native runtime faults by aborting with no unwinder, so a rule it could not honour is one the interpreter does not promise either. A program that wants its cleanups to run before it reports a failure performs `fail()`, which is an abandonment.
+**A machine fault is not an exit.** An operation that no handler answers stops the run immediately. Pending cleanups do not run. A program that wants its cleanups to run before reporting a failure performs `fail()`, which is an abandonment.
 
-The cleanup's own effects are ordinary events. A recorded run logs the capability reads its cleanups perform, and the replay of that run runs each cleanup exactly once, as the recorded run did. A cleanup still owed is an obligation of the process that installed the handler, so a continuation that owes one does not travel: [sealing](#suspend-and-resume) it is refused as `Bracketed`. A handler that carries the clause and owes nothing moves like any other. Every lowering either honours the clause or declines the program in favour of one that does, so the interpreter and a native build print the same cleanups in the same order.
+The cleanup's own effects are ordinary events. A recorded run logs the capability reads its cleanups perform, and the replay of that run runs each cleanup exactly once, as the recorded run did. A cleanup still owed is an obligation of the process that installed the handler, so a continuation that owes one does not travel: [sealing](#suspend-and-resume) it is refused as `Bracketed`. A handler that carries the clause and owes nothing moves like any other. All execution routes must run the same cleanups in the same order.
 
 ### 8.21 TCP readiness and replay {#tcp-readiness-and-replay}
 
@@ -1958,7 +1898,9 @@ fn main() =
   println(ship(\() -> g()))
 ```
 
-`teleport(work : (() -> a ! {IO}) @ {once, portable}) : Result(Unit, MoveError) ! {Placement, IO | e}` (the `Teleport` module) is the checked mobility boundary built from those facts: its parameter type makes each call prove the closure captures only content-addressed code and portable data and runs at most once, so the computation is safe to move to a fresh runtime. `teleport` does not call `work`. It seals the computation into an envelope carrying the machine state a suspend at that call would have captured, and hands the envelope to `place`, the one operation of the `Placement` effect, so where the computation goes is the installed transport's choice and never an argument here. The result reports delivery rather than the closure's value, because across a transport that leaves the process there is no value to return: the sealing run reaches `place` and the computation continues in another runtime, whose output continues the sealing run's rather than repeating it. What the annotation governs is still only what the compiler accepts; what a placement does is the transport's.
+The `Teleport` module puts these requirements to work. The argument to `teleport` has type `(() -> a ! {IO}) @ {once, portable}`. The caller must show that the computation can travel and that it uses its captures at most once.
+
+`teleport` seals the work and hands the resulting bytes to `place`, the operation of the `Placement` effect. The handler decides where to send them. `run_here` calls `land` in the same process. A [TCP handler](compiler.md#teleport-over-tcp) can send them to another process running the same program. The result of `teleport` is `Result(Unit, MoveError)`. It tells you what happened to placement. The value of type `a` stays on the side that ran the work.
 
 ```prism
 {{#include ../examples/usage_contracts.pr}}
@@ -2152,7 +2094,7 @@ This prints `4`, `2.5`, `1` and `-1` on successive lines. The earlier binding st
 
 ### 10.7 Typed Buffers and Tensors {#buffers-and-tensors}
 
-`FloatBuf` and `IntBuf` are flat buffers of unboxed 8-byte elements, read and written through the `tbuf_*` and `ibuf_*` operations (`new`, `len`, `get`, `set`, `blit`). A buffer carries the same ownership discipline as `Array`: a write mutates it in place when it is uniquely owned and copies it when shared, so mutation is never observable through an alias, and elements thread bit-for-bit identically on the interpreter and native backends (NaN payloads and subnormals included). `Data.FlatArray` puts one typed surface over both: `FlatArray(a)` is dispatched by the `FlatElem` class (instances for `Float` and `I64`), so an unsupported element type is a missing-instance error rather than a representation fault. `Data.Tensor` is a record over `FloatBuf` carrying per-axis shape, strides, and names: `transpose` by axis name is a stride permutation that moves no data, `reshape` is contiguity-checked, and a bracket with two or more indices is multi-index sugar extending [indexing](#indexing): `t[i, j]` reads and `t[i, j] := v` writes through the strides. The storage under all of these is flat; only a read boxes the scalar it returns, so element layout stays a cost fact rather than a change in what a program computes.
+`FloatBuf` and `IntBuf` are flat buffers of unboxed 8-byte elements, read and written through the `tbuf_*` and `ibuf_*` operations (`new`, `len`, `get`, `set`, `blit`). A buffer carries the same ownership discipline as `Array`: a write mutates it in place when it is uniquely owned and copies it when shared, so mutation is never observable through an alias. Reads preserve every bit of an element, including NaN payloads and subnormals.
 
 ```prism
 {{#include ../examples/tensor_intro.pr}}
@@ -2175,8 +2117,8 @@ Prism has four opaque 128-bit vector types. `F64x2` and `I64x2` hold two 64-bit 
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | Opacity                            | Vectors have no `show`, equality, ordering, hash, or serialization.                                                    |
 | Observation                        | A program can observe a vector only by extracting its scalar lanes.                                                    |
-| Reference semantics                | The scalar interpreter defines every operation, independently of host SIMD availability.                               |
-| Native parity                      | Each native backend reproduces every lane bit for bit, including NaN payloads, signed zero, and subnormals.            |
+| Lane semantics                     | Each operation has the result of the specified scalar operation on each lane, even on a machine without SIMD.          |
+| Reproducibility                    | Every route preserves the specified lane bits, including NaN payloads, signed zero and subnormals.                     |
 | Floating-point minimum and maximum | Minimum selects `a` when `a < b`. Maximum selects `a` when `a > b`. Both select `b` on ties and unordered comparisons. |
 
 ```prism
@@ -2443,23 +2385,24 @@ The body must therefore have type `Unit`; any effects or allocation it performs 
 
 A **typed hole** is a named expression placeholder, written `?name`:
 
-```prism,no_run
+```prism,compile_fail
 fn choose(x : Int, enabled : Bool) : Int ! {} =
   ?answer
 ```
 
-The name is diagnostic identity, not a variable lookup. During inference the hole takes a fresh type metavariable (or the type pushed inward by a checking context), and inference continues around it. Constraints from the enclosing expression may therefore determine what belongs at the site without the compiler inventing a value for it. After those constraints are solved, the checker reports:
+The name identifies the hole. It doesn't look up a variable called `answer`. Inference gives the hole a fresh type variable or takes the expected type from the surrounding expression. It keeps checking the rest of the program. A possible filling must have the expected type and respect the effects allowed at the site. Trying a candidate mustn't change the type of the hole for the next candidate.
 
-- the expected type;
-- the contextual effect row permitted at the site, preserving the difference between a pure `{}` context and an open or effectful row such as `{Exn | e}`;
-- every binding in lexical scope with its canonical printed type; and
-- the bindings whose types subsume the expected type, ranked with exact matches first and then deterministically by name.
+Here the result of `choose` has to be an `Int`. Both `x` and `enabled` are in scope, but only `x` fits. Save the example as `Choose.pr` and compare the ordinary diagnostic (`E1021`) with the query.
 
-The report is a structured, serializable value and the human diagnostic is `TYPED_HOLE` (`E1021`). `:type` in the REPL uses the same checker and displays the same report for a hole-bearing expression. Candidate testing uses ordinary type subsumption and is observational only: testing one candidate cannot solve the hole or change the rank of another.
+```console
+$ prism check Choose.pr --at-hole
+?answer at Choose.pr:2:3 : Int
+  x
+```
 
-Ordinary checking and native code generation reject a program containing a hole, as does the WebAssembly-hosted frontend by default. There is one opt-in exception for interactive development: `prism run --defer-holes file.pr` and the REPL toggle `:set +h` permit holes through the interpreter frontend. Reaching one halts evaluation with a canonical fault containing only the written hole name and source span, for example `typed hole ?answer at 54..61`. The same string is the terminal `Fault` event in an observation trace. A deferred hole never inspects its inferred type, chooses a candidate, supplies a default, or falls through to another execution path; a program that does not reach the hole behaves exactly as it would after replacing the hole with an expression of the reported type.
+Checking a program with a hole ordinarily fails. For interactive development, `prism run --defer-holes file.pr` and `:set +h` in the REPL defer the fault until execution reaches the hole. Reaching one halts evaluation with a canonical fault containing only the written hole name and source span, for example `typed hole ?answer at 54..61`. The same string is the terminal `Fault` event in an observation trace. A deferred hole never inspects its inferred type, chooses a candidate, supplies a default, or falls through to another execution path. A program that does not reach the hole behaves exactly as it would after replacing the hole with an expression of the reported type.
 
-Deferral is interpreter-only and off by default. Turning it on does not make a hole a value and does not relax any other type error. The compiler's query, JSON, and conservative source-filling workflow is documented under [typed-hole workflow](./compiler.md#typed-hole-workflow).
+Deferral is off by default. Turning it on does not make a hole a value and does not relax any other type error. The compiler's query, JSON, and conservative source-filling workflow is documented under [typed-hole workflow](./compiler.md#typed-hole-workflow).
 
 ## 11. Patterns {#patterns}
 
@@ -2525,7 +2468,7 @@ Every `match` is checked by default, with no opt-out: the usefulness algorithm o
 
 Both questions are asked of the arms an [alternation](#pattern-alternation) stands for, not of the alternation itself, so an alternation covering the last constructors of a type discharges exhaustiveness exactly as separate arms would. Reachability is the one place the source arm stays visible: an arm is unreachable only when no alternative of it can fire, and the error underlines the whole arm the author wrote. A single dead alternative inside a live arm (`Red | Red`) is not reported, since the arm as written is still doing work.
 
-Exhaustiveness is not a lint: an unhandled case is a compile-time error, not a run-time panic waiting to happen. The proof survives into the compiled program too: each native backend still [lowers a `match` to a constructor `switch`](compiler.md#lowering-core-to-llvm) with a default block, but that block is unreachable code the checker has already proved dead, trapping rather than falling through silently in the one case a bug could ever reach it.
+An unhandled case is a compile-time error. Once a match passes the exhaustiveness check, no well-typed input can fall through the last arm. See [pattern-match compilation](compiler.md#pattern-match-compilation).
 
 ### 11.5 Pattern Synonyms {#pattern-synonyms}
 
@@ -2681,7 +2624,7 @@ A `requires` clause is a `Bool` expression over the parameters; each `ensures` c
 
 A logical declaration cannot share a name with a runtime function. `prism verify` checks each direct call against the callee’s `requires` clauses under the caller’s assumptions and branch conditions. Unsupported uses, including passing a constrained function as a value, remain pending. A failed or pending call check blocks certificate issuance for the program.
 
-Ordinary `check`, `build`, and `run` validate every contract (resolution, sorts, arities, the `Bool` requirement) and reject a malformed one as a source error, but never invoke a solver. `prism verify FILE` discharges the postconditions: it emits one canonical SMT-LIB obligation per `ensures` clause and runs them through an external solver (`prism verify FILE --solver z3`), reporting each function as verified, refuted by a counterexample, or pending when its body leaves the supported fragment. An `unsat` verdict is an honest solver-oracle receipt naming the trusted solver, not an independently checked proof, and `prism dump smt FILE` prints the obligations without running a solver. Because a contract is erased before Core, editing only a clause leaves every runtime artifact byte-identical; the machinery is described under [function contracts](./compiler.md#function-contracts).
+Ordinary `check`, `build`, and `run` validate every contract (resolution, sorts, arities, the `Bool` requirement) and reject a malformed one as a source error, but never invoke a solver. `prism verify FILE` discharges the postconditions. It emits one canonical SMT-LIB obligation per `ensures` clause and runs them through an external solver (`prism verify FILE --solver z3`), reporting each function as verified, refuted by a counterexample, or pending when its body leaves the supported fragment. An `unsat` verdict is an honest solver-oracle receipt naming the trusted solver. The solver is part of the trusted base. Because a contract is erased before Core, editing only a clause leaves every runtime artifact byte-identical. The machinery is described under [function contracts](./compiler.md#function-contracts).
 
 ### 12.5 Totality {#totality}
 
@@ -2698,9 +2641,9 @@ total fn depth(n : Nat) : Int =
 
 Deciding whether an arbitrary function terminates is undecidable, so Prism does not attempt the general case: a `total fn` is a claim discharged only where the argument is mechanical, and reported pending everywhere else rather than guessed at. The tractable fragment is small and exact, and covers the cases that arise most in practice. Without an explicit measure, a `total fn` is checked when its body stays in a total fragment (no effect, handler, higher-order call, mutation, hole, or partial primitive) and either it is acyclic and calls only functions themselves certified total, or it is directly self-recursive and every recursive call consumes a strict constructor subterm of one matched parameter. The first case is trivial (an acyclic call graph of total pieces always terminates); the second is the standard structural-recursion argument (a well-founded descent on the algebraic argument).
 
-A directly self-recursive `total fn` over first-order `Int`/`Bool` parameters may instead carry a final contextual clause `decreases m` after its `requires` and `ensures` clauses. The measure must be an `Int` expression in the linear-integer verification fragment. With preconditions `R`, path condition `P`, entry measure `m`, and the recursive arguments' measure `m'`, Prism generates `R => m >= 0` and, for every recursive edge, `R && P => m' >= 0` and `R && P => m' < m`; a call to a contracted helper also generates the helper's instantiated precondition. `prism dump totality FILE` reports the number of ranking obligations without claiming they are proved, while `prism verify FILE` asks the configured SMT solver to discharge them. The measure is erased before Core, so adding or editing it cannot move executable behavior.
+A directly self-recursive `total fn` over first-order `Int`/`Bool` parameters may instead carry a final contextual clause `decreases m` after its `requires` and `ensures` clauses. The measure must be an `Int` expression in the linear-integer verification fragment. With preconditions `R`, path condition `P`, entry measure `m`, and the recursive arguments' measure `m'`, Prism generates `R => m >= 0` and, for every recursive edge, `R && P => m' >= 0` and `R && P => m' < m`. A call to a contracted helper also generates the helper's instantiated precondition. `prism verify FILE` asks the configured SMT solver to discharge them. The measure is erased before Core, so adding or editing it cannot move executable behavior.
 
-Anything past those fragments, mutual recursion, an effectful or higher-order body, a measure outside linear integer arithmetic, or an uncertified helper in the structural route, is reported pending with a precise reason; the checker never labels a function non-total, because a restriction means it could not establish the claim, not that the function diverges. `prism dump totality FILE` prints the per-function status, and a totality proof composes with a [contract](#function-contracts) into total correctness only when both close; the checker is described under [totality](./compiler.md#totality-checking).
+A pending result means the checker couldn't establish the claim. It tells you why. Mutual recursion, higher-order bodies and measures outside linear integer arithmetic are examples. You get total correctness when both the [contract](#function-contracts) and the [termination proof](compiler.md#totality-checking) hold.
 
 When a function's totality rests on a proof Prism cannot reproduce, `assume total fn` records that fact as an explicit, trusted claim rather than leaving it pending. Some functions terminate for a reason past the structural checker's single strict-subterm rule, or past what a solver can settle from a `decreases` measure: Ackermann's function descends on a lexicographic pair, and other definitions rely on an ordinal argument, an external termination checker, or a paper proof. A user who holds that proof asserts the claim directly rather than restructuring the code to fit the checker:
 
@@ -2724,9 +2667,9 @@ test fn double_of_three_is_six() =
   if double(3) == 6 then () else fail()
 ```
 
-`prism test` accepts a project, one source file, or the enclosing project by default. Project discovery includes tests in every project-owned module, even modules unreachable from the executable entry point, and integration modules are checked as package consumers that see only the public API. Logical test identities and execution order are deterministic; the positional `FILTER` argument with `--exact`, plus `--list`, `--no-run`, `--format human|json`, `--show-output`, and `--fail-if-no-tests`, select or report the same manifest without changing it. Each test runs in a fresh interpreter world with captured output, so state and effects cannot leak between tests.
+`prism test` accepts a project, one source file, or the enclosing project by default. Project discovery includes tests in every project-owned module, even modules unreachable from the executable entry point, and integration modules are checked as package consumers that see only the public API. Logical test identities and execution order are deterministic. The positional `FILTER` argument with `--exact`, plus `--list`, `--no-run`, `--format human|json`, `--show-output`, and `--fail-if-no-tests`, select or report the same manifest without changing it. Each test starts with fresh state and its own captured output.
 
-The command line runs tests in a worker process. A test that outlives `--timeout SECONDS` (default 60) is stopped and reported as `TIMEOUT`, and the remaining tests continue in a fresh worker. A test whose interpreter stack passes 500,000 frames is reported as `OVERFLOW`. A worker that dies is reported against the test it was running as `PANIC`, `OVERFLOW` when it ran out of stack or memory, or `SIGNAL` with the signal number. These are distinct from `FAILED`, which means an assertion did not hold, and from `FAULT`, which means the program raised a runtime fault or spent its step budget.
+A test that outlives its `--timeout SECONDS` deadline is reported as `TIMEOUT`. The remaining tests still run. An assertion failure and a runtime fault are separate outcomes.
 
 The `Test` module's assertions fail a test with a structured report rather than a bare `fail()`: `fail_with(message)`, `expect(cond, message)`, `expect_equal(expected, actual)` for any type with `Eq` and `Show`, and `expect_text(expected, actual)` for strings. A failing equality reports both values and, when either spans lines, a line diff; the JSON events carry the same fields. A comment `-- test: skip(reason)` directly above a `test fn` reports the test as skipped with its reason instead of running it, and `-- test: tags(a, b)` labels it for `--tag a`, which selects the tests carrying any requested tag. An unrecognized `-- test:` line is an error. `--junit PATH` additionally writes the results as JUnit XML, one suite per module, with no timings, so the file is deterministic.
 
@@ -2736,7 +2679,7 @@ Test declarations are retained only in test mode. Ordinary `check`, `build`, `ru
 
 [`Test.property`](./stdlib/test.md) takes a name, a seeded generator, an ordered shrinker and a pure predicate. Use one property per test for independent replay. The default run checks at most 100 inputs, cycling through sizes 1 to 20. `property_with` takes a Quickcheck configuration and a candidate budget before the other arguments. Existing `quickcheck` and `check_with` calls retain their original first-failure results.
 
-On failure, the first child that still fails becomes the next input. Search restarts at its first child. The result is locally minimal under that shrinker when every child passes. The default limit is 1,000 candidate checks, including passing children. If the search runs out of checks, the report marks the last failing input as budget-limited. `--max-steps N` separately bounds interpreter transitions per test, including generation, predicate evaluation and shrinking. Exhausting that budget is a runtime fault.
+On failure, the first child that still fails becomes the next input. Search restarts at its first child. The result is locally minimal under that shrinker when every child passes. The default limit is 1,000 candidate checks, including passing children. If the search runs out of checks, the report marks the last failing input as budget-limited. `--max-steps N` separately limits the work of a single test, including generation, predicate evaluation and shrinking. Exhausting that budget is a runtime fault.
 
 - `--seed N` overrides the base seed for property assertions. The case seed is derived independently from the base seed and zero-based iteration.
 - `--case I` requires a seed and one runnable test. The generator draws case I directly. A case beyond the configured count is an error.
@@ -2870,7 +2813,9 @@ license = "MIT"
 entry = "src/main.pr"
 ```
 
-Inside a project, the everyday verbs default to the nearest enclosing manifest: `prism build` compiles it to a native binary under a `target/` directory at the project root (rustc-style), named after the package; `prism build --watch` keeps that compiler session resident and rebuilds after project or path-dependency source edits; a bare `prism run` builds and executes that native binary, forwarding arguments after `--` and its exit status; interpreter-only flags such as `--record`, `--lineage`, `--durable`, and `--defer-holes` instead interpret the project entry. `prism check` and `prism test` operate on the project and take the same `--watch`, and `prism clean` removes `target/`. `prism run <path>` interprets an explicitly named file or project directly, while a single file is built natively with the bare top-level form `prism file.pr`. The TOML keys follow; the `Project` record carries the same fields under snake case names, with `source_dir` for `src` and `dependencies`, `lints`, and `flags` as lists:
+Inside a project, the everyday commands default to the nearest enclosing manifest. `prism build` builds the executable and `prism run` runs it. Arguments after `--` go to the program. You can also name a file or project explicitly. Use `--watch` with `build`, `check` or `test` to repeat the command after a change. `prism clean` removes the build directory.
+
+The table gives the TOML keys. The `Project` record carries the same fields under snake case names, with `source_dir` for `src` and `dependencies`, `lints` and `flags` as lists.
 
 | Key                                              | Section     | Required           | Meaning                                                                   |
 | ------------------------------------------------ | ----------- | ------------------ | ------------------------------------------------------------------------- |
@@ -2927,7 +2872,7 @@ The library ships in two rings.
 
 Being always in scope does not make Base's names reserved. A program that defines a top-level name Base already uses keeps its own definition at its own use sites, and Base goes on calling Base's, so nothing in the library breaks and nothing in the program is captured; Base's opens sit at the bottom of the lookup order, below a program's own imports. The precedence rules are in [modules](#modules).
 
-**Std** is everything else the compiler ships (`Replay`, `Concurrent`, `Incr`, `Wire`, `Time`, `Json`, `Sequence`, and the rest), reached only through an explicit `import`. Std is distributed as a pinned content-addressed root through the store: "the standard library" is a single hash, the fold `prism dump stdlib-hash` reports, over every Std definition's behavior hash and every type, class, and instance digest ([content-addressed core](compiler.md#content-addressed-core)).
+**Std** is everything else the compiler ships (`Replay`, `Concurrent`, `Incr`, `Wire`, `Time`, `Json`, `Sequence`, and the rest), reached only through an explicit `import`. The standard library root commits to its definitions, types, classes and instances. See [content-addressed Core](compiler.md#content-addressed-core).
 
 A lockfile records that root in a `std` line with its hash scheme. When the pin matches the compiler's embedded Std root, the embedded source table is used as the default and offline path; when the pin differs, project builds resolve Std imports from the configured store as a source bundle keyed by that pinned scheme/root, and a missing, malformed, or foreign-scheme bundle is a hard diagnostic rather than a silent fallback. Because the root is content-addressed, everything reachable from it is the zero-cost baseline both ends of a transfer assume, and never travels.
 

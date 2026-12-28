@@ -1,0 +1,5 @@
+fn nested(x : Int) =
+    twice + x
+  where
+    y = x + 1
+    twice = y + y

@@ -1,0 +1,9 @@
+let limit = 7
+
+fn main() =
+  var i := 0
+  var total := 0
+  while i < limit do
+    total := total + i * 2
+    i += 1
+  println(total)

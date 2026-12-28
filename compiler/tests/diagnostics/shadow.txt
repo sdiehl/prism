@@ -1,0 +1,11 @@
+warning[W0001]: `args` shadows global `args`
+  ╭─[ Main.pr:2:6 ]
+1 │ fn args() : Int = 1
+  │    ──┬─
+  │      ╰─ defined here
+2 │ fn f(args : Int) : Int = args
+  │      ──┬─
+  │        ╰─ here
+──╯
+note: Inside this scope, `args` refers to the local binding.
+help: Rename the local binding or pass --no-warn-shadowing.

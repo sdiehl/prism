@@ -1,0 +1,202 @@
+-- | Immutable typed Core generations. Object shards contain the normalized
+-- token stream. The manifest supplies ordered links, including recursive
+-- edges. Keep alias names distinct even when they share a linked address.
+import Semantic.Graph (Subject, link_subjects, schema, object_schema)
+import Store.Transaction (Generation, generation)
+import Store.Index (text_object, store_text)
+import Store.Object (valid_digest)
+import Data.List (map, filter, is_nil)
+import Data.Map (map_from_list, map_to_list, map_lookup)
+import Data.Graph (graph_reverse, graph_successors, graph_reachable)
+import Data.String (split, str_join, starts_with)
+import Common.Content (digest, framed)
+import Common.Refusal (Refusal, reject, attempt)
+import Filesystem (run_filesystem)
+import Path (path, file_name)
+import Json (JObj, JStr, JArr, encode)
+
+-- | Address domain for a named, linked graph and its slot bindings.
+pub let native_scheme = "prism.core-store/1"
+
+let version = "{native_scheme}\n"
+
+let tab = 9
+
+let newline = 10
+
+type Row = Row { subject: Subject, address: String, raw: String }
+
+type Graph = Graph {
+  root: String,
+  namespace: String,
+  rows: Map(String, Row),
+  reverse_edges: Map(String, List(String)),
+  files: Generation
+}
+
+-- | The published v2 store has its own object decoder and identity rules.
+pub fn native_store(root : String) =
+  file_exists("{root}/VERSION") && read_file("{root}/VERSION") == version
+
+fn row(key, address, raw, links) =
+  if (not(valid_digest(address))
+      || raw == ""
+      || not(
+          starts_with("def ", key)
+            || starts_with("op ", key)
+            || starts_with("data ", key),
+        )) then
+    reject("invalid Core subject {key}")
+  let refs =
+    if links == [""] then
+      []
+    else
+      links
+  Row {
+    subject = Subject { key = key, body = digest(raw), links = refs },
+    address = address,
+    raw = raw
+  }
+
+fn render(r : Row) =
+  let s = r.subject
+  "{s.key}\t{r.address}\t{s.body}\t{str_join("\t", s.links)}\n"
+
+fn incoming(pair : (String, List(String))) =
+  "{fst(pair)}\t{str_join("\t", snd(pair))}\n"
+
+fn checked(root, rows : List(Row)) =
+  let (actual, pairs) = link_subjects(map(\(r) -> r.subject, rows))
+  if (actual /= root || pairs /= map(\(r) -> (r.subject.key, r.address), rows)) then
+    reject("inconsistent linked Core addresses")
+  let edges = graph_reverse(
+      map_from_list(map(\(r) -> (r.subject.key, r.subject.links), rows)),
+    )
+  let names = "{schema}\t{root}\n{str_join("", map(render, rows))}"
+  -- Equal-address aliases are interchangeable in Core but have distinct
+  -- source dependants. Commit to the exact slot bindings for patch impact.
+  let namespace = digest(concat(native_scheme, framed(names)))
+  Graph {
+    root = root,
+    namespace = namespace,
+    rows = map_from_list(map(\(r) -> (r.subject.key, r), rows)),
+    reverse_edges = edges,
+    files = Generation {
+      version = version,
+      names = names,
+      deps = str_join("", map(incoming, map_to_list(edges))),
+      seal = "{namespace}\n"
+    }
+  }
+
+fn parse_graph(
+  text,
+  tag,
+  decode_row : (List(String)) -> Row ! {FileSystem, Refusal}
+) =
+  let header :: rest = split(newline, text) else reject("missing Core index")
+  let [kind, root] = split(tab, header) else reject("invalid Core header")
+  if kind /= tag || not(valid_digest(root)) then
+    reject("wrong Core identity domain")
+  let lines = filter(\(s) -> s /= "", rest)
+  if is_nil(lines) then
+    reject("empty Core generation")
+  checked(root, map(\(line) -> decode_row(split(tab, line)), lines))
+
+fn from_worker(fields) =
+  match fields of
+    key :: h :: raw :: links => row(key, h, raw, links)
+    _ => reject("invalid Core object")
+
+-- | Independently relink the worker response before publishing any files.
+pub fn produce(parent, text) =
+  attempt() fn
+    let g = parse_graph(text, object_schema, from_worker)
+    let bodies = map_from_list(
+        map(\((_, r)) -> (r.subject.body, r.raw), map_to_list(g.rows)),
+      )
+    let objects =
+      map(\((h, raw)) -> (h, buf_of_string(raw)), map_to_list(bodies))
+    run_filesystem(\() -> generation(parent, g.namespace, g.files, objects))
+
+fn from_disk(root : String, fields) =
+  match fields of
+    key :: h :: body :: links if valid_digest(body) =>
+      let raw = text_object(root, body)
+      let r = row(key, h, raw, links)
+      if r.subject.body /= body then
+        reject("corrupt Core object {body}")
+      r
+    _ => reject("invalid Core object binding")
+
+fn index_file(root : String, name : String) = store_text("{root}/index/{name}")
+
+fn reopen(root : String) =
+  let names = index_file(root, "names")
+  let g = parse_graph(names, schema, \(fields) -> from_disk(root, fields))
+  let Ok(dir) = path(root) else reject("invalid Core store path")
+  if (file_name(dir) /= Some(g.namespace)
+      || names /= g.files.names
+      || index_file(root, "deps") /= g.files.deps
+      || index_file(root, "canonical") /= g.files.seal) then
+    reject("inconsistent Core generation")
+  g
+
+fn select(g : Graph, name : String) =
+  match map_lookup(name, g.rows) of
+    Some(r) => r
+    None =>
+      let Some(r) = map_lookup("def {name}", g.rows)
+      else
+        reject("unknown Core subject {name}")
+      r
+
+-- | Reopen without invoking either compiler. Include the ordered slots
+-- needed to interpret each reference in the normalized object.
+pub fn read_native(root, name, json : Bool) =
+  attempt() fn
+    let g = reopen(root)
+    let r = select(g, name)
+    let s = r.subject
+    let uses = graph_successors(g.reverse_edges, s.key)
+    if json then
+      encode(JObj([
+          ("schema", JStr(native_scheme)),
+          ("namespace", JStr(g.namespace)),
+          ("root", JStr(g.root)),
+          ("name", JStr(s.key)),
+          ("address", JStr(r.address)),
+          ("body", JStr(s.body)),
+          ("object", JStr(r.raw)),
+          ("dependencies", JArr(map(JStr, s.links))),
+          ("dependants", JArr(map(JStr, uses))),
+        ]))
+    else
+      "{r.address} {s.key}\ndependencies {str_join(", ", s.links)}\ndependants {str_join(", ", uses)}"
+
+-- | Pin patch reads to the stored generation, traversing by source name
+-- so identical definitions never steal one another's importers.
+pub fn native_impact(root, name, live : Option(String)) =
+  let g = reopen(root)
+  match live of
+    Some(text) =>
+      if (parse_graph(text, object_schema, from_worker).namespace /= g.namespace) then
+        reject("stale Core namespace")
+    None => ()
+  let r = select(g, name)
+  let key = r.subject.key
+  let affected = filter(\(k) -> k /= key, graph_reachable(g.reverse_edges, key))
+  let entry =
+    \(k) -> JObj([("name", JStr(k)), ("digest", JStr(select(g, k).address))])
+  [
+      (
+          "namespace",
+          JObj([
+              ("scheme", JStr(native_scheme)),
+              ("digest", JStr(g.namespace)),
+            ]),
+        ),
+      ("target", JObj([("scheme", JStr(schema)), ("digest", JStr(r.address))])),
+      ("name", JStr(name)),
+      ("importers", JArr(map(entry, affected))),
+    ]

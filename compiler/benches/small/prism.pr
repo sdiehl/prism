@@ -1,0 +1,9 @@
+import Project (..)
+
+fn config() : Project =
+  { project("count", "0.1.0")
+  | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , maintainers = ["stephen.m.diehl@gmail.com"]
+  , license = "MIT"
+  , entry = "src/Main.pr"
+  }

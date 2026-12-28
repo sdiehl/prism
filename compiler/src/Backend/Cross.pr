@@ -1,0 +1,111 @@
+-- | Link one LLVM module for a platform other than the compiler's own. The
+-- module carries no triple, so only the object and link steps differ.
+import Backend.Link (link_target, section_flags, link_result, LinuxLink)
+import Proc (command, collect, run_proc, Feed, NoInput)
+import Data.List (append, filter)
+import Data.Foldable (elem)
+import Data.String (str_join, starts_with)
+import Tool.Execution (scratch)
+import Tool.Host (search_tool)
+
+-- | An empty `sysroot` selects the platform files bundled with zig for Linux
+-- and the installed SDK for macOS.
+pub type Cross = Cross { triple: String, sysroot: String }
+
+-- | Each has archives under `runtime/<triple>` once they are installed.
+pub let cross_targets =
+  ["x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-apple-macosx13"]
+
+-- The oldest glibc on a hosted Linux runner.
+let glibc = "2.39"
+
+-- | Reject a request before any source is read.
+pub fn cross_request(target : Cross, backend : String) : Result(Unit, String) =
+  if target.triple == "" then
+    Err("--sysroot requires --target")
+  elif not(elem(target.triple, cross_targets)) then
+    Err(
+        "unknown target {target.triple}, expected {str_join(", ", cross_targets)}",
+      )
+  elif backend /= "llvm" then
+    Err("--target requires the llvm backend, not {backend}")
+  else
+    Ok(())
+
+-- | Whether zig drives the link, and the arguments that select the target.
+-- Zig supplies the C library and linker when there is no Linux sysroot.
+pub fn cross_driver(target : Cross) : (Bool, List(String)) =
+  let clang = "--target={target.triple}"
+  if link_target(target.triple) == LinuxLink then
+    if target.sysroot == "" then
+      (true, ["cc", "-target", "{target.triple}.{glibc}"])
+    else
+      (false, [clang, "--sysroot={target.sysroot}", "-fuse-ld=lld"])
+  elif target.sysroot == "" then
+    (false, [clang])
+  else
+    (false, [clang, "-isysroot", target.sysroot])
+
+fn invoke(program, arguments, feed) =
+  let cmd = command(program, arguments)
+  link_result(program, run_proc(\() -> collect({ cmd | input = feed })))
+
+-- | Compile the module with clang, then link it against the target's runtime.
+pub fn link_cross(
+  target : Cross,
+  runtime : String,
+  out : String,
+  tool : (String, String),
+  ir : Option(String)
+) : Result(Unit, String) =
+  let (cc, level) = tool
+  let (zig, driver) = cross_driver(target)
+  let linker =
+    if not(zig) then
+      Ok(cc)
+    else
+      match search_tool("zig") of
+        Ok(path) => Ok(path)
+        Err(_) =>
+          Err("linking for {target.triple} requires zig on PATH or --sysroot")
+  let program = linker?
+  let sections =
+    if level == "0" || level == "1" then
+      []
+    else
+      section_flags(link_target(target.triple))
+  let (source, feed) =
+    match ir of
+      None => ("{out}.ll", NoInput)
+      Some(text) => ("-", Feed(buf_of_string(text)))
+  scratch() fn(dir)
+    let object = "{dir}/program.o"
+    let compile = [
+        "--target={target.triple}",
+        "-Wno-override-module",
+        "-O{level}",
+        "-x",
+        "ir",
+        "-c",
+        source,
+        "-o",
+        object,
+      ]
+    let link = [
+        object,
+        "{runtime}/libprism_rt.a",
+        "{runtime}/libprism_libm.a",
+        "-lm",
+        "-pthread",
+        "-o",
+        out,
+      ]
+    -- Clang warns about linker arguments when it only compiles.
+    let built = invoke(
+        cc,
+        append(filter(\(f) -> not(starts_with("-Wl,", f)), sections), compile),
+        feed,
+      )
+    match built of
+      Err(msg) => Err(msg)
+      Ok(_) => invoke(program, append(driver, append(sections, link)), NoInput)

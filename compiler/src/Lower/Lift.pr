@@ -1,0 +1,108 @@
+-- | Close typed post-effect terms without constructing an interchange document.
+import Lower.Verify (Checked, contents)
+import Lower.Drive (instruction_word, frame_word)
+import Lower.Terms (
+  WordValue, WStack, Issue, WUnit, WLocal, WInt, WBool, WText, WLong, WUnsigned,
+  WTuple, WConstructor, WMobile, WLambda, IgnoreWord, BindWord, SplitWords,
+  MatchWords, Term, Give, SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide,
+  BranchOn, Arithmetic, NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp,
+  MakeCell, ReadCell, WriteCell, FailWith, Definition, ModuleBody
+)
+import Lowered (..)
+import Lowered.Collect (
+  Collect, lift_body, lift_mobile, literal, application, runtime_call,
+  collect_program
+)
+import Common.Refusal (Refusal, reject)
+import Data.Foldable (length)
+import Data.List (map)
+import Data.Map (map_from_list, map_lookup)
+
+fn tag_of(cs, name : String, n) =
+  match map_lookup(name, cs) of
+    Some((tag, arity)) if n == arity => tag
+    Some(_) => reject("arity of {name}")
+    None => reject("unknown constructor {name}")
+
+fn pattern_of(cs, p) =
+  match p of
+    IgnoreWord => DefaultArm
+    BindWord(x) => VariableArm(x)
+    SplitWords(xs) => Fields(None, map(Some, xs))
+    MatchWords(name, xs) =>
+      match xs of
+        [] if name == "Null" => Nullable(false, None)
+        [x] if name == "This" => Nullable(true, x)
+        _ => Fields(Some(tag_of(cs, name, length(xs))), xs)
+
+fn word(
+  cs : Map(String, (Int, Int)),
+  w : WordValue
+) : Atom ! {Collect, Refusal} =
+  match w of
+    WStack(frame) => word(cs, frame_word(frame))
+    WUnit => Immediate(0)
+    WLocal(x) => NamedLocal(x)
+    WInt(n) => Immediate(tagged(n))
+    WBool(b) => Immediate(if b then true_word else tagged(0))
+    WText(s) => literal(s)
+    WLong(n) | WUnsigned(n) => BoxedWord(n)
+    WTuple(xs) => Product(0, None, operands(cs, xs))
+    WConstructor(name, tag, xs, origin) =>
+      match xs of
+        [] if name == "Null" && tag == 0 => Immediate(0)
+        [x] if name == "This" && tag == 1 => word(cs, x)
+        _ =>
+          if tag /= tag_of(cs, name, length(xs)) then
+            reject("tag of {name}")
+          Product(tag, origin, operands(cs, xs))
+    WMobile(kinds, body) => lift_mobile(kinds, action(cs, body))
+    WLambda(params, body) => lift_body(params, action(cs, body))
+
+fn operands(cs, xs) = map(\(x) -> word(cs, x), xs)
+
+fn action(
+  cs : Map(String, (Int, Int)),
+  t : Term
+) : Action ! {Collect, Refusal} =
+  match t of
+    Issue(cmd) => Yield(word(cs, instruction_word(cmd)))
+    Give(x) | ForceWord(x) => Yield(word(cs, x))
+    SequenceTerm(a, x, b) => Bind(action(cs, a), x, action(cs, b))
+    NamedCall(f, xs) => Direct(f, operands(cs, xs))
+    ApplyTerm(f, xs) =>
+      application(length(xs))
+      Apply(action(cs, f), operands(cs, xs))
+    Decide(v, a, b) => Choose(word(cs, v), action(cs, a), action(cs, b))
+    BranchOn(v, arms) =>
+      Inspect(
+          word(cs, v),
+          map(\(p) -> (pattern_of(cs, fst(p)), action(cs, snd(p))), arms),
+        )
+    Arithmetic(op, a, b) => BinaryOp(op, Owned(word(cs, a)), Owned(word(cs, b)))
+    NegInt(x) =>
+      BinaryOp("Sub", Owned(Immediate(tagged(0))), Owned(word(cs, x)))
+    NegLong(x) => BuiltinCall("I64Sub", [BoxedWord(0), word(cs, x)])
+    NegReal(x) => Primitive("NegFloat", [word(cs, x)])
+    MathOp(op, x) => Primitive(op, [word(cs, x)])
+    PortOp(op, xs) => Primitive(op, operands(cs, xs))
+    RuntimeOp(op, xs) => runtime_call(op, operands(cs, xs))
+    MakeCell(x) => Primitive("RefNew", [word(cs, x)])
+    ReadCell(x) => Primitive("RefGet", [word(cs, x)])
+    WriteCell(a, b) => Primitive("RefSet", [word(cs, a), word(cs, b)])
+    FailWith(WText(s)) => Primitive("Fatal", [literal(s)])
+    FailWith(x) => Primitive("ErrorInt", [word(cs, x)])
+
+fn close(cs, d) =
+  let Definition(name, params, body) = d
+  Entry { name = name, params = params, body = action(cs, body) }
+
+fn layout(row) =
+  let (name, tag, n) = row
+  (name, (tag, n))
+
+-- | Resolve constructor shapes and close each lambda exactly once.
+pub fn lift_terms(abi : Layout, body : Checked) : Program ! {Refusal} =
+  let ModuleBody(rows, fs) = contents(body)
+  let cs = map_from_list(map(layout, rows))
+  collect_program(abi, \() -> map(\(f) -> close(cs, f), fs))

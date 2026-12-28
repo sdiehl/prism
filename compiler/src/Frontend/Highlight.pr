@@ -1,0 +1,51 @@
+-- | Browser and reference highlighting uses the compiler's byte coordinates.
+import Syntax.Lex (lex_raw)
+import Syntax.Token (..)
+import Json (JInt, JStr, JArr, encode)
+import Data.List (append, map, filter_map)
+import Data.Foldable (elem)
+import Data.Char (is_alpha)
+import Syntax.Source (Span)
+
+fn color(t : Token, text : String) =
+  match t.kind of
+    TInt | TFloat => "num"
+    TStr | TChar | TIStart | TIMid | TIEnd => "str"
+    TUid | TQual =>
+      let name = prim_str_slice(text, t.span.lo, t.span.hi)
+      if (elem(name, [
+            "Int",
+            "Bool",
+            "Unit",
+            "Float",
+            "String",
+            "Char",
+            "I64",
+            "U64",
+          ])) then
+        "ty"
+      else
+        "ctor"
+    TFixed(s) =>
+      if s == "true" || s == "false" then
+        "lit"
+      elif is_alpha(char_at(s, 0)) then
+        "kw"
+      else
+        "op"
+    _ => "id"
+
+fn mark(span : Span, cls) = JArr([JInt(span.lo), JInt(span.hi), JStr(cls)])
+
+fn comment(t : Trivia) =
+  match t of
+    TComment(s) | TBlockComment(s) => Some(mark(s, "com"))
+    _ => None
+
+-- | Return raw spans including trivia. Virtual layout tokens have no ink.
+pub fn highlight(text : String) =
+  match lex_raw(text) of
+    Err(_) => "[]"
+    Ok(raw) =>
+      let tokens = map(\(t) -> mark(t.span, color(t, text)), raw.tokens)
+      encode(JArr(append(tokens, filter_map(comment, raw.trivia))))

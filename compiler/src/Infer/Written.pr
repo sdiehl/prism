@@ -1,0 +1,251 @@
+-- | Keep source-bearing errors which would otherwise be lost when a
+-- pattern, named argument or derivation expands into ordinary declarations.
+import Infer.Module (structural_class)
+import Frontend.Deriving (written_class)
+import Reports.Problem (Problem, located)
+import Syntax.Ast (..)
+import Syntax.Walk (expr_universe, expr_children)
+import Infer.Scoped (captures)
+import Data.List (..)
+import Data.Foldable (elem, any, find, length)
+
+fn bad(code, label, span) = [located(code, label, "", span)]
+
+fn functions(items : List(Item)) =
+  concat_map(
+      \(i) -> match i of { IDecl { decl = d, .. } => [d], _ => [] },
+      items,
+    )
+
+fn named_arg(arg : Sp(Expr)) =
+  match arg.node of
+    EAssign(n, _) => [(n, arg.span)]
+    _ => []
+
+fn argument_error(items, name, args, span) =
+  let names = concat_map(named_arg, args)
+  if is_nil(names) then
+    []
+  else
+    match find(\(d) -> d.name == name, functions(items)) of
+      None => []
+      Some(d) =>
+        let params = map(\(p) -> p.name, d.params)
+        match find(\(pair) -> not(elem(fst(pair), params)), names) of
+          Some((n, at)) => bad("E6054", "unknown argument {n}", at)
+          None =>
+            let positional = length(args) - length(names)
+            let supplied = append(take(positional, params), map(fst, names))
+            match (find(
+                  \(p) -> (match p.dflt of { None => true, Some(_) => false }) && not(elem(p.name, supplied)),
+                  d.params,
+                )) of
+              Some(p) => bad("E6058", "missing argument {p.name}", span)
+              None => []
+
+fn never_names(items : List(Item)) =
+  concat_map(
+      \(i) -> match i of { IEffect { ops = ops, .. } => map(\(op) -> op.name, filter(\(op) -> op.grade == Some("never"), ops)), _ => [] },
+      items,
+    )
+
+fn calls(e : Sp(Expr)) =
+  concat_map(
+      \(sp) -> match sp.node of { ECall(Sp { node = EVar(n), .. }, _) => [n], _ => [] },
+      expr_universe(e),
+    )
+
+fn cleanup_error(items, b : Sp(Expr)) =
+  let aborts = never_names(items)
+  let helpers = map(
+      \(d) -> d.name,
+      filter(
+          \(d) -> any(\(n) -> elem(n, aborts), calls(d.body)),
+          functions(items),
+        ),
+    )
+  if any(\(n) -> elem(n, aborts) || elem(n, helpers), calls(b)) then
+    bad("E6089", "a cleanup cannot abandon its continuation", b.span)
+  else
+    []
+
+fn clause_error(items, arm : HandlerArm) =
+  match arm of
+    HFinally(b) => cleanup_error(items, b)
+    HNever(_, _, b) =>
+      concat_map(
+          \(x) -> match x.node of { EVar(n) if n == "resume" => bad("E6030", "a never clause cannot resume", x.span), _ => [] },
+          expr_universe(b),
+        )
+    _ => []
+
+fn view_names(items : List(Item)) =
+  concat_map(
+      \(i) -> match i of { IPattern { name = n, .. } => [n], _ => [] },
+      items,
+    )
+
+fn view_error(items, arms : List(Arm)) =
+  let names = view_names(items)
+  match arms of
+    [a] =>
+      match a.pat.node of
+        PCtor(n, _) if elem(n, names) =>
+          bad("E6040", "a view pattern requires a catch-all", a.pat.span)
+        _ => []
+    _ => []
+
+fn known_error(items : List(Item), name) =
+  any(
+      \(i) -> match i of { IError { name = n, .. } => name == n, _ => false },
+      items,
+    )
+
+fn expression_error(items, e : Sp(Expr)) =
+  match e.node of
+    ECall(Sp { node = EVar(n), .. }, args) =>
+      argument_error(items, n, args, e.span)
+    EMarker(n) if n == "with" =>
+      bad("E6041", "with needs a following expression", e.span)
+    ECall(Sp { node = EMarker(n), .. }, _) if n == "try" =>
+      bad("E6044", "invalid use of ?", e.span)
+    EMatch(_, arms) => view_error(items, arms)
+    EHandle(_, arms, _) => concat_map(\(a) -> clause_error(items, a), arms)
+    ETryCatch(_, arms) =>
+      concat_map(
+          \(a) -> if known_error(items, a.name) then [] else bad("E6049", "unknown error {a.name}", a.span),
+          arms,
+        )
+    _ => []
+
+fn logic_errors(d : Decl, items : List(Item)) =
+  let names = concat_map(
+      \(i) -> match i of { IDecl { decl = l, declkind = k, .. } if k == "logic-fn" => [l.name], _ => [] },
+      items,
+    )
+  let locals = map(\(p) -> p.name, d.params)
+  let clauses = append(d.reqs, map(\(e) -> e.expr, d.enss))
+  concat_map(
+      \(e) -> match e.node of { ECall(Sp { node = EVar(n), span = at, .. }, _) if elem(n, names) && elem(n, locals) => bad("E8000", "logic function {n} is shadowed", at), _ => [] },
+      concat_map(expr_universe, clauses),
+    )
+
+fn item_error(items, item : Item) : List(Problem) =
+  match item of
+    IPattern { viewfn = f, .. } =>
+      match f.node of
+        ELam(_, _) => []
+        _ => bad("E6015", "expected a view lambda", f.span)
+    IDecl { decl = d, declkind = k, .. } =>
+      if (k == "logic-fn"
+          && any(
+              \(i) -> match i of { IDecl { decl = other, declkind = tag, .. } => tag /= k && other.name == d.name, _ => false },
+              items,
+            )) then
+        bad("E8005", "logic and runtime declarations share {d.name}", d.span)
+      else
+        append(
+            logic_errors(d, items),
+            concat_map(
+                \(e) -> expression_error(items, e),
+                expr_universe(d.body),
+              ),
+          )
+    _ => []
+
+-- | Recover a written construct only for a module already refused.
+pub fn written_problem(items) =
+  head(concat_map(\(i) -> item_error(items, i), items))
+
+fn functional(ty : Ty) =
+  match ty of
+    TyFun(_, _, _) => true
+    _ => false
+
+fn function_field(c : Ctor) =
+  match c.shape of
+    CPositional(ts) => any(functional, ts)
+    CRecord(fs) => any(\(f) -> functional(f.ty), fs)
+
+fn class_problem(d : Deriving, cs : List(Ctor), unknown : List(String)) =
+  if (elem(d.name, unknown) || not(written_class(d) || structural_class(d.name))) then
+    bad("E6017", "unknown derived class {d.name}", d.span)
+  elif d.name == "Stable" && any(function_field, cs) then
+    bad("E6021", "a function field cannot be stable", d.span)
+  elif d.name == "Plate" && any(function_field, cs) then
+    bad("E6070", "a function field hides a recursive position", d.span)
+  else
+    []
+
+fn problem_derive(ds, cs, unknown) =
+  concat_map(\(d) -> class_problem(d, cs, unknown), ds)
+
+fn ops(i : Item) =
+  match i of
+    IEffect { ops = os, .. } => map(\(o) -> o.name, os)
+    _ => []
+
+fn class_names(i : Item) =
+  match i of
+    IClass { name = n, .. } => [n]
+    _ => []
+
+fn header(
+  i : Item,
+  prior : List(String),
+  classes : List(String),
+  missing : List(String)
+) =
+  match i of
+    IEffect { name = n, span = at, .. } =>
+      if n == "Preempt" then
+        bad("E6006", "reserved effect {n}", at)
+      elif any(\(o) -> elem(o, prior), ops(i)) then
+        bad("E6007", "duplicate operation in {n}", at)
+      else
+        []
+    IClass { name = n, span = at, .. } if elem(n, classes) =>
+      bad("E3017", "class {n} is already defined", at)
+    IEffAlias { labels = ls, span = at, .. } if any(\(l) -> elem(l.name, missing), ls) =>
+      bad("E6005", "unknown effect in alias", at)
+    _ => []
+
+-- | Locate namespace errors in the original declaration order.
+pub fn header_problem(items, prelude, missing) =
+  let classes = concat_map(class_names, prelude)
+  let (_, faults) = map_accum(
+      \(prior, i) -> (append(ops(i), prior), header(i, prior, classes, missing)),
+      [],
+      items,
+    )
+  head(flatten(faults))
+
+-- | Derivation precedes resolution. Use the span of the requested class.
+pub fn derive_problem(items : List(Item), unknown) =
+  head(
+      concat_map(
+          \(i) -> match i of { IData { ctors = cs, derivs = ds, .. } => problem_derive(ds, cs, unknown), _ => [] },
+          items,
+        ),
+    )
+
+-- The resolver has already separated shadowing binders. Only inspect the
+-- result position of the failed scope, never an unrelated local callback.
+fn escaped(name, code, e : Sp(Expr)) : List(Problem) =
+  match e.node of
+    ELet(_, _, rest) => escaped(name, code, rest)
+    EVar(n) if n == name && code == "E6034" =>
+      bad("E6042", "handler instance cannot be returned", e.span)
+    ELam(_, _) if captures(name, e) =>
+      bad(code, "closure escapes its local scope", e.span)
+    ECall(_, args) => concat_map(\(a) -> escaped(name, "E1998", a), args)
+    ETuple(_) | ERecord(_, _) =>
+      concat_map(\(a) -> escaped(name, code, a), expr_children(e))
+    _ => []
+
+-- | A more precise result site for a rejected local effect.
+pub fn boundary_problem(d : Decl) =
+  match d.body.node of
+    EVarDecl(n, _, body) => head(escaped(n, "E6037", body))
+    ENamedHandle(n, body, _) => head(escaped(n, "E6034", body))
+    _ => None

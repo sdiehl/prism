@@ -1,0 +1,186 @@
+-- | Source facts erased by Core. Preserve positional type parameters,
+-- constructor order, record labels and the distinction between data and newtype.
+import Syntax.Ast (..)
+import Desugar.Shape (kind_code)
+import Frontend.Resolve (ModuleSource)
+import Infer.Module (module_names, imported_names)
+import Infer.Annotation (nominal_name)
+import Solve (VTy)
+import Semantic.Group (group_scheme)
+import Common.Content (framed, digest)
+import Data.String (str_join)
+import Data.Foldable (length)
+import Data.List (map, append, concat_map, sort_by)
+import Data.Map (map_from_list)
+import Data.Maybe (is_some)
+import Common.Refusal (reject, Refusal)
+
+fn variable(
+  params : List(String),
+  name : String,
+  i : Int
+) : String ! {Refusal} =
+  match params of
+    [] => reject("unbound type parameter {name}")
+    p :: ps =>
+      if p == name then
+        "p{i};"
+      else
+        variable(ps, name, i + 1)
+
+fn shape_type(
+  scope : (List(String), List((String, VTy))),
+  t : Ty
+) : String ! {Refusal} =
+  let (params, names) = scope
+  match t of
+    TyInt => "<i>"
+    TyI64 => "<j>"
+    TyU64 => "<u>"
+    TyFloat => "<f>"
+    TyChar => "<c>"
+    TyStr => "<s>"
+    TyUnit => "<1>"
+    TyBool => "<b>"
+    TyVar(v) => "<v>{variable(params, v, 0)}"
+    TyCon(n, ts) =>
+      "<C>n{framed(nominal_name(n, names))}[{shape_types(scope, ts)}]"
+    TyApp(n, ts) => "<A>{variable(params, n, 0)}[{shape_types(scope, ts)}]"
+    TyNat(n) => "<N>{n};"
+    TyFun(ts, r, out) =>
+      "<F>[{shape_types(scope, ts)}]{row_code(scope, r)}{shape_type(scope, out)}"
+    TyTuple(ts) => "<T>[{shape_types(scope, ts)}]"
+    _ => reject("unsupported constructor field type")
+
+fn shape_types(
+  scope : (List(String), List((String, VTy))),
+  ts : List(Ty)
+) : String ! {Refusal} =
+  str_join("", map(\(t) -> shape_type(scope, t), ts))
+
+fn row_code(
+  scope : (List(String), List((String, VTy))),
+  r : Row
+) : String ! {Refusal} =
+  match (r.labels, r.tail) of
+    ([], None) => "re"
+    _ =>
+      let tail =
+        match r.tail of
+          None => "."
+          Some(n) => "|{variable(fst(scope), n, 0)}"
+      let labels =
+        sort_by(\(a : EffLabel, b : EffLabel) -> cmp(a.name, b.name), r.labels)
+      let entries =
+        map(\(l) -> "{framed(l.name)}[{shape_types(scope, l.args)}]", labels)
+      "rc{str_join("", entries)}{tail}"
+
+fn constructor(scope, prefix : String, c : Ctor) =
+  let fields =
+    match c.shape of
+      CPositional(ts) => "a{shape_types(scope, ts)}"
+      CRecord(fs) =>
+        "r{str_join("", map(\(f) -> "{framed(f.name)}{shape_type(scope, f.ty)}", fs))}"
+  "{framed(concat(prefix, c.name))}{fields};"
+
+fn qualifier(owner, visible) =
+  if owner == "" then
+    ""
+  elif visible then
+    "{owner}."
+  else
+    "{owner}@"
+
+fn private_symbols(site : (String, Item)) =
+  let (owner, item) = site
+  match item of
+    IData { vis = None, ctors = cs, .. } if owner /= "" =>
+      map(\(c : Ctor) -> ("{owner}.{c.name}", "{owner}@{c.name}"), cs)
+    _ => []
+
+-- | Runtime constructor names use module qualification even for private data.
+-- The published store uses the same visibility convention as the parent type.
+pub fn constructor_names(items) = map_from_list(concat_map(private_symbols, items))
+
+fn operation(scope, op : EffOp) =
+  let grade =
+    match op.grade of
+      None => ""
+      Some(g) if g == "many" => ""
+      Some(g) => "!{g}"
+  "{framed(op.name)}{grade}({shape_types(scope, op.params)}){shape_type(scope, op.ret)}"
+
+fn details(owner : String, names : List((String, VTy)), item : Item) =
+  let prefix =
+    if owner == "" then
+      ""
+    else
+      "{owner}."
+  match item of
+    IDecl { decl = d, vis = vis, dep = None, .. } if not(d.is_test) =>
+      let n = "{prefix}{d.name}"
+      let exports =
+        if prefix == "" && is_some(vis) then
+          ["@export\t{n}"]
+        else
+          []
+      let wire_name =
+        if owner == "" || is_some(vis) then
+          n
+        else
+          "{owner}@{d.name}"
+      ([(n, wire_name)], exports)
+    IImport { reexport = false, .. } => ([], [])
+    IData {
+      nt = nt,
+      name = name,
+      params = ps,
+      param_kinds = ks,
+      ctors = cs,
+      derivs = [],
+      vis = vis,
+      dep = None,
+      ..
+    } =>
+      let home = qualifier(owner, is_some(vis))
+      let full = "{home}{name}"
+      let flag =
+        if nt then
+          1
+        else
+          0
+      let kinds = str_join("", map(kind_code, ks))
+      let body =
+        str_join("", map(\(c) -> constructor((ps, names), home, c), cs))
+      let h = digest(
+          "{group_scheme}|data{framed(full)}nt{flag};K{length(ps)};{kinds}\{{body}\}",
+        )
+      let public =
+        if prefix == "" && is_some(vis) then
+          "public"
+        else
+          "private"
+      ([], ["@shape\t{full}\t{h}\t{public}"])
+    IEffect { name = name, params = ps, ops = ops, vis = vis, .. } if owner == "" =>
+      let ordered = sort_by(\(a : EffOp, b : EffOp) -> cmp(a.name, b.name), ops)
+      let body = str_join("", map(\(op) -> operation((ps, names), op), ordered))
+      let h = digest("{group_scheme}|effect{framed(name)}\{{body}\}")
+      let public =
+        if is_some(vis) then
+          "public"
+        else
+          "private"
+      ([], ["@shape\t{name}\t{h}\t{public}"])
+    _ => reject("unsupported semantic declaration")
+
+-- | Read every project module. Library inputs are pinned independently.
+pub fn source_facts(items, modules : List(ModuleSource)) =
+  let scope = imported_names(items, modules)
+  let local = map(\(item) -> details("", scope, item), items)
+  let deps = concat_map(\(m) -> module_rows(m, modules), modules)
+  let rows = append(local, deps)
+  (concat_map(fst, rows), concat_map(snd, rows))
+
+fn module_rows(m : ModuleSource, modules) =
+  let scope = module_names(m, modules)
+  map(\(item) -> details(m.path, scope, item), m.items)

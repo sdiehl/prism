@@ -1,0 +1,179 @@
+-- | The portable word ABI after effect lowering.
+import Data.List (foldl, map)
+import Data.Set (set_delete, set_empty, set_insert, set_union, set_to_list)
+
+-- | Names of captured locals follow lexical scope, in spelling order.
+pub type Atom
+  = NamedLocal(String)
+  | Immediate(Int)
+  | BoxedWord(Int)
+  | TextLiteral(Int)
+  | Product(Int, Option((String, Int, Int)), List(Atom))
+  | Closure(Int, List(String))
+
+-- | Fields without a binder retain their slot.
+pub type Pattern
+  = DefaultArm
+  | VariableArm(String)
+  | Nullable(Bool, Option(String))
+  | Fields(Option(Int), List(Option(String)))
+
+-- | These pure runtime comparisons only inspect their operands. They use
+-- the same two-word loan convention as arithmetic after lexical renaming.
+pub fn text_comparison(op) = op == "StrEq" || op == "StrCmp"
+
+-- | Read both words before releasing either. Only a local
+-- can supply a loan. A freshly allocated temporary always owns its word.
+pub type Operand = Owned(Atom) | Borrowed(String)
+
+-- | Ownership operations become explicit before emission.
+pub type Action
+  = Yield(Atom)
+  | Bind(Action, String, Action)
+  | Direct(String, List(Atom))
+  | Apply(Action, List(Atom))
+  | Choose(Atom, Action, Action)
+  | Inspect(Atom, List((Pattern, Action)))
+  | BinaryOp(String, Operand, Operand)
+  | Primitive(String, List(Atom))
+  | BuiltinCall(String, List(Atom))
+  | Initialize(Atom, Atom)
+  | Recycle(String, Atom, Action)
+  | Rebuild(String, Atom)
+  deriving (Plate)
+
+-- | A lifted function receives captures before ordinary arguments.
+pub type Entry = Entry { name: String, params: List(String), body: Action }
+
+-- | The dispatch table records the arity on each side of a closure.
+pub type Lifted = Lifted {
+  id: Int,
+  captures: List(String),
+  params: List(String),
+  body: Action
+}
+
+-- | Runtime argument representation and ownership.
+pub type InputMode = PassWord | Untag | Unbox
+
+-- | Physical adaptation for a registered builtin.
+pub type Builtin = Builtin {
+  symbol: String,
+  inputs: List(InputMode),
+  retag: Bool,
+  consumes: Bool
+}
+
+-- | Machine layout and runtime signatures from the same build as the program.
+pub type Layout = Layout {
+  word: Int,
+  header: Int,
+  tag: Int,
+  static_cell: Int,
+  string_tag: Int,
+  math: Map(String, String),
+  builtins: Map(String, Builtin),
+  runtime: List((String, String, List(String)))
+}
+
+-- | One closed compilation unit.
+pub type Program = Program {
+  layout: Layout,
+  entries: List(Entry),
+  lambdas: List(Lifted),
+  applications: List(Int),
+  strings: List((String, Int))
+}
+
+-- | Rewrite every body and leave signatures and identities alone.
+pub fn map_bodies(rewrite : (Action) -> Action, p : Program) : Program =
+  let entries = map(\(f : Entry) -> { f | body = rewrite(f.body) }, p.entries)
+  let lifted = map(\(f : Lifted) -> { f | body = rewrite(f.body) }, p.lambdas)
+  { p | entries = entries, lambdas = lifted }
+
+-- | Physical evidence available before ownership. An arbitrary local
+-- can contain a pointer even when it was used in integer arithmetic.
+pub type Representation
+  = ScalarWord
+  | StaticLiteral
+  | HeapWord
+  | UnknownWord
+  deriving (Eq, Show)
+
+-- | Only constants and allocation forms prove a representation here.
+pub fn representation(a : Atom) =
+  match a of
+    Immediate(_) => ScalarWord
+    TextLiteral(_) => StaticLiteral
+    Product(_, _, _) | Closure(_, _) | BoxedWord(_) => HeapWord
+    NamedLocal(_) => UnknownWord
+
+-- | These arguments need neither a caller credit nor a callee release.
+pub fn permanent(a : Atom) =
+  match representation(a) of
+    ScalarWord | StaticLiteral => true
+    _ => false
+
+-- | Booleans share the immediate integer representation.
+pub let true_word = 3
+
+-- | Even words include null and pointers. Neither carries a numeric payload.
+pub fn untagged(w : Int) =
+  let stride = 2
+  if w % stride == 0 then
+    None
+  else
+    Some((w - 1) / stride)
+
+-- | Encode an immediate integer.
+pub fn tagged(n : Int) = n + n + 1
+
+fn names(a : Atom, s : Map(String, Unit)) : Map(String, Unit) =
+  match a of
+    NamedLocal(x) => set_insert(x, s)
+    Product(_, _, xs) => foldl(\(acc, x) -> names(x, acc), s, xs)
+    Closure(_, xs) => foldl(\(acc, x) -> set_insert(x, acc), s, xs)
+    _ => s
+
+fn args_free(xs) = foldl(\(acc, x) -> names(x, acc), set_empty, xs)
+
+fn remove_field(s, slot : Option(String)) =
+  match slot of
+    Some(x) => set_delete(x, s)
+    None => s
+
+fn arm_free(arm) =
+  let (pat, body) = arm
+  let s = free(body)
+  match pat of
+    DefaultArm => s
+    VariableArm(x) => set_delete(x, s)
+    Nullable(_, slot) => remove_field(s, slot)
+    Fields(_, slots) => foldl(remove_field, s, slots)
+
+-- | Recover the value independently of its release policy.
+pub fn operand_atom(input) =
+  match input of
+    Owned(a) => a
+    Borrowed(x) => NamedLocal(x)
+
+fn free(body : Action) : Map(String, Unit) =
+  match body of
+    Yield(a) => names(a, set_empty)
+    Bind(first, x, rest) => set_union(free(first), set_delete(x, free(rest)))
+    Direct(_, xs) => args_free(xs)
+    Primitive(_, xs) => args_free(xs)
+    BuiltinCall(_, xs) => args_free(xs)
+    Apply(f, xs) => set_union(free(f), args_free(xs))
+    Choose(a, y, n) => names(a, set_union(free(y), free(n)))
+    Inspect(a, arms) =>
+      foldl(\(s, arm) -> set_union(s, arm_free(arm)), names(a, set_empty), arms)
+    BinaryOp(_, a, b) =>
+      names(operand_atom(a), names(operand_atom(b), set_empty))
+    Initialize(cell, product) => names(cell, names(product, set_empty))
+    Recycle(x, a, rest) => names(a, set_delete(x, free(rest)))
+    Rebuild(x, a) => set_insert(x, names(a, set_empty))
+
+-- | Deterministic closure layout, independent of the source name supply.
+pub fn captures(params : List(String), body) =
+  set_to_list(foldl(\(s, x) -> set_delete(x, s), free(body), params))

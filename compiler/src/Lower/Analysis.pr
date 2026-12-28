@@ -1,0 +1,104 @@
+-- | Suspension is a property of execution, independent of the declared row.
+import Core (..)
+import Optimize.Facts (Facts, inspect)
+import Optimize.Graph (Proof, Decision, Allowed, graph, solve_graph, decision)
+import Data.Graph (graph_from_edges, graph_scc)
+import Data.List (append, concat_map, filter, map, range, zip)
+import Data.Foldable (any, elem, length)
+import Data.Maybe (option_to_list)
+import Data.Map (map_from_list, map_lookup)
+import Data.Set (set_empty, set_from_list, set_member)
+
+-- The last field names definitions whose stepped twin is in use.
+opaque type Analysis = Analysis(Option(Proof), Bool, Map(String, Unit))
+
+-- Project before retaining a whole revision. The lexical maps and full
+-- instantiation vectors can be released as soon as the body is scanned.
+fn row(name, facts : Facts, stepped : List(String)) =
+  let s = facts.execution
+  ((name, { s | local = s.local && not(elem(name, stepped)) }), facts.finalizes)
+
+fn build(rows) =
+  Analysis(Some(solve_graph(graph(map(fst, rows)))), any(snd, rows), set_empty)
+
+-- | Reuse the optimizer's lexical scan for suspension and cleanup.
+pub fn from_facts(rows : List((String, Facts))) =
+  build(map(\(r) -> row(fst(r), snd(r), []), rows))
+
+-- | Keep designated workers on the trampoline, including their callers.
+pub fn analyze_with(fs : List(CoreFn), stepped : List(String)) =
+  build(map(\(f) -> row(f.name, inspect(f.body), stepped), fs))
+
+-- | Prove direct execution over strict calls only.
+pub fn analyze(fs : List(CoreFn)) = analyze_with(fs, [])
+
+-- | No assumption about the current module.
+pub fn unknown() = Analysis(None, true, set_empty)
+
+-- | Cleanup in any closure is observable, including delayed operands.
+pub fn needs_cleanup(a : Analysis) =
+  let Analysis(_, cleanup, _) = a
+  cleanup
+
+-- | A disabled fast route is distinct from a missing definition.
+pub fn route(a : Analysis, name : String) : Option(Decision) =
+  match a of
+    Analysis(None, _, _) => None
+    Analysis(Some(p), _, _) => Some(decision(p, name))
+
+-- | Use the same word ABI at the named call and its definition.
+pub fn direct(a : Analysis, name : String) =
+  not(deepened(a, name)) && route(a, name) == Some(Allowed)
+
+-- | Whether this body calls the stepped twin of a definition.
+pub fn deepened(a : Analysis, name : String) : Bool =
+  let Analysis(_, _, twins) = a
+  set_member(name, twins)
+
+-- | The same facts for a body that calls the stepped twin of each name.
+pub fn deepen(a : Analysis, names : List(String)) : Analysis =
+  let Analysis(proof, cleanup, _) = a
+  Analysis(proof, cleanup, set_from_list(names))
+
+-- Calls that leave the frame of their caller on the stack.
+fn nested(c : Comp) : List(String) =
+  match c.node of
+    Bind(a, _, b) => append(inspect(a).execution.calls, nested(b))
+    IfThenElse(_, yes, no) => append(nested(yes), nested(no))
+    Switch(_, arms) => concat_map(\(arm) -> nested(snd(arm)), arms)
+    _ => []
+
+fn grows(home : Map(String, Int), f : CoreFn) : Bool =
+  let own = map_lookup(f.name, home)
+  any(\(g) -> map_lookup(g, home) == own, nested(f.body))
+
+fn within(home : Map(String, Int), deep : Map(Int, Unit), name) : Bool =
+  match map_lookup(name, home) of
+    Some(c) => set_member(c, deep)
+    None => false
+
+-- | Direct definitions whose recursion can use unbounded native stack. A
+-- component made only of tail calls runs in constant space.
+pub fn recursive(a : Analysis, fs : List(CoreFn)) : List(String) =
+  let words = filter(\(f) -> direct(a, f.name), fs)
+  let edges = concat_map(
+      \(f) -> map(\(g) -> (f.name, g), inspect(f.body).execution.calls),
+      words,
+    )
+  let components = graph_scc(graph_from_edges(edges))
+  let numbered = zip(components, range(0, length(components)))
+  let home = map_from_list(
+      concat_map(\(p) -> map(\(n) -> (n, snd(p)), fst(p)), numbered),
+    )
+  let deep = set_from_list(
+      concat_map(
+          \(f) -> option_to_list(map_lookup(f.name, home)),
+          filter(\(f) -> grows(home, f), words),
+        ),
+    )
+  filter(\(n) -> within(home, deep, n), map(\(f) -> f.name, words))
+
+-- | Check a new lambda against the original call graph.
+pub fn non_suspending(a : Analysis, body : Comp) =
+  let s = inspect(body).execution
+  s.local && not(any(\(name) -> not(direct(a, name)), s.calls))

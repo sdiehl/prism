@@ -1,0 +1,10 @@
+type Key(a) = Key(a, Int)
+
+instance eqKey : Eq(Key(a)) given Eq(a)
+  fn eq(x, y) =
+    match (x, y) of
+      (Key(a, _), Key(b, _)) => a == b
+
+fn same(x : a, y : a) : Bool given Eq(a) = x == y
+
+fn main() = println(if same(Key(1, 2), Key(1, 3)) then 42 else 0)

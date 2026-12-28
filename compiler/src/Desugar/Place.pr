@@ -1,0 +1,156 @@
+-- | Positions for the nodes a surface rewrite generates.
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Syntax.Walk (expr_children, expr_rebuild)
+import Data.List (map, zip)
+
+-- A use is identified by where it stands, so a generated node needs a
+-- position no source node and no derived node holds. A rewrite builds its
+-- nodes unplaced and numbers them once it is whole.
+let minted_nowhere : Int = 17592186044415
+
+-- | How many generated positions one rewrite may take.
+pub let minted_stride : Int = 65536
+
+-- | A generated expression that has no position yet.
+pub fn minted(node : Expr) : Sp(Expr) =
+  Sp {
+    node = node,
+    span = Span { lo = minted_nowhere, hi = minted_nowhere },
+    synth = false
+  }
+
+-- | A generated pattern that has no position yet.
+pub fn minted_pat(node : Pat) : Sp(Pat) =
+  Sp {
+    node = node,
+    span = Span { lo = minted_nowhere, hi = minted_nowhere },
+    synth = false
+  }
+
+-- | A generated use of a name.
+pub fn minted_var(name : String) : Sp(Expr) = minted(EVar(name))
+
+-- | A call to a named function that still needs positions.
+pub fn minted_call(name : String, args : List(Sp(Expr))) : Sp(Expr) =
+  minted(ECall(minted_var(name), args))
+
+-- | A generated parameter with nothing written about it.
+pub fn minted_param(name : String) : Param =
+  Param {
+    name = name,
+    pat = None,
+    ty = None,
+    is_borrow = false,
+    dflt = None
+  }
+
+-- | Number the unplaced nodes of a rewrite from `next`, in the order they are
+-- met, and answer the first position left over. A node that has a position
+-- keeps it and is not entered, because nothing beneath it is unplaced.
+pub fn settled(e : Sp(Expr), next : Int) : (Sp(Expr), Int) =
+  if not(e.span.lo == minted_nowhere) then
+    (e, next)
+  else
+    let (node, after) =
+      match e.node of
+        EMatch(scrutinee, arms) =>
+          let (pats, used) = settled_arms(arms, next + 1)
+          (EMatch(scrutinee, pats), used)
+        other => (other, next + 1)
+    let here =
+      Sp {
+        node = node,
+        span = Span { lo = next, hi = next + 1 },
+        synth = false
+      }
+    let (children, last) = settled_all(expr_children(here), after)
+    (expr_rebuild(here, children), last)
+
+fn settled_all(es : List(Sp(Expr)), next : Int) : (List(Sp(Expr)), Int) =
+  match es of
+    [] => ([], next)
+    e :: rest =>
+      let (first, after) = settled(e, next)
+      let (others, last) = settled_all(rest, after)
+      (Cons(first, others), last)
+
+fn settled_arms(arms : List(Arm), next : Int) : (List(Arm), Int) =
+  match arms of
+    [] => ([], next)
+    arm :: rest =>
+      let (pat, after) = settled_pat(arm.pat, next)
+      let (others, last) = settled_arms(rest, after)
+      (
+          Cons(Arm { pat = pat, guard = arm.guard, body = arm.body }, others),
+          last,
+        )
+
+-- | Number the unplaced nodes of a generated pattern.
+pub fn settled_pat(p : Sp(Pat), next : Int) : (Sp(Pat), Int) =
+  if not(p.span.lo == minted_nowhere) then
+    (p, next)
+  else
+    let at = Span { lo = next, hi = next + 1 }
+    match p.node of
+      PCtor(name, pats) =>
+        let (inner, last) = settled_pats(pats, next + 1)
+        (Sp { node = PCtor(name, inner), span = at, synth = false }, last)
+      PTuple(pats) =>
+        let (inner, last) = settled_pats(pats, next + 1)
+        (Sp { node = PTuple(inner), span = at, synth = false }, last)
+      PRecord(name, fields, more) =>
+        let (inner, last) =
+          settled_pats(map(\(f : PatField) -> f.pat, fields), next + 1)
+        let named = map(
+            \(q : (PatField, Sp(Pat))) -> PatField { name = fst(q).name, pat = snd(q) },
+            zip(fields, inner),
+          )
+        (
+            Sp { node = PRecord(name, named, more), span = at, synth = false },
+            last,
+          )
+      other => (Sp { node = other, span = at, synth = false }, next + 1)
+
+fn settled_pats(ps : List(Sp(Pat)), next : Int) : (List(Sp(Pat)), Int) =
+  match ps of
+    [] => ([], next)
+    p :: rest =>
+      let (first, after) = settled_pat(p, next)
+      let (others, last) = settled_pats(rest, after)
+      (Cons(first, others), last)
+
+-- | Rewrite the body of a declaration and every binding of its where block.
+pub fn rebodied(rewrite : (Sp(Expr)) -> Sp(Expr), d : Decl) : Decl =
+  Decl {
+    ..d,
+    body = rewrite(d.body),
+    wheres = map(
+        \(w : NamedExpr) -> NamedExpr { ..w, value = rewrite(w.value) },
+        d.wheres,
+      )
+  }
+
+-- | Rewrite every declaration an item holds: its own, or the methods of an
+-- instance.
+pub fn redeclared(rewrite : (Decl) -> Decl, item : Item) : Item =
+  match item of
+    IDecl { decl = d, declkind = k, vis = v, dep = p } =>
+      IDecl { decl = rewrite(d), declkind = k, vis = v, dep = p }
+    IInstance {
+      name = n,
+      cls = c,
+      head = h,
+      context = cx,
+      decls = ds,
+      span = sp,
+    } =>
+      IInstance {
+        name = n,
+        cls = c,
+        head = h,
+        context = cx,
+        decls = map(rewrite, ds),
+        span = sp
+      }
+    other => other

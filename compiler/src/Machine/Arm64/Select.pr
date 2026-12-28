@@ -1,0 +1,836 @@
+-- | Select arm64 instructions using either stack slots or linear scan.
+-- Outgoing arguments, spills and callee saves sit below the frame record.
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Machine.Object (
+  Item, Plain, Mark, Far, Near, TableEntry, Linked, CallSite, JumpSite,
+  AddressSite, PageOffset12, LoadOffset64
+)
+import Machine.Arm64 as A
+import Machine.Scan (Home, Hardware, Spill, Bank, home)
+import Machine.Select (Frame, layout, word_arguments)
+import Common.Refusal (Refusal, reject, or_reject)
+import Data.List (sort_by, split_at, foldl, map, reverse, filter, range)
+import Data.Foldable (length)
+import Data.Set (set_empty, set_member, set_insert)
+import Data.Map (map_lookup, map_empty, map_insert, map_lookup_default)
+
+let first_temporary = 11
+
+let doubled_reads = 2
+
+let first_saved = 19
+
+let last_saved = 28
+
+let register_arguments = 8
+
+let scratch = 9
+
+let second = 10
+
+let far_base = 16
+
+let float_scratch = 0
+
+let float_second = 1
+
+let word_bytes = 8
+
+-- Offsets in a load or store are 12 bit counts of words.
+let offset_limit = 4096
+
+-- The saved pair sits between the frame pointer and the caller's words.
+let saved_words = 2
+
+let chunk = 65536
+
+let chunk_count = 4
+
+let word_bits = 64
+
+let trap_code = 1
+
+-- A conditional branch only hops over the long branch that follows it,
+-- so no function is too large for its own control flow.
+let skip_branch = 2
+
+-- A guard tests the word in the register the runtime call reads it from.
+let first_argument = 0
+
+-- From the tag test past the zero test and the call.
+let guard_skip = 3
+
+-- Below this many cases a chain of comparisons beats further halving.
+let linear_cases = 4
+
+let halves = 2
+
+let word_limit = 18446744073709551616
+
+let signed_limit = 9223372036854775808
+
+-- Prepend directly while selecting, then reverse once per function. A
+-- refusal discards the partial stream at the public selection boundary.
+alias Code = List(Item)
+
+alias Emission = Result(Code, String)
+
+fn word(out : Code, w : Int) : Code = Plain(w) :: out
+
+-- The prologue checks the entire frame fits the two-immediate sequence.
+fn far_slot(out : Code, index : Int) : Code =
+  let bytes = index * word_bytes
+  let low = word(out, A.add_imm(far_base, A.sp, bytes % offset_limit))
+  word(low, A.add_imm_high(far_base, far_base, bytes / offset_limit))
+
+fn read_slot(out : Code, rt : Int, index : Int) : Code =
+  if index < offset_limit then
+    word(out, A.ldr(rt, A.sp, index))
+  else
+    word(far_slot(out, index), A.ldr(rt, far_base, 0))
+
+fn write_slot(out : Code, rt : Int, index : Int) : Code =
+  if index < offset_limit then
+    word(out, A.str(rt, A.sp, index))
+  else
+    word(far_slot(out, index), A.str(rt, far_base, 0))
+
+-- Restore saved registers only after preparing all outgoing arguments.
+fn preserved(out : Code, frame : Frame, i : Int, save : Bool) : Code =
+  if i == frame.plan.saved then
+    out
+  else
+    let index = frame.outgoing + frame.plan.spills + i
+    let code =
+      if save then
+        write_slot(out, first_saved + i, index)
+      else
+        read_slot(out, first_saved + i, index)
+    preserved(code, frame, i + 1, save)
+
+fn chunks(out : Code, rd : Int, u : Int, index : Int, any : Bool) : Code =
+  if index == chunk_count || u == 0 then
+    if any then
+      out
+    else
+      word(out, A.movz(rd, 0, 0))
+  else
+    let bits = u % chunk
+    let code =
+      if bits == 0 then
+        out
+      elif any then
+        word(out, A.movk(rd, bits, index))
+      else
+        word(out, A.movz(rd, bits, index))
+    chunks(code, rd, u / chunk, index + 1, any || bits /= 0)
+
+fn constant(out : Code, rd : Int, n : Int) : Emission =
+  if n >= word_limit || n + signed_limit < 0 then
+    Err("a constant wider than a word")
+  elif n < 0 && 0 - n - 1 < chunk then
+    Ok(word(out, A.movn(rd, 0 - n - 1, 0)))
+  else
+    Ok(chunks(out, rd, A.field(n, word_bits), 0, false))
+
+fn move(out : Code, rd : Int, src : Int) : Code =
+  if rd == src then
+    out
+  else
+    word(out, A.mov(rd, src))
+
+fn value(out : Code, frame : Frame, rd : Int, v : Value) : Emission =
+  match v of
+    Reg(r) =>
+      match home(frame.plan, r) of
+        Hardware(src) => Ok(move(out, rd, src))
+        Spill(index) => Ok(read_slot(out, rd, frame.outgoing + index))
+    Imm(n) => constant(out, rd, n)
+    Symbol(s) =>
+      let page = Linked(A.adrp(rd), AddressSite, s) :: out
+      Ok(Linked(A.add_imm(rd, rd, 0), PageOffset12, s) :: page)
+
+fn result(out : Code, frame : Frame, rt : Int, dst : Home) : Code =
+  match dst of
+    Hardware(rd) => move(out, rd, rt)
+    Spill(index) => write_slot(out, rt, frame.outgoing + index)
+
+-- Only spilled values and literals need a scratch register. Neither
+-- scratch register is in the allocation bank, even at a last use.
+fn operand(
+  out : Code,
+  frame : Frame,
+  v : Value,
+  temp : Int
+) : Result((Code, Int), String) =
+  match v of
+    Reg(r) =>
+      match home(frame.plan, r) of
+        Hardware(src) => Ok((out, src))
+        Spill(i) => Ok((read_slot(out, temp, frame.outgoing + i), temp))
+    _ =>
+      let code = value(out, frame, temp, v)?
+      Ok((code, temp))
+
+fn destination(dst : Home) =
+  match dst of
+    Hardware(rd) => rd
+    Spill(_) => scratch
+
+fn floats(out : Code, a, b) : Code =
+  let left = word(out, A.fmov_to_float(float_scratch, a))
+  word(left, A.fmov_to_float(float_second, b))
+
+fn float_binary(out : Code, op : (Int, Int, Int) -> Int, rd, a, b) : Code =
+  let code =
+    word(floats(out, a, b), op(float_scratch, float_scratch, float_second))
+  word(code, A.fmov_to_word(rd, float_scratch))
+
+fn registers(out : Code, op : BinOp, rd, a, b) : Code =
+  match op of
+    Add => word(out, A.add(rd, a, b))
+    Sub => word(out, A.sub(rd, a, b))
+    BitAnd => word(out, A.bit_and(rd, a, b))
+    BitOr => word(out, A.orr(rd, a, b))
+    BitXor => word(out, A.eor(rd, a, b))
+    ShiftLeft => word(out, A.lsl(rd, a, b))
+    ShiftRight => word(out, A.asr(rd, a, b))
+    FloatAdd => float_binary(out, A.fadd, rd, a, b)
+    FloatSub => float_binary(out, A.fsub, rd, a, b)
+    FloatMul => float_binary(out, A.fmul, rd, a, b)
+    FloatDiv => float_binary(out, A.fdiv, rd, a, b)
+
+-- lint: allow(L0103)
+fn binary(out : Code, frame : Frame, rd, op : BinOp, a, b) : Emission =
+  let (code, left) = operand(out, frame, a, scratch)?
+  match (op, b) of
+    (Add, Imm(n)) if n >= 0 && n < offset_limit =>
+      Ok(word(code, A.add_imm(rd, left, n)))
+    (Sub, Imm(n)) if n >= 0 && n < offset_limit =>
+      Ok(word(code, A.sub_imm(rd, left, n)))
+    (Add, Imm(n)) if n < 0 && n > 0 - offset_limit =>
+      Ok(word(code, A.sub_imm(rd, left, 0 - n)))
+    (Sub, Imm(n)) if n < 0 && n > 0 - offset_limit =>
+      Ok(word(code, A.add_imm(rd, left, 0 - n)))
+    (ShiftLeft, Imm(n)) if n >= 0 && n < word_bits =>
+      Ok(word(code, A.shift_left(rd, left, n)))
+    (ShiftRight, Imm(n)) if n >= 0 && n < word_bits =>
+      Ok(word(code, A.shift_right(rd, left, n)))
+    _ =>
+      let (both, right) = operand(code, frame, b, second)?
+      Ok(registers(both, op, rd, left, right))
+
+fn float_unary(out : Code, op : (Int, Int) -> Int, rd, a) : Code =
+  let input = word(out, A.fmov_to_float(float_scratch, a))
+  let code = word(input, op(float_scratch, float_scratch))
+  word(code, A.fmov_to_word(rd, float_scratch))
+
+fn unary(out : Code, op : UnOp, rd, a) : Code =
+  match op of
+    FloatNeg => float_unary(out, A.fneg, rd, a)
+    FloatAbs => float_unary(out, A.fabs, rd, a)
+    FloatSqrt => float_unary(out, A.fsqrt, rd, a)
+    FloatFloor => float_unary(out, A.frintm, rd, a)
+    FloatCeil => float_unary(out, A.frintp, rd, a)
+    FloatRound => float_unary(out, A.frinta, rd, a)
+    FloatTrunc => float_unary(out, A.frintz, rd, a)
+    IntToFloat =>
+      let code = word(out, A.scvtf(float_scratch, a))
+      word(code, A.fmov_to_word(rd, float_scratch))
+    FloatToInt =>
+      let code = word(out, A.fmov_to_float(float_scratch, a))
+      word(code, A.fcvtzs(rd, float_scratch))
+
+fn integer_condition(t : Test) =
+  match t of
+    Equal => Some(A.Equal)
+    NotEqual => Some(A.NotEqual)
+    Less => Some(A.Less)
+    LessEqual => Some(A.LessEqual)
+    Greater => Some(A.Greater)
+    GreaterEqual => Some(A.GreaterEqual)
+    _ => None
+
+fn compare(
+  out : Code,
+  frame : Frame,
+  t : Test,
+  a,
+  b
+) : Result((Code, A.Condition), String) =
+  let (code, left) = operand(out, frame, a, scratch)?
+  match integer_condition(t) of
+    Some(c) =>
+      match b of
+        Imm(n) if n >= 0 && n < offset_limit =>
+          Ok((word(code, A.compare_imm(left, n)), c))
+        _ =>
+          let (both, right) = operand(code, frame, b, second)?
+          Ok((word(both, A.compare_registers(left, right)), c))
+    None =>
+      let (both, right) = operand(code, frame, b, second)?
+      let op =
+        if t == FloatLess || t == FloatLessEqual then
+          A.fcmp(float_second, float_scratch)
+        else
+          A.fcmp(float_scratch, float_second)
+      let condition =
+        match t of
+          FloatEqual => A.Equal
+          FloatNotEqual => A.NotEqual
+          FloatGreater | FloatLess => A.Greater
+          _ => A.GreaterEqual
+      Ok((word(floats(both, left, right), op), condition))
+
+fn word_offset(offset : Int) : Result(Int, String) =
+  if (offset < 0
+      || offset % word_bytes /= 0
+      || offset / word_bytes >= offset_limit) then
+    Err("unsupported memory offset {offset}")
+  else
+    Ok(offset / word_bytes)
+
+-- A repeated address can reuse an earlier argument until the transfer.
+fn argument(
+  out : Code,
+  frame : Frame,
+  rd,
+  v,
+  symbols : Map(String, Int)
+) : Result((Code, Map(String, Int)), String) =
+  match v of
+    Symbol(s) =>
+      match map_lookup(s, symbols) of
+        Some(src) => Ok((word(out, A.mov(rd, src)), symbols))
+        None =>
+          let code = value(out, frame, rd, v)?
+          Ok((code, map_insert(s, rd, symbols)))
+    _ =>
+      let code = value(out, frame, rd, v)?
+      Ok((code, symbols))
+
+-- Words fill the general registers and doubles the float registers. The
+-- rest go to the outgoing area in order.
+-- lint: allow(L0103)
+fn arguments(
+  out : Code,
+  frame : Frame,
+  xs : List((Class, Value)),
+  gp : (Int, Map(String, Int)),
+  float : Int,
+  stack : Int
+) : Emission =
+  let (general, symbols) = gp
+  match xs of
+    [] => Ok(out)
+    (Word, v) :: rest if general < register_arguments =>
+      let (code, updated) = argument(out, frame, general, v, symbols)?
+      arguments(code, frame, rest, (general + 1, updated), float, stack)
+    (Double, v) :: rest if float < register_arguments =>
+      let (code, src) = operand(out, frame, v, scratch)?
+      arguments(
+          word(code, A.fmov_to_float(float, src)),
+          frame,
+          rest,
+          gp,
+          float + 1,
+          stack,
+        )
+    (Void, _) :: _ => Err("a void argument")
+    (_, v) :: rest =>
+      let (code, src) = operand(out, frame, v, scratch)?
+      arguments(
+          word(code, A.str(src, A.sp, stack)),
+          frame,
+          rest,
+          gp,
+          float,
+          stack + 1,
+        )
+
+-- lint: allow(L0103)
+fn call(
+  out : Code,
+  frame : Frame,
+  d : Option(Int),
+  name : String,
+  xs : List((Class, Value)),
+  kind : Class
+) : Emission =
+  let args = arguments(out, frame, xs, (0, map_empty), 0, 0)?
+  let code = Linked(A.bl(0), CallSite, name) :: args
+  match (d, kind) of
+    (None, _) => Ok(code)
+    (Some(r), Word) => Ok(result(code, frame, 0, home(frame.plan, r)))
+    (Some(r), Double) =>
+      let dst = home(frame.plan, r)
+      let rd = destination(dst)
+      Ok(result(word(code, A.fmov_to_word(rd, float_scratch)), frame, rd, dst))
+    (Some(_), Void) => Err("a void call to {name} has a result")
+
+-- prism_internal.h: the count is word zero. Static cells may live in
+-- read-only memory. Arena cells belong to their region.
+let static_bit = 60
+
+let arena_bit = 62
+
+let stats_symbol = "prism_rc_stats"
+
+-- Instruction offsets within the straight-line guard, in words.
+let stats_test = 5
+
+let static_test = 6
+
+let arena_test = 7
+
+let retain_size = 12
+
+let final_to_call = 3
+
+-- Only the cold path calls. Keep x0 and the cell unchanged until the
+-- last-release check, since prism_rc_dec performs the decrement itself.
+-- Statistics mode must count even inert cells, so test it first.
+fn count_guard(out : Code, name : String, release : Bool) : Code =
+  let end =
+    if release then
+      retain_size + 1
+    else
+      retain_size
+  let slow = end - 1
+  let tag = word(out, A.tbnz_low(first_argument, end))
+  let nonzero = word(tag, A.cbz(first_argument, end - 1))
+  let page = Linked(A.adrp(second), AddressSite, stats_symbol) :: nonzero
+  let stats =
+    Linked(A.ldr(second, second, 0), LoadOffset64, stats_symbol) :: page
+  let loaded = word(stats, A.ldr(scratch, first_argument, 0))
+  let check = word(loaded, A.cbnz(second, slow - stats_test))
+  let dynamic = word(check, A.tbnz_high(scratch, static_bit, end - static_test))
+  let heap = word(dynamic, A.tbnz_high(scratch, arena_bit, end - arena_test))
+  let adjusted =
+    if release then
+      let dec = word(heap, A.sub_imm(scratch, scratch, 1))
+      word(dec, A.cbz(scratch, final_to_call))
+    else
+      word(heap, A.add_imm(scratch, scratch, 1))
+  let store = word(adjusted, A.str(scratch, first_argument, 0))
+  Linked(A.bl(0), CallSite, name) :: word(store, A.b(skip_branch))
+
+fn inst(out : Code, frame : Frame, i : Inst) : Emission =
+  match i of
+    Copy(d, a) =>
+      let dst = home(frame.plan, d)
+      let rd = destination(dst)
+      let code = value(out, frame, rd, a)?
+      Ok(result(code, frame, rd, dst))
+    Binary(d, op, a, b) =>
+      let dst = home(frame.plan, d)
+      let rd = destination(dst)
+      let emitted =
+        match (op, a) of
+          (Add, Imm(_)) => binary(out, frame, rd, op, b, a)
+          _ => binary(out, frame, rd, op, a, b)
+      let code = emitted?
+      Ok(result(code, frame, rd, dst))
+    Unary(d, op, a) =>
+      let dst = home(frame.plan, d)
+      let rd = destination(dst)
+      let (code, src) = operand(out, frame, a, scratch)?
+      Ok(result(unary(code, op, rd, src), frame, rd, dst))
+    Compare(d, t, a, b) =>
+      let dst = home(frame.plan, d)
+      let rd = destination(dst)
+      let (code, c) = compare(out, frame, t, a, b)?
+      Ok(result(word(code, A.cset(rd, c)), frame, rd, dst))
+    Load(d, base, offset) =>
+      let dst = home(frame.plan, d)
+      let rd = destination(dst)
+      let (code, addr) = operand(out, frame, base, scratch)?
+      let index = word_offset(offset)?
+      Ok(result(word(code, A.ldr(rd, addr, index)), frame, rd, dst))
+    Store(a, base, offset) =>
+      let (code, src) = operand(out, frame, a, scratch)?
+      let (both, addr) = operand(code, frame, base, second)?
+      let index = word_offset(offset)?
+      Ok(word(both, A.str(src, addr, index)))
+    Call(d, name, xs, kind) => call(out, frame, d, callee_name(name), xs, kind)
+    Guard(name, a) =>
+      let code = value(out, frame, first_argument, a)?
+      if name == "prism_rc_inc" || name == "prism_rc_dec" then
+        Ok(count_guard(code, name, name == "prism_rc_dec"))
+      else
+        let tag = word(code, A.tbnz_low(first_argument, guard_skip))
+        let check = word(tag, A.cbz(first_argument, skip_branch))
+        Ok(Linked(A.bl(0), CallSite, name) :: check)
+
+fn leave(out : Code, frame : Frame) : Code =
+  if frame.frameless then
+    out
+  else
+    let saved = preserved(out, frame, 0, false)
+    let reset = word(saved, A.add_imm(A.sp, A.frame_pointer, 0))
+    word(reset, A.pop_frame)
+
+fn compare_key(out : Code, src, n) : Emission =
+  if n >= 0 && n < offset_limit then
+    Ok(word(out, A.compare_imm(src, n)))
+  else
+    let code = constant(out, second, n)?
+    Ok(word(code, A.compare_registers(src, second)))
+
+fn cases(out : Code, src : Int, cs : List((Int, String))) : Emission =
+  match cs of
+    [] => Ok(out)
+    (n, l) :: rest =>
+      let code = compare_key(out, src, n)?
+      let branch =
+        Near(A.b_cond(A.Equal, 0), A.b_cond(A.NotEqual, skip_branch), l)
+      cases(branch :: code, src, rest)
+
+fn entries(out : Code, cs : List((Int, String)), slot : Int) : Code =
+  match cs of
+    [] => out
+    (_, l) :: rest => entries(TableEntry(slot, l) :: out, rest, slot + 1)
+
+-- ADR, indexed load, addition and indirect jump precede the first entry.
+let table_distance = 4
+
+-- lint: allow(L0103)
+fn dispatch(out : Code, src, first, n, cs, other) : Emission =
+  -- Subtraction wraps. An unsigned bounds check also catches a tag below
+  -- this arity's first tag. Never clobber the original selector register.
+  let subtract =
+    if first < offset_limit then
+      Ok(word(out, A.sub_imm(scratch, src, first)))
+    else
+      let code = constant(out, second, first)?
+      Ok(word(code, A.sub(scratch, src, second)))
+  let index = subtract?
+  let cmp_code = compare_key(index, scratch, n)?
+  let bounds = Near(A.b_cond(A.UnsignedAtLeast, 0), A.b_inverse(A.UnsignedAtLeast, skip_branch), other) :: cmp_code
+  let base = word(bounds, A.adr_words(second, table_distance))
+  let offset = word(base, A.ldrsw_indexed(scratch, second, scratch))
+  let target = word(offset, A.add(second, second, scratch))
+  Ok(entries(word(target, A.br(second)), cs, 0))
+
+fn switch_code(out : Code, src, label, cs, other) : Emission =
+  let sorted = sort_by(by_key, cs)
+  let n = length(sorted)
+  match sorted of
+    (first, _) :: _ if n > linear_cases && first >= 0 && consecutive(sorted, first) =>
+      dispatch(out, src, first, n, sorted, other)
+    _ => search(out, src, label, sorted, other)
+
+-- Halve sparse switches until a short chain of comparisons remains.
+fn search(
+  out : Code,
+  src : Int,
+  label : String,
+  cs : List((Int, String)),
+  other : String
+) : Emission =
+  let n = length(cs)
+  if n <= linear_cases then
+    let code = cases(out, src, cs)?
+    Ok(Far(A.b(0), other) :: code)
+  else
+    let (low, high) = split_at(n / halves, cs)
+    match high of
+      [] => cases(out, src, low)
+      (pivot, _) :: _ =>
+        let upper = "{label}.from.{pivot}"
+        let code = compare_key(out, src, pivot)?
+        let branch = Near(
+            A.b_cond(A.GreaterEqual, 0),
+            A.b_cond(A.Less, skip_branch),
+            upper,
+          )
+        let lower = search(branch :: code, src, label, low, other)?
+        search(Mark(upper) :: lower, src, label, high, other)
+
+fn by_key(a : (Int, String), b : (Int, String)) : Int = cmp(fst(a), fst(b))
+
+-- Overwrite the caller's stack words in place. Every argument is read
+-- from this frame's own slots, which the writes cannot reach.
+fn tail_arguments(
+  out : Code,
+  frame : Frame,
+  xs : List(Value),
+  symbols : Map(String, Int),
+  i : Int
+) : Emission =
+  match xs of
+    [] => Ok(out)
+    v :: rest =>
+      if i < register_arguments then
+        let (code, updated) = argument(out, frame, i, v, symbols)?
+        tail_arguments(code, frame, rest, updated, i + 1)
+      else
+        let (code, src) = operand(out, frame, v, scratch)?
+        let store =
+          A.str(src, A.frame_pointer, saved_words + i - register_arguments)
+        tail_arguments(word(code, store), frame, rest, symbols, i + 1)
+
+fn term(
+  out : Code,
+  frame : Frame,
+  label : String,
+  t : Term,
+  next : Option(String)
+) : Emission =
+  match t of
+    Return(a) =>
+      let code = value(out, frame, 0, a)?
+      Ok(word(leave(code, frame), A.ret))
+    Jump(l) => Ok(jump(out, l, next))
+    Branch(a, yes, no) =>
+      let (code, r) = operand(out, frame, a, scratch)?
+      if next == Some(yes) then
+        Ok(Near(A.cbz(r, 0), A.cbnz(r, skip_branch), no) :: code)
+      else
+        let branch = Near(A.cbnz(r, 0), A.cbz(r, skip_branch), yes)
+        Ok(jump(branch :: code, no, next))
+    Switch(a, other, cs) =>
+      let (code, src) = operand(out, frame, a, scratch)?
+      switch_code(code, src, label, cs, other)
+    Recur(xs) =>
+      -- The incoming area and x0..x7 are disjoint from every home.
+      if length(xs) - register_arguments > frame.incoming then
+        Err("recursive arguments exceed the incoming area")
+      else
+        let args = tail_arguments(out, frame, xs, map_empty, 0)?
+        Ok(Far(A.b(0), "") :: args)
+    TailCall(mode, name, xs) =>
+      if length(xs) - register_arguments <= frame.incoming then
+        let args = tail_arguments(out, frame, xs, map_empty, 0)?
+        Ok(Linked(A.b(0), JumpSite, name) :: leave(args, frame))
+      elif mode == MustTail then
+        Err(
+            "a guaranteed tail call to {name} does not fit the incoming arguments",
+          )
+      else
+        let args = arguments(out, frame, word_arguments(xs), (0, map_empty), 0, 0)?
+        let call_code = Linked(A.bl(0), CallSite, name) :: args
+        Ok(word(leave(call_code, frame), A.ret))
+    Unreachable => Ok(word(out, A.brk(trap_code)))
+
+fn jump(out : Code, l, next) : Code =
+  if next == Some(l) then
+    out
+  else
+    Far(A.b(0), l) :: out
+
+-- A value may be read in a successor, even if its definition is directly
+-- beside the branch. Only discard the materialization for a sole use.
+type Uses = Uses { reads: Int, guards: Int, defs: Int }
+
+let unused = Uses { reads = 0, guards = 0, defs = 0 }
+
+fn usage(counts, r : Int) = map_lookup_default(r, unused, counts)
+
+fn read_count(counts, v : Value) =
+  match v of
+    Reg(r) =>
+      let u = usage(counts, r)
+      map_insert(r, { u | reads = u.reads + 1 }, counts)
+    _ => counts
+
+fn define(counts, r) =
+  let u = usage(counts, r)
+  map_insert(r, { u | defs = u.defs + 1 }, counts)
+
+fn record(counts, i : Inst) =
+  match i of
+    Guard(_, Reg(r)) =>
+      let u = usage(counts, r)
+      map_insert(r, { u | guards = u.guards + 1 }, counts)
+    _ =>
+      let reads = foldl(read_count, counts, inputs(i))
+      match defined(i) of
+        Some(d) => define(reads, d)
+        None => reads
+
+fn uses(counts, b : Block) =
+  foldl(read_count, foldl(record, counts, b.body), term_inputs(b.term))
+
+fn local_only(counts, r, n) =
+  let u = usage(counts, r)
+  u.defs == 1 && u.reads == n && u.guards == 0
+
+-- Lower turns a comparison into 2 * bit + 1, then tests it against 3.
+-- Only the odd tagged word may have extra RC guards. Those guards cannot
+-- call, so erase them together with their unique definition before scan.
+fn untag(counts, b : Block) =
+  match b.term of
+    Branch(Reg(r), _, _) =>
+      match reverse(b.body) of
+        Compare(
+          d,
+          Equal,
+          Reg(tag),
+          Imm(3)
+        ) :: Binary(
+          t,
+          Add,
+          Reg(twice),
+          Imm(1)
+        ) :: Binary(
+          x,
+          Add,
+          Reg(y),
+          Reg(z)
+        ) :: Compare(bit, op, left, right) :: rest =>
+          let u = usage(counts, tag)
+          if (d == r
+              && tag == t
+              && twice == x
+              && y == bit
+              && z == bit
+              && local_only(counts, bit, doubled_reads)
+              && local_only(counts, twice, 1)
+              && u.defs == 1
+              && u.reads == 1) then
+            let body = reverse(Compare(d, op, left, right) :: rest)
+            ({ b | body = body }, Some(tag))
+          else
+            (b, None)
+        _ => (b, None)
+    _ => (b, None)
+
+fn remember(acc, pair : (Block, Option(Int))) =
+  match snd(pair) of
+    Some(tag) => set_insert(tag, acc)
+    None => acc
+
+fn needed(removed, i : Inst) =
+  match i of
+    Guard(_, Reg(r)) => not(set_member(r, removed))
+    _ => true
+
+fn clean(removed, b : Block) =
+  { b | body = filter(\(i) -> needed(removed, i), b.body) }
+
+fn simplify(f : Function, counts) =
+  let pairs = map(\(b) -> untag(counts, b), f.blocks)
+  let removed = foldl(remember, set_empty, pairs)
+  let blocks = map(\(pair) -> clean(removed, fst(pair)), pairs)
+  { f | blocks = blocks }
+
+fn fused(out : Code, c : A.Condition, yes, no, next) : Code =
+  if next == Some(yes) then
+    Near(A.b_inverse(c, 0), A.b_cond(c, skip_branch), no) :: out
+  else
+    let branch = Near(A.b_cond(c, 0), A.b_inverse(c, skip_branch), yes)
+    jump(branch :: out, no, next)
+
+-- lint: allow(L0103)
+fn insts(
+  out : Code,
+  frame : Frame,
+  counts,
+  body : List(Inst),
+  block : Block,
+  next
+) : Emission =
+  match body of
+    [] => term(out, frame, block.label, block.term, next)
+    [Compare(d, test, a, b)] =>
+      match block.term of
+        Branch(Reg(r), yes, no) if d == r && local_only(counts, d, 1) =>
+          match (test, b) of
+            (Equal, Imm(0)) =>
+              term(out, frame, block.label, Branch(a, no, yes), next)
+            (NotEqual, Imm(0)) =>
+              term(out, frame, block.label, Branch(a, yes, no), next)
+            _ =>
+              let (code, c) = compare(out, frame, test, a, b)?
+              Ok(fused(code, c, yes, no, next))
+        _ =>
+          let code = inst(out, frame, Compare(d, test, a, b))?
+          term(code, frame, block.label, block.term, next)
+    i :: rest =>
+      let code = inst(out, frame, i)?
+      insts(code, frame, counts, rest, block, next)
+
+-- lint: allow(L0105)
+fn blocks(out : Code, frame : Frame, counts, bs : List(Block)) : Emission =
+  match bs of
+    [] => Ok(reverse(out))
+    b :: rest =>
+      let next =
+        match rest of
+          [] => None
+          h :: _ => Some(h.label)
+      let code = insts(Mark(b.label) :: out, frame, counts, b.body, b, next)?
+      blocks(code, frame, counts, rest)
+
+fn parameters(out : Code, frame : Frame, ps : List(Int), i : Int) : Code =
+  match ps of
+    [] => out
+    p :: rest =>
+      let dst = home(frame.plan, p)
+      let code =
+        if i < register_arguments then
+          result(out, frame, i, dst)
+        else
+          let rd = destination(dst)
+          let load =
+            A.ldr(rd, A.frame_pointer, saved_words + i - register_arguments)
+          result(word(out, load), frame, rd, dst)
+      parameters(code, frame, rest, i + 1)
+
+-- Touch each 4 KiB step before advancing again. This also covers hosts
+-- with larger pages, and keeps SP aligned throughout the prologue.
+fn probe_pages(out : Code, pages : Int) : Code =
+  if pages == 0 then
+    out
+  else
+    let page = word(out, A.sub_imm_high(A.sp, A.sp, 1))
+    probe_pages(word(page, A.str(A.zr, A.sp, 0)), pages - 1)
+
+fn prologue(frame : Frame, bytes : Int) : Code =
+  if frame.frameless then
+    []
+  else
+    let setup = word([Plain(A.push_frame)], A.add_imm(A.frame_pointer, A.sp, 0))
+    let pages = probe_pages(setup, bytes / offset_limit)
+    let reserved =
+      if bytes % offset_limit > 0 then
+        word(pages, A.sub_imm(A.sp, A.sp, bytes % offset_limit))
+      else
+        pages
+    preserved(reserved, frame, 0, true)
+
+-- | The instructions of one function, with block labels still symbolic.
+pub fn select_function(
+  input : Function,
+  scan : Bool
+) : (String, List(Item)) ! {Refusal} =
+  let counts = foldl(uses, foldl(define, map_empty, input.params), input.blocks)
+  let f = simplify(input, counts)
+  let (frame, bytes) = layout(
+      f,
+      scan,
+      register_arguments,
+      Bank {
+        first = first_saved,
+        last = last_saved,
+        temporaries = range(first_temporary, far_base)
+      },
+    )
+  if bytes / offset_limit >= offset_limit then
+    reject("a frame larger than sixteen megabytes")
+  let start = Mark("") :: prologue(frame, bytes)
+  let args = parameters(start, frame, f.params, 0)
+  (f.name, or_reject(blocks(args, frame, counts, f.blocks)))
+
+-- | Select every function in order.
+pub fn select_functions(
+  fs : List(Function),
+  scan : Bool
+) : List((String, List(Item))) ! {Refusal} =
+  match fs of
+    [] => []
+    f :: rest =>
+      let first = select_function(f, scan)
+      first :: select_functions(rest, scan)

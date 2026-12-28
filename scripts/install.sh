@@ -6,8 +6,7 @@
 # Downloads release assets for this platform from GitHub releases, verifies
 # each SHA-256 against the release's SHA256SUMS manifest before anything is
 # unpacked, and optionally verifies the GitHub build-provenance attestation
-# when an authenticated `gh` CLI is available. No sudo, no arbitrary code from
-# a tarball is run.
+# when an authenticated `gh` CLI is available. No sudo required.
 #
 # The preferred path installs prismup, the Prism toolchain manager, to
 # ~/.prismup/bin and lets it manage compiler versions: each release lands in
@@ -15,7 +14,7 @@
 # one, so switching versions later is `prismup -s <version>` with no
 # re-download of this script. Releases that predate the prismup assets, or an
 # explicit PRISM_NO_PRISMUP=1 / PRISM_INSTALL_DIR override, fall back to
-# installing the compiler binary directly to ~/.local/bin.
+# installing directly under ~/.local/bin.
 #
 # Supported platforms: macOS on Apple Silicon, Linux (glibc) on x86_64 and
 # aarch64. Alpine/musl is not supported by the prebuilt compiler (it is
@@ -25,11 +24,11 @@
 # github:sdiehl/prism`, where the flake pin and the Nix store's own hash
 # verification replace the manual checksum path.
 #
-# Version selection: latest release by default. To pin one, pass it as an
-# argument (`... | sh -s -- 0.13.0`) or set PRISM_VERSION=v0.13.0.
+# Version selection: latest self-hosted release by default. To pin one, pass it as an
+# argument or set PRISM_VERSION. Legacy Rust releases also require --allow-legacy.
 #
 # Overrides:
-#   PRISM_VERSION=v0.13.0   install a specific release (default: latest)
+#   PRISM_VERSION=X.Y.Z     install a specific release
 #   PRISM_INSTALL_DIR=DIR   direct install to DIR, skipping prismup
 #   PRISM_NO_PRISMUP=1      skip prismup; direct install to ~/.local/bin
 #   PRISM_NO_NIX=1          skip the Nix path even if nix is installed
@@ -39,7 +38,6 @@
 set -eu
 
 REPO="sdiehl/prism"
-API="https://api.github.com/repos/$REPO"
 DOWNLOAD="https://github.com/$REPO/releases/download"
 
 say() { printf 'prism-install: %s\n' "$1"; }
@@ -50,14 +48,9 @@ need_cmd() {
 }
 
 # All downloads: HTTPS only, modern TLS, fail on HTTP errors, retry transient.
-# GitHub API calls send GITHUB_TOKEN when present: unauthenticated api.github.com
-# requests are rate-limited per IP, which 403s on shared runners.
 fetch() {
-  case "$1" in
-    "$API"/*) [ -n "${GITHUB_TOKEN:-}" ] && set -- "$1" "$2" -H "Authorization: Bearer $GITHUB_TOKEN" ;;
-  esac
-  url="$1"; out="$2"; shift 2
-  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$@" -o "$out" "$url" \
+  url="$1"
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$url" \
     || err "download failed: $url"
 }
 
@@ -97,14 +90,41 @@ detect_target() {
 }
 
 resolve_version() {
-  if [ -n "${PRISM_VERSION:-}" ]; then
-    TAG="v${PRISM_VERSION#v}"
-  else
-    fetch "$API/releases/latest" "$TMP/latest.json"
-    TAG="$(sed -n 's/.*"tag_name" *: *"\([^"]*\)".*/\1/p' "$TMP/latest.json" | head -n 1)"
-    [ -n "$TAG" ] || err "could not resolve the latest release tag from the GitHub API"
+  fetch "https://sdiehl.github.io/prism/versions.txt" "$TMP/versions.txt"
+  pin="${PRISM_VERSION:-}"
+  if [ -n "$pin" ]; then
+    pin="${pin#v}"
+    case "$pin" in *[!0-9.]*) err "expected X.Y.Z" ;; esac
+    printf '%s\n' "$pin" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$' || err "expected X.Y.Z"
   fi
-  VERSION="${TAG#v}"
+  selection="$(awk -v pin="$pin" '
+    function newer(v,    n,i) {
+      split(v,n,/[.]/)
+      for (i=1;i<=3;i++) {
+        if (n[i]+0 != best[i]+0) return n[i]+0 > best[i]+0
+      }
+      return 0
+    }
+    NF == 0 { next }
+    $1 !~ /^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$/ ||
+      seen[$1]++ || NF > 2 || (NF == 2 && $2 != "self-hosted") { exit 1 }
+    pin == $1 || (pin == "" && $2 == "self-hosted" && (version == "" || newer($1))) {
+      version = $1; kind = $2; split(version,best,/[.]/)
+    }
+    END { if (version != "") print version, kind }
+  ' "$TMP/versions.txt")" || err "invalid Prism release manifest"
+  if [ -z "$selection" ]; then
+    [ -z "$pin" ] || err "unknown Prism release $pin"
+    err "no self-hosted release available. To request legacy Rust, pass X.Y.Z --allow-legacy"
+  fi
+  VERSION="${selection%% *}"
+  TAG="v$VERSION"
+  if [ "${selection#* }" != self-hosted ]; then
+    [ "$legacy" = yes ] || err "Prism $VERSION uses the legacy Rust compiler. Pass --allow-legacy to proceed."
+    say "warning: Prism $VERSION uses the legacy Rust compiler" >&2
+    # Historical managers cannot enforce the release policy.
+    PRISM_NO_PRISMUP=1
+  fi
 }
 
 sha256_of() {
@@ -158,12 +178,10 @@ smoke() {
 the published artifact, not something to install around. Please report it at
 https://github.com/$REPO/issues with the error above; meanwhile install via Nix
 or build from source." ;;
-          *) say "prism compiles native binaries via clang from LLVM 22: brew install llvm@22" ;;
+          *) say "Check that the release matches this Mac. Native builds use clang from the Xcode Command Line Tools." ;;
         esac ;;
-      Linux) say "prism needs LLVM 22 + clang at runtime: on Debian/Ubuntu run
-  curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s 22
-on other distros install your llvm-22/clang packages, or use the rpm/pacman
-packages from https://github.com/$REPO/releases which declare the dependency" ;;
+      Linux) say "Check that this release matches your architecture and glibc version.
+Native builds use your distribution's clang package." ;;
     esac
     exit 1
   fi
@@ -172,8 +190,7 @@ packages from https://github.com/$REPO/releases which declare the dependency" ;;
 try_nix() {
   [ -z "${PRISM_NO_NIX:-}" ] || return 0
   command -v nix >/dev/null 2>&1 || return 0
-  ref="github:$REPO"
-  [ -z "${PRISM_VERSION:-}" ] || ref="$ref/v${PRISM_VERSION#v}"
+  ref="github:$REPO/$TAG"
   say "nix detected; installing via the flake (hashes verified by the Nix store)"
   # `nix profile add` replaced `install` (which newer Nix warns is a
   # deprecated alias); try the new verb first, keep the old one for older Nix.
@@ -218,9 +235,15 @@ try_prismup() {
   mv -f "$updir/prismup.tmp.$$" "$updir/prismup"
   say "installed $updir/prismup"
 
-  # prismup downloads the compiler tarball itself and verifies it against the
-  # release's .sha256 sidecar before unpacking.
-  if ! "$updir/prismup" -i "$VERSION" || ! "$updir/prismup" -s "$VERSION"; then
+  # Use the same validated list for both decisions, even if the previous
+  # manager cached a legacy-only manifest just before publication.
+  cache="$HOME/.cache/prismup"
+  mkdir -p "$cache" || err "cannot create $cache"
+  manifest="$(mktemp "$cache/versions.XXXXXXXX")" || err "cannot stage release manifest"
+  cp "$TMP/versions.txt" "$manifest" || err "cannot stage release manifest"
+  mv -f "$manifest" "$cache/versions.txt" \
+    || err "cannot update release manifest"
+  if ! "$updir/prismup" -s "$VERSION"; then
     say "prismup could not install prism $VERSION; falling back to the direct tarball"
     return 1
   fi
@@ -236,19 +259,30 @@ try_prismup() {
 }
 
 main() {
-  [ $# -eq 0 ] || PRISM_VERSION="$1"
+  legacy=no
+  for arg do
+    case "$arg" in
+      --allow-legacy) [ "$legacy" = no ] || err "duplicate --allow-legacy"
+                      legacy=yes ;;
+      "") err "expected X.Y.Z" ;;
+      *) [ -z "${PRISM_VERSION:-}" ] || err "expected one version"
+         PRISM_VERSION="$arg" ;;
+    esac
+  done
+  if [ "$legacy" = yes ] && [ -z "${PRISM_VERSION:-}" ]; then
+    err "--allow-legacy requires a pinned version"
+  fi
   need_cmd curl
   need_cmd tar
   need_cmd uname
   need_cmd mktemp
-
-  try_nix
 
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT INT TERM
 
   detect_target
   resolve_version
+  if [ -z "${PRISM_INSTALL_DIR:-}" ]; then try_nix; fi
   try_prismup || true
 
   PKG="prism-$VERSION-$TARGET"
@@ -263,9 +297,15 @@ main() {
 
   dir="${PRISM_INSTALL_DIR:-$HOME/.local/bin}"
   mkdir -p "$dir"
-  cp "$TMP/$PKG/prism" "$dir/prism.tmp.$$"
-  chmod 755 "$dir/prism.tmp.$$"
-  mv -f "$dir/prism.tmp.$$" "$dir/prism"
+  # Both release families ship a relocatable executable at the archive root.
+  staged="$(mktemp "$dir/.prism.XXXXXXXX")"
+  cp "$TMP/$PKG/prism" "$staged"
+  chmod 755 "$staged"
+  if ! "$staged" --version >/dev/null; then
+    rm -f "$staged"
+    err "release $TAG failed to launch. Current installation unchanged."
+  fi
+  mv -f "$staged" "$dir/prism"
   say "installed to $dir/prism"
 
   case ":$PATH:" in

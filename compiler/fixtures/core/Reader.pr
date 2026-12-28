@@ -1,0 +1,9 @@
+effect Reader(a)
+  read_env() : a
+
+fn with_env(v : a, f : () -> b ! {Reader(a)}) : b =
+  handle f() with
+    read_env() resume k => k(v)
+    return x => x
+
+fn main() = println(with_env(21, \() -> read_env() * 2))

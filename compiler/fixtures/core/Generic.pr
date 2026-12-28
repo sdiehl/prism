@@ -1,0 +1,9 @@
+fn double_list(f : (a) -> b, xs : List(a)) : List(b) =
+  match xs of
+    [] => []
+    x :: rest => Cons(f(x), double_list(f, rest))
+
+fn main() =
+  let n = 5
+  let ys = double_list(\(x) -> x + n, [10, 20])
+  println(match ys of { x :: y :: _ => x + y, _ => 0 })

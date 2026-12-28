@@ -1,0 +1,33 @@
+-- | Elaborate proposed source at the original entry path without replacing it.
+import Filesystem (write_text, explain)
+import Temp (with_temp_dir)
+import Path (path, parent, join, relative, path_str)
+import Tool.Host (setting)
+import Tool.Package (on_disk, target)
+import Driver.Worker (candidate_artifact)
+
+-- Keep the caller’s source and import context unchanged during both judgments.
+fn candidate_bundle(file : String, input : String) =
+  let home = getenv("PRISM_HOME")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let aim = on_disk(worker, lib, \() -> target(file))?
+  candidate_artifact(
+      worker,
+      (aim.entry, lib, aim.roots),
+      input,
+      "semantic-candidate",
+    )
+
+-- | Always remove the private input after the worker exits.
+pub fn candidate(file : String, source : String) =
+  let Ok(p) = path(file) else Err("invalid path")
+  let Some(dir) = parent(p) else Err("missing source directory")
+  let result = with_temp_dir(
+      dir,
+      ".patch.",
+      \(temp) -> let scratch = join(temp, relative(["Candidate.pr"])) in match write_text(scratch, source) of { Err(e) => Err(explain(e)), Ok(_) => candidate_bundle(file, path_str(scratch)) },
+    )
+  match result of
+    Err(e) => Err(explain(e))
+    Ok(answer) => answer

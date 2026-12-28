@@ -1,0 +1,3 @@
+import Syntax.Token (TokenKind)
+
+fn same(x : TokenKind, y : TokenKind) = x == y

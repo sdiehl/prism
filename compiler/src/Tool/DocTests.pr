@@ -1,0 +1,201 @@
+-- | Run doc-comment examples in the bounded Core evaluator. Keep the raw
+-- comment lines until an explicit acceptance updates an output fence.
+import Tool.Library (Library, Source)
+import Tool.Execution (scratch)
+import Tool.Atomic (publish_text)
+import Driver.Worker (artifact_within)
+import Tool.Evidence (field, packet)
+import Data.String (
+  starts_with, ends_with, str_slice, str_join, trim, split, contains
+)
+import Data.List (foldl, reverse, map, is_nil, take_while, drop_while)
+import Data.Foldable (elem, length)
+import Data.Char (is_upper)
+import Json (JStr)
+import Syntax.Parse (parse_source)
+
+let fence = "```"
+
+let comment_prefix = "-- "
+
+let hidden_prefix = "# "
+
+let newline = 10
+
+let space = 32
+
+let comma = 44
+
+let fence_lines = 2
+
+fn body(line) =
+  if starts_with(comment_prefix, line) then
+    str_slice(line, byte_len(comment_prefix), byte_len(line))
+  else
+    ""
+
+fn visible(line) =
+  let s = body(line)
+  if s == "#" then
+    ""
+  elif starts_with(hidden_prefix, s) then
+    str_slice(s, byte_len(hidden_prefix), byte_len(s))
+  else
+    s
+
+fn inside(line) = starts_with("--", line) && trim(body(line)) /= fence
+
+fn block(lines) =
+  let rows = take_while(inside, lines)
+  let end :: rest = drop_while(inside, lines) else Err("unclosed doctest fence")
+  if trim(body(end)) /= fence then
+    Err("unclosed doctest fence")
+  else
+    Ok((rows, end, rest))
+
+fn example(
+  lib : Library,
+  unit : Source,
+  flags : List(String),
+  rows,
+  dir : String
+) =
+  let lines = map(visible, rows)
+  let leading = \(s) -> trim(s) == "" || starts_with("import ", trim(s))
+  let imports = take_while(leading, lines)
+  let code = drop_while(leading, lines)
+  let module_name = unit.name
+  let header = str_join("\n", imports)
+  let implicit =
+    if (lib.standard && module_name == "Base"
+        || contains("import {module_name} ", header)
+        || not(is_upper(byte_at(module_name, 0)))) then
+      ""
+    else
+      "import {module_name} (..)\n"
+  let text = str_join("\n", code)
+  let (source, executable) =
+    match parse_source(text) of
+      Ok(_ :: _) => (text, contains("fn main(", text))
+      _ => ("fn main() =\n  {str_join("\n  ", code)}", true)
+  let file = "{dir}/Example.pr"
+  write_file(file, "{implicit}{header}\n{source}\n")?
+  let negative = elem("compile_fail", flags)
+  let run = executable && not(negative || elem("no_run", flags))
+  let mode =
+    if run then
+      "doc-run"
+    else
+      "doc-check"
+  match artifact_within(lib.worker, mode, file, lib.lib, lib.roots) of
+    Err(msg) if negative && contains("error[", msg) && not(contains("missing module", msg)) =>
+      Ok(None)
+    Err(msg) => Err(msg)
+    Ok(_) if negative => Err("compile_fail example compiled")
+    Ok(_) if not(run) => Ok(None)
+    Ok(result) =>
+      let doc = packet(result)?
+      let JStr(output) = field(doc, "output") else Err("missing doctest result")
+      let value =
+        if ends_with("\n", output) then
+          str_slice(output, 0, byte_len(output) - 1)
+        else
+          output
+      Ok(Some(value))
+
+type Context = Context { lib: Library, unit: Source, dir: String, accept: Bool }
+
+fn record_block(opening, rows, stop, acc) =
+  stop :: foldl(\(out, line) -> line :: out, opening :: acc, rows)
+
+fn check_output(accept, location : String, result, remaining, prefix) =
+  match (remaining, result) of
+    (opening :: tail, Some(actual)) if trim(body(opening)) == "{fence}output" =>
+      let (expected, stop, after) = block(tail)?
+      let wanted = str_join("\n", map(body, expected))
+      if wanted == actual then
+        Ok((remaining, prefix, 0))
+      elif not(accept) then
+        Err("{location}: expected {show(wanted)}, got {show(actual)}")
+      else
+        let replacement = map(
+            \(s) -> if s == "" then "--" else "-- {s}",
+            split(newline, actual),
+          )
+        let edited = record_block(opening, replacement, stop, prefix)
+        Ok((after, edited, length(expected) + fence_lines))
+    _ => Ok((remaining, prefix, 0))
+
+fn walk(
+  ctx : Context,
+  lines : List(String),
+  acc : List(String),
+  n : Int,
+  count : Int
+) : Result((List(String), Int), String) ! {FileSystem, IO} =
+  match lines of
+    [] => Ok((acc, count))
+    line :: rest if starts_with("{fence}prism", body(line)) =>
+      let (rows, end, remaining) = block(rest)?
+      let prefix = record_block(line, rows, end, acc)
+      let flags = split(comma, str_join(",", split(space, body(line))))
+      let next = n + length(rows) + fence_lines
+      if (elem("ignore", flags)
+          || not(elem("{fence}prism", flags))
+          || elem("sig", flags)
+          || elem("def", flags)) then
+        walk(ctx, remaining, prefix, next, count)
+      else
+        let location = "{ctx.unit.file}:{n}"
+        match example(ctx.lib, ctx.unit, flags, rows, ctx.dir) of
+          Err(msg) => Err("{location}: doctest failed\n{msg}")
+          Ok(result) =>
+            let (after, edited, consumed) = check_output(ctx.accept, location, result, remaining, prefix)?
+            walk(ctx, after, edited, next + consumed, count + 1)
+    line :: rest => walk(ctx, rest, line :: acc, n + 1, count)
+
+fn run_unit(ctx : Context) =
+  let (lines, n) = walk(ctx, split(newline, ctx.unit.raw), [], 1, 0)?
+  let result = str_join("\n", reverse(lines))
+  Ok((result, n))
+
+fn visit(
+  lib : Library,
+  dir,
+  units : List(Source),
+  accept,
+  progress : (Int, List((String, String)))
+) : Result((Int, List((String, String))), String) ! {FileSystem, IO} =
+  let (total, edits) = progress
+  match units of
+    [] => Ok((total, edits))
+    u :: rest =>
+      let ctx = Context { lib = lib, unit = u, dir = dir, accept = accept }
+      let (result, n) = run_unit(ctx)?
+      let updates =
+        if accept && result /= u.raw then
+          (u.file, result) :: edits
+        else
+          edits
+      visit(lib, dir, rest, accept, (total + n, updates))
+
+fn save(edits : List((String, String))) : Result(Unit, String) ! {FileSystem, IO} =
+  match edits of
+    [] => Ok(())
+    p :: rest =>
+      publish_text(fst(p), snd(p))?
+      save(rest)
+
+-- | Run library examples and optionally replace mismatched output fences.
+pub fn doctests(lib : Library, accept) =
+  if accept && lib.standard then
+    Err("cannot rewrite installed library sources")
+  else
+    let (total, edits) = scratch(\(dir) -> visit(lib, dir, lib.units, accept, (0, [])))?
+    if is_nil(edits) then
+      Ok(println("{total} doctests passed"))
+    else
+      save(edits)?
+      Err(
+          "updated doctest output in {length(edits)} file(s); review the changes",
+        )

@@ -1,0 +1,455 @@
+-- | Recorded host requests and their replies, checked in order on replay.
+--
+-- A trace pins the program it belongs to and ends with a seal over all of
+-- its text, so a cut or edited recording is refused before any reply is
+-- served. Requests are stored as digests and replies in full. Replies may
+-- hold secrets, and a digest of a guessable argument can be guessed.
+-- Diagnostics name operations and positions, never arguments or replies.
+import Data.Blake3 (Digest, digest_hex, hash_text, parse_digest)
+import Data.Bytes (Bytes, bytes_hash, hex_decode, hex_encode)
+import Data.List (map, reverse)
+import Data.Maybe (map_option)
+import Data.String (starts_with, str_join, str_slice)
+
+-- | What the guest asked of the host, with every argument it supplied.
+pub type Request
+  = CountArguments
+  | ReadArgument(Int)
+  | ReadVariable(String)
+  | ReadLine
+  | ReadInteger
+  | ReadText(String)
+  | ReadBinary(String)
+  | ProbeFile(String)
+  | WriteText(String, String)
+  | WriteBinary(String, Bytes)
+  | AppendText(String, String)
+  | RemoveFile(String)
+  | PrintOutput(String)
+  | PrintError(String)
+  | ExitProgram(Int)
+
+-- | What the host answered. Refused is an error the guest can handle.
+-- Fatal is a failed read, which prints a message and ends the program. A
+-- line read at the end of input answers with empty text, as the host does.
+pub type Reply
+  = Done
+  | Number(Int)
+  | Flag(Bool)
+  | Text(String)
+  | Binary(Bytes)
+  | Refused(String)
+  | Fatal(String)
+
+-- | A request without its arguments, safe to show in a diagnostic.
+pub type Operation
+  = ArgumentCount
+  | Argument
+  | Variable
+  | Line
+  | Integer
+  | FileText
+  | FileBinary
+  | FileProbe
+  | FileWrite
+  | FileWriteBinary
+  | FileAppend
+  | FileRemove
+  | StandardOutput
+  | StandardError
+  | Exit
+  deriving (Eq, Show)
+
+-- | The workload a trace belongs to. The compiler that built it is left out
+-- so that another build of the same program can replay the trace.
+pub type Identity = Identity { program: Digest, library: Digest, inputs: Digest }
+
+type Event = Event { operation: Operation, request: Digest, reply: Reply }
+
+-- | Why a reply could not be added to a recording.
+pub type RecordFault
+  = WrongReply(Int, Operation)
+  | AfterEnd(Int, Operation)
+  deriving (Eq, Show)
+
+-- | Why a text is not a usable trace. Offsets count bytes.
+pub type TraceFault
+  = NotATrace
+  | UnsupportedVersion
+  | Unsealed
+  | Malformed(Int)
+  deriving (Eq, Show)
+
+-- | The first point at which a run departed from its recording, by position.
+-- WrongOperation gives the recorded operation before the requested one.
+pub type Divergence
+  = OtherProgram
+  | OtherLibrary
+  | OtherInputs
+  | WrongOperation(Int, Operation, Operation)
+  | WrongArguments(Int, Operation)
+  | PastEnd(Int, Operation)
+  | Unreached(Int, Operation)
+  deriving (Eq, Show)
+
+-- | Events are encoded as they arrive and kept in reverse.
+opaque type Recording = Recording(List(String), Int, Bool)
+
+-- | A sealed trace whose every event has been checked.
+opaque type Trace = Trace(Identity, List(Event))
+
+-- | The next event and its position. Keep one cursor outside the guest, so
+-- a continuation resumed twice cannot consume an event twice.
+opaque type Cursor = Cursor(List(Event), Int)
+
+let family = "prism-trace "
+
+let header = "prism-trace 1\n"
+
+-- Separates request digests from every other use of the hash.
+let request_domain = "prism-trace request 1\n"
+
+let ending = "3:end"
+
+-- A digest field: two digits of length, a colon and 64 hex digits.
+let seal_width = 67
+
+let colon = 58
+
+let digit_zero = 48
+
+let digit_nine = 57
+
+-- A longer length exceeds any trace.
+let length_digits = 18
+
+-- Bytes from 128 up to 192 continue a UTF-8 character.
+let first_continuation = 128
+
+let first_lead = 192
+
+-- | The stable name of an operation, used in traces and diagnostics.
+pub fn operation_name(operation : Operation) : String =
+  match operation of
+    ArgumentCount => "args"
+    Argument => "arg"
+    Variable => "env"
+    Line => "line"
+    Integer => "integer"
+    FileText => "read"
+    FileBinary => "read-bytes"
+    FileProbe => "exists"
+    FileWrite => "write"
+    FileWriteBinary => "write-bytes"
+    FileAppend => "append"
+    FileRemove => "remove"
+    StandardOutput => "stdout"
+    StandardError => "stderr"
+    Exit => "exit"
+
+fn operations() : List(Operation) =
+  [
+      ArgumentCount,
+      Argument,
+      Variable,
+      Line,
+      Integer,
+      FileText,
+      FileBinary,
+      FileProbe,
+      FileWrite,
+      FileWriteBinary,
+      FileAppend,
+      FileRemove,
+      StandardOutput,
+      StandardError,
+      Exit,
+    ]
+
+fn named(name : String, candidates : List(Operation)) : Option(Operation) =
+  match candidates of
+    [] => None
+    operation :: rest =>
+      if operation_name(operation) == name then
+        Some(operation)
+      else
+        named(name, rest)
+
+-- | The operation a request performs.
+pub fn operation_of(request : Request) : Operation =
+  let (operation, _) = parts(request)
+  operation
+
+-- | Identifies an operation together with its exact arguments.
+pub fn request_digest(request : Request) : Digest =
+  let (operation, arguments) = parts(request)
+  let fields = map(field, operation_name(operation) :: arguments)
+  hash_text(concat(request_domain, str_join("", fields)))
+
+-- Binary contents stand in as their digest, which avoids spelling them out.
+fn parts(request : Request) : (Operation, List(String)) =
+  match request of
+    CountArguments => (ArgumentCount, [])
+    ReadArgument(i) => (Argument, [show(i)])
+    ReadVariable(name) => (Variable, [name])
+    ReadLine => (Line, [])
+    ReadInteger => (Integer, [])
+    ReadText(path) => (FileText, [path])
+    ReadBinary(path) => (FileBinary, [path])
+    ProbeFile(path) => (FileProbe, [path])
+    WriteText(path, text) => (FileWrite, [path, text])
+    WriteBinary(path, bytes) => (FileWriteBinary, [path, bytes_hash(bytes)])
+    AppendText(path, text) => (FileAppend, [path, text])
+    RemoveFile(path) => (FileRemove, [path])
+    PrintOutput(text) => (StandardOutput, [text])
+    PrintError(text) => (StandardError, [text])
+    ExitProgram(status) => (Exit, [show(status)])
+
+fn fits(operation : Operation, reply : Reply) : Bool =
+  match reply of
+    Number(_) => operation == ArgumentCount || operation == Integer
+    Flag(_) => operation == FileProbe
+    Text(_) =>
+      operation == Argument
+        || operation == Variable
+        || operation == Line
+        || operation == FileText
+    Binary(_) => operation == FileBinary
+    Refused(_) => writes(operation)
+    Fatal(_) =>
+      operation == FileText || operation == FileBinary || operation == Integer
+    Done =>
+      writes(operation)
+        || operation == FileRemove
+        || operation == StandardOutput
+        || operation == StandardError
+        || operation == Exit
+
+fn writes(operation : Operation) : Bool =
+  operation == FileWrite
+    || operation == FileWriteBinary
+    || operation == FileAppend
+
+-- Nothing can follow an exit or a failed read.
+fn ends(operation : Operation, reply : Reply) : Bool =
+  match reply of
+    Fatal(_) => true
+    _ => operation == Exit
+
+-- | An empty recording for one program run.
+pub fn begin_recording(identity : Identity) : Recording =
+  let digests = [identity.program, identity.library, identity.inputs]
+  let pins = map(\(d) -> field(digest_hex(d)), digests)
+  Recording([str_join("", header :: pins)], 0, false)
+
+-- | Add the reply the host gave to one request.
+pub fn record_reply(
+  recording : Recording,
+  request : Request,
+  reply : Reply
+) : Result(Recording, RecordFault) =
+  let Recording(chunks, position, ended) = recording
+  let operation = operation_of(request)
+  if ended then
+    Err(AfterEnd(position, operation))
+  elif not(fits(operation, reply)) then
+    Err(WrongReply(position, operation))
+  else
+    let (tag, payload) = spell_reply(reply)
+    let digest = digest_hex(request_digest(request))
+    let fields =
+      [show(position), operation_name(operation), digest, tag, payload]
+    let chunk = str_join("", map(field, fields))
+    Ok(Recording(chunk :: chunks, position + 1, ends(operation, reply)))
+
+-- | The finished trace. A recording that never gets here has no seal and
+-- cannot be replayed.
+pub fn seal_recording(recording : Recording) : String =
+  let Recording(chunks, _, _) = recording
+  let body = str_join("", reverse(ending :: chunks))
+  concat(body, field(digest_hex(hash_text(body))))
+
+fn field(text : String) : String = "{byte_len(text)}:{text}"
+
+fn spell_reply(reply : Reply) : (String, String) =
+  match reply of
+    Done => ("done", "")
+    Number(n) => ("number", show(n))
+    Flag(b) => ("flag", if b then "true" else "false")
+    Text(s) => ("text", s)
+    Binary(b) => ("binary", hex_encode(b))
+    Refused(why) => ("refused", why)
+    Fatal(why) => ("fatal", why)
+
+fn parse_reply(tag : String, payload : String) : Option(Reply) =
+  match tag of
+    t if t == "done" && payload == "" => Some(Done)
+    t if t == "number" => map_option(Number, exact_integer(payload))
+    t if t == "flag" && payload == "true" => Some(Flag(true))
+    t if t == "flag" && payload == "false" => Some(Flag(false))
+    t if t == "text" => Some(Text(payload))
+    t if t == "binary" => map_option(Binary, hex_decode(payload))
+    t if t == "refused" => Some(Refused(payload))
+    t if t == "fatal" => Some(Fatal(payload))
+    _ => None
+
+-- | Check the version and seal, then every event.
+pub fn open_trace(text : String) : Result(Trace, TraceFault) =
+  if not(starts_with(family, text)) then
+    Err(NotATrace)
+  elif not(starts_with(header, text)) then
+    Err(UnsupportedVersion)
+  elif not(sealed(text)) then
+    Err(Unsealed)
+  else
+    parse_body(text)
+
+fn parse_body(text : String) : Result(Trace, TraceFault) =
+  let (program, a) = pin(text, byte_len(header))?
+  let (library, b) = pin(text, a)?
+  let (inputs, c) = pin(text, b)?
+  let identity =
+    Identity { program = program, library = library, inputs = inputs }
+  let events = parse_events(text, c, 0, false, [])?
+  Ok(Trace(identity, events))
+
+fn sealed(text : String) : Bool =
+  let split = byte_len(text) - seal_width
+  if split < 0 then
+    false
+  else
+    let body = str_slice(text, 0, split)
+    let seal = str_slice(text, split, byte_len(text))
+    seal == field(digest_hex(hash_text(body)))
+
+fn pin(text : String, at : Int) : Result((Digest, Int), TraceFault) =
+  let (value, next) = take(text, at)?
+  match parse_digest(value) of
+    Some(digest) => Ok((digest, next))
+    None => Err(Malformed(at))
+
+-- lint: allow(L0105)
+fn parse_events(
+  text : String,
+  at : Int,
+  position : Int,
+  ended : Bool,
+  seen : List(Event)
+) : Result(List(Event), TraceFault) =
+  let (first, next) = take(text, at)?
+  if first == show(position) && not(ended) then
+    let (event, after) = parse_event(text, at, next)?
+    let over = ends(event.operation, event.reply)
+    parse_events(text, after, position + 1, over, event :: seen)
+  elif first /= "end" then
+    Err(Malformed(at))
+  elif next + seal_width /= byte_len(text) then
+    Err(Malformed(next))
+  else
+    Ok(reverse(seen))
+
+-- The rest of an event, which began at start.
+fn parse_event(
+  text : String,
+  start : Int,
+  at : Int
+) : Result((Event, Int), TraceFault) =
+  let (name, a) = take(text, at)?
+  let (request, b) = pin(text, a)?
+  let (tag, c) = take(text, b)?
+  let (payload, next) = take(text, c)?
+  match (named(name, operations()), parse_reply(tag, payload)) of
+    (Some(operation), Some(reply)) if fits(operation, reply) =>
+      let event =
+        Event { operation = operation, request = request, reply = reply }
+      Ok((event, next))
+    _ => Err(Malformed(start))
+
+-- One length-prefixed field and the offset after it.
+fn take(text : String, at : Int) : Result((String, Int), TraceFault) =
+  let stop = digits_end(text, at)
+  let spelled = str_slice(text, at, stop)
+  let size =
+    if stop - at > length_digits then
+      None
+    else
+      exact_integer(spelled)
+  match size of
+    Some(n) if stop < byte_len(text) && byte_at(text, stop) == colon && splits_cleanly(text, stop + 1 + n) =>
+      Ok((str_slice(text, stop + 1, stop + 1 + n), stop + 1 + n))
+    _ => Err(Malformed(at))
+
+fn digits_end(text : String, at : Int) : Int =
+  if at < byte_len(text) && is_digit_byte(byte_at(text, at)) then
+    digits_end(text, at + 1)
+  else
+    at
+
+fn is_digit_byte(byte : Int) : Bool = byte >= digit_zero && byte <= digit_nine
+
+-- Slicing through a character would silently repair it.
+fn splits_cleanly(text : String, at : Int) : Bool =
+  if at >= byte_len(text) then
+    at == byte_len(text)
+  else
+    byte_at(text, at) < first_continuation || byte_at(text, at) >= first_lead
+
+-- Reject alternate spellings such as a plus sign or a leading zero.
+fn exact_integer(text : String) : Option(Int) =
+  match parse_int(text) of
+    Some(n) if show(n) == text => Some(n)
+    _ => None
+
+-- | Start a replay, provided the trace belongs to this workload.
+pub fn begin_replay(
+  trace : Trace,
+  identity : Identity
+) : Result(Cursor, Divergence) =
+  let Trace(pinned, events) = trace
+  if pinned.program /= identity.program then
+    Err(OtherProgram)
+  elif pinned.library /= identity.library then
+    Err(OtherLibrary)
+  elif pinned.inputs /= identity.inputs then
+    Err(OtherInputs)
+  else
+    Ok(Cursor(events, 0))
+
+-- | The recorded reply to the next request. There is no fallback: a request
+-- that does not match is an error, and the caller must not perform it.
+pub fn replay_reply(
+  cursor : Cursor,
+  request : Request
+) : Result((Reply, Cursor), Divergence) =
+  let Cursor(events, position) = cursor
+  let operation = operation_of(request)
+  match events of
+    [] => Err(PastEnd(position, operation))
+    event :: rest =>
+      if event.operation /= operation then
+        Err(WrongOperation(position, event.operation, operation))
+      elif event.request /= request_digest(request) then
+        Err(WrongArguments(position, operation))
+      else
+        Ok((event.reply, Cursor(rest, position + 1)))
+
+-- | A finished run must have used the whole recording.
+pub fn finish_replay(cursor : Cursor) : Result(Unit, Divergence) =
+  let Cursor(events, position) = cursor
+  match events of
+    [] => Ok(())
+    event :: _ => Err(Unreached(position, event.operation))
+
+-- | One line for the user, free of recorded values.
+pub fn explain_divergence(divergence : Divergence) : String =
+  match divergence of
+    OtherProgram => "the trace was recorded from a different program"
+    OtherLibrary => "the trace was recorded with a different library"
+    OtherInputs => "the trace was recorded with different inputs"
+    WrongOperation(i, recorded, requested) =>
+      "event {i}: expected {operation_name(recorded)}, got {operation_name(requested)}"
+    WrongArguments(i, op) =>
+      "event {i}: {operation_name(op)} was called with different arguments"
+    PastEnd(i, op) => "event {i}: the trace ended before {operation_name(op)}"
+    Unreached(i, op) =>
+      "event {i}: the program finished without reaching {operation_name(op)}"

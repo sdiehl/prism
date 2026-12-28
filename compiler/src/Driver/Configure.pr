@@ -1,0 +1,278 @@
+-- | The contract a typed manifest is read under. Its `config` function takes
+-- nothing, performs nothing and returns closed data. The function runs on
+-- the sandboxed machine within a budget of steps, and the standard
+-- library's own encoder, run the same way, turns its value into JSON. The
+-- manifest therefore reads the same on any host, and reading it cannot
+-- touch one.
+import Core (
+  CoreEffect, CoreFn, CoreType, NamedEffect, OpenTail, TInt, TBool, TFloat,
+  TString, TUnit, TData
+)
+import Data.Foldable (all, any)
+import Data.List (append, concat_map, filter, is_nil, map)
+import Data.String (contains, starts_with, str_join)
+import Core.Evaluate (
+  MBuf, MTuple, Exhausted, MText, function_table, run_function, stuck_message
+)
+import Syntax.Ast (IDecl, Item, IData, Deriving)
+import Desugar.Shape (shape_digest)
+import Data.Bytes (hex_encode)
+import Wire (bytes_of_buf)
+import Json (JObj, JArr, JStr, JInt, encode)
+
+-- | The function a manifest is evaluated at.
+pub fn config_entry() : String = "config"
+
+-- | The steps a manifest may take unless its caller says otherwise.
+pub fn config_steps() : Int = 1000000
+
+let codec_stem : String = "prism_config_materialize"
+
+-- A spelling that occurs nowhere in the manifest, so what is appended can
+-- neither capture nor be captured by a name the manifest uses.
+fn unused(source : String, name : String) : String =
+  if contains(name, source) then
+    unused(source, "{name}_")
+  else
+    name
+
+-- | The manifest followed by the function that encodes its value. The
+-- argument has the type of `config()` without running it, which selects
+-- the encoder while the value is still computed under its own budget.
+pub fn with_codec(source : String) : String =
+  let codec = unused(source, codec_stem)
+  let json = unused(source, "ConfigJson")
+  let lines = [
+      source,
+      "import Json as {json}",
+      "fn {codec}({codec}_input) =",
+      "  let {codec}_value = if true then {codec}_input else {config_entry()}()",
+      "  {json}.to_json_string({codec}_value)",
+      "",
+    ]
+  str_join("\n", lines)
+
+-- | Whether the manifest declares its entry as a function of no arguments.
+-- The syntax answers this, so the answer does not wait on an encoder that
+-- cannot be typed when the entry wants arguments.
+pub fn entry_declared(items : List(Item)) : Result(Unit, String) =
+  named_entry(items, config_entry())
+
+fn named_entry(items : List(Item), name : String) =
+  let entry = "configuration entry `{name}`"
+  let named = concat_map(
+      \(i) -> match i of { IDecl { decl = d, declkind = kind, .. } if kind == "fn" && d.name == name => [d], _ => [] },
+      items,
+    )
+  match named of
+    [] => Err("{entry} was not found as a function")
+    d :: _ =>
+      if is_nil(d.params) then
+        Ok(())
+      else
+        Err("{entry} must be a nullary function without dictionary parameters")
+
+fn effect_name(e : CoreEffect) : String =
+  match e of
+    NamedEffect(name, _) => name
+    OpenTail(_) => "an open row"
+
+fn closed_data(t : CoreType) : Bool =
+  match t of
+    TData(_, args) => all(closed_data, args)
+    TInt | TBool | TFloat | TString | TUnit => true
+    _ => false
+
+fn admitted(f : CoreFn) : Result(Unit, String) =
+  let entry = "configuration entry `{f.name}`"
+  if not(is_nil(f.params)) then
+    Err("{entry} must be a nullary function without dictionary parameters")
+  elif not(is_nil(f.row)) || not(is_nil(f.rows)) then
+    let row = str_join(", ", map(effect_name, f.row))
+    Err("{entry} requires a closed empty effect row, inferred \{{row}\}")
+  elif not(is_nil(f.variables)) || not(closed_data(f.body.result)) then
+    Err("{entry} must return a closed monomorphic value")
+  else
+    Ok(())
+
+-- The appended encoder is the longest spelling of its stem, because its
+-- name was chosen to occur nowhere in the manifest.
+fn codec_of(fs : List(CoreFn)) : Option(String) =
+  let named = filter(\(f : CoreFn) -> starts_with(codec_stem, f.name), fs)
+  match named of
+    [] => None
+    first :: rest => Some(longest(first.name, rest))
+
+fn longest(best : String, fs : List(CoreFn)) : String @ bounded_stack =
+  match fs of
+    [] => best
+    f :: rest =>
+      if str_len(f.name) > str_len(best) then
+        longest(f.name, rest)
+      else
+        longest(best, rest)
+
+-- | Evaluate the manifest whose functions these are and encode its value
+-- as JSON. The functions are the ones `with_codec` yields once elaborated.
+pub fn projection(fs : List(CoreFn), budget : Int) : Result(String, String) =
+  let entry = config_entry()
+  let table = function_table(fs)
+  match (filter(\(f : CoreFn) -> f.name == entry, fs), codec_of(fs)) of
+    ([f], Some(codec)) =>
+      admitted(f)?
+      match run_function(table, entry, [], budget) of
+        Err(why) => Err(stuck_message(why))
+        Ok((value, _)) =>
+          encoded(table, codec, value, max(budget, config_steps()))
+    ([_], None) => Err("configuration entry `{entry}` has no encoder")
+    _ => Err("configuration entry `{entry}` was not found as a function")
+
+fn encoded(
+  table,
+  codec : String,
+  value,
+  budget : Int
+) : Result(String, String) =
+  match run_function(table, codec, [value], budget) of
+    Ok((MText(json), _)) => Ok(json)
+    Ok(_) => Err("configuration encoding did not produce text")
+    Err(Exhausted(steps, _)) => Err("encoding exceeded {steps} steps")
+    Err(why) => Err(stuck_message(why))
+
+-- | Diagnose the original return type when a generated Wire call cannot
+-- resolve. Never evaluate the entry or replace an error in user code.
+pub fn profile_fault(
+  fs : List(CoreFn),
+  entry : String,
+  reason : String,
+  shapes : List((String, String))
+) : Result(String, String) =
+  let [f] = filter(\(f : CoreFn) -> f.name == entry, fs) else Err(reason)
+  admitted(f)?
+  match f.body.result of
+    TData(name, _) if assoc_get(shapes, name) /= None => Err(reason)
+    _ =>
+      failed(
+          [("schema", JStr("prism-config-status-v1"))],
+          "ConfigProfileError",
+          "configuration entry `{entry}` must return data deriving (Serialize, Stable)",
+        )
+
+-- | Require an actual declaration before putting its name into the codec.
+pub fn profile_source(items, source, entry, format) =
+  named_entry(items, entry)?
+  let codec = unused(source, codec_stem)
+  let wire = unused(source, "ConfigWire")
+  let json = unused(source, "ConfigJson")
+  let extra =
+    if format == "json" then
+      "import Json as {json}"
+    else
+      ""
+  let projection =
+    if format == "json" then
+      "{json}.to_json_string({codec}_value)"
+    else
+      "\"\""
+  Ok(str_join("\n", [
+      source,
+      "import Wire as {wire}",
+      extra,
+      "fn {codec}({codec}_input) =",
+      "  let {codec}_value = if true then {codec}_input else {entry}()",
+      "  ({wire}.bytes_buf({wire}.wire_encode_stable({codec}_value)), {projection})",
+      "",
+    ]))
+
+fn contracts(items : List(Item), prefix : String) =
+  concat_map(\(i) -> contract(i, prefix), items)
+
+fn contract(i, prefix : String) =
+  match i of
+    IData { name = name, derivs = ds, .. } =>
+      let has = \(cls) -> any(\(d : Deriving) -> d.name == cls, ds)
+      match shape_digest(i) of
+        Some(h) if has("Stable") && has("Serialize") => [("{prefix}{name}", h)]
+        _ => []
+    _ => []
+
+-- | Only a declared stable serialization contract admits a configuration.
+pub fn shape_rows(items, modules : List((String, List(Item)))) =
+  append(
+      contracts(items, ""),
+      concat_map(\((key, decls)) -> contracts(decls, "{key}@"), modules),
+    )
+
+fn failed(fields, code, reason) =
+  Ok(encode(JArr([
+      JObj(append(fields, [("code", JStr(code)), ("message", JStr(reason))])),
+      JStr(""),
+    ])))
+
+-- | Check without calling the guest, or evaluate under an exact budget.
+-- Hex keeps arbitrary Wire bytes out of the text worker protocol.
+pub fn profile_result(fs : List(CoreFn), entry, format, budget, identity) =
+  let (recipe, shapes) = identity
+  let shape = checked_shape(fs, entry, shapes)?
+  let Some(codec) = codec_of(fs) else Err("missing configuration encoder")
+  let fields = [
+      ("schema", JStr("prism-config-status-v1")),
+      ("entry", JStr(entry)),
+      ("recipe", JStr(recipe)),
+      ("output_shape", JStr(shape)),
+      ("inputs", JArr([])),
+      ("totality_badge", JStr("no claim")),
+    ]
+  if format == "check" then
+    Ok(encode(JArr([
+        JObj(Cons(("status", JStr("checked")), fields)),
+        JStr(""),
+      ])))
+  else
+    evaluate_profile(fs, (entry, codec), format, budget, fields)
+
+fn evaluate_profile(fs, names, format, budget, fields) =
+  let (entry, codec) = names
+  let table = function_table(fs)
+  let base = Cons(("step_budget", JInt(budget)), fields)
+  match run_function(table, entry, [], budget) of
+    Err(Exhausted(n, stack)) =>
+      failed(
+          append(base, [
+              ("steps_consumed", JInt(n)),
+              ("stack", JArr(map(JStr, stack))),
+            ]),
+          "ConfigBudgetExceeded",
+          "step budget exceeded",
+        )
+    Err(why) => failed(base, "ConfigEvaluationError", stuck_message(why))
+    Ok((value, used)) =>
+      match (run_function(table, codec, [value], max(budget, config_steps()))) of
+        Ok((MTuple([MBuf(frame), MText(json)]), count)) =>
+          let status = append(base, [
+              ("status", JStr("evaluated")),
+              ("kind", JStr("ConfigEval")),
+              ("steps_consumed", JInt(used)),
+              ("codec_steps", JInt(count)),
+              ("projection", JStr(format)),
+              ("value", JStr(buf_hash(frame))),
+            ])
+          let output =
+            if format == "json" then
+              json
+            else
+              hex_encode(bytes_of_buf(frame))
+          Ok(encode(JArr([JObj(status), JStr(output)])))
+        Err(why) => failed(base, "ConfigEncodingError", stuck_message(why))
+        _ => Err("invalid configuration encoder result")
+
+fn checked_shape(fs, entry, shapes) =
+  let [f] = filter(\(f : CoreFn) -> f.name == entry, fs)
+  else
+    Err("missing configuration entry")
+  admitted(f)?
+  let TData(name, _) = f.body.result else Err("expected stable data")
+  let Some(shape) = assoc_get(shapes, name)
+  else
+    Err("expected data deriving (Serialize, Stable)")
+  Ok(shape)

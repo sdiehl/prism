@@ -1,0 +1,5 @@
+type Local = Here | There deriving (Eq, Show)
+
+fn same(x : Local, y : Local) = x == y
+
+fn desc(x : Local) = show(x)

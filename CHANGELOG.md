@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.40.0 - Snowdrop
+
+- Prism now builds itself with a compiler written in Prism.
+- Removed 298,569 lines of Rust, including 244,538 in the compiler and its crates.
+- Compiler code shrank 73% by line count (3.7:1). The tree shrank 26% by size.
+- The macOS arm64 binary shrank from 115.0 MiB to 22.5 MiB.
+- Prism's own evaluator passes all 326 execution fixtures.
+- `prism verify` checks contracts across modules and recursive calls.
+- `prism exec` steps through recordings and can suspend and resume programs.
+- `prism search` finds functions by type and `prism synth` fills typed holes.
+- `prism patch serve` and `prism patch behavior` join the self-hosted CLI.
+- `prism pkg` adds `publish`, `audit`, `check-world` and `accept-usage`.
+- Errors and warnings underline the source and label related declarations.
+- The playground compiles edited programs to Wasm in the browser using the self-hosted compiler.
+- The book, library reference and code viewer build without Cargo.
+- `prismup` installs self-hosted releases by default. Older Rust versions need `--allow-legacy`.
+- Removed the gallery and standalone showcases from the website.
+
 ## 0.39.0 - Tinsel
 
 - Prism no longer needs Rust to build itself: the self-hosted 0.38 compiler builds 0.39.

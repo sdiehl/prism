@@ -1,0 +1,10 @@
+fn sum_pair(x : Int, y : Int) : Int = x + y
+
+fn choose(flag : Bool, x : Int) : Int =
+  let x = sum_pair(x, 1)
+  if flag then
+    sum_pair(x, x)
+  else
+    x
+
+fn main() = println(sum_pair(choose(true, 20), choose(false, 2)))

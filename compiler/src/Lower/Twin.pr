@@ -1,0 +1,13 @@
+-- | Names of the two companions of a recursive word function. Source names
+-- cannot contain a dollar sign.
+
+let deep = "$deep"
+
+-- | What the word entry adds to the name.
+pub let far : String = "$far"
+
+-- | The body that returns steps.
+pub fn deep_name(name : String) : String = "{name}{deep}"
+
+-- | The word entry that runs those steps on a driver of its own.
+pub fn far_name(name : String) : String = "{name}{far}"

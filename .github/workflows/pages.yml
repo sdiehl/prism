@@ -31,26 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup Rust toolchain
-        run: rustup target add wasm32-unknown-unknown
-
-      # The docs preprocessor (`prism mdbook`) live-checks every code block, so
-      # the native binary (and thus LLVM) is built as part of the site.
-      - name: Install LLVM 22
-        run: |
-          bash .github/actions/setup-llvm/apt.sh
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22 clang-tidy-22
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-
-      # build-site.sh drives wasm-bindgen directly (cdylib via cargo rustc, since
-      # Cargo.toml is rlib-only); the CLI version must match the wasm-bindgen crate.
-      - name: Install wasm-bindgen-cli
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
-
-      - name: Install mdbook + mdbook-tabs
-        run: cargo install mdbook mdbook-tabs
+      - uses: ./.github/actions/setup-llvm
 
       - uses: typst-community/setup-typst@v5
         with:
@@ -69,8 +50,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
-      # One script builds the wasm once and stitches the docs (at /) and the
-      # playground (at /play/) into a single site.
+      - uses: ./.github/actions/docs-compiler
+      - uses: ./.github/actions/book-tools
       - name: Build unified site
         run: docs/scripts/build-site.sh public
 

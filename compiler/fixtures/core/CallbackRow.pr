@@ -1,0 +1,9 @@
+fn invoke(f : () -> Unit ! {| e}) : Unit ! { | e} = f()
+
+fn combined() =
+  let trial = \() -> println("probe")
+  invoke(trial)
+  getenv("DIFF_CORPUS")
+  ()
+
+fn main() = combined()

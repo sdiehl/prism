@@ -1,0 +1,23 @@
+-- | Reuse a verified definition table across independent, bounded runs.
+import Core (CoreFn)
+import Core.Wire (Verified, verified_entries)
+import Data.List (map)
+import Core.Evaluate (Execution, function_table, run_pinned)
+import Execution.Trace (Input)
+
+-- | The table cannot be constructed from unchecked definitions.
+opaque type Program = Program(Map(String, CoreFn))
+
+-- | Link once, before testing multiple input traces.
+pub fn prepare(module_ : Verified) : Program =
+  Program(function_table(map(fst, verified_entries(module_))))
+
+-- | Invoke a closed entry. Each run owns its budget and input cursor.
+pub fn execute(
+  program : Program,
+  entry : String,
+  inputs : List(Input),
+  budget : Int
+) : Execution =
+  let Program(table) = program
+  run_pinned(table, entry, [], budget, inputs)

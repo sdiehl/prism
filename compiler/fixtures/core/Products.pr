@@ -1,0 +1,10 @@
+type Entry = Entry { pair: (Int, Bool), note: String }
+
+fn read_entry(e : Entry) =
+  match e.pair of
+    (x, true) => x + str_len(e.note)
+    _ => 0
+
+fn main() =
+  let e = Entry { note = "test", pair = (1, false) }
+  println(read_entry({ e | pair = (38, true) }))

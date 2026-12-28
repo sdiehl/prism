@@ -1,0 +1,27 @@
+-- | Ownership only trusts behavior visible in the lowered program.
+import Lowered (..)
+import Data.List (map, foldl)
+import Optimize.Graph (Summary, graph, proven)
+
+fn visit(s : Summary, b : Action) : Summary =
+  match b of
+    Yield(_) | BinaryOp(_, _, _) => s
+    Direct(name, _) => { s | calls = name :: s.calls }
+    Bind(a, _, z) | Choose(_, a, z) => visit(visit(s, a), z)
+    Inspect(_, arms) => foldl(\(acc, pair) -> visit(acc, snd(pair)), s, arms)
+    Apply(f, _) => visit({ s | local = false }, f)
+    Primitive(
+      _,
+      _
+    ) | BuiltinCall(_, _) | Initialize(_, _) | Recycle(_, _, _) | Rebuild(_, _) =>
+      { s | local = false }
+
+-- | Keep every direct edge, even in a caller ineligible for borrowing.
+pub fn summary(body) = visit(Summary { local = true, calls = [] }, body)
+
+-- | Recompute after simplification. The same calls inform loan invalidation.
+pub fn call_graph(p : Program) =
+  graph(map(\(f : Entry) -> (f.name, summary(f.body)), p.entries))
+
+-- | Unknown calls, mutable cells and opaque applications exclude their callers.
+pub fn eligible(p : Program) = proven(call_graph(p))

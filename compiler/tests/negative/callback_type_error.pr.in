@@ -1,0 +1,1 @@
+fn bad_call(f : (Bool) -> Int) = f(42)

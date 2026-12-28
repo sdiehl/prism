@@ -1,0 +1,10 @@
+import Rank (Rank)
+
+type Tag = Tag(Int)
+
+instance ranked : Rank(Tag)
+  fn rank(x) =
+    match x of
+      Tag(n) => n
+
+fn value(x : Tag) = rank(x)

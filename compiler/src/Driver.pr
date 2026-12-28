@@ -1,0 +1,55 @@
+-- | Compile one linked program using the Prism frontend and LLVM emitter.
+import Driver.Worker (load)
+import Backend.Pipeline (emit_native_ir, link_ir)
+import Backend.Capture (capture, unpack_report)
+
+fn compile(mode, source, lib, out) =
+  let report = load(false, source, lib)?
+  capture(mode, report, out)
+
+fn dump(mode, phase, general, source, lib) =
+  let report = load(general, source, lib)?
+  let (core, lowered) = unpack_report(report)?
+  if phase == "core" then
+    println(core)
+    Ok(())
+  elif phase == "lowered" then
+    println(lowered)
+    Ok(())
+  else
+    let ir = emit_native_ir(mode, lowered)?
+    print(ir)
+    Ok(())
+
+fn is_phase(phase : String) =
+  phase == "core" || phase == "lowered" || phase == "llvm"
+
+fn dispatch(mode, argv) =
+  match argv of
+    [cmd, path] if cmd == "emit" =>
+      let ir = emit_native_ir(mode, read_file(path))?
+      print(ir)
+      Ok(())
+    [cmd, source, lib, runtime, out, cc, opt] if cmd == "build" && (opt == "-O0" || opt == "-O2") =>
+      compile(mode, source, lib, out)?
+      link_ir(runtime, out, cc, opt, None)
+    [phase, flag, lib, source] if flag == "--lib" && is_phase(phase) =>
+      dump(mode, phase, false, source, lib)
+    [phase, general, flag, lib, source] if general == "--general" && flag == "--lib" && is_phase(phase) =>
+      dump(mode, phase, true, source, lib)
+    _ =>
+      Err(
+          "usage: compiler [--ownership conservative|borrow|reuse] emit LOWERED | build SOURCE LIB RUNTIME OUT CLANG -O0|-O2 | core|lowered|llvm [--general] --lib LIB SOURCE",
+        )
+
+fn process(argv) =
+  match argv of
+    flag :: mode :: rest if flag == "--ownership" => dispatch(mode, rest)
+    _ => dispatch("reuse", argv)
+
+fn main() =
+  match process(args()) of
+    Ok(_) => ()
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)

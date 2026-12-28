@@ -1,0 +1,32 @@
+-- | A problem retains logical module identity until the source graph supplies
+-- the path and the exact bytes used by the checker.
+import Syntax.Source (Span)
+import Syntax.Ast (Decl)
+import Data.String (split, str_join)
+import Data.List (drop, reverse)
+
+-- | A half-open span in a logical source module.
+pub type Site = Site { owner: String, range: Span }
+
+-- | A stable diagnostic with optional primary and related locations.
+pub type Problem = Problem {
+  code: String,
+  message: String,
+  primary: Option(Site),
+  secondary: Option(Site)
+}
+
+-- | Construct a failure without a source range.
+pub fn problem(code, message) =
+  Problem { code = code, message = message, primary = None, secondary = None }
+
+-- | Associate a diagnostic with the node which caused it.
+pub fn located(code, message, owner, range) =
+  { problem(code, message)
+  | primary = Some(Site { owner = owner, range = range })
+  }
+
+-- | The module owning a resolved declaration.
+pub fn owner_of(d : Decl) =
+  let parts = split(ord('.'), d.name)
+  str_join(".", reverse(drop(1, reverse(parts))))

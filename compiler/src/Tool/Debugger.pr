@@ -1,0 +1,126 @@
+-- | The debugger only sees events from a validated replay. Moving the
+-- cursor never reads from the guest's environment or repeats a write.
+import Data.Foldable (length)
+import Data.List (map, take, drop, reverse, filter)
+import Data.String (split, str_join, trim)
+import Json (JStr)
+import Tool.Evidence (field, packet)
+
+let newline = 10
+
+let space = 32
+
+let commands =
+  "commands: n(ext), b(ack), g(oto) N, p(rint state), l(ist trace), h(elp), q(uit)"
+
+fn describe_row(row) =
+  let JStr(op) = field(row, "op") else ("unknown", "")
+  let JStr(s) = field(row, "preview") else ("unknown", "")
+  if op == "read_line" || op == "Console.read_line" then
+    ("read {show(s)}", "")
+  elif op == "read_int" || op == "Console.read_int" then
+    ("read int {s}", "")
+  elif (op == "print"
+      || op == "newline"
+      || op == "print_float"
+      || op == "Console.print"
+      || op == "Console.newline") then
+    ("output", s)
+  elif op == "eprint" || op == "Console.eprint" then
+    ("output", "")
+  else
+    (op, "")
+
+fn history(rows, n) = str_join("", map(snd, take(n, rows)))
+
+fn previous(rows, n) =
+  if n == 0 then
+    "start"
+  else
+    match drop(n - 1, rows) of
+      (label, _) :: _ => label
+      _ => "start"
+
+fn listing(rows : List((String, String)), pos : Int, n : Int) =
+  match rows of
+    [] => ()
+    (label, _) :: rest =>
+      let mark =
+        if pos == n then
+          ">"
+        else
+          " "
+      println("{mark} {pos}: {label}")
+      listing(rest, pos + 1, n)
+
+fn prompt(rows : List((String, String)), n : Int, total : Int, changed : Bool) =
+  if changed then
+    let flat = str_join("\\n", split(newline, history(rows, n)))
+    println("[{n}/{total}] {previous(rows, n)} | out: {flat}")
+  print("(debug) ")
+  let line = read_line()
+  match filter(\(x) -> x /= "", split(space, trim(line))) of
+    [] => ()
+    cmd :: rest =>
+      if cmd == "q" || cmd == "quit" then
+        ()
+      elif cmd == "n" || cmd == "next" then
+        prompt(rows, min(n + 1, total), total, true)
+      elif cmd == "b" || cmd == "back" then
+        prompt(rows, max(n - 1, 0), total, true)
+      elif cmd == "g" || cmd == "goto" then
+        let index =
+          match rest of
+            [s] => parse_int(s)
+            _ => None
+        match index of
+          Some(i) if i >= 0 => prompt(rows, min(i, total), total, true)
+          _ =>
+            println("goto needs a number 0..={total}")
+            prompt(rows, n, total, false)
+      else
+        describe(cmd, rows, n, total)
+        prompt(rows, n, total, false)
+
+fn describe(cmd : String, rows, n : Int, total : Int) =
+  if cmd == "p" || cmd == "print" then
+    println("observation {n} of {total}")
+    if n > 0 then
+      println("last op: {previous(rows, n)}")
+    println("output so far:\n{history(rows, n)}")
+  elif cmd == "l" || cmd == "list" then
+    listing(rows, 1, n)
+  elif cmd == "h" || cmd == "help" then
+    println(commands)
+  else
+    println("unknown command {show(cmd)}. {commands}")
+
+-- | A timeline has one position before the first event and one after each.
+pub fn debug_rows(events) =
+  let rows = map(describe_row, events)
+  let total = length(rows)
+  println("loaded {total} observations. {commands}")
+  prompt(rows, 0, total, true)
+
+fn parse_log(lines, acc) =
+  match lines of
+    [] => Ok(acc)
+    [s] if s == "" => Ok(acc)
+    line :: rest =>
+      let row = packet(line)?
+      parse_log(rest, row :: acc)
+
+-- | Only open the private projection after the native worker has succeeded.
+pub fn debug_log(file) =
+  let rows = parse_log(split(newline, read_file(file)), [])?
+  debug_rows(reverse(rows))
+  Ok(0)
+
+-- | Only stdout events contribute to the replay claim.
+pub fn replay_output(file) =
+  let rows = parse_log(split(newline, read_file(file)), [])?
+  Ok(
+      buf_of_string(
+          str_join("", reverse(map(\(e) -> snd(describe_row(e)), rows))),
+        ),
+    )

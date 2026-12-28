@@ -1,0 +1,71 @@
+-- | Incremental queries for repeated edits with unchanged strict call edges.
+-- Build a new table when a definition or edge is added or removed. The batch
+-- compiler solves the same predicate by reverse invalidation in one pass.
+import Optimize.Graph (Graph, facts_at, adjacency)
+import Data.Graph (graph_condensation, graph_reachable)
+import Data.MultiMap (multi_from_list, multi_lookup)
+import Data.Map (map_lookup, map_to_list, map_from_list)
+import Data.List (map, filter_map)
+import Control.Query (Queries, queries, query)
+import Incr as I
+
+opaque type Cache = Cache(
+  Map(String, Int),
+  Map(String, I.Incr(Bool)),
+  Queries(Int, Bool)
+)
+
+fn source(g, name) =
+  match facts_at(g, name) of
+    None => None
+    Some(s) => Some((name, I.input(s.local)))
+
+fn read_local(inputs : Map(String, I.Incr(Bool)), name) =
+  match map_lookup(name, inputs) of
+    None => false
+    Some(node) => I.get(node)
+
+-- | One demand per recursive group. Missing callees have no editable
+-- input and therefore cannot be made safe by toggling a local proof.
+pub fn cache(g : Graph) =
+  let (ids, dag) = graph_condensation(adjacency(g))
+  let members =
+    multi_from_list(map(\(row) -> (snd(row), fst(row)), map_to_list(ids)))
+  let inputs =
+    map_from_list(filter_map(\(row) -> source(g, fst(row)), map_to_list(ids)))
+  let safe =
+    \(component) -> read_group(inputs, multi_lookup(component, members))
+  let table =
+    queries(\(component) -> read_groups(safe, graph_reachable(dag, component)))
+  Cache(ids, inputs, table)
+
+-- | Retain the returned cache to reuse a demand through any member.
+pub fn demand(c : Cache, name) =
+  let Cache(ids, inputs, table) = c
+  match map_lookup(name, ids) of
+    None => (c, false)
+    Some(component) =>
+      let (next, answer) = query(table, component)
+      (Cache(ids, inputs, next), answer)
+
+-- | Change the local predicate only. Callers are revalidated on demand.
+pub fn update_local(c : Cache, name, value) =
+  let Cache(_, inputs, _) = c
+  match map_lookup(name, inputs) of
+    None => false
+    Some(node) =>
+      I.set(node, value)
+      true
+
+fn read_group(inputs, names : List(String)) : Bool ! {I.IncrRaw, Fail} =
+  match names of
+    [] => true
+    x :: rest => read_local(inputs, x) && read_group(inputs, rest)
+
+fn read_groups(
+  safe : (Int) -> Bool ! {I.IncrRaw, Fail},
+  ids : List(Int)
+) : Bool ! {I.IncrRaw, Fail} =
+  match ids of
+    [] => true
+    x :: rest => safe(x) && read_groups(safe, rest)

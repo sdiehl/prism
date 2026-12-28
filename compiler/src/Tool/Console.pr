@@ -1,0 +1,39 @@
+-- | Print the checked evaluator's console stream or inspect its timeline.
+import Tool.Evidence (field, packet)
+import Data.Foldable (length)
+import Json (JArr, JInt, JStr)
+
+fn output_row(ruler, n : Int, op : String, s : String) =
+  if ruler then
+    println("step {n}  {op}  {show(s)}")
+  elif (op /= "Console.print" && op /= "Console.newline" && op /= "Console.eprint") then
+    ()
+  elif op == "Console.eprint" then
+    eprint(s)
+  else
+    print(s)
+
+-- | Render a suffix of the event stream.
+pub fn emit(rows, ruler) =
+  match rows of
+    [] => Ok(())
+    row :: rest =>
+      let JInt(n) = field(row, "step") else Err("missing step number")
+      let JStr(op) = field(row, "op") else Err("missing operation")
+      let JStr(s) = field(row, "preview") else Err("missing observation")
+      output_row(ruler, n, op, s)
+      emit(rest, ruler)
+
+-- | Keep JSON separate from the evaluated program's output.
+pub fn display_steps(text : String, ruler : Bool, json : Bool) =
+  let doc = packet(text)?
+  let JArr(rows) = field(doc, "rows") else Err("invalid step ruler")
+  let JInt(n) = field(doc, "total_steps") else Err("missing step count")
+  if json then
+    print(text)
+    Ok(())
+  else
+    emit(rows, ruler)?
+    if ruler then
+      println("total {n} steps, {length(rows)} observations")
+    Ok(())

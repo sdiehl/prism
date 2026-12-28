@@ -1,0 +1,90 @@
+-- | Calling conventions of user definitions and escaping closures.
+-- The driver owns transfers. A bind already schedules its left operand.
+import Lower.Analysis (Analysis, direct, route)
+import Optimize.Graph (Missing)
+import Lower.Drive (done, jump)
+import Lower.Steps (finish)
+import Lower.Terms (bound, ref, Term)
+import Common.Refusal (Refusal, reject)
+
+-- | A word is a source result. A step is a command for the trampoline.
+pub type ResultForm = WordResult | StepResult deriving (Eq, Show)
+
+-- | All first-class callbacks return steps, even with an empty effect row.
+pub type Callee = Named(String) | Indirect deriving (Eq, Show)
+
+-- | Only the outermost entry may run the driver to completion.
+pub type Destination
+  = TailOf(ResultForm)
+  | Scheduled
+  | ProgramEntry
+  deriving (Eq, Show)
+
+-- | A proposed conversion between two result conventions.
+pub type Adaptation
+  = Keep
+  | WrapDone
+  | Transfer
+  | RunDriver
+  deriving (Eq, Show)
+
+-- | The definition and every direct call consult the same revision.
+pub fn result_form(facts : Analysis, callee : Callee) =
+  match callee of
+    Indirect => StepResult
+    Named(name) =>
+      if direct(facts, name) then
+        WordResult
+      else
+        StepResult
+
+fn select(form, dest) =
+  match (form, dest) of
+    (WordResult, TailOf(StepResult)) | (WordResult, Scheduled) => WrapDone
+    (StepResult, TailOf(StepResult)) => Transfer
+    (StepResult, ProgramEntry) => RunDriver
+    _ => Keep
+
+-- | Check both endpoints independently of selection. In particular, an
+-- indirect call cannot be wrapped as if its result were a source word.
+pub fn validate(
+  facts : Analysis,
+  callee : Callee,
+  dest : Destination,
+  adaptation : Adaptation
+) : Unit ! {Refusal} =
+  match callee of
+    Named(name) if route(facts, name) == Some(Missing) =>
+      reject("missing calling convention for {name}")
+    _ => ()
+  if dest == ProgramEntry && not(callee == Named("main")) then
+    reject("only main may enter the driver")
+  let form = result_form(facts, callee)
+  let legal =
+    match adaptation of
+      Keep =>
+        match dest of
+          ProgramEntry | TailOf(WordResult) => form == WordResult
+          Scheduled => form == StepResult
+          TailOf(StepResult) => false
+      WrapDone =>
+        form == WordResult && (dest == TailOf(StepResult) || dest == Scheduled)
+      Transfer => form == StepResult && dest == TailOf(StepResult)
+      RunDriver => form == StepResult && dest == ProgramEntry
+  if not(legal) then
+    reject("illegal {adaptation} for {callee} returning {form} at {dest}")
+
+-- | Validate each call before constructing its result adapter.
+pub fn adapt(
+  facts : Analysis,
+  callee : Callee,
+  dest : Destination,
+  invocation : Term
+) : Term ! {Refusal} =
+  let plan = select(result_form(facts, callee), dest)
+  validate(facts, callee, dest, plan)
+  match plan of
+    Keep => invocation
+    WrapDone => bound(invocation, "result", done(ref("result")))
+    Transfer => jump(invocation)
+    RunDriver => finish(invocation)

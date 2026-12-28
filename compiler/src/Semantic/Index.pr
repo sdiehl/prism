@@ -1,0 +1,105 @@
+-- | A dependency-addressed index of verified Core. This is a separate
+-- domain from store objects, whose published encoding is untyped.
+import Common.Content (digest, framed)
+import Core (CoreFn, Operation, DataDef)
+import Core.Wire (
+  CoreToken, Scalar, Slot, Target, Nominal, OperationRef, definition_tokens,
+  predicate_tokens, operation_tokens, layout_tokens, verified_entries, Verified
+)
+import Data.List (..)
+import Data.Map (
+  map_size, map_empty, map_lookup, map_from_list, map_insert,
+  map_lookup_default, map_member
+)
+import Data.String (str_join)
+import Semantic.Graph (Subject, schema, object_schema, link_subjects)
+import Json (encode)
+import Common.Refusal (reject)
+
+-- Number identities in first-occurrence order within one definition.
+-- Callee identity is supplied by the graph, never its source spelling.
+fn index_link(slots : Map(String, Int), key : String) =
+  match map_lookup(key, slots) of
+    Some(i) => (slots, ("l{i};", []))
+    None =>
+      let i = map_size(slots)
+      (map_insert(key, i, slots), ("l{i};", [key]))
+
+fn normalize(
+  layouts : Map(String, Unit),
+  slots : Map(String, Int),
+  t : CoreToken
+) =
+  match t of
+    Scalar(j) => (slots, ("s{framed(encode(j))}", []))
+    Slot(space, serial) =>
+      let key = "{space}:{serial}"
+      let i = map_lookup_default(key, map_size(slots), slots)
+      (map_insert(key, i, slots), ("b{space}{i};", []))
+    Target(n) => index_link(slots, "def {n}")
+    Nominal(n) =>
+      if map_member(n, layouts) then
+        index_link(slots, "data {n}")
+      else
+        (slots, ("d{framed(n)}", []))
+    OperationRef(n) => index_link(slots, "op {n}")
+
+fn subject(layouts, key : String, tokens : List(CoreToken)) =
+  let (_, chunks) =
+    map_accum(\(m, t) -> normalize(layouts, m, t), map_empty, tokens)
+  let raw = concat_all(map(fst, chunks))
+  (
+      Subject {
+        key = key,
+        body = digest(raw),
+        links = concat_map(snd, chunks)
+      },
+      raw,
+    )
+
+fn line(
+  subjects : Map(String, (Subject, String)),
+  pair : (String, String),
+  objects : Bool
+) =
+  let (name, h) = pair
+  let Some((s, raw)) = map_lookup(name, subjects)
+  else
+    reject("missing index row {name}")
+  let body =
+    if objects then
+      raw
+    else
+      s.body
+  "{name}\t{h}\t{body}\t{str_join("\t", s.links)}"
+
+-- | Named roots commit to membership. Individual addresses are invariant
+-- under consistent renaming, including within a recursive component.
+pub fn core_index(
+  ops : List(Operation),
+  data : List(DataDef),
+  verified : Verified,
+  predicates,
+  objects : Bool
+) =
+  let layouts = map_from_list(map(\(d) -> (d.name, ()), data))
+  let types =
+    map(\(d) -> subject(layouts, "data {d.name}", layout_tokens(d)), data)
+  let effects =
+    map(\(op) -> subject(layouts, "op {op.name}", operation_tokens(op)), ops)
+  let functions = map(
+      \(f : CoreFn) -> let goals = map_lookup_default(f.name, [], predicates) in subject(layouts, "def {f.name}", append(definition_tokens(f), concat_map(predicate_tokens, goals))),
+      map(fst, verified_entries(verified)),
+    )
+  let all = append(types, append(effects, functions))
+  let (root, pairs) = link_subjects(map(fst, all))
+  let table = map_from_list(map(\(p) -> (fst(p).key, p), all))
+  let tag =
+    if objects then
+      object_schema
+    else
+      schema
+  str_join(
+      "\n",
+      Cons("{tag}\t{root}", map(\(p) -> line(table, p, objects), pairs)),
+    )

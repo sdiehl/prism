@@ -1,0 +1,21 @@
+import Data.List (map, filter, foldl)
+
+fn sum_pair(x : Int, y : Int) = x + y
+
+fn bump(x : Int) = x + 1
+
+fn keep(x : Int) = x > 1
+
+fn named(xs : List(Int)) = foldl(sum_pair, 0, filter(keep, map(bump, xs)))
+
+fn nested(xs : List(Int), d : Int) =
+  foldl(\(a, b) -> a + b + d, 0, filter(\(x) -> x > d, map(\(x) -> x + d, xs)))
+
+fn accumulate(xs : List(Int), d : Int) = foldl(\(a, x) -> a * 2 + x + d, 0, xs)
+
+fn main() =
+  println(named([1, 2, 3]))
+  println(nested([1, 2, 3], 1))
+  println(nested([0, -1, 4], 2))
+  println(named([]))
+  println(accumulate([1, 2, 3], 1))

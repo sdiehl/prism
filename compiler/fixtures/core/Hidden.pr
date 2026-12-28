@@ -1,0 +1,26 @@
+type Pair = Pair(Int, Int)
+
+fn first(fst : (Pair) -> Int, p : Pair) : Int = fst(p)
+
+fn flip(not : (Int) -> Int, b : Int) : Int = not(b)
+
+fn code(ord : (Int) -> Int, chr : (Int) -> Int, n : Int) : Int = ord(chr(n))
+
+fn show_it(println : (Int) -> Int, n : Int) : Int = println(n)
+
+fn second(p : Pair) : Int =
+  let snd = \(q : Pair) -> 7
+  snd(p)
+
+fn third(p : Pair) : Int =
+  match Some(\(q : Pair) -> 9) of
+    Some(fst) => fst(p)
+    None => 0
+
+fn main() =
+  println(first(\(p) -> 40, Pair(1, 2)))
+  println(flip(\(b) -> b + 1, 1))
+  println(code(\(x) -> x + 1, \(x) -> x * 2, 20))
+  println(show_it(\(x) -> x + 1, 41))
+  println(second(Pair(1, 2)))
+  println(third(Pair(1, 2)))

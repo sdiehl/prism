@@ -1,0 +1,15 @@
+:k List
+:kind Option
+:i List
+:i Cons
+:i None
+:i Some
+:i Ok
+:i Ord
+:i Show
+:load
+:reload
+:info unknownBinding
+:kind UnknownType
+:e
+:quit

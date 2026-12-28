@@ -1,0 +1,191 @@
+-- | The Rust compiler's `.replay` text format, kept to read old recordings.
+--
+-- A frame is a tag, a payload length, a colon and the payload. The length
+-- counts characters. `lib/std/Replay.pr` writes the same shape with lengths
+-- in bytes, and the two agree on ASCII, so a caller must know which one it
+-- holds. Only the exact spelling Rust writes is accepted, so a decoded
+-- trace always encodes back to the text it came from.
+import Data.List (reverse, map)
+import Data.String (str_join, str_slice, index_of)
+
+-- | One recorded observation. A capability carries the digest of its request
+-- ahead of its result. The scalar results alone cannot show which operation
+-- produced them.
+pub type Frame
+  = IntegerFrame(Int)
+  | TextFrame(String)
+  | BooleanFrame(Bool)
+  | OutputFrame
+  | NetworkFrame(String)
+  | CapabilityFrame(String)
+  deriving (Eq, Show)
+
+-- | Positions are character offsets from the start of the trace.
+pub type FrameError
+  = MissingDelimiter(Int)
+  | BadLength(Int)
+  | PastEnd(Int)
+  | BadPayload(Int)
+  | UnknownTag(Int)
+  deriving (Eq, Show)
+
+-- Longer lengths exceed any trace and would only cost time to parse.
+let length_digits = 18
+
+let colon = 58
+
+-- Bytes from 128 up to 192 continue a UTF-8 character.
+let first_continuation = 128
+
+let first_lead = 192
+
+-- A signed 64-bit integer has at most a sign and nineteen digits.
+let integer_width = 20
+
+let least_integer = -9223372036854775808
+
+let greatest_integer = 9223372036854775807
+
+-- | Integers must fit in 64 bits, the range the format can carry.
+pub fn encode_trace(frames : List(Frame)) : String =
+  str_join("", map(encode_frame, frames))
+
+fn encode_frame(frame : Frame) : String =
+  match frame of
+    IntegerFrame(n) => framed("I", show(n))
+    TextFrame(s) => framed("S", s)
+    BooleanFrame(b) => framed("B", if b then "1" else "0")
+    OutputFrame => framed("O", "")
+    NetworkFrame(s) => framed("N", s)
+    CapabilityFrame(s) => framed("C", s)
+
+fn framed(tag : String, payload : String) : String =
+  "{tag}{str_len(payload)}:{payload}"
+
+-- | Refuse the whole trace at its first malformed frame.
+pub fn decode_trace(text : String) : Result(List(Frame), FrameError) =
+  decode_from(text, 0, 0, [])
+
+-- The byte offset finds the text and the character offset names it.
+-- lint: allow(L0105)
+fn decode_from(
+  text : String,
+  at : Int,
+  position : Int,
+  seen : List(Frame)
+) : Result(List(Frame), FrameError) =
+  if at >= byte_len(text) then
+    Ok(reverse(seen))
+  else
+    let digits = next_character(text, at + 1)
+    match find_colon(text, digits) of
+      None => Err(MissingDelimiter(position))
+      Some(stop) =>
+        match frame_length(str_slice(text, digits, stop)) of
+          None => Err(BadLength(position))
+          Some(count) =>
+            let start = position + 1 + (stop - digits) + 1
+            match advance(text, stop + 1, count) of
+              None => Err(PastEnd(start))
+              Some(end) =>
+                let tag = str_slice(text, at, digits)
+                let payload = str_slice(text, stop + 1, end)
+                match decode_frame(tag, payload, position, start) of
+                  Err(why) => Err(why)
+                  Ok(frame) =>
+                    decode_from(text, end, start + count, frame :: seen)
+
+fn decode_frame(
+  tag : String,
+  payload : String,
+  position : Int,
+  start : Int
+) : Result(Frame, FrameError) =
+  let bad = Err(BadPayload(start))
+  if tag == "I" then
+    match integer_payload(payload) of
+      Some(n) => Ok(IntegerFrame(n))
+      None => bad
+  elif tag == "S" then
+    Ok(TextFrame(payload))
+  elif tag == "B" then
+    if payload == "1" || payload == "0" then
+      Ok(BooleanFrame(payload == "1"))
+    else
+      bad
+  elif tag == "O" then
+    if payload == "" then
+      Ok(OutputFrame)
+    else
+      bad
+  elif tag == "N" then
+    Ok(NetworkFrame(payload))
+  elif tag == "C" then
+    Ok(CapabilityFrame(payload))
+  else
+    Err(UnknownTag(position))
+
+-- | The request digest and result of a capability frame. None means the
+-- frame has no request to check, or its result is not a single scalar frame.
+pub fn bound_result(frame : Frame) : Option((String, Frame)) =
+  match frame of
+    CapabilityFrame(payload) =>
+      let split = index_of("\n", payload)
+      if split < 0 then
+        None
+      else
+        let body = str_slice(payload, split + 1, byte_len(payload))
+        match decode_trace(body) of
+          Ok([CapabilityFrame(_)]) | Ok([NetworkFrame(_)]) => None
+          Ok([result]) => Some((str_slice(payload, 0, split), result))
+          _ => None
+    _ => None
+
+fn find_colon(text : String, at : Int) : Option(Int) =
+  if at >= byte_len(text) then
+    None
+  elif byte_at(text, at) == colon then
+    Some(at)
+  else
+    find_colon(text, at + 1)
+
+fn frame_length(digits : String) : Option(Int) =
+  if byte_len(digits) > length_digits then
+    None
+  else
+    match exact_integer(digits) of
+      Some(n) if n >= 0 => Some(n)
+      _ => None
+
+fn integer_payload(payload : String) : Option(Int) =
+  if byte_len(payload) > integer_width then
+    None
+  else
+    match exact_integer(payload) of
+      Some(n) if n >= least_integer && n <= greatest_integer => Some(n)
+      _ => None
+
+-- Reject alternate spellings such as a plus sign or a leading zero.
+fn exact_integer(text : String) : Option(Int) =
+  match parse_int(text) of
+    Some(n) if show(n) == text => Some(n)
+    _ => None
+
+-- The byte offset after `count` characters, or None if the text ends first.
+fn advance(text : String, at : Int, count : Int) : Option(Int) =
+  if count == 0 then
+    Some(at)
+  elif at >= byte_len(text) then
+    None
+  else
+    advance(text, next_character(text, at + 1), count - 1)
+
+-- Skip the UTF-8 continuation bytes of the character just entered.
+fn next_character(text : String, at : Int) : Int =
+  if at < byte_len(text) && continues(byte_at(text, at)) then
+    next_character(text, at + 1)
+  else
+    at
+
+fn continues(byte : Int) : Bool =
+  byte >= first_continuation && byte < first_lead

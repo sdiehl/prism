@@ -1,0 +1,48 @@
+import Core (..)
+import Lower.Cleanup (analyze_cleanup, needs_guard)
+import Control.Fresh (run_fresh)
+import Test (expect_equal)
+
+fn unit(node) = Comp { result = TUnit, node = node }
+
+let no_effect = unit(Return(UnitVal))
+
+fn call(name) = unit(Direct(name, [], [], [], []))
+
+fn entry(name, body) =
+  CoreFn {
+    name = name,
+    rows = [],
+    variables = [],
+    params = [],
+    row = [],
+    body = body
+  }
+
+fn finalizing(body) =
+  let x = run_fresh(\() -> local("x", TUnit))
+  unit(Handle(body, x, no_effect, Some(unit(Newline)), [], [], [
+      NamedEffect("IO", []),
+    ]))
+
+test fn transitive_debt_and_unknown_calls() =
+  let fs = [
+      entry("clean", no_effect),
+      entry("dirty", finalizing(no_effect)),
+      entry("a", call("b")),
+      entry("b", unit(IfThenElse(BoolVal(true), call("a"), call("dirty")))),
+      entry("c", call("d")),
+      entry("d", call("c")),
+      entry("invoke", unit(App(no_effect, []))),
+      entry("force", unit(Force(Thunk(no_effect)))),
+    ]
+  let policy = analyze_cleanup(fs, true, true)
+  expect_equal(true, needs_guard(policy, call("a")))
+  expect_equal(true, needs_guard(policy, call("invoke")))
+  expect_equal(true, needs_guard(policy, call("force")))
+  expect_equal(true, needs_guard(policy, call("missing")))
+  expect_equal(false, needs_guard(policy, call("c")))
+  expect_equal(false, needs_guard(policy, call("clean")))
+  expect_equal(true, needs_guard(policy, finalizing(no_effect)))
+  expect_equal(true, needs_guard(analyze_cleanup(fs, false, true), no_effect))
+  expect_equal(false, needs_guard(analyze_cleanup([], true, false), no_effect))

@@ -1,0 +1,291 @@
+-- | Snapshot the help and error text of the installed tools beside the
+-- reference compiler's, and audit the heap balance of every installed run.
+--
+-- Run from the repository root with absolute paths:
+-- `surface IMAGE REFERENCE [accept]`.
+import Filesystem (
+  Fs, FsError, run_filesystem, fresh_dir, remove_all, write_text, explain
+)
+import Path (Path, path, path_str, join, relative)
+import Proc (Proc, Command, Outcome, Clean, SetVar, Exited, command, text)
+import Test.Observation (observe)
+import Test.Leak (
+  Balance, Leaked, Unreported, audited, balance, observe_balance
+)
+import Test.Snapshot (Mode, Verify, Accept, snapshot, holds, report)
+import Data.List (map, append, filter)
+import Data.String (str_join, ends_with, split)
+
+let usage_error = 2
+
+let deadline_ms : Int = 120000
+
+let kept_bytes : Int = 262144
+
+let fixtures : List((String, String)) =
+  [
+      ("Good.pr", "fn main() = println(\"hi\")\n"),
+      ("Mismatch.pr", "fn main() : Int = true\n"),
+      ("Broken.pr", "fn main( = 1\n"),
+    ]
+
+-- Each case is a snapshot name and the arguments both drivers receive.
+let shared : List((String, List(String))) =
+  [
+      ("help", ["--help"]),
+      ("help-build", ["build", "--help"]),
+      ("help-check", ["check", "--help"]),
+      ("help-test", ["test", "--help"]),
+      ("unknown-command", ["nosuch"]),
+      ("unknown-flag", ["check", "--nosuch"]),
+      ("missing-file", ["check", "Absent.pr"]),
+      ("type-error", ["check", "Mismatch.pr"]),
+      ("parse-error", ["check", "Broken.pr"]),
+      ("check-good", ["check", "Good.pr"]),
+    ]
+
+type Tools = Tools {
+  image: String,
+  reference: String,
+  mode: Mode,
+  search: String,
+  compiler: String
+}
+
+let escape : Int = 27
+
+let final_byte : Int = 109
+
+let line_feed : Int = 10
+
+-- Drop colour sequences, which run from an escape to the next `m`.
+fn uncoloured(s : String) : String =
+  match split(escape, s) of
+    [] => ""
+    first :: rest =>
+      concat_all(
+          Cons(
+              first,
+              map(
+                  \(piece) -> match split(final_byte, piece) of { [] => "", _ :: after => str_join("m", after) },
+                  rest,
+                ),
+            ),
+        )
+
+-- The balance is recorded on its own line, and its cell count moves with
+-- every compiler change, so the report lines stay out of the text.
+fn unreported(s : String) : String =
+  str_join(
+      "\n",
+      filter(
+          \(line) -> not(ends_with(" cells leaked", line)),
+          split(line_feed, s),
+        ),
+    )
+
+fn stream(b : Buf) : String =
+  match text(b) of
+    Some(s) => unreported(uncoloured(s))
+    None => "<binary>\n"
+
+fn verdict_of(b : Balance) : String =
+  match b of
+    Leaked(_) => "leaked"
+    Unreported => "unreported"
+    _ => "clean"
+
+fn record(
+  label : String,
+  arguments : List(String),
+  o : Outcome,
+  extra : List(String)
+) : String =
+  str_join("\n", append(Cons("$ {label} {str_join(" ", arguments)}", Cons("status {show(o.status)}", extra)), [
+      "stdout:",
+      stream(o.out),
+      "stderr:",
+      stream(o.err),
+    ]))
+
+fn within(
+  tools : Tools,
+  work : Path,
+  program : String,
+  arguments : List(String),
+  env
+) : Command =
+  let home = path_str(work)
+  { command(program, arguments)
+  | directory = Some(work)
+  , base_env = Clean
+  , env_edits = append(
+        [
+            SetVar("HOME", home),
+            SetVar("TMPDIR", home),
+            SetVar("PATH", tools.search),
+            SetVar("PRISM_CC", tools.compiler),
+            SetVar("LC_ALL", "C"),
+            SetVar("NO_COLOR", "1"),
+          ],
+        env,
+      )
+  }
+
+fn kept(
+  tools : Tools,
+  name : String,
+  side : String,
+  actual : String
+) : Bool ! {Fs, IO} =
+  let file = relative(["tests", "surface", "snapshots", "{name}.{side}.txt"])
+  let verdict = snapshot(tools.mode, file, actual)
+  if holds(verdict) then
+    true
+  else
+    eprintln(report(file, verdict))
+    false
+
+-- An installed run that succeeded must have released every cell. The balance
+-- of a refusal is recorded in its snapshot.
+fn installed(
+  tools : Tools,
+  work : Path,
+  name : String,
+  target : (String, List(String)),
+  arguments : List(String)
+) : Bool ! {Fs, Proc, IO} =
+  let (tool, hidden) = target
+  let program = "{tools.image}/bin/{tool}"
+  let cmd = within(tools, work, program, append(hidden, arguments), [
+      SetVar("PRISM_HOME", tools.image),
+    ])
+  let o = observe(audited(cmd), deadline_ms, kept_bytes)
+  let b = balance(o)
+  let leaked =
+    match (o.status, b) of
+      (Exited(0), Unreported) =>
+        eprintln("{name}: missing leak count")
+        true
+      (Exited(0), Leaked(n)) =>
+        eprintln("{name}: {show(n)} cells leaked by a successful run")
+        true
+      _ => false
+  let same = kept(tools, name, "prism", record(tool, arguments, o, [
+      "balance {verdict_of(b)}",
+    ]))
+  same && not(leaked)
+
+fn compared(
+  tools : Tools,
+  work : Path,
+  cases : List((String, List(String)))
+) : Bool ! {Fs, Proc, IO} =
+  match cases of
+    [] => true
+    (name, arguments) :: rest =>
+      let ours = installed(tools, work, name, ("compiler", []), arguments)
+      let o = observe(
+          within(tools, work, tools.reference, arguments, []),
+          deadline_ms,
+          kept_bytes,
+        )
+      let theirs =
+        kept(tools, name, "rust", record("reference", arguments, o, []))
+      let later = compared(tools, work, rest)
+      ours && theirs && later
+
+fn seeded(
+  work : Path,
+  files : List((String, String))
+) : Result(Unit, FsError) ! {Fs} =
+  match files of
+    [] => Ok(())
+    (name, source) :: rest =>
+      match write_text(join(work, relative([name])), source) of
+        Err(e) => Err(e)
+        Ok(_) => seeded(work, rest)
+
+-- Audit the built program separately so a clean compiler cannot hide a leak.
+fn execution(
+  tools : Tools,
+  work : Path,
+  flags : List(String)
+) : Bool ! {Proc, IO} =
+  let binary =
+    if flags == [] then
+      "fast"
+    else
+      "general"
+  let executable = path_str(join(work, relative([binary])))
+  let arguments =
+    append(["build", "Good.pr", "--backend-opt", "0", "-o", executable], flags)
+  let driver = within(tools, work, "{tools.image}/bin/prism", arguments, [])
+  let (build, allocated) = observe_balance(driver, deadline_ms, kept_bytes)
+  match (build.status, verdict_of(allocated)) of
+    (Exited(0), tag) if tag == "clean" =>
+      let cmd = within(tools, work, executable, [], [])
+      let (ran, released) = observe_balance(cmd, deadline_ms, kept_bytes)
+      match (ran.status, verdict_of(released), text(ran.out)) of
+        (Exited(0), run_tag, Some(out)) if run_tag == "clean" && out == "hi\n" =>
+          true
+        _ =>
+          eprintln(
+              "execution {show(flags)}: {record("program", [], ran, [verdict_of(released)])}",
+            )
+          false
+    _ =>
+      eprintln(record("build", arguments, build, [verdict_of(allocated)]))
+      false
+
+fn surface(tools : Tools, here : Path) : Bool ! {Fs, Proc, IO} =
+  match fresh_dir(join(here, relative(["target"])), "surface") of
+    Err(e) =>
+      eprintln(explain(e))
+      false
+    Ok(work) =>
+      let ready =
+        match seeded(work, fixtures) of
+          Ok(_) => true
+          Err(e) =>
+            eprintln(explain(e))
+            false
+      let worker = installed(tools, work, "frontend-check", ("frontend", ["check", "--lib", "{tools.image}/lib"]), [
+          "Good.pr",
+        ])
+      let drivers = compared(tools, work, shared)
+      let fast = execution(tools, work, [])
+      let general = execution(tools, work, ["--general"])
+      let _gone = remove_all(work)
+      ready && worker && drivers && fast && general
+
+fn concluded(held : Bool) =
+  if held then
+    println("surface snapshots hold")
+  else
+    exit(1)
+
+fn started(image : String, reference : String, mode : Mode) =
+  match path(getenv("PWD")) of
+    Ok(here) =>
+      let tools =
+        Tools {
+          image = image,
+          reference = reference,
+          mode = mode,
+          search = getenv("PATH"),
+          compiler = getenv("PRISM_CC")
+        }
+      concluded(run_filesystem(\() -> surface(tools, here)))
+    Err(_) =>
+      eprintln("surface needs PWD")
+      exit(usage_error)
+
+fn main() =
+  match args() of
+    [image, reference] => started(image, reference, Verify)
+    [image, reference, word] if word == "accept" =>
+      started(image, reference, Accept)
+    _ =>
+      eprintln("usage: surface IMAGE REFERENCE [accept]")
+      exit(usage_error)

@@ -1,0 +1,8 @@
+effect Ask
+  ask() : Int
+
+fn main() =
+  with f <- handler
+    ask() resume k => k(1)
+    ask() resume k => k(2)
+  println(f.ask())

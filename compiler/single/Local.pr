@@ -1,0 +1,16 @@
+-- | Service requests in this process unless a caller selected another
+-- worker, for example when comparing two bootstrap stages.
+import Main (frontend_request)
+
+pub fn local_request(path : String, mode : String, rest : List(String)) =
+  run_io(\(_) -> dispatch(path, mode, rest))
+
+fn dispatch(path, mode, rest) =
+  if (path == "{getenv("PRISM_HOME")}/bin/frontend"
+      && getenv("PRISM_FRONTEND") == "") then
+    match frontend_request(mode :: rest) of
+      Ok((output, true)) => Some(Ok(output))
+      Ok((output, false)) => Some(Err(output))
+      Err(message) => Some(Err("{message}\n"))
+  else
+    None

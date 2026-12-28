@@ -1,0 +1,255 @@
+-- | Reconstruct a local dependency closure in the portable source bundle format.
+import Data.Maybe (unwrap_or)
+import Store.Index (object_path)
+import Store.Object (scheme)
+import Tool.Package (
+  editable_manifest, folder, Member, Vendored, package_root, vendor_source,
+  bundle_inputs, release_inputs
+)
+import Tool.Registry (signed_release)
+import Tool.Packages (store_path)
+import Tool.Atomic (publish_text)
+import Tool.Host (ensure_dir, holdings)
+import Tool.Pin (edit_pin)
+import Tool.Semantic (store_action)
+import Data.List (append, map, filter, sort_by, partition, foldl)
+import Data.Foldable (all)
+import Data.String (ends_with, split, str_join, str_slice, trim)
+import Data.Blake3 (hash_text, digest_hex)
+import Project (pin_scheme, pin_digest)
+import Project.Resolve (Need)
+import Project.Vendor (
+  Lock, Locked, bundle_of_text, lock_of_text, module_file, is_digest
+)
+import Common.Refusal (attempt, or_reject, reject)
+import Syntax.Format (format)
+import Path (path, stem)
+
+let slash = 47
+
+let suffix_size = 3
+
+let prefix_size = 16
+
+fn module_row(dir : String, file : String) =
+  let name =
+    str_join(".", split(slash, str_slice(file, 0, str_len(file) - suffix_size)))
+  if module_file(name) /= Some(file) then
+    reject("invalid module path {file}")
+  let text = read_file("{dir}/{file}")
+  (name, "{byte_len(name)}\t{byte_len(text)}\n{name}{text}")
+
+fn ordered(rows : List((String, String))) =
+  str_join("", map(snd, sort_by(\(a, b) -> cmp(fst(a), fst(b)), rows)))
+
+fn packed(m : Member, runtime : String, needs : List(Need)) =
+  let p = m.project
+  let dir = "{m.dir}/{p.source_dir}"
+  let files =
+    filter(\(file) -> ends_with(".pr", file), or_reject(holdings(dir)))
+  let modules = ordered(map(\(f) -> module_row(dir, f), files))
+  let deps =
+    ordered(map(\(n : Need) -> (n.name, "dep\t{n.name}\t{n.pin}\n"), needs))
+  let text = "prism-source-bundle\tv2\nscheme\t{pin_scheme()}\npackage\t{p.name}\t{p.version}\t{p.license}\nstd\t{runtime}\n{deps}{modules}"
+  let bundle = or_reject(bundle_of_text(text))
+  if (bundle.name /= p.name
+      || bundle.runtime /= runtime
+      || bundle.needs
+        /= sort_by(\(a : Need, b : Need) -> cmp(a.name, b.name), needs)) then
+    reject("invalid package header")
+  (Need(p.name, digest_hex(hash_text(text))), text)
+
+fn package_rows(
+  todo : List(Member),
+  runtime : String,
+  done : List((String, (Need, String)))
+) =
+  match todo of
+    [] => done
+    _ =>
+      let ready = \(m : Member) -> all(\(dir) -> match assoc_get(done, dir) of { Some(_) => true, None => false }, m.needs)
+      let (now, later) = partition(ready, todo)
+      match now of
+        [] => reject("cyclic package graph")
+        _ =>
+          let prior = \(d) -> match assoc_get(done, d) of { Some(pair) => fst(pair), None => reject("missing dependency") }
+          let add = \(acc, m : Member) -> Cons((m.dir, packed(m, runtime, append(map(prior, m.needs), m.pins))), acc)
+          package_rows(later, runtime, foldl(add, done, now))
+
+fn rendered(lock : Lock, top : Need, runtime : String) =
+  let keep = filter(\(r : Locked) -> r.name /= top.name, lock.rows)
+  let rows = Cons(Locked(top.name, top.pin, "hash {top.pin}"), keep)
+  let body = ordered(
+      map(
+          \(r : Locked) -> (r.name, "{r.name}\t{pin_scheme()}\t{r.digest}\t{r.source}\n"),
+          rows,
+        ),
+    )
+  let text = "prism-lock\tv2\nstd\t{pin_scheme()}\t{runtime}\n{body}"
+  or_reject(lock_of_text(text))
+  text
+
+fn write_bundle(text, dest : String) =
+  if file_exists(dest) then
+    if read_file(dest) /= text then
+      reject("conflicting bundle {dest}")
+  else
+    or_reject(publish_text(dest, text))
+
+fn both(home : String, cache, pair : (Need, String)) =
+  let (need, text) = pair
+  let dest = object_path(cache, need.pin)
+  or_reject(ensure_dir(folder(dest)))
+  write_bundle(text, dest)
+  write_bundle(text, "{home}/vendor/{need.pin}.bundle")
+
+fn install(home : String, cache : String, rows : List((Need, String))) =
+  or_reject(ensure_dir("{home}/vendor"))
+  or_reject(ensure_dir(cache))
+  write_bundle("{scheme}\nprism-store-v1\n", "{cache}/VERSION")
+  foldl(\(_, pair) -> both(home, cache, pair), (), rows)
+
+fn carried(v : Vendored) =
+  let text = read_file(v.file)
+  if digest_hex(hash_text(text)) /= v.digest then
+    reject("changed bundle")
+  (Need(v.bundle.name, v.digest), text)
+
+fn update_pin(manifest, lockfile, lock, top : Need, required) =
+  let original = read_file(manifest)
+  let candidate =
+    edit_pin(ends_with(".pr", manifest), original, top.name, top.pin)
+  match candidate of
+    None =>
+      if required then
+        reject("cannot safely edit computed dependency list")
+      or_reject(publish_text(lockfile, lock))
+      println("set {top.name} to {pin_scheme()}:{top.pin} in {manifest}")
+    Some(updated) =>
+      or_reject(publish_text(manifest, updated))
+      match publish_text(lockfile, lock) of
+        Ok(_) => ()
+        Err(msg) =>
+          or_reject(publish_text(manifest, original))
+          reject(msg)
+
+fn read_lock(file) =
+  if file_exists(file) then
+    or_reject(lock_of_text(read_file(file)))
+  else
+    Lock("", [])
+
+fn bundle_local(
+  home : String,
+  manifest : String,
+  dir : String,
+  name : String,
+  found
+) =
+  let (members, pins) = found
+  let file = "{home}/prism.lock"
+  let lock = read_lock(file)
+  let runtime =
+    if lock.runtime == "" then
+      read_lock("{getenv("PRISM_HOME")}/lib/compiler.lock").runtime
+    else
+      lock.runtime
+  if not(is_digest(runtime)) then
+    reject("missing compiler library pin")
+  let rows = package_rows(members, runtime, [])
+  let Some((top, _)) = assoc_get(rows, dir) else reject("missing package")
+  if top.name /= name then
+    reject("expected {name}, found {top.name}")
+  let text = rendered(lock, top, runtime)
+  install(home, store_path(), append(map(carried, pins), map(snd, rows)))
+  update_pin(manifest, file, text, top, false)
+  println("vendored {name} {top.pin}")
+
+-- | Resolve a local package or recover a pinned closure without network access.
+pub fn vendor(name, source) =
+  let home = package_root(".")?
+  let (manifest, dir) = vendor_source(home, name, source)?
+  if dir == "" then
+    let (_, pins) = bundle_inputs(home, [store_path()])?
+    attempt(\() -> install(home, store_path(), map(carried, pins)))
+  else
+    let found = bundle_inputs(dir, [])?
+    attempt(\() -> bundle_local(home, manifest, dir, name, found))
+
+-- | Write the formatted projection and a checked namespace identity.
+pub fn export_source(file, dir, semantic) =
+  let Ok(p) = path(file) else Err("invalid source")
+  let Some(name) = stem(p) else Err("missing source name")
+  let Ok(canon) = format(read_file(file)) else Err("cannot format {file}")
+  let identity = store_action(semantic, "namespace", "", "")?
+  projection(dir, name, canon, trim(identity))
+
+fn projection(dir : String, name : String, canon, h) =
+  let src = "{dir}/{name}.pr"
+  let dest = "{dir}/{name}.namespace"
+  let body =
+    "prism-pkg-export\tv2\nscheme\t{pin_scheme()}\nkind\tnamespace\nroot\t{h}\n"
+  ensure_dir(dir)?
+  if file_exists(src) && read_file(src) /= canon then
+    Err("refusing to overwrite {src}")
+  else
+    publish_text(src, canon)?
+    publish_text(dest, body)?
+    println(
+        "exported namespace {name} (root {str_slice(h, 0, prefix_size)})\n  source   {src}\n  manifest {dest}",
+      )
+    Ok(())
+
+fn add_digest(home : String, file, h : String, signed_name : String) =
+  let offline = "{home}/vendor/{h}.bundle"
+  let source =
+    if file_exists(offline) then
+      offline
+    else
+      object_path(store_path(), h)
+  let fallback = str_slice(h, 0, prefix_size)
+  let name =
+    if signed_name /= "" then
+      signed_name
+    elif file_exists(source) then
+      let text = read_file(source)
+      if digest_hex(hash_text(text)) /= h then
+        reject("bundle digest mismatch")
+      let bundle = or_reject(bundle_of_text(text))
+      if bundle.name == "" then
+        fallback
+      else
+        bundle.name
+    else
+      fallback
+  let lockfile = "{home}/prism.lock"
+  let lock = read_lock(lockfile)
+  let runtime =
+    if lock.runtime == "" then
+      read_lock("{getenv("PRISM_HOME")}/lib/compiler.lock").runtime
+    else
+      lock.runtime
+  let top = Need(name, h)
+  if signed_name /= "" || file_exists(source) then
+    let closure = release_inputs(home, store_path(), top, runtime)
+    install(home, store_path(), map(carried, closure))
+  update_pin(file, lockfile, rendered(lock, top, runtime), top, true)
+  println("added {name} {h}")
+
+-- | Resolve names only through authenticated local metadata. Explicit
+-- hashes remain usable without a registry or network access.
+pub fn add_package(spec) =
+  let h =
+    if is_digest(spec) then
+      spec
+    else
+      unwrap_or("", pin_digest(spec))
+  let release =
+    if is_digest(h) then
+      Ok(("", h))
+    else
+      signed_release(spec)
+  let (name, digest) = release?
+  let home = package_root(".")?
+  let file = editable_manifest(home)?
+  attempt(\() -> add_digest(home, file, digest, name))
