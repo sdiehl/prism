@@ -95,6 +95,18 @@ lint: stage0
 self-test driver=(env("PRISM_HOST", "target/single/prism")) batch="12":
     python3 scripts/successor_tests.py "$1" 1 1 --profile --batch-size "$2"
 
+# Reuse linked test batches locally while running every case.
+[group('check')]
+[positional-arguments]
+warm-test driver=(env("PRISM_HOST", "target/single/prism")) batch="12":
+    python3 scripts/successor_tests.py "$1" 1 1 --profile --batch-size "$2" --reuse-tests target/test-executables
+
+# Compare proposed test groupings with deterministic enumeration.
+[group('measure')]
+[positional-arguments]
+group-search driver proposals output:
+    python3 benches/group_search.py "$1" "$3" "$2"
+
 # Run the unit tests, then compare the frontend with the reference compiler.
 [group('check')]
 test: build
@@ -218,6 +230,11 @@ machine-test: stage0
 [group('machine')]
 backends *cases:
     python3 tests/differential/backends.py "{{host}}" {{cases}}
+
+# Bound the code emitted for wide tuple matches and check their clause order.
+[group('machine')]
+match-growth:
+    python3 tests/match_growth.py "{{host}}"
 
 # Run a hand-built module, then deep recursion in a Node worker and any browsers given.
 [group('machine')]
@@ -415,6 +432,11 @@ release-image image="target/standalone" qualification="target/llvm-o2" output="t
     python3 scripts/release_image.py "$2" "$3"
     python3 scripts/archive.py "$3/image" "$3/dist"
 
+# Challenge checked reuse against a pinned predecessor, with offline recovery by default.
+[positional-arguments]
+qualify-reuse previous sha256 output *options:
+    python3 scripts/qualify_reuse.py "$@"
+
 # Exercise the installed evaluator, diagnostics, documentation and solver (requires Z3).
 handover-test image="target/standalone":
     python3 tests/diagnostics.py "{{image}}"
@@ -422,6 +444,8 @@ handover-test image="target/standalone":
     python3 tests/execution_control.py "{{image}}"
     python3 tests/cli_parity.py "{{image}}"
     python3 tests/doc_examples.py "{{image}}"
+    python3 tests/grammar.py "{{image}}/bin/frontend"
+    python3 tests/book_cli.py "{{image}}/bin/prism"
     python3 tests/verify.py "{{image}}"
 
 # Compare installed command snapshots and audit successful executions.

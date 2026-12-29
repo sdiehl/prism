@@ -1,28 +1,22 @@
+import Runtime.Layout (runtime_layout)
 import Lowered (..)
 import Lowered.Verify (verify)
 import Data.Map (map_empty)
 import Test (expect_equal)
 
-let word = Immediate(tagged(5))
+let word = Immediate(tagged(1))
 
 let read = Yield(NamedLocal("x"))
 
-let lifted = Lifted { id = 2, captures = ["x"], params = ["y"], body = read }
+let closure_id = 2
 
-let closure = Closure(2, ["x"])
+let lifted =
+  Lifted { id = closure_id, captures = ["x"], params = ["y"], body = read }
+
+let closure = Closure(closure_id, ["x"])
 
 fn program(body) =
-  let layout =
-    Layout {
-      word = 8,
-      header = 8,
-      tag = 0,
-      static_cell = 0,
-      string_tag = 0,
-      math = map_empty,
-      builtins = map_empty,
-      runtime = []
-    }
+  let layout = { runtime_layout() | builtins = map_empty }
   let f = Entry { name = "f", params = ["x"], body = body }
   Program {
     layout = layout,
@@ -44,9 +38,9 @@ test fn dispatch_and_captures() =
     ]))))
   expect_equal(
       Err("closure 2 captures expected 1 words, got 0"),
-      check(Yield(Closure(2, []))),
+      check(Yield(Closure(closure_id, []))),
     )
-  expect_equal(Err("unbound local z"), check(Yield(Closure(2, ["z"]))))
+  expect_equal(Err("unbound local z"), check(Yield(Closure(closure_id, ["z"]))))
   let p = program(call([word]))
   expect_equal(
       Err("missing application dispatcher 1"),
@@ -94,3 +88,23 @@ fn result(p) =
   match verify(p) of
     Ok(_) => Ok(true)
     Err(msg) => Err(msg)
+
+test fn runtime_contracts() =
+  let call = \(op, xs) -> result({ program(BuiltinCall(op, xs)) | layout = runtime_layout() })
+  expect_equal(Ok(true), call("ArrayLen", [word]))
+  expect_equal(Err("unknown builtin Missing"), call("Missing", [word]))
+  expect_equal(Err("ArrayLen expected 1 words, got 0"), call("ArrayLen", []))
+  expect_equal(Err("unknown builtin ArrayLen"), check(BuiltinCall("ArrayLen", [
+      word,
+    ])))
+  expect_equal(Ok(true), check(Primitive("Sqrt", [word])))
+  expect_equal(Ok(true), check(Primitive("Rand", [])))
+  expect_equal(Err("invalid primitive Missing/1"), check(Primitive("Missing", [
+      word,
+    ])))
+  expect_equal(Err("invalid primitive Rand/1"), check(Primitive("Rand", [
+      word,
+    ])))
+  expect_equal(Err("invalid primitive RefSet/1"), check(Primitive("RefSet", [
+      word,
+    ])))

@@ -1,4 +1,5 @@
 -- | File-oriented patch commands and the corresponding JSON-lines protocol.
+import Driver.Request (BundleOutput)
 import Common.Refusal (attempt)
 import Driver.Worker (artifact_within)
 import Filesystem (run_filesystem)
@@ -30,7 +31,7 @@ fn live(session : PatchContext, verb, name, body) =
   let source = read_file(file)
   let text = artifact_within(
       session.worker,
-      "semantic-bundle",
+      BundleOutput,
       file,
       session.lib,
       session.roots,

@@ -1,0 +1,127 @@
+import Cli (Command, Tree, arg_str, opt_str, build2, build3, build4, map_p)
+import Store.Native (native_store)
+import Tool.Semantic (author)
+import Tool.PatchSession (PatchContext, patch_session)
+import Tool.Patch (run_patch, fetch_native)
+import Driver.Source (with_target)
+import Driver.Request (IndexOutput)
+import Commands.Arguments (leaf)
+import Commands.Context (bundle, bundle_for)
+
+-- | Arguments for patch commands.
+pub type PatchRequest
+  = CreateNative(String, String, String)
+  | PatchRun(String, String, String, (String, String))
+
+fn patch_subject(verb, root) =
+  \(file) -> \(operand) -> PatchRun(verb, root, file, (operand, ""))
+
+fn patch_source(verb, root, file) =
+  \(operand) -> \(extra) -> PatchRun(verb, root, file, (operand, extra))
+
+-- | Parse patch commands.
+pub fn patch_commands(lift) =
+  let root =
+    opt_str("root", "", "ROOT", "Explicit store for legacy store queries", "")
+  let file = arg_str("FILE", "Source file")
+  let name = arg_str("NAME", "Definition name")
+  let replacement = arg_str("REPLACEMENT", "New definition source")
+  let simple = \(verb) -> build2(\(r) -> \(f) -> PatchRun(verb, r, f, ("", "")), root, file)
+  let single = \(verb, operand) -> build3(\(r) -> patch_subject(verb, r), root, file, operand)
+  let create = \(verb, operand) -> build4(\(r) -> \(f) -> patch_source(verb, r, f), root, file, operand, replacement)
+  Command {
+    name = "patch",
+    about = "Stage, commit or discard one definition patch in a store",
+    body = Tree([
+        leaf(
+            lift,
+            "behavior",
+            "Compare observations on an explicit input corpus",
+            build3(
+                \(f) -> \(p) -> \(c) -> PatchRun("behavior", "", f, (p, c)),
+                file,
+                arg_str("PATCH", "Proposal JSON"),
+                arg_str("CORPUS", "Observation corpus JSON"),
+              ),
+          ),
+        leaf(
+            lift,
+            "serve",
+            "Serve versioned JSON lines over standard IO",
+            map_p(\(f) -> PatchRun("serve", "", f, ("", "")), file),
+          ),
+        leaf(lift, "fetch", "Fetch a definition", single("fetch", name)),
+        leaf(
+            lift,
+            "impact",
+            "List affected definitions",
+            single("impact", name),
+          ),
+        leaf(lift, "create", "Propose a replacement", create("create", name)),
+        leaf(
+            lift,
+            "create-from",
+            "Use a fetched definition",
+            create("create-from", arg_str("FETCH", "Fetch JSON")),
+          ),
+        leaf(
+            lift,
+            "create-native",
+            "Propose directly from source",
+            build3(
+                \(f) -> \(n) -> \(x) -> CreateNative(f, n, x),
+                file,
+                name,
+                replacement,
+              ),
+          ),
+        leaf(
+            lift,
+            "apply",
+            "Judge and stage a proposal",
+            single("apply", arg_str("PATCH", "Proposal JSON")),
+          ),
+        leaf(lift, "commit", "Publish the staged patch", simple("commit")),
+        leaf(lift, "discard", "Drop the staged patch", simple("discard")),
+      ])
+  }
+
+fn patch_command(verb, root, file, values) =
+  let (name, _) = values
+  let answer =
+    if verb == "fetch" && native_store(root) then
+      if not(file_exists(file)) then
+        Err("missing patch source")
+      else
+        let source = read_file(file)
+        let live = bundle_for(file, IndexOutput(true))?
+        if source /= read_file(file) then
+          Err("patch source changed during fetch")
+        else
+          fetch_native(root, name, source, live)
+    else
+      run_patch(verb, root, file, values)
+  let output = answer?
+  println(output)
+  Ok(())
+
+-- | Run a parsed patch command.
+pub fn execute_patch(request : PatchRequest) =
+  match request of
+    CreateNative(file, name, replacement) =>
+      if not(file_exists(replacement)) then
+        Err("missing replacement")
+      else
+        let text = bundle(file)?
+        let output = author(text, name, read_file(replacement))?
+        println(output)
+        Ok(())
+    PatchRun(verb, root, file, (operand, extra)) if root == "" =>
+      let session = with_target(
+          file,
+          \(worker, lib, entry, roots) -> Ok(PatchContext { worker = worker, lib = lib, entry = entry, roots = roots }),
+        )
+      let context = session?
+      patch_session(context, verb, operand, extra)
+    PatchRun(verb, root, file, values) =>
+      patch_command(verb, root, file, values)

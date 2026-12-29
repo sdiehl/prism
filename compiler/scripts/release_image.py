@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 import single_binary
 import semantic_prelude
-from seed import STANDARD
+from seed import RELEASE, RELEASE_ROOT, checked
 
 from frozen_stage import seat
 from qualify_successor import verify
@@ -73,7 +73,8 @@ def release(root, output):
         # Use the qualified split compiler to seed the single-file fixed point.
         seed = work / "seed"
         shutil.copytree(root / "image", seed)
-        semantic_prelude.require_library(seed / "lib")
+        semantic_prelude.require_library(seed / "lib", release=True)
+        checked(seed / "lib/compiler.lock", RELEASE["prism.lock"])
         for name in ("frontend", "compiler"):
             shutil.copy2(stages[0] / name, seed / "bin" / name)
         previous = seed / "bin/prism"
@@ -109,7 +110,7 @@ def release(root, output):
         subprocess.run([driver, "bootstrap", "--smoke", "--backend", "llvm",
                         "--opt", "2", "--backend-opt", "2"], check=True,
                        cwd=smoke, env=env, timeout=180)
-        receipt = dict(compiler=report["version"], stdlib=STANDARD, core_opt=2, backend_opt=2, backend="llvm",
+        receipt = dict(compiler=report["version"], stdlib=RELEASE_ROOT, core_opt=2, backend_opt=2, backend="llvm",
                        inputs=report["inputs"], predecessor=report["image"], tools=tree_digest(tools),
                        fixed_point=report["levels"]["2"]["sha256"], sections=links, sizes=sizes)
         (image / "build.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")

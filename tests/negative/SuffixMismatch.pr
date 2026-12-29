@@ -1,0 +1,4 @@
+fn main() =
+  match 1 of
+    1u64 => 1
+    _ => 0

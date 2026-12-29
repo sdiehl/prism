@@ -1,0 +1,51 @@
+-- | Explain one recorded site using only the public analysis library.
+import Compiler.Analysis (inspect_site, Finding, Location)
+import Data.List (map)
+import Json (encode, JStr, JObj, JArr, JInt, JNull)
+
+fn span_json(s : Location) =
+  JObj([
+      ("file", JStr(s.file)),
+      ("start", JInt(s.start)),
+      ("end", JInt(s.end)),
+      ("source", JStr(s.excerpt)),
+    ])
+
+fn render(hit : Finding) =
+  let d = hit.definition
+  encode(JObj([
+      ("schema", JStr("prism.site-explanation/1")),
+      ("site", JStr(hit.site)),
+      ("origin_id", JStr(hit.origin)),
+      ("fresh", match hit.fresh of { Some(n) => JInt(n), None => JNull }),
+      ("name", JStr(d.name)),
+      ("module", JStr(d.owner)),
+      ("definition", span_json(d.location)),
+      ("expression", span_json(hit.expression)),
+      ("parameters", JArr(map(JStr, d.parameters))),
+      ("result", JStr(d.result)),
+      ("effects", JArr(map(JStr, d.effects))),
+      ("callers", JArr(map(JStr, hit.callers))),
+      ("tests", JArr(map(JStr, hit.tests))),
+      ("outcome", JStr(hit.outcome)),
+      ("reason", JStr(hit.reason)),
+      ("decision", JStr(hit.decision)),
+      ("path", JArr(map(JStr, hit.path))),
+      (
+          "stopped_at",
+          match hit.stopped of { Some(k) => JStr(k), None => JNull },
+        ),
+    ]))
+
+fn main() =
+  let result =
+    match args() of
+      alloc :: receipt :: path :: files =>
+        let inputs = map(\(file) -> (file, read_file(file)), files)
+        inspect_site(read_file(alloc), read_file(receipt), path, inputs)
+      _ => Err("usage: site ALLOC.json REBUILD.json SITE FILE...")
+  match result of
+    Ok(hit) => println(render(hit))
+    Err(reason) =>
+      eprintln(reason)
+      exit(1)

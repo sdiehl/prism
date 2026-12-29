@@ -1,0 +1,73 @@
+import Core (..)
+import Data.Name (bound_name)
+import Lower.Resume (invokes)
+import Optimize.Facts (refers)
+
+-- | A resolved operation at one instantiation.
+pub type OpKey = OpKey(String, String, List(CoreType)) deriving (Eq)
+
+-- | Dispatch by operation identity and type arguments.
+pub fn key_of(r : Request) = OpKey(r.op.owner, r.op.name, r.types)
+
+-- | Recognized reader or state transformer.
+pub type Handler = Handler {
+  read: OpKey,
+  write: Option(OpKey),
+  payload: CoreType,
+  pair: Bool
+} deriving (Eq)
+
+fn transformer(c : Comp) =
+  match c.node of
+    Return(Thunk(Comp { node = Lam([], [s], b), .. })) => Some((s, b))
+    _ => None
+
+-- The two clauses must do exactly k(s)(s) and k(())(value).
+fn transition(arm : ClauseBody, payload : CoreType) =
+  let Some((s, b)) = transformer(arm.body) else None
+  let Bind(first, next, rest) = b.node else None
+  let App(k, [operand]) = first.node else None
+  let App(f, [after]) = rest.node else None
+  if (s.ty /= payload
+      || not(invokes(bound_name(arm.resume.binder), k))
+      || not(invokes(bound_name(next.binder), f))) then
+    None
+  else
+    match (arm.params, operand) of
+      ([], _) if refers(operand, s) && refers(after, s) => Some(true)
+      ([x], _) if x.ty == TUnit && refers(operand, s) && refers(after, s) =>
+        Some(true)
+      ([x], UnitVal) if x.ty == payload && refers(after, x) => Some(false)
+      _ => None
+
+-- | Recognize only the canonical single-resume state clauses.
+pub fn state_handler(x : Local, ret : Comp, arms : List(ClauseBody)) =
+  let [a, b] = arms else None
+  let Some((s, body)) = transformer(ret) else None
+  let Return(v) = body.node else None
+  let pair =
+    match v of
+      Product(_, [first, final]) => refers(first, x) && refers(final, s)
+      _ => false
+  if pair || refers(v, x) then
+    rules(a, b, s.ty, pair)
+  else
+    None
+
+fn rules(a : ClauseBody, b : ClauseBody, t, pair) =
+  match (transition(a, t), transition(b, t)) of
+    (Some(left), Some(right)) if left /= right && a.request.op.name /= b.request.op.name =>
+      let (r, w) =
+        if left then
+          (a, b)
+        else
+          (b, a)
+      Some(
+          Handler {
+            read = key_of(r.request),
+            write = Some(key_of(w.request)),
+            payload = t,
+            pair = pair
+          },
+        )
+    _ => None

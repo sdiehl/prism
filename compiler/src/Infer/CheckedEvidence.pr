@@ -1,0 +1,399 @@
+-- | Rebuild checked declarations against the current resolver. Only the
+-- types and evidence cross the disk boundary. Syntax and source locations
+-- belong to this run. The importer still elaborates and verifies the result.
+import Infer.Declaration (interface_packet, witness_packet, wire_type)
+import Infer.Eligibility (variable_names, without_params)
+import Infer.Instance (Inferred, Proof)
+import Infer.Environment (Goal)
+import Solve (..)
+import Syntax.Ast (..)
+import Syntax.Walk (expr_children)
+import Control.Fresh (Fresh, fresh, run_fresh_from)
+import Data.Name (Binder, name_id, bound_name, fresh_binder)
+import Data.Map (map_from_list, map_to_list, map_lookup, map_member)
+import Data.Foldable (length, all, any)
+import Data.List (
+  filter, filter_map, map, foldr, zip, is_nil, range, nth, concat_map
+)
+import Data.Set (set_to_list, set_from_list, set_member)
+import Data.String (contains, starts_with)
+import Json (Json, JInt, JNull, JStr, JArr, JObj, encode, decode)
+import Common.Refusal (Refusal, reject, attempt)
+import Common.Content (digest)
+
+-- | Forward the original supply, including names used only during solving.
+-- Replaying exactly this many draws keeps later Core binders deterministic.
+pub fn measured(action : () -> a ! {Fresh}) : (a, Int, Int) ! {Fresh} =
+  var draws := 0
+  var first := 0
+  handle action() with
+    fresh() resume k =>
+      let ticket = fresh()
+      if draws == 0 then
+        first := ticket
+      draws := draws + 1
+      k(ticket)
+    return x => (x, first, draws)
+
+-- | The environment key already commits to the prelude, library, instances,
+-- layouts and declaration headers. Pin the inferred interface of every
+-- resolved project reference too. No partial replay of recursive groups.
+pub fn dependencies(
+  d : Decl,
+  candidates : Map(String, a),
+  contracts : Map(String, Inferred)
+) =
+  dependency_key(
+      without_params(d.params, variable_names(d.body)),
+      candidates,
+      contracts,
+    )
+
+-- | Internal edges are satisfied by the component itself. Every external
+-- project edge still needs a current, published contract.
+pub fn component_key(ds : List(Decl), candidates, contracts) =
+  let members = map(\(d) -> d.name, ds)
+  let local = set_from_list(members)
+  let refs =
+    concat_map(\(d) -> without_params(d.params, variable_names(d.body)), ds)
+  let Some(key) = dependency_key(
+      filter(\(n) -> not(set_member(n, local)), refs),
+      candidates,
+      contracts,
+    )
+  else
+    None
+  Some(digest(encode(JArr([strings(members), JStr(key)]))))
+
+fn dependency_key(refs, candidates, contracts) =
+  let names =
+    filter(\(n) -> map_member(n, candidates), set_to_list(set_from_list(refs)))
+  let packets = filter_map(\(n) -> dependency(n, contracts), names)
+  if length(names) == length(packets) then
+    Some(digest(encode(JArr(packets))))
+  else
+    None
+
+fn dependency(n, contracts) =
+  let Some(info) = map_lookup(n, contracts) else None
+  let text = interface_packet(info)
+  if (contains("unsolved ", text) || contains("unsupported computation", text)) then
+    None
+  else
+    Some(JArr([JStr(n), JStr(text)]))
+
+-- Record only nodes whose syntax survives inference. Sugar rewritten by
+-- the solver, including alternate-pattern expansion, needs a fresh check.
+fn ordinary(e : Sp(Expr)) =
+  match e.node of
+    EInt(
+      _,
+      _
+    ) | EFloat(
+      _
+    ) | EBool(
+      _
+    ) | EUnit | EChar(
+      _
+    ) | EStr(
+      _
+    ) | EVar(
+      _
+    ) | EBin(
+      _,
+      _,
+      _
+    ) | ENeg(
+      _
+    ) | EIf(
+      _,
+      _,
+      _
+    ) | ELet(
+      _,
+      _,
+      _
+    ) | ELam(
+      _,
+      _
+    ) | ETuple(
+      _
+    ) | EList(_) | EField(_, _) | ERecord(_, _) | EAnn(_, _) | ECons(_, _) =>
+      true
+    ECall(Sp { node = EVar(_), .. }, _) => true
+    EMatch(_, arms) =>
+      not(
+          any(
+              \(arm) -> match arm.pat.node of { POr(_) => true, _ => false },
+              arms,
+            ),
+        )
+    _ => false
+
+fn postorder(e : Sp(Expr), rest : List(Sp(Expr))) : List(Sp(Expr)) =
+  foldr(postorder, Cons(e, rest), expr_children(e))
+
+fn aligned(e : Sp(Expr), actual : Sp(Expr)) =
+  if (e.span.lo /= actual.span.lo
+      || e.span.hi /= actual.span.hi
+      || e.synth /= actual.synth) then
+    false
+  else
+    match e.node of
+      EVar(n) =>
+        match actual.node of
+          EVar(m) => n == m
+          _ => false
+      ECall(Sp { node = EVar(n), .. }, _) =>
+        match actual.node of
+          ECall(Sp { node = EVar(m), .. }, _) => n == m
+          _ => false
+      _ => ordinary(e)
+
+fn strings(xs) = JArr(map(JStr, xs))
+
+fn binder(ids, b) =
+  let Some(i) = map_lookup(name_id(bound_name(b)), ids)
+  else
+    reject("non-local binder")
+  JArr([JInt(i), JStr(b.hint)])
+
+fn scheme(ids, s : Scheme) =
+  JArr([
+      JArr(map(\(b) -> binder(ids, b), s.tyvars)),
+      JArr(map(\(b) -> binder(ids, b), s.rowvars)),
+      wire_type(ids, s.body),
+    ])
+
+fn goals(ids, gs : List(Goal)) =
+  JArr(map(\(g) -> JArr([JStr(g.cls), wire_type(ids, g.arg)]), gs))
+
+fn proof(p : Proof) =
+  JArr([JInt(p.at), JStr(p.target), strings(p.dictionaries)])
+
+-- A monomorphic let initially points at a solver variable. The final
+-- witness at its RHS has already been zonked together with the signature.
+-- Only a locally quantified let needs a separate scheme.
+fn write_let(ids, pair : (Int, Scheme)) =
+  let (i, s) = pair
+  let payload =
+    if is_nil(s.tyvars) && is_nil(s.rowvars) then
+      JNull
+    else
+      scheme(ids, s)
+  JArr([JInt(i), payload])
+
+fn write_info(ids, info : Inferred) =
+  JArr([
+      scheme(ids, info.scheme),
+      JArr(map(\(p) -> wire_type(ids, snd(p)), info.nodes)),
+      JArr(map(\(p) -> write_let(ids, p), map_to_list(info.lets))),
+      goals(ids, info.predicates),
+      goals(ids, info.qualified),
+      strings(info.constraints),
+      strings(info.rules),
+      JArr(map(proof, info.proofs)),
+    ])
+
+-- Slots are negative on disk. A reference to a foreign solver identity
+-- stays nonnegative in wire_type and is rejected by the round trip.
+type Supply = Supply { start: Int, draws: Int }
+
+fn slot(s : Supply, i : Int, hint : String) : Binder(a) ! {Refusal} =
+  if i >= 0 || i < 0 - s.draws then
+    reject("unknown binder")
+  else
+    run_fresh_from(s.start - (i + 1), \() -> fresh_binder(hint))
+
+fn read_binder(s, j) =
+  let JArr([JInt(i), JStr(hint)]) = j else reject("expected binder")
+  slot(s, i, hint)
+
+fn read_string(j) =
+  let JStr(value) = j else reject("expected string")
+  value
+
+fn types(s : Supply, xs : List(Json)) : List(VTy) ! {Refusal} =
+  map(\(x) -> read_type(s, x), xs)
+
+fn read_label(s : Supply, j : Json) : Label ! {Refusal} =
+  let JArr([JStr(name), JArr(xs)]) = j else reject("expected effect label")
+  Label { name = name, args = types(s, xs) }
+
+fn read_row(
+  s : Supply,
+  labels : List(Json),
+  end : Json
+) : Solve.Row ! {Refusal} =
+  let residual =
+    match end of
+      JNull => TailClosed
+      JInt(i) => TailVar(bound_name(slot(s, i, "")))
+      _ => reject("unknown effect tail")
+  row_open(map(\(j) -> read_label(s, j), labels), residual)
+
+fn read_type(s : Supply, j : Json) : VTy ! {Refusal} =
+  match j of
+    JStr(v) if v == "Int" => VInt
+    JStr(v) if v == "Bool" => VBool
+    JStr(v) if v == "Float" => VFloat
+    JStr(v) if v == "Unit" => VUnit
+    JStr(v) if v == "Str" => VString
+    JObj([(tag, JInt(i))]) if tag == "Nat" => VNat(i)
+    JObj([(tag, JInt(i))]) if tag == "Var" => VVar(bound_name(slot(s, i, "")))
+    JObj([(tag, JArr([JStr(name), JArr(xs)]))]) if tag == "Con" =>
+      VCon(name, types(s, xs))
+    JObj([(tag, JArr(xs))]) if tag == "Tuple" => VTuple(types(s, xs))
+    JObj([(tag, JArr([h, JArr(xs)]))]) if tag == "App" =>
+      VApp(read_type(s, h), types(s, xs))
+    JObj([(tag, JArr([h, JArr(xs)]))]) if tag == "Usage" =>
+      VUsage(read_type(s, h), map(read_string, xs))
+    JObj([(tag, JArr([JArr(ls), r]))]) if tag == "Row" =>
+      VRow(read_row(s, ls, r))
+    JObj([(tag, JArr([JArr(ps), JArr(ls), r, t]))]) if tag == "Fun" =>
+      VThunk(CFun(types(s, ps), CRet(read_type(s, t), read_row(s, ls, r))))
+    _ => reject("unsupported checked type")
+
+fn read_scheme(s, j) =
+  let JArr([JArr(ts), JArr(rs), t]) = j else reject("expected scheme")
+  Scheme {
+    tyvars = map(\(b) -> read_binder(s, b), ts),
+    rowvars = map(\(b) -> read_binder(s, b), rs),
+    body = read_type(s, t)
+  }
+
+fn read_goal(s, j) =
+  let JArr([JStr(cls), t]) = j else reject("expected class constraint")
+  Goal { cls = cls, arg = read_type(s, t) }
+
+fn read_proof(j) =
+  let JArr([JInt(at), JStr(target), JArr(ds)]) = j else reject("expected proof")
+  Proof { at = at, target = target, dictionaries = map(read_string, ds) }
+
+fn read_let(s, j, witnesses) =
+  let JArr([JInt(i), t]) = j else reject("expected local scheme")
+  let Some(ty) = nth(i - 1, witnesses) else reject("invalid local scheme")
+  match t of
+    JNull => (i, Scheme { tyvars = [], rowvars = [], body = ty })
+    _ => (i, read_scheme(s, t))
+
+fn read_info(s, nodes, j) =
+  let JArr([signature, JArr(ts), JArr(locals), JArr(ps), JArr(qs), JArr(cs), JArr(rs), JArr(proofs)]) =
+    j
+  else
+    reject("incomplete declaration")
+  let n = length(nodes)
+  if n /= length(ts) then
+    reject("missing node types")
+  else
+    let witnesses = types(s, ts)
+    Inferred {
+      scheme = read_scheme(s, signature),
+      nodes = zip(nodes, witnesses),
+      lets = map_from_list(map(\(p) -> read_let(s, p, witnesses), locals)),
+      predicates = map(\(g) -> read_goal(s, g), ps),
+      qualified = map(\(g) -> read_goal(s, g), qs),
+      constraints = map(read_string, cs),
+      rules = map(read_string, rs),
+      proofs = map(read_proof, proofs),
+      cells = [],
+      aliases = []
+    }
+
+fn identities(first, draws) =
+  map_from_list(map(\(i) -> (first + i, 0 - i - 1), range(0, draws)))
+
+fn checked_data(d : Decl, info : Inferred, first, draws, ids) =
+  let nodes = postorder(d.body, [])
+  if (not(is_nil(info.cells))
+      || not(is_nil(info.aliases))
+      || not(is_nil(d.reqs))
+      || not(is_nil(d.enss))
+      || length(nodes) /= length(info.nodes)
+      || not(all(\(p) -> aligned(fst(p), fst(snd(p))), zip(nodes, info.nodes)))) then
+    None
+  else
+    let Ok(data) = attempt(\() -> write_info(ids, info)) else None
+    let Ok(check) = attempt(
+        \() -> read_info(Supply { start = first, draws = draws }, nodes, data),
+      )
+    else
+      None
+    if (interface_packet(info) /= interface_packet(check)
+        || witness_packet(info) /= witness_packet(check)) then
+      None
+    else
+      Some(data)
+
+-- | Save inference evidence for a single declaration.
+pub fn save(d : Decl, info : Inferred, first : Int, draws : Int, deps) =
+  save_group([d], [(d.name, info)], first, draws, deps)
+
+-- | Restore a single declaration only when its dependencies still match.
+pub fn recover(d : Decl, packet, deps) =
+  let Some([(_, info)]) = recover_group([d], packet, deps) else None
+  Some(info)
+
+fn require_data(value) =
+  let Some(data) = value else reject("unsupported group member")
+  data
+
+-- | One solver run owns every binder in a recursive group. Save all members
+-- in declaration order under the first slot of the module snapshot.
+pub fn save_group(ds : List(Decl), done, first, draws, key) =
+  let leader :: _ = ds else None
+  let ids = identities(first, draws)
+  let Ok(rows) = attempt(
+      \() -> map(\((d, pair)) -> require_data(checked_data(d, snd(pair), first, draws, ids)), zip(ds, done)),
+    )
+  else
+    None
+  Some(encode(JArr([JStr(leader.name), JStr(key), JInt(draws), JArr(rows)])))
+
+-- | Identify a coverage stamp that still requires fresh inference.
+pub fn coverage_only(text) = starts_with("coverage ", text)
+
+fn read_group(s, rows) =
+  map(\((name, nodes, data)) -> (name, read_info(s, nodes, data)), rows)
+
+-- | Validate every member before reserving fresh names for the group.
+pub fn recover_group(ds : List(Decl), text, key) =
+  let leader :: _ = ds else None
+  let Ok(JArr([JStr(name), JStr(saved), JInt(n), JArr(data)])) = decode(text)
+  else
+    None
+  if (name /= leader.name
+      || saved /= key
+      || n < 0
+      || n > byte_len(text)
+      || length(ds) /= length(data)) then
+    None
+  else
+    let rows =
+      map(\((d, j)) -> (d.name, postorder(d.body, []), j), zip(ds, data))
+    -- Validate the entire group before consuming any of the live supply.
+    let Ok(preview) =
+      attempt(\() -> read_group(Supply { start = 0, draws = n }, rows))
+    else
+      None
+    if n == 0 then
+      Some(preview)
+    else
+      let start = fresh()
+      let _reserved = map(\(_) -> fresh(), range(1, n))
+      let Ok(done) =
+        attempt(\() -> read_group(Supply { start = start, draws = n }, rows))
+      else
+        None
+      Some(done)
+
+-- | Rewritten expressions may have no replayable syntax. After fresh
+-- inference, an unchanged group of typed witnesses still establishes the
+-- previous coverage result. Constructor layouts are part of the module key.
+pub fn coverage_stamp(key : String, done) =
+  let facts = map(
+      \((_, info)) -> strings([interface_packet(info), witness_packet(info)]),
+      done,
+    )
+  let stamp = digest(encode(JArr([JStr(key), JArr(facts)])))
+  "coverage {stamp}"

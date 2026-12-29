@@ -1,14 +1,9 @@
 (* Canonical Prism surface grammar.
 
-   This is hand-written documentation that mirrors the real parser in
-   crates/prism-syntax/src/grammar.lalrpop (terminal spellings from
-   crates/prism-syntax/src/lex/token.rs, AST node names from
-   crates/prism-syntax/src/ast.rs). Its keyword coverage is machine-checked:
-   a test (tests/language/grammar_ebnf.rs) fails if the lexer defines a reserved word
-   this file never mentions as a terminal. Structure and precedence are not
-   checked, so treat the lalrpop file as authoritative for fine precedence
-   detail where the two ever disagree. The reference manual (docs/src/spec.md) renders the sections below
-   by mdbook anchor include, so this file is the one place each rule lives.
+   The specification includes these sections directly. The parser lives in
+   lib/std/Syntax/Parse and the lexer in lib/std/Syntax/Lex.pr.
+   compiler/tests/grammar.py checks the anchors, reserved words, operator
+   grouping and representative productions against the self-hosted frontend.
 
    Layout / offside: the lexer feeds the parser, then an offside pass inserts the
    virtual layout tokens vopen (v{), vclose (v}) and vsep (v;) around and between
@@ -35,7 +30,11 @@ qualid   ->  conid "." ident { "." ident }
 ident    ->  varid | conid
 idchar   ->  letter | digit | "_"
 
-integer  ->  digits [ "i64" | "u64" ]
+integer  ->  natural [ "i64" | "u64" ]
+natural  ->  digits | "0b" bit { [ "_" ] bit } | "0x" hex { [ "_" ] hex }
+bit      ->  "0" | "1"
+hex      ->  digit | "a" | "b" | "c" | "d" | "e" | "f"
+                   | "A" | "B" | "C" | "D" | "E" | "F"
 float    ->  digits "." digits [ exponent ]
           |  digits exponent
 exponent ->  ( "e" | "E" ) [ "+" | "-" ] digits
@@ -91,7 +90,7 @@ rowalias  ->  "alias" conid "=" "{" [ label , ... ] "}"
 tyvars    ->  "(" varid , ... ")"
 kindedvars -> "(" tyvar , ... ")"               -- a data-type parameter may carry a kind
 tyvar     ->  varid [ ":" kind ]
-kind      ->  "Type" | "Row" | "Nat"            -- "Row" ranges over an effect row, "Nat" over a dimension
+kind      ->  "Type" | "Row" | "Nat" | "Shape"
 ctorsrhs  ->  ctor { "|" ctor } [ deriving ]
            |  vopen ctor { [ vsep ] "|" ctor } [ [ vsep ] deriving ] vclose
 ctor      ->  conid [ "(" typearg , ... ")" ]
@@ -100,7 +99,7 @@ field     ->  varid ":" type
 deriving  ->  "deriving" "(" [ conid , ... ] ")"
 
 constdecl ->  "let" varid [ ":" type ] "=" body
-fundecl   ->  [ "logic" ] [ "test" ] [ [ "assume" ] "total" ] [ "replayable" ] [ "fip" | "fbip" ]
+fundecl   ->  [ "logic" ] [ "test" ] [ [ "assume" ] "total" ] [ "replayable" ] [ ( "fip" | "fbip" ) [ "(" natural ")" ] ]
                 "fn" varid "(" [ param , ... ] ")"
                 [ retann ] [ given ] { requires } { ensures } [ decreases ] "=" body [ wheres ]
                 -- a usage row spelling exactly "@ noalloc" at the root of the
@@ -189,7 +188,9 @@ atype   ->  scalar
          |  "#" "{" [ field , ... ] "}"           -- unboxed record
 typearg ->  type
          |  rowlit                                -- argument for a Row-kinded parameter
-         |  digits                                 -- dimension literal for a Nat-kinded parameter, e.g. Vec(Int, 3)
+         |  natural                               -- dimension literal, e.g. Vec(Int, 3)
+         |  "{" axis , ... [ "|" varid ] "}"     -- named tensor axes
+axis    ->  varid ":" ( varid | natural )
 rowlit  ->  "{" [ label , ... ] [ "|" varid ] "}" -- effect-row literal, e.g. Cmd(Int, {IO})
 scalar  ->  "Int" | "I64" | "U64" | "Bool" | "Unit" | "Float" | "Char" | "String"
 
@@ -328,6 +329,7 @@ hclause   ->  "return" varid "=>" body                 -- result transform
            |  varid "(" [ varid , ... ] ")" "resume" varid "=>" body  -- multishot op: continuation after `resume`
            |  "once" varid "(" [ varid , ... ] ")" "=>" body -- tail-resumptive sugar
            |  "never" varid "(" [ varid , ... ] ")" "=>" body -- non-resumable
+           |  "finally" "=>" body                     -- cleanup on handler exit
            |  "val" varid "=" body                     -- install-time constant
 
 catcharm  ->  conid [ "(" varid , ... ")" ] "=>" body

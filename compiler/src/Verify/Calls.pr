@@ -2,7 +2,7 @@
 -- and the next measure use the callee's formals bound to actual arguments.
 import Syntax.Ast (..)
 import Syntax.Walk (expr_any, expr_children)
-import Verify.Logic (Scope, checked, actuals, predicates, term, bind_term)
+import Verify.Logic (Scope, checked, actuals, predicates, term, share, enclose)
 import Data.Map (map_member, map_lookup)
 import Data.List (append, map)
 import Data.Foldable (elem, length, all)
@@ -104,14 +104,15 @@ fn edge(ctx : Context, name : String, operands) =
   else
     match map_lookup(name, ctx.functions) of
       Some(d) if length(d.reqs) > 0 || ranked && name == ctx.caller =>
-        let inner = actuals(d.params, operands, ctx.scope)?
+        let (inner, bindings) = actuals(d.params, operands, ctx.scope)?
         let claims = predicates(d.reqs, inner)?
         let checks = map(
             \(claim) -> goal(ctx, "(call preconditions)", claim, false),
             claims,
           )
         let measures = next_measure(ctx, name, inner)?
-        Ok(append(checks, measures))
+        let close = \(g : Goal) -> { g | claim = enclose(bindings, g.claim) }
+        Ok(map(close, append(checks, measures)))
       _ => Ok([])
 
 fn under(ctx : Context, condition, e) =
@@ -134,6 +135,20 @@ fn scan_calls(ctx, es) : Result(List(Goal), String) =
       let more = scan_calls(ctx, xs)?
       Ok(append(first, more))
 
+-- Only assumptions made inside the binding can mention its SMT variable.
+-- Keep the outer path outside the let, including when a name is shadowed.
+fn local_calls(ctx : Context, name, rhs, body) =
+  let before = calls(ctx, rhs)?
+  if not(relevant(ctx, body)) then
+    Ok(before)
+  else
+    let v = term(rhs, ctx.scope)?
+    let (scope, binding) = share(ctx.scope, name, v)
+    let rest = calls({ ctx | scope = scope, path = [] }, body)?
+    let close = \(s) -> enclose([binding], s)
+    let wrap = \(g : Goal) -> let path = append(map(close, g.path), ctx.path) in { g | claim = close(g.claim), path = path }
+    Ok(append(before, map(wrap, rest)))
+
 -- | Enumerate every edge, including calls in guards and arguments. Refuse
 -- forms whose binding or evaluation order we cannot account for.
 pub fn calls(ctx : Context, e : Sp(Expr)) : Result(List(Goal), String) =
@@ -150,14 +165,7 @@ pub fn calls(ctx : Context, e : Sp(Expr)) : Result(List(Goal), String) =
         let yes = under(ctx, (c, true), a)?
         let no = under(ctx, (c, false), b)?
         Ok(append(tests, append(yes, no)))
-      ELet(name, rhs, body) =>
-        let before = calls(ctx, rhs)?
-        if relevant(ctx, body) then
-          let v = term(rhs, ctx.scope)?
-          let rest = calls({ ctx | scope = bind_term(ctx.scope, name, v) }, body)?
-          Ok(append(before, rest))
-        else
-          Ok(before)
+      ELet(name, rhs, body) => local_calls(ctx, name, rhs, body)
       EVar(name) =>
         if map_member(name, ctx.scope.locals) then
           Ok([])

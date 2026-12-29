@@ -2,7 +2,7 @@ $ compiler test --help
 status Proc.Exited(0)
 balance clean
 stdout:
-Usage: prism test [--timeout-ms MS] [--timeout SECONDS] [--opt LEVEL] [--general] [--backend-opt N] [--exact] [--list] [--no-run] [--format FMT] [--show-output] [--junit PATH] [--fail-if-no-tests] [--tag TAG] [--seed U64] [--case INDEX] [--shrink-path PATH] [--max-steps N] [--batch-size N] [--files-from FILE] [--watch] [<PATH>] [<FILTER>] [--help]
+Usage: prism test [--timeout-ms MS] [--timeout SECONDS] [--opt LEVEL] [--general] [--backend-opt N] [--exact] [--list] [--no-run] [--format FMT] [--show-output] [--junit PATH] [--fail-if-no-tests] [--tag TAG] [--seed U64] [--case INDEX] [--shrink-path PATH] [--max-steps N] [--batch-size N] [--files-from FILE] [--reuse-tests DIR] [--watch] [<PATH>] [<FILTER>] [--help]
 
 Run native tests
 
@@ -30,6 +30,7 @@ Options:
       --max-steps N     Native function and branch budget per test
       --batch-size N    Compile up to N test modules together
       --files-from FILE Read project test paths, one per line
+      --reuse-tests DIR Reuse test executables in a private directory
       --watch           Repeat when project sources change
   -h, --help            show this help and exit
 

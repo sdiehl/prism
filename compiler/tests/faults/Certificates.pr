@@ -1,0 +1,149 @@
+-- | Run in a disposable directory. A wrong refusal, a crash and a timeout
+-- are all failures, even if the candidate never runs the unsafe program.
+import Test.Differential (Verdict, Agree, Different)
+import Test.Metamorphic (check_law)
+import Test.Mutation (mutate)
+import Test.Observation (observe)
+import Proc (command, Exited, text, run_proc)
+import Data.List (map, concat_map, nth)
+import Data.Foldable (length)
+import Data.String (contains)
+
+type Probe = Probe { prefix: String, body: String, claim: String, code: String }
+
+fn program(p : Probe) = "{p.prefix}{p.claim}{p.body}\n\nfn main() = ()\n"
+
+fn variants(prefix, bodies, claim, code) =
+  map(
+      \(body : String) -> Probe { prefix = prefix, body = " =\n  {body}", claim = claim, code = code },
+      bodies,
+    )
+
+fn stack(prefix, bodies) = variants(prefix, bodies, " @ bounded_stack", "E6084")
+
+fn allocations(prefix, bodies) = variants(prefix, bodies, " @ noalloc", "E6076")
+
+fn method(name : String) =
+  let pre = "class Grow(a)\n  {name} : (a) -> Int\n\ninstance growth : Grow(Int)\n  fn {name}(n) = if n == 0 then 0 else 1 + {name}(n - 1)\n\nfn subject(x : Int) : Int"
+  stack(pre, [
+      "{name}(x)",
+      "x |> {name}",
+      "let k = \\(v : Int) -> {name}(v)\n  k(x)",
+      "if x > 0 then {name}(x) else 0",
+    ])
+
+-- Remove only the demand on the callback, leaving the allocation and
+-- the route to the call intact.
+fn callbacks() =
+  let prefix = "fn boxit(n : Int) = [n]\nfn use_it(f : ((Int) -> List(Int))"
+  let example_case = \(call : String, code : String) -> Probe { prefix = prefix, claim = " @ noalloc", body = ", x : Int) = f(x)\nfn drive(x : Int) =\n  {call}", code = code }
+  [
+      example_case("use_it(boxit, x)", "E6086"),
+      example_case("use_it(\\(y) -> boxit(y), x)", "E6086"),
+      example_case("let k = use_it\n  k(boxit, x)", "E6086"),
+      example_case("let k = use_it\n  let j = k\n  j(boxit, x)", "E6086"),
+      example_case("use_it(if true then boxit else boxit, x)", "E6087"),
+      example_case("let boxit = \\(n) -> [n]\n  use_it(boxit, x)", "E6087"),
+      example_case(
+          "let k = if true then use_it else use_it\n  k(boxit, x)",
+          "E6087",
+        ),
+    ]
+
+fn probes() =
+  let eq_ = "type Box = Box(Int)\ninstance eqBox : Eq(Box)\n  fn eq(a, b) = length([a, b]) == 2\nfn subject(a : Box, b : Box) : Bool"
+  let comparisons =
+    ["a == b", "a /= b", "let x = a\n  x == b", "id(a) == id(b)"]
+  let recursive = "fn subject(x : Int) : Int"
+  let shadow = "fn srand(n : Int) = [n]\nfn subject(x : Int) : List(Int)"
+  concat_map(id, [
+      callbacks(),
+      variants(
+          "fn subject(f : ((Int) -> Int) @ noalloc, x : Int) : Int",
+          ["let k = subject\n  1 + k(f, x)"],
+          " @ bounded_stack",
+          "E6080",
+        ),
+      stack("fn slow(n : Int) : Int = if n == 0 then 0 else 1 + slow(n - 1)\nfn take_it(n : Int, x : Int := slow(9)) : Int @ bounded_stack = x\nfn subject() : Int", [
+          "take_it(1)",
+        ]),
+      allocations("fn take_it(n : Int, x : List(Int) := [3]) : List(Int) @ noalloc = x\nfn subject() : List(Int)", [
+          "take_it(1)",
+        ]),
+      stack("type T = Wrap(Int)\ninstance showT : Show(T)\n  fn show(a) = show(a)\nfn subject(a : T) : String", [
+          "\"\{a\}\"",
+        ]),
+      concat_map(method, ["grow", "srand", "str_len"]),
+      stack(eq_, comparisons),
+      allocations(eq_, comparisons),
+      allocations(shadow, ["srand(x)", "let k = srand\n  k(x)"]),
+      variants(
+          recursive,
+          [
+              "1 + subject(x)",
+              "match x of \{ y if subject(y) == 1 => 2, _ => 0 \}",
+              "if subject(x) == 0 then 0 else 1",
+              "1 + (x |> subject)",
+              "let r = subject(x)\n  r + 1",
+            ],
+          " @ bounded_stack",
+          "E6080",
+        ),
+      variants(
+          "fn subject(x : Int) : String",
+          ["\"\{show_int(str_len(subject(x)))\}\""],
+          " @ bounded_stack",
+          "E6080",
+        ),
+      stack(recursive, [
+          "let f = subject\n  1 + f(x)",
+          "(if x == 0 then id else subject)(x)",
+        ]),
+      allocations("fn subject(x : Int) : List(Int)", [
+          "[x]",
+          "x :: []",
+          "if x == 1 then [x] else []",
+        ]),
+    ])
+
+fn outcome(driver, p : Probe) =
+  write_file("Probe.pr", program(p))
+  let result = run_proc(
+      \() -> observe(command(driver, ["check", "Probe.pr"]), 30000, 65536),
+    )
+  match (result.status, text(result.err)) of
+    (Exited(0), _) => "accepted"
+    (Exited(1), Some(err)) =>
+      if (contains("error[{p.code}]", err) && contains("Probe.pr:", err)) then
+        p.code
+      else
+        err
+    _ => "abnormal termination"
+
+fn trial(driver, p : Probe) =
+  check_law("erase certificate", p, \(x) -> Some({ x | claim = "" }), \(x) -> outcome(driver, x)) fn(before, after)
+    if before == p.code && after == "accepted" then
+      Agree
+    else
+      Different("expected {p.code} then acceptance, saw {before} then {after}")
+
+fn main() =
+  let [driver] = args() else exit(2)
+  let cases = probes()
+  let base = Probe { prefix = "", body = "", code = "", claim = "" }
+  let count = length(cases)
+  let report = mutate(
+      base,
+      count,
+      program,
+      \(_, i) -> nth(i, cases),
+      \(p) -> trial(driver, p),
+    )
+  match report.witness of
+    Some((i, p, reason)) =>
+      eprintln("case {i}: {reason}\n{program(p)}")
+      exit(1)
+    None =>
+      if (report.tested /= count || report.blocked /= 0 || count == 0) then
+        exit(1)
+      println("Passed {count} paired certificate probes")

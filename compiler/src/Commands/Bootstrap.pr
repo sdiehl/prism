@@ -1,0 +1,92 @@
+import Cli (Command, Tree, arg_str, opt_str, switch, build2, build3, build4)
+import Tool.Qualification (compare_seed, library_target)
+import Tool.Execution (scratch)
+import Tool.Package (Target)
+import Tool.Bootstrap (bootstrap)
+import Driver.Source (with_target)
+import Driver.Request (CoreOutput)
+import Driver.Worker (artifact_within)
+import Driver.Policy (Policy)
+import Commands.Arguments (leaf, settings, generator)
+
+-- | Arguments for bootstrap commands.
+pub type BootstrapRequest
+  = Bootstrap(Bool, Result(Policy, String), String)
+  | CheckBootstrap(List(String), String, Bool, String)
+
+fn bootstrap_request(files) =
+  \(previous) -> \(json) -> \(root) -> CheckBootstrap(files, previous, json, root)
+
+-- | Parse bootstrap command.
+pub fn bootstrap_command(lift, level, general, json, extra) =
+  let smoke = switch("smoke", "", "Repeat only the multishot fixture")
+  Command {
+    name = "bootstrap",
+    about = "Check or rebuild the installed compiler",
+    body = Tree([
+        leaf(
+            lift,
+            "check",
+            "Verify Core and optionally compare another installed frontend",
+            build4(
+                \(file) -> bootstrap_request(file :: extra),
+                arg_str("FILE", "Source file"),
+                opt_str("against", "", "DIR", "Previous installation", ""),
+                json,
+                build2(
+                    \(root) -> \(_native) -> root,
+                    opt_str(
+                        "library-root",
+                        "",
+                        "DIR",
+                        "Check files as imports under DIR",
+                        "",
+                      ),
+                    switch(
+                        "native",
+                        "",
+                        "Use the installed native checker (default)",
+                      ),
+                  ),
+              ),
+          ),
+        leaf(
+            lift,
+            "build",
+            "Rebuild both tools and check the fixed point",
+            build3(
+                \(s) -> \(o) -> \(b) -> Bootstrap(s, o, b),
+                smoke,
+                settings(level, general, "0"),
+                generator(),
+              ),
+          ),
+      ])
+  }
+
+fn bootstrap_checks(
+  files : List(String),
+  previous,
+  json,
+  root : String
+) : Result(Unit, String) ! {Env, FileSystem, IO} =
+  match files of
+    [] => Ok(())
+    file :: rest =>
+      let checked =
+        with_target(file) fn(worker, lib, entry, roots)
+          scratch() fn(dir)
+            let aim = library_target(Target { entry = entry, roots = roots }, root, dir)?
+            let _ = artifact_within(worker, CoreOutput, aim.entry, lib, aim.roots)?
+            compare_seed(aim, entry, lib, (worker, previous), json)
+      checked?
+      bootstrap_checks(rest, previous, json, root)
+
+-- | Run a parsed bootstrap command.
+pub fn execute_bootstrap(request : BootstrapRequest) =
+  match request of
+    CheckBootstrap(files, previous, json, root) =>
+      bootstrap_checks(files, previous, json, root)
+    Bootstrap(smoke, opts, backend) =>
+      let chosen = opts?
+      bootstrap(smoke, chosen, backend)

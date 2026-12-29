@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from graph_roundtrip import CHANGED, SOURCE, require, run, snapshot
+from graph_roundtrip import CHANGED, SOURCE, historical, require, run, snapshot
 
 EXTRA = r"""
 fip fn through(x : Int) : Int = x
@@ -38,9 +38,17 @@ def exercise(root, rust, native, reader):
             require(snapshot(path) == published, "reader changed the generation")
         return path
 
+    # The corrected library has the same signatures but different bodies.
+    # It must never produce a patch pinned to the historical namespace.
+    current = refresh()
+    current_patch = run(root, native, "patch", "create-native", source, "leaf", "new.pr")
+    require(json.loads(current_patch)["base_namespace"]["digest"] == current.name, "promoted base pin")
+    native = historical(native, root)
     # These run before the first call to the oracle.
     created = run(root, native, "patch", "create-native", source, "leaf", "new.pr")
     first = refresh()
+    require(current.name != first.name, "library change reused namespace")
+    require(current_patch != created, "library change reused patch")
     require(not (root / "store").exists(), "used ambient store")
     before = snapshot(first)
     require(refresh() == first and before == snapshot(first), "unstable refresh")

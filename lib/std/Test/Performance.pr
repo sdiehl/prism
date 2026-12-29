@@ -1,0 +1,70 @@
+-- | Reduce a cost regression only while independently checked observations
+-- agree. The caller chooses the counter, workload identity and oracle.
+import Data.Foldable (any, length)
+import Test.Bench (timing)
+import Test.Differential (Verdict, Agree, Different, Inconclusive, preserves)
+import Test.Reduce (Strategy, Reduction, reduce_case_by)
+import Test.Replay (Receipt, replay_reduction)
+
+-- | Absolute excess and percentage excess over the baseline median.
+pub type Budget = Budget {
+  metric: String,
+  minimum: Int,
+  percent: Int
+} deriving (Eq, Show)
+
+-- | Both sides must supply the same number of nonnegative samples.
+pub type Costs = Costs {
+  baseline: List(Int),
+  candidate: List(Int)
+} deriving (Eq, Show)
+
+let per_cent = 100
+
+fn reason(limit : Budget) = "{limit.metric} +{limit.minimum} +{limit.percent}%"
+
+-- | Require both floors and a gap larger than the two median absolute
+-- deviations combined. Use repeated paired samples for noisy counters.
+pub fn regression(limit : Budget, costs : Costs) : Verdict =
+  let a = costs.baseline
+  let b = costs.candidate
+  if limit.metric == "" || limit.minimum < 0 || limit.percent < 0 then
+    Inconclusive("invalid budget")
+  elif (length(a) /= length(b) || any(\(x) -> x < 0, a) || any(\(x) -> x < 0, b)) then
+    Inconclusive("invalid samples")
+  else
+    match (timing(a), timing(b)) of
+      (Some(base), Some(fresh)) =>
+        let excess = fresh.median - base.median
+        if (excess >= limit.minimum
+            && per_cent * excess >= limit.percent * base.median
+            && excess > base.spread + fresh.spread) then
+          Different(reason(limit))
+        else
+          Agree
+      _ => Inconclusive("missing samples")
+
+-- | The probe must return Err on semantic disagreement, missing evidence
+-- or a failed execution. Recheck the original and replay the winning path.
+pub fn reduce_regression(
+  start : a,
+  limit : Budget,
+  attempts : Int,
+  strategy : Strategy(a),
+  measure : (a) -> Result(Costs, String) ! {| e}
+) : Result(Reduction(a), String) ! { | e} =
+  let trial = \(x) -> match measure(x) of { Err(message) => Inconclusive(message), Ok(costs) => regression(limit, costs) }
+  let why = reason(limit)
+  match trial(start) of
+    Inconclusive(msg) => Err(msg)
+    got if preserves(why, got) =>
+      let best = reduce_case_by(start, why, attempts, strategy, trial)
+      let receipt = Receipt {
+        original = (strategy.key)(start),
+        reduced = (strategy.key)(best.value),
+        reason = why,
+        path = best.path
+      }
+      let _verified = replay_reduction(receipt, start, strategy.key, strategy.child, trial)?
+      Ok(best)
+    _ => Err("no performance regression")

@@ -1,0 +1,19 @@
+fn signed(x : I64) =
+  match x of
+    -9223372036854775808i64 => 1
+    7 => 2
+    _ => 3
+
+fn unsigned(x : U64) =
+  match x of
+    18446744073709551615u64 => 4
+    7 => 5
+    _ => 6
+
+fn main() =
+  println(signed(-9223372036854775808i64))
+  println(signed(7i64))
+  println(signed(8i64))
+  println(unsigned(18446744073709551615u64))
+  println(unsigned(7u64))
+  println(unsigned(8u64))

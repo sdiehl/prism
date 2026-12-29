@@ -11,16 +11,25 @@ A [Prism](https://github.com/sdiehl/prism) compiler written in Prism.
 Requires Clang, ar, just and Python 3.11+ on macOS arm64 or Linux arm64/x86-64.
 
 ```sh
-just standalone                                  # From the published Prism v0.39.0 on PATH
-just successor /path/to/prism target/standalone  # From a self-hosted v0.39.0 or the v0.38.0 recovery image
+python3 scripts/published_seed.py target/previous  # Verify the published Snowdrop archive
+python3 scripts/successor.py build target/previous target/standalone --split
 just single-binary                               # Link target/single/prism, one relocatable file
 ```
 
-Run `just` to list the other recipes.
+The installed library, runtime and package lock come from `vendor/release/`. The original `vendor/seed.tar.gz` and `prism.lock` stay pinned for recovery and comparisons with v0.39.0.
+
+To reproduce the release inputs from this checkout, choose a fresh output directory and run
+
+```sh
+python3 scripts/inputs.py target/standalone/bin/prism .. target/rebuilt-inputs --check-release
+python3 tests/library_cases.py target/standalone --source
+```
+
+The second command runs the same examples against the installed compiler and the development sources.
 
 ## Stages
 
-- **Stage 0** is the Rust compiler or an earlier self-hosted Prism. It builds stage 1.
+- **Stage 0** is the published Prism executable pinned in [bootstrap.json](bootstrap.json). It builds stage 1.
 - **Stage 1** compiles the compiler sources to Typed Core.
 - **Stage 2** is built from that Core and compiles the same sources again.
 - **Stage 3** is built from the Core of stage 2.
@@ -32,5 +41,4 @@ prism bootstrap --backend native        # Linear scan
 prism bootstrap --backend native-stack  # Stack slots
 ```
 
-`prism bootstrap` compares stages 2 and 3 byte for byte at Typed Core, lowered Core,
-LLVM IR and the executable. The native routes compare object files and executables.
+`prism bootstrap` compares stages 2 and 3 byte for byte at Typed Core, lowered Core, LLVM IR and the executable. The native routes compare object files and executables.

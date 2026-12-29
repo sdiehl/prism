@@ -1,0 +1,133 @@
+import Cli (arg_str, opt_str, switch, build3, build4)
+import Tool.CodeIndex (source_index, source_diff, library_index, write_index)
+import Tool.IndexFiles (merge_indexes, diff_indexes, source_impact)
+import Tool.ShowLineage (lineage_diff)
+import Driver.Source (with_target)
+import Driver.Request (BundleOutput)
+import Driver.Worker (artifact_within)
+import Data.String (ends_with)
+import Data.List (is_nil)
+import Commands.Arguments (leaf)
+import Commands.Context (library_for, bundle)
+
+-- | Arguments for index commands.
+pub type IndexRequest
+  = SourceIndex(List(String), String, Bool, Bool, IndexMode)
+  | DiffSource(String, String, Bool)
+
+fn index_request(paths, mode) =
+  \(out) -> \(hide) -> \(check) -> SourceIndex(paths, out, hide, check, mode)
+
+type IndexMode = IndexMode {
+  merge: Bool,
+  diff: Bool,
+  title: String,
+  standard: Bool,
+  qualified: Bool
+}
+
+-- | Parse diff command.
+pub fn diff_command(lift, json) =
+  leaf(
+      lift,
+      "diff",
+      "Compare source identities or lineage receipts",
+      build3(
+          \(a) -> \(b) -> \(j) -> DiffSource(a, b, j),
+          arg_str("OLD", "Prior source or receipt"),
+          arg_str("NEW", "New source or receipt"),
+          json,
+        ),
+    )
+
+-- | Parse index command.
+pub fn index_command(lift, paths) =
+  let modes = build3(
+      \(m) -> \(d) -> \(t) -> (m, d, t),
+      switch("merge", "", "Merge index files supplied as operands"),
+      switch("diff", "", "Compare OLD NEW index files"),
+      opt_str("title", "", "TITLE", "Title for a merged index", ""),
+    )
+  let settings =
+    build3(\(parts) -> \(s) -> \(q) -> let (m,d,t) = parts in IndexMode {merge=m,diff=d,title=t,standard=s,qualified=q}, modes, switch("stdlib", "", "Index the installed standard library"), switch("as-library", "", "Qualify project definitions by module"))
+  leaf(
+      lift,
+      "index",
+      "Index a project or compare index artifacts",
+      build4(
+          \(mode) -> index_request(paths, mode),
+          settings,
+          opt_str("out", "o", "FILE", "Destination", ""),
+          switch("no-source", "", "Omit source text"),
+          switch("check", "", "Check a committed index"),
+        ),
+    )
+
+fn index_output(paths, out, hide, check, mode : IndexMode) =
+  let output =
+    if out /= "" then
+      out
+    elif mode.diff then
+      "-"
+    else
+      "target/index.json"
+  if (mode.merge && mode.diff
+      || (mode.merge || mode.diff) && (mode.standard || mode.qualified)
+      || mode.title /= "" && not(mode.merge)) then
+    Err("incompatible index options")
+  elif mode.merge || mode.diff then
+    let title =
+      if mode.title == "" then
+        "Prism Reference"
+      else
+        mode.title
+    let result =
+      if mode.diff then
+        diff_indexes(paths, out == "")
+      else
+        merge_indexes(paths, title, hide)
+    let contents = result?
+    write_index(paths, contents, output, check)
+  elif mode.standard && not(is_nil(paths)) then
+    Err("--stdlib does not take a project")
+  else
+    project_index(paths, output, hide, check, mode)
+
+fn project_index(paths, output, hide, check, mode : IndexMode) =
+  let file =
+    match paths of
+      [] => "."
+      [p] => p
+      _ => ""
+  if file == "" then
+    Err("expected one project")
+  elif mode.qualified || mode.standard then
+    let lib = library_for(file, mode.standard, not(ends_with(".pr", file)))?
+    let contents = library_index(lib, hide)?
+    write_index(paths, contents, output, check)
+  else
+    let contents = indexed_source(file, hide)?
+    write_index([file], contents, output, check)
+
+fn indexed_source(file, hide) =
+  with_target(file) fn(worker, lib, entry, roots)
+    let text = artifact_within(worker, BundleOutput, entry, lib, roots)?
+    source_index(entry, text, hide, roots)
+
+-- | Run a parsed index command.
+pub fn execute_index(request : IndexRequest) =
+  match request of
+    SourceIndex(paths, out, hide, check, mode) =>
+      index_output(paths, out, hide, check, mode)
+    DiffSource(before, after, json) if ends_with(".prl", before) || ends_with(".plineage", before) =>
+      lineage_diff(before, after, json)
+    DiffSource(before, after, true) =>
+      let old = indexed_source(before, false)?
+      let new = indexed_source(after, false)?
+      let report = source_impact(old, new)?
+      println(report)
+      Ok(())
+    DiffSource(before, after, _) =>
+      let left = bundle(before)?
+      let right = bundle(after)?
+      source_diff(left, right)

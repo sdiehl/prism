@@ -1,6 +1,9 @@
 -- | The route from a lowered program to a linked executable that does not
 -- pass through LLVM.
 import Machine.IR (Module)
+import Machine.ObjectCache as Cache
+import Data.List (partition, is_nil, append)
+import Data.Foldable (length)
 import Machine.Lower (lower_program)
 import Machine.Print (show_module)
 import Machine.Verify (verify)
@@ -10,7 +13,7 @@ import Machine.Object (assemble)
 import Machine.MachO as MachO
 import Machine.ELF as ELF
 import Machine.Wasm.Select (module_bytes)
-import Backend.Pipeline (analyzed_program)
+import Backend.Pipeline (analyzed_program, analyzed_groups)
 import Tool.Host (utility)
 import Tool.Execution (scratch)
 import Common.Refusal (attempt)
@@ -20,11 +23,14 @@ import Data.String (str_join, trim)
 
 let ownership = "reuse"
 
-type Format = Apple | LinuxArm | LinuxX86
+type Format = Apple | LinuxArm | LinuxX86 deriving (Show)
 
 -- | Check ownership exactly as the LLVM route does, then lower and verify.
 pub fn machine_module(document : String) : Result(Module, String) =
-  let (checked, facts) = analyzed_program(ownership, document)?
+  verified_machine(analyzed_program(ownership, document))
+
+fn verified_machine(program) =
+  let (checked, facts) = program?
   let m = lower_program(checked, facts)?
   match verify(m) of
     [] => Ok(m)
@@ -35,14 +41,12 @@ pub fn machine_text(document : String) : Result(String, String) =
   let m = machine_module(document)?
   Ok(show_module(m))
 
--- | Write a relocatable object for the lowered program.
-fn write_object(
+-- | Selection and assembly see exactly the functions of this object.
+fn object_bytes(
   format : Format,
   scan : Bool,
-  document : String,
-  path : String
-) : Result(Unit, String) =
-  let m = machine_module(document)?
+  m : Module
+) : Result(Buf, String) =
   let selection =
     match format of
       LinuxX86 => attempt(\() -> X86.select_functions(m.functions, scan))
@@ -54,6 +58,10 @@ fn write_object(
       Apple => MachO.object_file(o)
       LinuxArm => ELF.object_file(ELF.AArch64, o)
       LinuxX86 => ELF.object_file(ELF.X86_64, o)
+  Ok(bytes)
+
+fn write_object(link : Link, m, path) =
+  let bytes = object_bytes(link.format, link.scan, m)?
   write_bytes(path, bytes_of_buf(bytes))
 
 -- | Write a WebAssembly module for the lowered program. The loader calls its
@@ -75,7 +83,12 @@ fn host_format() : Result(Format, String) =
         )
 
 -- | How to select and retain machine code.
-pub type Options = Options { keep: Bool, scan: Bool }
+pub type Options = Options {
+  keep: Bool,
+  scan: Bool,
+  objects: String,
+  groups: String
+}
 
 type Link = Link {
   runtime: String,
@@ -103,20 +116,85 @@ pub fn link_machine(
       format = format,
       scan = options.scan
     }
+  let analysis =
+    if options.groups == "" then
+      analyzed_program(ownership, document)
+    else
+      analyzed_groups(options.groups, document)
+  let m = verified_machine(analysis)?
   if options.keep then
-    link_object(link, document, "{out}.o")
+    if options.objects /= "" then
+      eprintln("native object bypass: --save-temps requires one object")
+    link_whole(link, m, "{out}.o")
   else
-    scratch(\(dir) -> link_object(link, document, "{dir}/program.o"))
+    scratch(\(dir) -> build_objects(link, m, dir, options.objects))
 
-fn link_object(link : Link, document, object) =
-  write_object(link.format, link.scan, document, object)?
-  let _linked = utility(link.cc, [
-      object,
+fn link_whole(link, m, path) =
+  write_object(link, m, path)?
+  link_objects(link, [path])
+
+fn build_objects(link : Link, m : Module, dir : String, cache : String) =
+  let path = "{dir}/program.o"
+  if cache == "" then
+    link_whole(link, m, path)
+  else
+    let (leaves, rest) = partition(Cache.independent, m.functions)
+    if is_nil(leaves) || is_nil(rest) then
+      eprintln("native object bypass: no independent group")
+      link_whole(link, m, path)
+    else
+      let group = { m | functions = leaves, constants = [] }
+      let body = { m | functions = rest }
+      let split = link_split(link, group, body, dir, cache)
+      match split of
+        Ok(_) => Ok(())
+        Err(_) =>
+          eprintln("native object bypass: retrying whole program")
+          link_whole(link, m, path)
+
+fn link_split(
+  link : Link,
+  group : Module,
+  body : Module,
+  dir : String,
+  cache : String
+) =
+  let Some(e) =
+    Cache.entry(cache, show(link.format), link.scan, group.functions)
+  else
+    Err("missing compiler identity")
+  let saved = Cache.restore(e)
+  let bytes =
+    match saved of
+      Some(hit) => Ok(hit)
+      None => object_bytes(link.format, link.scan, group)
+  let data = bytes?
+  let object = "{dir}/leaves.o"
+  let path = "{dir}/program.o"
+  write_bytes(object, bytes_of_buf(data))?
+  write_object(link, body, path)?
+  link_objects(link, [path, object])?
+  let decision =
+    match saved of
+      Some(_) => "hit"
+      None => publish_object(cache, e, data)
+  eprintln(
+      "native object {decision} {e.key} ({length(group.functions)} functions)",
+    )
+  Ok(())
+
+fn publish_object(cache, entry, data) =
+  match Cache.store(cache, entry, data) of
+    Ok(_) => "miss"
+    Err(_) => "unavailable"
+
+fn link_objects(link : Link, objects) =
+  let _linked = utility(link.cc, append(objects, [
       "{link.runtime}/libprism_rt.a",
       "{link.runtime}/libprism_libm.a",
       "-lm",
       "-pthread",
       "-o",
       link.out,
-    ])?
+    ]))?
   Ok(())

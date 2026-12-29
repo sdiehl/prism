@@ -3,6 +3,7 @@
 -- types, schemes and dictionary proofs. Elaboration specializes the typed
 -- tree for the Core calling convention.
 import Core (Operation)
+import Infer.CheckedImport (Replay)
 import Reports.Problem (Site, owner_of)
 import Data.List (map, foldl, reverse, split_at)
 import Data.Map (map_empty, map_lookup, map_insert, map_member)
@@ -37,6 +38,9 @@ pub type CheckedBody = CheckedBody {
 
 -- | Checked declarations and their imported evidence for one Core program.
 pub type ModuleInput = ModuleInput {
+  capture: Bool,
+  templates: Map(String, Option(String)),
+  restored: Map(String, Replay),
   ops: List(Operation),
   wired: List(CtorInfo),
   items: List((String, Item)),

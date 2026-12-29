@@ -1,0 +1,33 @@
+-- | Persistent evaluator bindings. Most frames are small. Spill older
+-- bindings into a tree to bound the scan while retaining snapshots.
+import Data.Map (map_empty, map_lookup, map_insert)
+
+-- | A prefix of recent locals followed by a persistent index.
+opaque type Locals(a) = Indexed(Map(Int, a)) | Recent(Int, Int, a, Locals(a))
+
+let window = 16
+
+-- | A fresh function activation.
+pub fn empty_locals() : Locals(a) = Indexed(map_empty)
+
+fn spill(env : Locals(a)) : Map(Int, a) =
+  match env of
+    Indexed(older) => older
+    Recent(_, key, value, rest) => map_insert(key, value, spill(rest))
+
+-- | Extend a snapshot. Insert oldest first on a spill so shadowing survives.
+pub fn extend_local(env : Locals(a), key : Int, value : a) =
+  match env of
+    Indexed(_) => Recent(1, key, value, env)
+    Recent(n, _, _, _) if n < window => Recent(n + 1, key, value, env)
+    _ => Recent(1, key, value, Indexed(spill(env)))
+
+-- | Resolve a binder in the snapshot where it was captured.
+pub fn local_value(key : Int, borrow env : Locals(a)) : Option(a) =
+  match env of
+    Indexed(older) => map_lookup(key, older)
+    Recent(_, id0, value, rest) =>
+      if key == id0 then
+        Some(value)
+      else
+        local_value(key, rest)

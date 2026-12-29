@@ -1,0 +1,250 @@
+-- | Opt-in build evidence. A separate check observes the resolved project
+-- after a successful build. Its output is never an input to compilation.
+import Backend.Cross (Cross, cross_driver)
+import Common.Content (digest)
+import Data.Bytes (read_bytes, bytes_to_string)
+import Data.List (map)
+import Data.String (trim, starts_with, ends_with)
+import Driver.Build (build_output, host_triple, runtime_path)
+import Driver.Dependencies (StageInputs, build_inputs, dependency_schema)
+import Driver.Policy (Policy, level_name, BuildCache)
+import Driver.Request (
+  Frontend, Inputs, At, CachedOutput, BoundedOutput, CachedConfig,
+  RebuildReason, encode_request
+)
+import Driver.Source (with_target)
+import Driver.Worker (cached_artifact)
+import Json (Json, decode, JStr, JInt, JNull, JArr, JBool, JObj, encode)
+import Runtime.Layout (runtime_layout)
+import Stage0 (compiler_version)
+import Tool.Atomic (publish_text)
+import Tool.Evidence (digest_of, field, packet)
+import Tool.Host (utility, setting, c_compiler, search_tool)
+import Tool.Package (Kept, kept, folder, on_disk, package_root)
+
+fn strings(values) = JArr(map(JStr, values))
+
+-- A Prism manifest can import helpers. Its receipt also includes missing
+-- paths where a new file could change resolution.
+fn manifest_identity(worker, lib, file) =
+  if ends_with(".pr", file) then
+    let answer = cached_artifact(worker, CachedConfig, (file, lib, []), "")?
+    match decode(answer) of
+      Ok(JArr([_, JStr(receipt)])) => Ok(JStr(digest(receipt)))
+      _ => Err("missing manifest dependency receipt for {file}")
+  else
+    Ok(digest_of(file))
+
+fn package_files(
+  worker,
+  lib,
+  members : List(Kept)
+) : Result(List(Json), String) ! {Env, FileSystem, IO} =
+  match members of
+    [] => Ok([])
+    member :: remaining =>
+      let identity = manifest_identity(worker, lib, member.manifest)?
+      let paths = map(\(path) -> "{member.dir}/{path}", member.extras)
+      let extras = map(\(path) -> JArr([JStr(path), digest_of(path)]), paths)
+      let following = package_files(worker, lib, remaining)?
+      Ok(
+          Cons(
+              JObj([
+                  ("manifest", JStr(member.manifest)),
+                  ("inputs", identity),
+                  ("extras", JArr(extras)),
+                ]),
+              following,
+            ),
+        )
+
+fn packages(worker, lib, entry) =
+  on_disk(worker, lib) fn
+    match package_root(folder(entry)) of
+      Err(_) => Ok(JArr([]))
+      Ok(dir) =>
+        let members = kept(dir)?
+        let files = package_files(worker, lib, members)?
+        Ok(JArr(files))
+
+fn tool(path) = JObj([("path", JStr(path)), ("digest", digest_of(path))])
+
+fn link_inputs(backend, opt, cross : Cross) =
+  if backend == "wasm" then
+    Ok([])
+  else
+    let cc = c_compiler()?
+    let foreign = cross.triple /= ""
+    let runtime = runtime_path()
+    let dir =
+      if foreign then
+        "{runtime}/{cross.triple}"
+      else
+        runtime
+    let (zig, flags) =
+      if foreign then
+        cross_driver(cross)
+      else
+        (false, [])
+    let linker =
+      if zig then
+        search_tool("zig")
+      else
+        Ok(cc)
+    let program = linker?
+    let target =
+      if foreign then
+        cross.triple
+      else
+        host_triple()
+    Ok([
+        ("target", JStr(target)),
+        ("sysroot", JStr(cross.sysroot)),
+        ("driver_flags", strings(flags)),
+        ("cc", tool(cc)),
+        ("linker_driver", if zig then tool(program) else JStr("cc")),
+        ("backend_opt", if backend == "llvm" then JStr(opt) else JNull),
+        ("runtime", digest_of("{dir}/libprism_rt.a")),
+        ("libm", digest_of("{dir}/libprism_libm.a")),
+      ])
+
+-- Across compiler upgrades retain the previous observation for comparison.
+-- This is deliberately separate from the compiler-keyed check receipt.
+fn history(entry, disabled) =
+  let user = getenv("HOME")
+  let dir = setting("PRISM_CHECK_CACHE", "{user}/.cache/prism/check")
+  if disabled || user == "" || not(starts_with("/", dir)) then
+    None
+  else
+    match utility("/bin/pwd", ["-P"]) of
+      Err(_) => None
+      Ok(cwd) =>
+        let key = digest(encode(strings([cwd, entry])))
+        match utility("/bin/mkdir", ["-p", "-m", "700", dir]) of
+          Err(_) => None
+          Ok(_) => Some("{dir}/build-{key}.json")
+
+fn previous(path) =
+  let Some(file) = path else JNull
+  if file_exists(file) then
+    let Some(text) = bytes_to_string(read_bytes(file)) else JNull
+    let Ok(doc) = packet(text) else JNull
+    match field(doc, "schema") of
+      JStr(version) if version == dependency_schema => doc
+      _ => JNull
+  else
+    JNull
+
+fn platform(backend) =
+  if backend == "llvm" then
+    JStr("target-independent")
+  elif backend == "wasm" then
+    JStr("wasm64")
+  else
+    match utility("/usr/bin/uname", ["-sm"]) of
+      Ok(text) => JStr(trim(text))
+      Err(_) => JNull
+
+fn dependency_report(worker, entry, lib, roots) =
+  let text = cached_artifact(worker, RebuildReason(true), (entry, lib, roots), "")?
+  let doc = packet(text)?
+  let deps = field(doc, "dependencies")
+  let JObj(_) = deps else Err("frontend lacks build dependency reports")
+  Ok(deps)
+
+fn codegen_inputs(backend, save, reuse : BuildCache) =
+  let route =
+    if backend == "native" then
+      "native-scan"
+    else
+      backend
+  let machine = [("backend", JStr(route)), ("layout", platform(backend))]
+  if reuse.objects /= "" && not(save) then
+    Cons(("object_policy", JStr("native-leaves/1")), machine)
+  else
+    machine
+
+fn lowering_convention(output, general) =
+  match output of
+    BoundedOutput => "bounded"
+    _ =>
+      if general then
+        "stepwise"
+      else
+        "fast"
+
+-- | Report the effective policy, never the original spelling of CLI flags.
+pub fn explain_build(
+  source,
+  opts : Policy,
+  request : ((Bool, Bool, String), Cross),
+  disabled,
+  reuse : BuildCache
+) =
+  let ((save, _, backend), cross) = request
+  let cache = reuse.core
+  with_target(source) fn(worker, lib, entry, roots)
+    let deps = dependency_report(worker, entry, lib, roots)?
+    let home = getenv("PRISM_HOME")
+    let library =
+      if lib == getenv("PRISM_EMBEDDED_LIB") then
+        "<embedded>"
+      else
+        lib
+    let packages_read = packages(worker, lib, entry)?
+    let resolution = [
+        ("compiler_version", JStr(compiler_version)),
+        ("driver", digest_of("{home}/bin/compiler")),
+        ("frontend", digest_of(worker)),
+        ("entry", JStr(entry)),
+        ("library", JStr(library)),
+        ("roots", strings(roots)),
+        ("packages", packages_read),
+      ]
+    let output = build_output(backend, opts.general, save, reuse.groups)
+    let convention = lowering_convention(output, opts.general)
+    let layout = runtime_layout()
+    let abi = JObj([
+        ("word", JInt(layout.word)),
+        ("header", JInt(layout.header)),
+        ("tag", JInt(layout.tag)),
+        ("static_cell", JInt(layout.static_cell)),
+        ("string_tag", JInt(layout.string_tag)),
+      ])
+    let policy = JObj([
+        ("passes", JStr(level_name(opts.level))),
+        ("convention", JStr(convention)),
+        ("abi", abi),
+      ])
+    let codegen = codegen_inputs(backend, save, reuse)
+    let link = link_inputs(backend, opts.backend, cross)?
+    let inputs = Inputs { entry = entry, library = library, roots = roots }
+    let operation =
+      if cache == "" then
+        At(output, opts.level, false)
+      else
+        CachedOutput(output, opts.level, cache)
+    let argv = encode_request(Frontend(operation, inputs))
+    let invocation =
+      JObj([("frontend", strings(argv)), ("save_temps", JBool(save))])
+    let path = history(entry, disabled)
+    let result = build_inputs(
+        previous(path),
+        deps,
+        StageInputs {
+          resolution = resolution,
+          policy = policy,
+          codegen = codegen,
+          link = link
+        },
+        invocation,
+        cache /= "",
+      )
+    publish_report(path, result)
+
+fn publish_report(path, result) =
+  let report = encode(result)
+  eprintln(report)
+  match path of
+    Some(file) => publish_text(file, report)
+    None => Ok(())

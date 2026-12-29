@@ -1,0 +1,18 @@
+import Data.List (take, drop)
+import Data.Tensor (from_list, at_tensor)
+import Json (JFloat, JInt, encode, decode)
+import Time (parse_rfc3339)
+
+fn main() =
+  println(take(-1, [1, 2]) == [])
+  println(drop(-1, [1, 2]) == [1, 2])
+  println(hash(-0.0) == hash(0.0))
+  println(
+      match decode(encode(JFloat(-0.0))) of { Ok(JInt(0)) => true, _ => false },
+    )
+  println(parse_rfc3339("2026-12-25T01:02:03.Z") == None)
+  println(parse_rfc3339("2026-12-25T01:02:03+24:00") == None)
+  println(parse_rfc3339("2026-12-25T01:02:03-01:60") == None)
+  println(parse_rfc3339("2026-12-25T01:02:03.2+23:59") /= None)
+  println(at_tensor(from_list([1], [7.0, 8.0]), [0]) == 7.0)
+  println(at_tensor(from_list([2], [7.0]), [1]) == 0.0)

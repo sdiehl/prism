@@ -8,6 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from build import ROOT
+from runtime import stage_units
 import seed
 
 SOURCE = ROOT / "src/Runtime/wasm"
@@ -24,8 +25,8 @@ def runtime(dest):
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
         root = work / "runtime"
-        seed.sources("runtime", root)
-        shutil.copyfile(ROOT / "src/Runtime/prism_mobile.c", root / "prism_mobile.c")
+        seed.sources("runtime", root, release=True)
+        stage_units(root)
         include = work / "include"
         include.mkdir()
         for name in HEADERS:

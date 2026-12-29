@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 
 from build import COMPILER, ROOT
 import seed
-from runtime import libraries, install_tools
+from runtime import install_tools
+from successor import pinned_resources
 
 
 def assemble(prefix):
@@ -28,10 +29,7 @@ def assemble(prefix):
         tools = image / "bin"
         tools.mkdir(parents=True)
         shutil.copy2(ROOT / "scripts/prism", tools / "prism")
-        seed.sources("lib", image / "lib")
-        seed.packages(image / "lib/packages")
-        shutil.copy2(src / "Stage0.pr", image / "lib/packages")
-        libraries(image / "runtime")
+        pinned_resources(image, project)
         env = dict(os.environ, PRISM_SCC_BACKEND="1")
         for entry, name in (("Main", "frontend"), ("Compiler", "compiler")):
             subprocess.run([COMPILER, src / f"{entry}.pr", "-o", work / name],

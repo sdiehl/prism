@@ -643,7 +643,9 @@ fn hex_digit(n : Int) : String =
 fn is_finite(f : Float) : Bool @ bounded_stack = f == f && f - f == 0.0
 
 fn encode_float(f : Float) : String @ bounded_stack =
-  if is_finite(f) then
+  if f == 0.0 then
+    "0"
+  elif is_finite(f) then
     show_float(f)
   else
     "null"

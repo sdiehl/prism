@@ -3,6 +3,7 @@ import Json (JObj, JBool, decode, json_error_message)
 import Lowered.Wire (lift_program)
 import Runtime.Layout (runtime_layout)
 import Common.Refusal (attempt)
+import Ownership.Groups (cached_program)
 import Ownership.Pipeline (with_conventions)
 import LLVM.Print (render)
 import Backend.Emit (emit_module)
@@ -11,7 +12,7 @@ import Data.List (append)
 import Backend.Link (release_flags, link_result)
 
 -- | Validate the lowered worker response before native ownership analysis.
-pub fn analyzed_program(mode, document) =
+fn prepared_input(document) =
   let parsed =
     match decode(document) of
       Ok(tree) => Ok(tree)
@@ -21,10 +22,26 @@ pub fn analyzed_program(mode, document) =
   match lowered of
     JObj(xs) =>
       match assoc_get(xs, "late") of
-        None => with_conventions(mode, raw, false)
-        Some(JBool(enabled)) => with_conventions(mode, raw, enabled)
+        None => Ok((raw, false))
+        Some(JBool(enabled)) => Ok((raw, enabled))
         _ => Err("invalid late optimization policy")
     _ => Err("expected lowered program")
+
+-- | Check the lowered program and compute ownership under the selected conventions.
+pub fn analyzed_program(mode, document) =
+  let (raw, late) = prepared_input(document)?
+  with_conventions(mode, raw, late)
+
+-- | Both host emitters share the verified post-effect cache.
+pub fn analyzed_groups(dir, document) =
+  let (raw, late) = prepared_input(document)?
+  cached_program(dir, raw, late)
+
+-- | Emit LLVM for a program that can reuse verified function groups.
+pub fn group_ir(dir, document) =
+  let (checked, _) = analyzed_groups(dir, document)?
+  let llvm = emit_module(checked)?
+  Ok(render(llvm))
 
 -- | Drop analysis data before emitting code.
 pub fn verified_program(mode, document) =

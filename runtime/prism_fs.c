@@ -224,7 +224,11 @@ static void prism_fs_list(const char *path, prism_fs_answer *a) {
         const char *name = e->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         struct stat st;
-        if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            prism_fs_refuse(a, errno);
+            break;
+        }
         unsigned char kind = prism_fs_kind(st.st_mode);
         prism_fs_put(&a->out, &kind, 1);
         prism_fs_put(&a->out, name, strlen(name) + 1);

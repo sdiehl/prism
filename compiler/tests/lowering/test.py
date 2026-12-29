@@ -130,6 +130,42 @@ def list_engagement():
             raise RuntimeError("a tail fold should run directly only on the fast route")
 
 
+def recursive_allowance():
+    # Fill the ordinary budget with nonrecursive calls before the two walks.
+    # The last pad must fall back so the test actually reaches the reserve.
+    pads = 60
+    lines = ["import Data.List (filter, foldl)",
+             "fn apply(f : (Int) -> Int, n : Int) = f(n)"]
+    lines.extend(f"fn pad{i}(n : Int) = apply(\\(x) -> x + n + x + n + x + n + x + n + x + n + {i}, n)"
+                 for i in range(pads))
+    lines.extend([r"fn choose(xs : List(Int), n : Int) = filter(\(x) -> x > n, xs)",
+                  r"fn reduce(xs : List(Int), n : Int) = foldl(\(a, b) -> a + b + n, 0, xs)",
+                  "fn main() ="])
+    lines.extend(f"  println(pad{i}(1))" for i in range(pads))
+    lines.append("  println(reduce(choose([1, 2, 3], 1), 1))")
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "Pressure.pr"
+        path.write_text("\n".join(lines) + "\n")
+        bodies = walk_workers(path, ("choose", "reduce"), False)
+        if "apply" in calls(bodies["pad0"]) or "apply" not in calls(bodies[f"pad{pads - 1}"]):
+            raise RuntimeError("expected only early one-off workers to fit")
+
+
+def walk_workers(path, entries, general):
+    fs = {f["name"]: f["body"] for f in json.loads(dump("lowered", path, general))["core"]["fns"]}
+    for entry in entries:
+        worker, = calls(fs[entry])
+        if worker not in calls(fs[worker]) or contains(fs[worker], "App"):
+            raise RuntimeError(f"indirect callback in recursive worker for {entry}")
+    return fs
+
+
+def polymorphic_walks():
+    case = TESTS / "lowering/cases/PolyWalk.pr"
+    for general in (False, True):
+        walk_workers(case, ("count", "backwards", "retain"), general)
+
+
 def fusion_engagement():
     case = TESTS / "lowering/cases/ListFusion.pr"
     for general in (False, True):
@@ -199,6 +235,36 @@ def ordering_engagement():
         if (len(reverse) != 2 or reverse.intersection((lookup, insert))
                 or any("$instance.backwards.cmp" not in calls(fs[w]) for w in reverse)):
             raise RuntimeError("custom ordering lost its named comparison")
+
+
+def forwarded_order_engagement():
+    case = TESTS / "lowering/cases/ForwardOrder.pr"
+    for general in (False, True):
+        data = json.loads(dump("lowered", case, general))
+        fs = {f["name"]: f for f in data["core"]["fns"]}
+
+        def sole_call(name):
+            target, = calls(fs[name]["body"])
+            return target
+
+        # Follow the actual edges, including the closure under foldl. No
+        # assumptions about generated names or the order of definitions.
+        wrapper = sole_call("first")
+        default = sole_call(wrapper)
+        lookup = sole_call(default)
+        if (wrapper != sole_call("second") or wrapper == sole_call("descending")
+                or [len(fs[n]["params"]) for n in (wrapper, default, lookup)] != [3, 3, 2]
+                or lookup not in calls(fs[lookup]["body"])):
+            raise RuntimeError("comparison did not propagate through both wrappers")
+        reverse = sole_call(sole_call(sole_call("descending")))
+        if "$instance.reversed.cmp" not in calls(fs[reverse]["body"]):
+            raise RuntimeError("forwarding changed the selected dictionary")
+        pairs = sole_call("from_pairs")
+        nested = set(calls(fs[pairs]["body"])) - {"Data.List.foldl"}
+        insert, = nested
+        if (len(fs[pairs]["params"]) != 1 or len(fs[insert]["params"]) != 3
+                or insert not in calls(fs[insert]["body"])):
+            raise RuntimeError("captured comparison stayed indirect")
 
 
 def lookup_engagement():
@@ -325,10 +391,13 @@ def engagement():
             raise RuntimeError("expected direct multishot sites only on the fast route")
     late_engagement()
     ordering_engagement()
+    forwarded_order_engagement()
     lookup_engagement()
     callback_engagement()
     callback_slots()
     list_engagement()
+    recursive_allowance()
+    polymorphic_walks()
     fusion_engagement()
     constructor_engagement()
     # A disabled optimization must not make differential comparisons vacuous.

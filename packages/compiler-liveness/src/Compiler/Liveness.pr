@@ -1,0 +1,87 @@
+-- | Backward liveness for identity-resolved control flow.
+import Compiler.Dataflow (solve, Backward)
+import Data.List (map, append)
+import Data.Graph (graph_from_edges, graph_reachable)
+import Data.Map (map_from_list, map_lookup, map_lookup_default)
+import Data.Set (
+  set_from_list, set_empty, set_difference, set_member, set_to_list,
+  set_intersection
+)
+
+-- | Reads precede writes. Split a block at each operation of interest.
+pub type Block = Block {
+  id: Int,
+  next: List(Int),
+  reads: List(Int),
+  writes: List(Int)
+} deriving (Eq, Show)
+
+-- | Values read here and dead on all outgoing edges are final reads.
+pub type Live = Live {
+  reads: List(Int),
+  before: List(Int),
+  after: List(Int),
+  last: List(Int)
+} deriving (Eq, Show)
+
+-- | A last read can still have a live alias.
+pub type Use
+  = Unused
+  | LiveOut
+  | AliasLive(Int)
+  | LastUse
+  deriving (Eq, Show)
+
+-- | Compute the least live sets, or refuse incomplete evidence.
+pub fn analyze(blocks : List(Block), budget : Int) =
+  let edges = map(\(b) -> (b.id, b.next), blocks)
+  let seed = map_from_list(map(\(b) -> (b.id, set_from_list(b.reads)), blocks))
+  let kills =
+    map_from_list(map(\(b) -> (b.id, set_from_list(b.writes)), blocks))
+  let flow = solve(
+      Backward,
+      budget,
+      edges,
+      seed,
+      \(block, out) -> set_difference(out, map_lookup_default(block, set_empty, kills)),
+    )?
+  Ok(map_from_list(map(\(b) -> facts(flow.before, flow.after, b), blocks)))
+
+fn facts(inputs, outputs, b : Block) =
+  let live_in = map_lookup_default(b.id, set_empty, inputs)
+  let live_out = map_lookup_default(b.id, set_empty, outputs)
+  let dying = set_difference(set_from_list(b.reads), live_out)
+  (
+      b.id,
+      Live {
+        reads = set_to_list(set_from_list(b.reads)),
+        before = set_to_list(live_in),
+        after = set_to_list(live_out),
+        last = set_to_list(dying)
+      },
+    )
+
+-- | Build a conservative undirected may-alias graph once per analysis.
+pub fn aliases(pairs : List((Int, Int))) =
+  graph_from_edges(append(pairs, map(\((x, y)) -> (y, x), pairs)))
+
+-- | Query a particular read. An alias witness is the lowest live identity
+-- in its connected component. Missing blocks are never evidence of death.
+pub fn usage(
+  rows : Map(Int, Live),
+  links : Map(Int, List(Int)),
+  block : Int,
+  value : Int
+) =
+  let Some(row) = map_lookup(block, rows) else Err("unknown block")
+  if not(set_member(value, set_from_list(row.reads))) then
+    Ok(Unused)
+  elif set_member(value, set_from_list(row.last)) then
+    let reachable = set_from_list(graph_reachable(links, value))
+    match (set_to_list(set_intersection(reachable, set_from_list(row.after)))) of
+      [] => Ok(LastUse)
+      x :: _ => Ok(AliasLive(x))
+  elif set_member(value, set_from_list(row.after)) then
+    Ok(LiveOut)
+  else
+    Ok(Unused)

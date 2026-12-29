@@ -1,5 +1,6 @@
 -- | The worker emits only closed project functions. Rebuild the complete
 -- kind-tagged namespace from those and the implicit library.
+import Semantic.Pin (library_root)
 import Semantic.Prelude (implicit_rows)
 import Common.Content (digest, framed)
 import Store.Object (decode_definition, scheme)
@@ -58,6 +59,7 @@ fn artifact(line : String) =
 
 -- | Source facts and verified definitions of the same elaboration.
 pub type Project = Project {
+  library: Option(String),
   definitions: List(Artifact),
   shapes: List((String, String, String)),
   exports: List(String)
@@ -78,11 +80,17 @@ pub fn artifacts(text : String) =
   let rows = filter(\(s) -> s /= "", split(newline, text))
   if length(rows) == 0 then
     reject("empty module")
-  let (shapes, rest) = partition(\(s) -> starts_with("@shape\t", s), rows)
+  let (library, members) =
+    match rows of
+      first :: rest if first == "@library\t{library_root}" =>
+        (Some(library_root), rest)
+      _ => (None, rows)
+  let (shapes, rest) = partition(\(s) -> starts_with("@shape\t", s), members)
   let (exports, defs) = partition(\(s) -> starts_with("@export\t", s), rest)
   if length(defs) == 0 then
     reject("missing project definitions")
   Project {
+    library = library,
     definitions = map(artifact, defs),
     shapes = map(shape_row, shapes),
     exports = map(exported, exports)
@@ -102,8 +110,14 @@ fn entry(row : List(String)) =
 
 -- | The scheme covers all four layers in one byte-sorted sequence.
 pub fn namespace_root(project : Project) =
+  -- Only the historical compiler supplied individual body identities.
+  -- Bind current projects to the checked library as a single dependency.
+  let implicit =
+    match project.library of
+      None => concat_map(entry, ambient())
+      Some(root) => [("library prism.checked-library/2", root)]
   let entries = append(
-      concat_map(entry, ambient()),
+      implicit,
       append(
           map(\(a) -> ("def {a.name}", a.address), project.definitions),
           map(\((n, h, _)) -> ("shape {n}", h), project.shapes),

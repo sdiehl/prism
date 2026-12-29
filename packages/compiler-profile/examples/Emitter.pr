@@ -1,0 +1,24 @@
+type Instruction
+  = Pair(Int, Int)
+  | Single(Int)
+  | Triple(Int, Int, Int)
+  | Keep(Int)
+  deriving (Show)
+
+fn emit(x) =
+  match x of
+    Pair(a, _) => Single(a)
+    Single(a) => Pair(a, a)
+    Triple(a, b, _) => Pair(b, a)
+    Keep(a) =>
+      let y = Single(a)
+      println(x)
+      y
+
+fn main() =
+  let shared = Pair(1, 2)
+  println(emit(shared))
+  println(shared)
+  println(emit(Single(3)))
+  println(emit(Triple(1, 2, 3)))
+  println(emit(Keep(4)))

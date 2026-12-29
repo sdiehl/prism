@@ -1,6 +1,6 @@
 # Reviewing golden changes
 
-[`just accept`](../../scripts/accept.py) collects the families below. A **contract** is compared exactly because a consumer relies on it. A **diagnostic** is a reviewable rendering that may change intentionally. An **incidental** measurement can change without changing the contract. Keep exact comparisons on diagnostics until a separate check covers the behavior they expose.
+Review changes to the [shared behavior corpus](../../tests/README.md) against independently established expectations. A **contract** is compared exactly because a consumer relies on it. A **diagnostic** is a reviewable rendering that may change intentionally. An **incidental** measurement can change without changing the contract. Keep exact comparisons on diagnostics until a separate check covers the behavior they expose.
 
 | Family                                  | Contract fields                                                                                                          | Diagnostic or incidental fields                                     |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
@@ -20,16 +20,4 @@
 | Book figures                            | Source examples and observed results                                                                                     | Displayed intermediate forms and layout are diagnostic              |
 | Lean manifest                           | Fixture, source digest, definition count, main hash, hash-list digest, Core JSON digest and result                       | None                                                                |
 
-The frozen parser corpus is checked separately against its pinned oracle. Acceptance cannot update it.
-
-## Cost budgets
-
-Each program has independent interpreter-step and native-allocation budgets. The limit for each is twice the recorded count plus 64. Missing rows fail the ordinary gate. General acceptance adds and removes programs, preserves existing budgets and rejects regressions. Output parity, leaks and the focused optimizer fixtures remain independently checked.
-
-To tighten budgets after a measured improvement or review an intentional cost increase, run a full cold measurement from a clean environment with sharding, the sentinel subset and the gate cache unset.
-
-```sh
-PRISM_COMPILER_CACHE=0 PRISM_ACCEPT_COST_MANIFEST=1 cargo test --release --test native parity::native_matches_interpreter -- --exact
-```
-
-Review the changed rows and run `just sentinel --check` because sentinel selection uses the recorded magnitudes.
+The table also describes historical fixtures. The [archived Rust compiler](https://github.com/sdiehl/prism-legacy) owns the Cargo-based snapshot and cost-manifest workflows.

@@ -3,11 +3,19 @@
 import Path (path, Path, parent, file_name, join, relative)
 import Filesystem (
   run_filesystem, explain, Fs, FsError, Refused, fresh_dir, write_at, move_over,
-  remove_all
+  remove_all, inspect
 )
 
+-- | A host write can lose bytes when the disk fills and still report success.
+-- Measure a staged file before anything publishes it.
+pub fn write_whole(file : Path, bytes : Buf) : Result(Unit, FsError) ! {Fs} =
+  write_at(file, bytes)?
+  match inspect(file) of
+    Some(info) if info.size == buf_len(bytes) => Ok(())
+    _ => Err(Refused(file, "incomplete write"))
+
 fn install(file, target, text) =
-  write_at(file, text)?
+  write_whole(file, text)?
   move_over(file, target)
 
 -- | This closed sequence runs under the host filesystem handler. Each

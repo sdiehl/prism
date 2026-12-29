@@ -2,7 +2,7 @@ $ compiler build --help
 status Proc.Exited(0)
 balance clean
 stdout:
-Usage: prism build [--out PATH] [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--save-temps] [--json] [--backend NAME] [--target TRIPLE] [--sysroot DIR] [--watch] [<FILE>] [--help]
+Usage: prism build [--out PATH] [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--save-temps] [--json] [--backend NAME] [--target TRIPLE] [--sysroot DIR] [--reuse-core DIR] [--reuse-objects D] [--reuse-groups D] [--watch] [<FILE>] [--help]
 
 Build a native executable
 
@@ -20,6 +20,9 @@ Options:
       --backend NAME    Code generator (llvm, native or native-scan for linear scan, native-stack for stack slots, wasm for a 64-bit WebAssembly module, partial)
       --target TRIPLE   Cross-compile with LLVM (x86_64-linux-gnu, aarch64-linux-gnu or x86_64-apple-macosx13)
       --sysroot DIR     Target C library and headers (default zig for Linux, the SDK for macOS)
+      --reuse-core DIR  Reuse checked imports in DIR (experimental)
+      --reuse-objects D Reuse native leaf objects in directory D (experimental)
+      --reuse-groups D  Reuse optimized and owned functions in directory D (experimental)
       --watch           Repeat when project sources change
   -h, --help            show this help and exit
 

@@ -61,6 +61,12 @@ def exercise(previous, successor, work, against=None):
 
     original = smoke(old)
     current = smoke(new)
+    # The published executable selects its worker role by argv[0]. Only
+    # expose that role for scheme comparison, never for the install probes.
+    worker = old / "bin/frontend"
+    unified = not worker.exists()
+    if unified:
+        worker.symlink_to("prism")
     for peer in [old] + ([against] if against else []):
         report = json.loads(run("bootstrap", "check", source.name, "--against", peer, "--json"))
         assert report["ok"] and "matching inferred declarations" in report["checked"]
@@ -72,13 +78,15 @@ def exercise(previous, successor, work, against=None):
     changed.write_text("fn main() = let _ = println(42) in 42\n")
     peer = work / "different/bin/frontend"
     peer.parent.mkdir(parents=True)
-    peer.write_text('#!/bin/sh\nexec "$PEER" schemes --lib "$PEER_LIB" altered/Main.pr\n')
+    peer.write_text('#!/bin/sh\nexec "$PEER" schemes --lib "$3" altered/Main.pr\n')
     peer.chmod(0o755)
     result = subprocess.run([active / "bin/prism", "bootstrap", "check", source.name,
                              "--against", peer.parent.parent, "--json"], cwd=work,
-                            env=env | {"PEER": str(old / "bin/frontend"), "PEER_LIB": str(old / "lib")},
+                            env=env | {"PEER": str(worker)},
                             capture_output=True, timeout=180)
     assert result.returncode == 1 and b"inferred declarations disagree" in result.stderr, result
+    if unified:
+        worker.unlink()
     # Keep the damaged release unavailable until the predecessor has rebuilt
     # the probe. A missing single binary must never fall back to PATH.
     component = new / ("bin/prism" if successor.is_file() else "bin/frontend")

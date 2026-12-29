@@ -1,0 +1,237 @@
+-- | Reuse local transformations between whole-program validation and emission.
+-- Group boundaries are storage boundaries, never call graph boundaries.
+import Lowered (Program, Entry, Lifted)
+import Lowered.Verify (verify, verify_bodies)
+import Optimize.Late (simplify_program)
+import Ownership.Names (unique_from)
+import Ownership.Calls (summary)
+import Ownership.Borrow (Loans)
+import Ownership.Insert (Policy)
+import Ownership.Pipeline (
+  conventions, insert_program, reuse_program, verify_program, with_conventions
+)
+import Common.Refusal (attempt, or_reject)
+import Data.List (
+  map, map_accum, append, concat_map, chunks_of, filter, zip, is_nil
+)
+import Data.Bytes (bytes_to_string)
+import Data.Foldable (length)
+import Data.Map (map_lookup_default)
+import Data.Set (set_member)
+import Wire (Serialize, bytes_buf, bytes_of_buf, wire_is_empty)
+import Tool.Atomic (publish_bytes)
+import Tool.Host (ensure_dir)
+
+-- Literal pools, runtime layouts and dispatch tables belong to this build.
+-- Only the actions and their positional references cross the cache boundary.
+type Bodies = Bodies(List(Entry), List(Lifted)) deriving (Serialize)
+
+type Snapshot = Snapshot {
+  next: (Int, Int),
+  optimized: Bodies,
+  loans: String,
+  owned: Bodies
+} deriving (Serialize)
+
+type Group = Group {
+  key: String,
+  next: (Int, Int),
+  optimized: Bodies,
+  prior: Option(Snapshot)
+}
+
+fn bodies(p : Program) = Bodies(p.entries, p.lambdas)
+
+fn replace_bodies(p : Program, xs) =
+  let Bodies(entries, lifted) = xs
+  { p | entries = entries, lambdas = lifted }
+
+fn combine(p : Program, groups) =
+  let entries = concat_map(\(g) -> match g of { Bodies(es, _) => es }, groups)
+  let lifted = concat_map(\(g) -> match g of { Bodies(_, fs) => fs }, groups)
+  { p | entries = entries, lambdas = lifted }
+
+let batch_limit = 32
+
+-- Keep small projects individually editable. Cap larger batches to limit
+-- the amount invalidated by one changed function.
+fn batches(xs) =
+  chunks_of(if length(xs) <= batch_limit then 1 else batch_limit, xs)
+
+fn batches_of_program(p : Program) =
+  append(
+      map(\(es) -> Bodies(es, []), batches(p.entries)),
+      map(\(ls) -> Bodies([], ls), batches(p.lambdas)),
+    )
+
+fn seal(key : String, payload : Buf) = blake3("{key}:{buf_hash(payload)}")
+
+fn unpack(payload : Buf) : Option(Snapshot) =
+  handle decode(bytes_of_buf(payload)) with
+    never fail() => None
+    return pair =>
+      if wire_is_empty(snd(pair)) then
+        Some(fst(pair))
+      else
+        None
+
+fn load(dir : String, key : String) =
+  let path = "{dir}/{key}.group"
+  if not(file_exists(path)) then
+    None
+  else
+    let data = read_file_bytes(path)
+    let header = 64
+    if buf_len(data) <= header then
+      None
+    else
+      let payload = buf_slice(data, header, buf_len(data) - header)
+      let expected = bytes_to_string(bytes_of_buf(buf_slice(data, 0, header)))
+      if expected == Some(seal(key, payload)) then
+        unpack(payload)
+      else
+        None
+
+fn save(dir : String, g : Group, loans, owned) =
+  let saved = Snapshot {
+    next = g.next,
+    optimized = g.optimized,
+    loans = loans,
+    owned = owned
+  }
+  let payload = bytes_buf(encode(saved))
+  let data = buf_cat(buf_of_string(seal(g.key, payload)), payload)
+  publish_bytes("{dir}/{g.key}.group", data)
+
+-- Both renaming passes normally traverse all direct entries and then all
+-- closures. Carry their independent counters in precisely that order.
+fn optimize(raw, late, start, xs) =
+  let (scoped, first) = unique_from(replace_bodies(raw, xs), fst(start))
+  if late then
+    let (optimized, second) = unique_from(simplify_program(scoped), snd(start))
+    (bodies(optimized), (first, second))
+  else
+    (bodies(scoped), (first, 0))
+
+fn prepare_group(
+  raw,
+  late,
+  cache : (String, String),
+  start : (Int, Int),
+  xs : Bodies
+) =
+  let (dir, identity) = cache
+  let key = buf_hash(bytes_buf(encode((identity, start, xs))))
+  let group =
+    match load(dir, key) of
+      Some(s) =>
+        Group {
+          key = key,
+          next = s.next,
+          optimized = s.optimized,
+          prior = Some(s)
+        }
+      None =>
+        let (result, next) = optimize(raw, late, start, xs)
+        Group { key = key, next = next, optimized = result, prior = None }
+  (group.next, group)
+
+-- Insertion consults its own parameter loans and the loan bits of each
+-- direct target. Apply consumes arguments and captures are always lent.
+fn convention(info : Loans, name) =
+  let params = map_lookup_default(name, [], info.formals)
+  map(\(x) -> set_member(x, info.borrowed), params)
+
+fn contract(info, xs) =
+  let Bodies(es, fs) = xs
+  let direct = concat_map(\(f : Entry) -> f.name :: summary(f.body).calls, es)
+  let lifted = concat_map(\(f : Lifted) -> summary(f.body).calls, fs)
+  buf_hash(
+      bytes_buf(
+          encode(map(\(n) -> convention(info, n), append(direct, lifted))),
+        ),
+    )
+
+type Step = Step { group: Group, contract: String, code: Bodies, hit: Bool }
+
+fn insert(raw, policy : Policy, group : Group) =
+  let stamp = contract(policy.calls, group.optimized)
+  match group.prior of
+    Some(saved) if saved.loans == stamp =>
+      Step { group = group, contract = stamp, code = saved.owned, hit = true }
+    _ =>
+      let p = insert_program(policy, replace_bodies(raw, group.optimized))
+      Step { group = group, contract = stamp, code = bodies(p), hit = false }
+
+fn finish(raw, step : Step) =
+  if step.hit then
+    step.code
+  else
+    bodies(reuse_program(replace_bodies(raw, step.code)))
+
+fn publish(dir, pair : (Step, Bodies)) =
+  let (step, code) = pair
+  if step.hit then
+    true
+  else
+    match save(dir, step.group, step.contract, code) of
+      Ok(_) => true
+      Err(_) => false
+
+fn restored(step : Step) =
+  match step.group.prior of
+    Some(_) => true
+    None => false
+
+fn transform(raw : Program, late, cache) =
+  or_reject(verify(raw))
+  let (_, rows) = map_accum(
+      \(start, xs) -> prepare_group(raw, late, cache, start, xs),
+      (0, 0),
+      batches_of_program(raw),
+    )
+  let optimized = combine(raw, map(\(g) -> g.optimized, rows))
+  or_reject(verify(optimized))
+  let facts = conventions(optimized, "reuse", None)
+  let policy = Policy { calls = snd(facts), arithmetic = true }
+  let steps = map(\(g) -> insert(raw, policy, g), rows)
+  -- Hits already contain their final actions, checked below. Only misses
+  -- have intermediate transfers to validate before shell recycling.
+  let changed = filter(\(s) -> not(s.hit), steps)
+  if not(is_nil(changed)) then
+    let inserted = combine(raw, map(\(s) -> s.code, changed))
+    verify_bodies(optimized, inserted.entries, inserted.lambdas)
+  let final = map(\(s) -> finish(raw, s), steps)
+  let result = combine(raw, final)
+  or_reject(verify(result))
+  let checked = verify_program(snd(facts), result)
+  let writes = map(\(pair) -> publish(fst(cache), pair), zip(steps, final))
+  let failed = length(filter(\(ok) -> not(ok), writes))
+  let early = length(filter(restored, steps))
+  let owned = length(filter(\(s) -> s.hit, steps))
+  eprintln(
+      "function groups {length(steps)} optimized hits {early} ownership hits {owned} write failures {failed}",
+    )
+  (checked, facts)
+
+-- | A missing installation identity or a failed replay takes the ordinary path.
+pub fn cached_program(dir : String, raw, late : Bool) =
+  let compiler = "{getenv("PRISM_HOME")}/bin/compiler"
+  if not(file_exists(compiler)) then
+    with_conventions("reuse", raw, late)
+  else
+    let binary = read_file_bytes(compiler)
+    let identity = "prism.owned/1:{buf_hash(binary)}:{show(late)}"
+    let ready =
+      match ensure_dir(dir) of
+        Ok(_) => true
+        Err(_) => false
+    if buf_len(binary) == 0 || not(ready) then
+      eprintln("function groups bypass: cache unavailable")
+      with_conventions("reuse", raw, late)
+    else
+      match attempt(\() -> transform(raw, late, (dir, identity))) of
+        Ok(result) => Ok(result)
+        Err(_) =>
+          eprintln("function groups bypass: retrying whole program")
+          with_conventions("reuse", raw, late)

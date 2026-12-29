@@ -1,4 +1,5 @@
 -- | Elaborate proposed source at the original entry path without replacing it.
+import Driver.Request (SemanticEdit)
 import Filesystem (write_text, explain)
 import Temp (with_temp_dir)
 import Path (path, parent, join, relative, path_str)
@@ -12,12 +13,7 @@ fn candidate_bundle(file : String, input : String) =
   let lib = setting("PRISM_LIB", "{home}/lib")
   let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
   let aim = on_disk(worker, lib, \() -> target(file))?
-  candidate_artifact(
-      worker,
-      (aim.entry, lib, aim.roots),
-      input,
-      "semantic-candidate",
-    )
+  candidate_artifact(worker, (aim.entry, lib, aim.roots), input, SemanticEdit)
 
 -- | Always remove the private input after the worker exits.
 pub fn candidate(file : String, source : String) =

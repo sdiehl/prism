@@ -1,0 +1,57 @@
+-- Remainders of a wide match reached from several branches, in scopes that
+-- a lifted function must rebuild: closures, type variables and handlers.
+import Control.State (State, get, put, run_state)
+
+type Side(a) = L(a) | R(a, Int) | N
+
+fn note(n : Int) : Bool ! {IO, State(Int)} =
+  println("guard {n}")
+  put(get() * 10 + n)
+  n % 2 == 0
+
+fn stateful(a : Side(Int), b : Side(Int), c : Side(Int), d : Side(Int)) =
+  match (a, b, c, d) of
+    (L(x), _, _, R(y, _)) if note(x) => x + y
+    (_, L(x), _, _) if note(x + 1) => x
+    (_, _, L(x) | R(x, _), _) if note(x + 2) => x * 2
+    (L(x), _, _, L(y)) if note(x + y) => 100 + x
+    (_, _, _, R(x, y)) => x * y
+    _ => -1
+
+fn pick(a : Side(a), b : Side(a), c : Side(a), d : a, show_it : (a) -> String) =
+  match (a, b, c) of
+    (L(x), _, R(y, 1)) => "one {show_it(x)} {show_it(y)}"
+    (_, L(x), R(_, n)) if n > 2 => "two {show_it(x)} {n}"
+    (R(x, _), _, L(_)) => "three {show_it(x)}"
+    (_, R(x, 2), _) => "four {show_it(x)}"
+    (L(x), _, L(_)) => "five {show_it(x)}"
+    (_, _, R(x, _)) => "six {show_it(x)}"
+    _ => "rest {show_it(d)}"
+
+fn curried(base : Int) =
+  \(a : Side(Int), b : Side(Int), c : Side(Int)) -> match (a, b, c) of { (L(x), _, R(y, 1)) => base + x + y, (_, L(x), R(_, n)) if n > base => base * x, (R(x, _), _, L(_)) => base - x, (_, R(x, 2), _) => base + 1000 * x, (_, _, R(x, _)) => x, _ => base }
+
+fn text(s : Char, t : Char, n : Int) =
+  match (s, t, n) of
+    ('a', _, 1) => "a.1"
+    (_, 'b', 2) => ".b2"
+    ('a', _, 2) => "a.2"
+    (_, 'b', _) => ".b."
+    (_, _, 1) => "..1"
+    (u, v, m) => "{ord(u)} {ord(v)} {m}"
+
+fn main() =
+  let sides = [L(2), R(3, 1), R(4, 2), R(5, 3), N]
+  let f = curried(2)
+  for a in sof(sides) do
+    for b in sof(sides) do
+      for c in sof(sides) do
+        println(pick(a, b, c, 9, \(n) -> "{n}"))
+        println(f(a, b, c))
+        for d in sof(sides) do
+          println(run_state(1, \() -> stateful(a, b, c, d)))
+  println(pick(N, L("s"), R("t", 7), "z", \(s) -> s))
+  for s in sof(['a', 'c']) do
+    for t in sof(['b', 'd']) do
+      for n in sof([1, 2, 3]) do
+        println(text(s, t, n))

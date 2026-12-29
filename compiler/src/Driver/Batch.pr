@@ -1,0 +1,88 @@
+-- | Compile test modules individually or with a shared dependency closure.
+import Json (decode, JArr)
+import Common.Refusal (attempt, or_reject, reject)
+import Tool.Suite (suite, batch_units)
+import Data.String (str_join, starts_with)
+import Frontend.Parser (parse_source_items, parse_file_items)
+import Frontend.Resolve (Search, read_sources_for)
+import Data.List (concat_map, append, map)
+import Driver.Frontend (wired_types, check_items, check_loaded)
+import Driver.Request (BatchTests)
+
+fn test_entry(file) =
+  if starts_with("src/", file) || starts_with("tests/", file) then
+    "src/TestEntry.pr"
+  else
+    file
+
+fn test_module(file, lib, roots : List(String), mode) =
+  let items = parse_file_items(file, read_file(file), false)?
+  let (names, program) = suite(items)?
+  match names of
+    [] => Ok("")
+    _ =>
+      let entry = test_entry(file)
+      let report = attempt(
+          \() -> check_items((entry, read_file(file)), Search(lib, roots), program, mode),
+        )?
+      if report.complete then
+        let header = str_join(",", names)
+        Ok("{header}\n{report.text}")
+      else
+        Err(report.text)
+
+-- | Compile one module with a generated test entry point.
+pub fn test_suite(lib, dirs, file, mode) =
+  match test_module(file, lib, dirs, mode) of
+    Ok(output) => (output, true)
+    Err(message) => reject("{file}: {message}")
+
+-- | Compile a packet of tests with one shared dependency closure.
+pub fn test_batch(lib, dirs, packet, mode) =
+  let (origin, entry, prelude, linked, keys) = batch_inputs(lib, dirs, packet)
+  let report = check_loaded((origin, entry), mode, false, prelude, linked)
+  if report.complete then
+    ("{str_join(",", keys)}\n{report.text}", true)
+  else
+    reject(report.text)
+
+fn batch_inputs(lib, dirs, packet) =
+  let Ok(JArr(paths)) = decode(packet) else reject("invalid test batch")
+  let (mods, files, imports, arms, keys) = or_reject(batch_units(paths, 0))
+  let body = "{str_join("\n", imports)}\nfn main() =\n  match [getenv(\"PRISM_TEST_GROUP\")] of\n{str_join("\n", arms)}\n    _ => exit(1)\n  println(\"prism-test-complete\")\n"
+  let entry = or_reject(parse_source_items(body))
+  let origin = ("src/TestEntry.pr", body)
+  let raw = read_file("{lib}/prelude.pr")
+  let base = or_reject(parse_source_items("{raw}{wired_types}"))
+  let roots = concat_map(\(m) -> m.items, mods)
+  let deps =
+    or_reject(read_sources_for(origin, Search(lib, dirs), roots, base, false))
+  let linked = { deps | modules = append(deps.modules, mods), files = append(files, deps.files) }
+  (origin, entry, (lib, raw, base), linked, keys)
+
+-- | Capture exactly the source bytes and search probes used by a test request.
+-- A single test has a synthetic origin, so retain its actual path separately.
+pub fn test_inputs(lib, dirs, kind, file) =
+  let (raw, linked, tests) =
+    match kind of
+      BatchTests =>
+        let (_, _, (_, prelude, _), deps, _) = batch_inputs(lib, dirs, file)
+        (prelude, deps, [])
+      _ =>
+        let source = read_file(file)
+        let items = or_reject(parse_file_items(file, source, false))
+        let (_, program) = or_reject(suite(items))
+        let prelude = read_file("{lib}/prelude.pr")
+        let base = or_reject(parse_source_items("{prelude}{wired_types}"))
+        let deps = or_reject(
+            read_sources_for(
+                (test_entry(file), source),
+                Search(lib, dirs),
+                program,
+                base,
+                false,
+              ),
+          )
+        (prelude, deps, [(file, source)])
+  let inputs = map(\((_, path, text)) -> (path, text), linked.files)
+  (("{lib}/prelude.pr", raw) :: append(tests, inputs), linked.absent)

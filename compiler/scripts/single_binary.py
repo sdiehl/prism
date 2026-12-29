@@ -41,12 +41,12 @@ def assets(image, dest):
         out.write(f'static const char asset_id[] = "{digest.hexdigest()}";\n')
 
 
-def link(source, image, work, cc, backend_opt):
+def link(source, image, work, cc, backend_opt, *, extra_objects=()):
     runtime = image / "runtime"
     assets(image, work / "assets.inc")
     # Supply the runtime's normal argv and stack setup under a private name.
     # This replaces prism_io.o from the archive for the compiler only.
-    seed.sources("runtime", work / "rt")
+    seed.sources("runtime", work / "rt", release=True)
     darwin = sys.platform == "darwin"
     gc = "-Wl,-dead_strip" if darwin else "-Wl,--gc-sections"
     objects = []
@@ -60,7 +60,7 @@ def link(source, image, work, cc, backend_opt):
         subprocess.run([cc, *flags, "-ffp-contract=off", "-ffunction-sections",
                         "-fdata-sections", "-c", unit, "-o", obj], cwd=work, check=True)
         objects.append(obj)
-    subprocess.run([cc, *objects, runtime / "libprism_rt.a", runtime / "libprism_libm.a",
+    subprocess.run([cc, *objects, *extra_objects, runtime / "libprism_rt.a", runtime / "libprism_libm.a",
                     "-lm", "-pthread", gc, "-o", "prism"], cwd=work, check=True)
     return work / "prism"
 
@@ -85,6 +85,11 @@ def first_edit(previous, work, env):
 
 
 def build(source, image, work, previous, cc, opt=2, backend_opt=2):
+    emit(source, image, work, previous, cc, opt)
+    return link(source, image, work, cc, backend_opt)
+
+
+def emit(source, image, work, previous, cc, opt):
     work.mkdir()
     shutil.copytree(source / "src", work / "src")
     for name in ("Local.pr", "Session.pr"):
@@ -100,7 +105,6 @@ def build(source, image, work, previous, cc, opt=2, backend_opt=2):
     with (work / "prism.ll").open("wb") as out:
         subprocess.run([previous, "dump", "--opt", str(opt), "llvm", "src/Unified.pr"],
                        cwd=work, env=env, stdout=out, check=True)
-    return link(source, image, work, cc, backend_opt)
 
 
 def strip(path):

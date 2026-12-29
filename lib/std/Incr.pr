@@ -151,7 +151,8 @@ fn demand(s : St(e), key : String) : (St(e), Bytes) =
       match res of
         None => recompute(s, key, th)
         Some((rbytes, _rhash)) =>
-          let vr = verify(s, deps)
+          -- Edges are prepended. Check the guard before the branch it chose.
+          let vr = verify(s, reverse(deps))
           match vr of
             (s2, true) => (s2, rbytes)
             (s2, false) => recompute(s2, key, th)
@@ -786,7 +787,7 @@ fn t_demand(s : TSt(e), key : String, loud : Bool) : (TSt(e), Bytes) =
           else
             (s1, rbytes)
         Some((rbytes, _rhash)) =>
-          let vr = t_verify(s, deps)
+          let vr = t_verify(s, reverse(deps))
           match vr of
             (s2, false) =>
               let (s3, rb2) = t_recompute(s2, key, th)

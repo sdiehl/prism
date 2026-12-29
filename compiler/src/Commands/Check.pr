@@ -1,0 +1,227 @@
+import Cli (arg_str, opt_str, opt_int, switch, build4, ap_p)
+import Tool.World (licenses)
+import Json (JStr, JArr, decode)
+import Data.Foldable (all)
+import Reports.Problem (problem)
+import Reports.Render (render_problem)
+import Tool.Search (type_search)
+import Tool.Holes (query_holes)
+import Tool.Verify (verify_file)
+import Driver.Source (frontend, frontend_check, with_target)
+import Driver.Request (InterfacesOutput, ProofsOutput, DiagnosticsRequest)
+import Data.String (str_slice, starts_with, trim, split, str_join)
+import Data.List (partition, map)
+import Commands.Arguments (leaf, tuple4, either_flag)
+import Commands.Context (
+  newline_byte, package_query, warning_diagnostic, bundle_for
+)
+import Commands.Diagnostic (diagnostic_text)
+import Commands.Watch (watchable)
+
+-- | Arguments for check commands.
+pub type CheckRequest
+  = Check(String, Bool, Bool, Bool, Bool)
+  | FindType(String, String, Int, Bool)
+  | Holes(String, Bool, Bool)
+  | Synthesize(String, String, Int, Int, Bool)
+  | VerifyFile(String, String, String, Bool)
+  | Licenses(String)
+
+let default_search_limit = 50
+
+let default_synthesis_depth = 2
+
+let default_synthesis_limit = 10
+
+fn check_request(s) = \(cold) -> \(stats) -> check_output(s, cold, stats)
+
+fn check_output(s, cold, stats) =
+  \(json) -> \(flags) -> match flags of { (_, _, _, true) => Licenses(s), (quiet, false, false, false) => Check(s, cold, stats, json, quiet), (_, _, fill, _) => Holes(s, fill, json) }
+
+fn synthesis_request(file, name) =
+  \(depth) -> \(limit) -> \(json) -> Synthesize(file, name, depth, limit, json)
+
+fn search_request(query) =
+  \(file) -> \(limit) -> \(json) -> FindType(query, file, limit, json)
+
+fn verify_request(file) =
+  \(solver) -> \(names) -> \(agree) -> VerifyFile(file, solver, names, agree)
+
+-- | Parse verify command.
+pub fn verify_command(lift) =
+  leaf(
+      lift,
+      "verify",
+      "Check contracts and termination with an external SMT solver",
+      build4(
+          verify_request,
+          arg_str("FILE", "Source file"),
+          opt_str("solver", "", "SOLVER", "SMT solver executable", "z3"),
+          opt_str(
+              "solvers",
+              "",
+              "SOLVERS",
+              "Comma-separated solver executables",
+              "",
+            ),
+          switch(
+              "require-agreement",
+              "",
+              "Require every selected solver to report unsat",
+            ),
+        ),
+    )
+
+-- | Parse synthesis command.
+pub fn synthesis_command(lift, file, json) =
+  leaf(
+      lift,
+      "synth",
+      "Generate and check expressions for a typed hole",
+      ap_p(
+          build4(
+              \(source) -> \(name) -> synthesis_request(source, name),
+              file,
+              opt_str("at-hole", "", "NAME", "Hole name", ""),
+              opt_int(
+                  "depth",
+                  "",
+                  "DEPTH",
+                  "Maximum expression depth",
+                  default_synthesis_depth,
+                ),
+              opt_int(
+                  "limit",
+                  "",
+                  "LIMIT",
+                  "Maximum candidates",
+                  default_synthesis_limit,
+                ),
+            ),
+          json,
+        ),
+    )
+
+-- Check receipts contain one line per warning, including multiline reports.
+fn show_warning(line : String) =
+  match decode(str_slice(line, byte_len("warning: "), byte_len(line))) of
+    Ok(JStr(report)) => eprintln(diagnostic_text(report, true))
+    _ => eprintln(line)
+
+fn check_json(source, quiet) =
+  let result = frontend(
+      source,
+      DiagnosticsRequest(not(quiet || getenv("PRISM_WARN_SHADOWING") == "0")),
+    )
+  let output =
+    match result of
+      Ok(s) => s
+      Err(msg) => render_problem(problem("check", msg), [], true)
+  println(output)
+  match decode(output) of
+    Ok(JArr(items)) if all(warning_diagnostic, items) => ()
+    _ => exit(1)
+  Ok(())
+
+fn check_text(source, cold, stats, quiet) =
+  let result = frontend_check(source, cold)?
+  let (warnings, status) = partition(
+      \(line) -> starts_with("warning: ", line),
+      split(newline_byte, result),
+    )
+  if not(quiet) && getenv("PRISM_WARN_SHADOWING") /= "0" then
+    let _shown = map(show_warning, warnings)
+    ()
+  let detail = trim(str_join("\n", status))
+  if stats then
+    let message =
+      if detail == "" then
+        "uncached"
+      else
+        detail
+    eprintln("check {message}")
+  Ok(())
+
+-- | Parse check command.
+pub fn check_command(lift, file) =
+  leaf(
+      lift,
+      "check",
+      "Check a module and its imports",
+      watchable(
+          ap_p(
+              build4(
+                  check_request,
+                  file,
+                  either_flag(
+                      "no-cache",
+                      "no-compiler-cache",
+                      "Ignore saved checks",
+                    ),
+                  either_flag("stats", "compiler-stats", "Report check reuse"),
+                  switch("json", "", "Emit diagnostics from a clean check"),
+                ),
+              build4(
+                  tuple4,
+                  switch(
+                      "no-warn-shadowing",
+                      "",
+                      "Suppress global shadowing warnings",
+                    ),
+                  switch("at-hole", "", "Report typed holes"),
+                  switch("fill", "", "Fill unambiguous typed holes"),
+                  switch("licenses", "", "List transitive dependency licenses"),
+                ),
+            ),
+        ),
+    )
+
+-- | Parse search command.
+pub fn search_command(lift, json) =
+  leaf(
+      lift,
+      "search",
+      "Search checked interfaces by type",
+      build4(
+          search_request,
+          arg_str("TYPE", "Required type"),
+          opt_str("in", "", "PATH", "Entry or project", ""),
+          opt_int(
+              "limit",
+              "",
+              "LIMIT",
+              "Maximum results",
+              default_search_limit,
+            ),
+          json,
+        ),
+    )
+
+-- | Run a parsed check command.
+pub fn execute_check(request : CheckRequest) =
+  match request of
+    Licenses(file) => package_query(\(w, l) -> licenses(w, l, file))
+    FindType(query, source, limit, json) =>
+      let entries = bundle_for(source, InterfacesOutput)?
+      type_search(query, limit, json, entries)
+    Holes(source, fill, json) =>
+      with_target(source) fn(worker, lib, entry, roots)
+        query_holes(worker, lib, entry, roots, ("", -1, 0, fill, json))
+    Synthesize(source, name, depth, limit, json) =>
+      if depth < 0 then
+        Err("negative synthesis depth")
+      else
+        with_target(source) fn(worker, lib, entry, roots)
+          query_holes(worker, lib, entry, roots, (
+              name,
+              depth,
+              limit,
+              false,
+              json,
+            ))
+    VerifyFile(source, solver, solvers, agree) =>
+      let queries = bundle_for(source, ProofsOutput)?
+      verify_file(queries, solver, solvers, agree)
+    Check(source, _, _, true, quiet) => check_json(source, quiet)
+    Check(source, cold, stats, false, quiet) =>
+      check_text(source, cold, stats, quiet)

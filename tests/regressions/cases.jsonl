@@ -78,3 +78,4 @@
 {"file": "tests/fixtures/tier_cross/tuple_choice.pr", "stdout": "[12, 11]\n"}
 {"file": "tests/regressions/ShadowCse.pr", "stdout": "910\n"}
 {"file": "tests/regressions/ShadowFacts.pr", "stdout": "7002\n"}
+{"file": "tests/regressions/WordPatterns.pr", "stdout": "1\n2\n3\n4\n5\n6\n"}

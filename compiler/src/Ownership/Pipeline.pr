@@ -46,6 +46,19 @@ pub fn verify_program(info, p : Program) =
   let lifted = map(\(f) -> check_lambda(info, f), p.lambdas)
   { p | entries = entries, lambdas = lifted }
 
+-- | Always solve across the entire current revision. A caller can revoke
+-- a callee's loan even when the callee body itself did not change.
+pub fn conventions(p, mode, evidence) =
+  let g = call_graph(p)
+  let proof = solve_graph(g)
+  let candidates =
+    match evidence of
+      _ if mode == "conservative" => []
+      Some(names) => names
+      None => accepted(proof)
+  let info = infer_with(p, candidates, g)
+  (proof, info)
+
 fn transform(mode, raw, evidence, late) =
   if (not(mode == "reuse" || mode == "borrow" || mode == "conservative")) then
     reject("unknown ownership mode {mode}")
@@ -60,14 +73,7 @@ fn transform(mode, raw, evidence, late) =
       rewritten
     else
       scoped
-  let g = call_graph(p)
-  let proof = solve_graph(g)
-  let candidates =
-    match evidence of
-      _ if mode == "conservative" => []
-      Some(names) => names
-      None => accepted(proof)
-  let info = infer_with(p, candidates, g)
+  let (proof, info) = conventions(p, mode, evidence)
   let owned = insert_program(
       Policy { calls = info, arithmetic = not(mode == "conservative") },
       p,

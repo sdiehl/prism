@@ -1,0 +1,189 @@
+-- | Observations only. No fingerprint in this report authorizes artifact reuse.
+import Common.Content (digest)
+import Data.List (map, append, filter)
+import Data.Foldable (elem)
+import Data.Set (set_from_list, set_member)
+import Json (Json, JObj, JArr, JStr, encode)
+import Tool.Evidence (field)
+
+-- | Version the input contract independently of compiler releases.
+pub let dependency_schema = "prism.build-inputs/1"
+
+fn fields(doc) =
+  match doc of
+    JObj(pairs) => pairs
+    _ => []
+
+fn items(doc) =
+  match doc of
+    JArr(rows) => rows
+    _ => []
+
+-- Include removed fields in the explanation as well as new and changed ones.
+fn changes(old, current) =
+  let names = map(fst, fields(current))
+  let before = map(fst, fields(old))
+  let removed = filter(\(key) -> not(elem(key, names)), before)
+  let different = \(pair) -> encode(snd(pair)) /= encode(field(old, fst(pair))) || not(elem(fst(pair), before))
+  append(removed, map(fst, filter(different, fields(current))))
+
+fn observation(previous, name, inputs) =
+  let current = JObj(inputs)
+  let fingerprint =
+    digest(encode(JArr([JStr(dependency_schema), JStr(name), current])))
+  let old = field(previous, name)
+  let changed = changes(field(old, "inputs"), current)
+  let reason =
+    match field(old, "id") of
+      JStr(value) if value == fingerprint =>
+        "unchanged inputs, no artifact cache"
+      JStr(_) => "inputs changed"
+      _ => "first observation"
+  JObj([
+      ("inputs", current),
+      ("id", JStr(fingerprint)),
+      ("changed", JArr(map(JStr, changed))),
+      ("action", JStr("rebuild")),
+      ("reason", JStr(reason)),
+    ])
+
+fn projection(rows, key) =
+  JObj(map(\(pair) -> (fst(pair), field(snd(pair), key)), rows))
+
+fn imports(unit, kind) =
+  JArr(
+      map(
+          \(dep) -> JArr([field(dep, "module"), field(dep, kind)]),
+          items(field(unit, "imports")),
+        ),
+    )
+
+fn module_inputs(previous, common, pair, worker_decides) =
+  let (name, unit) = pair
+  let inputs = [
+      ("environment", common),
+      ("file", field(unit, "file")),
+      ("source", field(unit, "source")),
+      ("interface", field(unit, "interface")),
+      ("import_interfaces", imports(unit, "interface")),
+      ("import_bodies", imports(unit, "body")),
+    ]
+  let report = observation(previous, name, inputs)
+  if worker_decides then
+    let keep =
+      filter(\(p) -> fst(p) /= "action" && fst(p) /= "reason", fields(report))
+    (
+        name,
+        JObj(append(keep, [
+            ("action", JStr("worker")),
+            (
+                "reason",
+                JStr("checked import decision reported by the frontend"),
+              ),
+          ])),
+      )
+  else
+    (name, report)
+
+-- | Inputs to the compiler stages that depend on target and build policy.
+pub type StageInputs = StageInputs {
+  resolution: List((String, Json)),
+  policy: Json,
+  codegen: List((String, Json)),
+  link: List((String, Json))
+}
+
+-- | Each successor names its immediate input. A body change must reach
+-- optimization even when the consumer sees the same inferred schemes.
+pub fn build_inputs(previous, deps, inputs : StageInputs, request, cache) =
+  let resolution = inputs.resolution
+  let policy = inputs.policy
+  let codegen = inputs.codegen
+  let link = inputs.link
+  let prior = field(previous, "stages")
+  let units = fields(field(deps, "units"))
+  let resolve = observation(prior, "resolve", append(resolution, [
+      ("support", field(deps, "support")),
+      ("declarations", field(deps, "environment")),
+    ]))
+  let env = field(resolve, "id")
+  let old = field(previous, "modules")
+  let entry = field(JObj(resolution), "entry")
+  let modules = map(
+      \(pair) -> module_inputs(old, env, pair, cache && encode(field(snd(pair), "file")) /= encode(entry)),
+      units,
+    )
+  let parsed = observation(prior, "parse", [
+      ("frontend", field(JObj(resolution), "frontend")),
+      ("sources", projection(units, "source")),
+      ("support", field(deps, "support")),
+    ])
+  let check = observation(prior, "check", [
+      ("environment", env),
+      ("parsed", field(parsed, "id")),
+      (
+          "import_interfaces",
+          JObj(
+              map(
+                  \(pair) -> (fst(pair), imports(snd(pair), "interface")),
+                  units,
+                ),
+            ),
+        ),
+    ])
+  let core = observation(prior, "elaborate", [
+      ("checked", field(check, "id")),
+      ("interfaces", projection(units, "interface")),
+    ])
+  let optimized = observation(prior, "optimize", [
+      ("core", field(core, "id")),
+      ("bodies", projection(units, "source")),
+      ("passes", field(policy, "passes")),
+    ])
+  let lower = observation(prior, "lower", [
+      ("optimized", field(optimized, "id")),
+      ("convention", field(policy, "convention")),
+      ("abi", field(policy, "abi")),
+    ])
+  let emitted =
+    observation(prior, "emit", Cons(("lowered", field(lower, "id")), codegen))
+  let final =
+    match link of
+      [] => []
+      _ =>
+        [
+            (
+                "link",
+                observation(
+                    prior,
+                    "link",
+                    Cons(("emitted", field(emitted, "id")), link),
+                  ),
+              ),
+          ]
+  let stages = append(
+      [
+          ("parse", parsed),
+          ("resolve", resolve),
+          ("check", check),
+          ("elaborate", core),
+          ("optimize", optimized),
+          ("lower", lower),
+          ("emit", emitted),
+        ],
+      final,
+    )
+  let names = set_from_list(map(fst, units))
+  let removed =
+    filter(\(name) -> not(set_member(name, names)), map(fst, fields(old)))
+  JObj([
+      ("schema", JStr(dependency_schema)),
+      ("request", request),
+      (
+          "request_changes",
+          JArr(map(JStr, changes(field(previous, "request"), request))),
+        ),
+      ("stages", JObj(stages)),
+      ("modules", JObj(modules)),
+      ("removed_modules", JArr(map(JStr, removed))),
+    ])

@@ -1,3 +1,11 @@
 -- | Pin the prelude and its transitive source modules together.
-pub let library_pin =
+pub let historical_pin =
   "186c864a37eb3281d30d9f8a702fcc582dd75ce1b101c32a760466dc81cb08dc"
+
+-- | Source pin of the installed prelude closure.
+pub let library_pin =
+  "51124b22536b6ee2e8d21bc50f1e458290a8ad80bfb762dce2cf47ffa5139961"
+
+-- | Root of the full checked source and signature inventory.
+pub let library_root =
+  "3c250d656409c628d59666418364a18d76af95d92a954c58c768996c442bca41"

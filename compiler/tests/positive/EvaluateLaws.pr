@@ -2,13 +2,16 @@ import Core (..)
 import Control.Fresh (Fresh, run_fresh)
 import Core.Evaluate (
   Datum, Exhausted, Illformed, Forbidden, Stuck, Trapped, MInt, MFloat,
-  function_table, run_function, run_pinned, TraceMismatch
+  function_table, run_function, run_pinned, run_session, TraceMismatch
 )
 import Execution.Trace (
   NextInteger, LineInput, IntegerInput, Missing, Unexpected, Written,
   Diagnostic, Consumed
 )
 import Test (expect_equal)
+import Core.Locals (empty_locals, extend_local, local_value)
+import Data.List (foldl, range)
+import Data.Map (map_empty)
 
 fn int(n : CompNode) : Comp = Comp { result = TInt, node = n }
 
@@ -286,3 +289,40 @@ test fn negation_flips_the_sign_of_zero() =
   else
     fail()
   expect_equal(true, 1.0 / p > 0.0)
+
+test fn older_snapshots_survive_spills_and_shadowing() =
+  let original = extend_local(empty_locals(), 0, 41)
+  let shadowed = extend_local(original, 0, 42)
+  let many =
+    foldl(\(env, i) -> extend_local(env, i, i), shadowed, range(1, 100))
+  expect_equal(Some(41), local_value(0, original))
+  expect_equal(Some(42), local_value(0, many))
+  expect_equal(Some(17), local_value(17, many))
+  expect_equal(Some(99), local_value(99, many))
+  expect_equal(None, local_value(99, shadowed))
+
+fn returned_operand() : CoreFn ! {Fresh} =
+  let x = local("x", TInt)
+  define("main", [], int(Bind(lit(1), x, int(Return(use_local(x))))))
+
+fn observed_steps(result : Result((Datum, Int), Stuck)) =
+  match result of
+    Ok((MInt(n), steps)) => Ok((n, steps))
+    Ok(_) => Err(Illformed("not an integer"))
+    Err(e) => Err(e)
+
+fn check_steps(functions, budget) =
+  let live = run_session(
+      functions,
+      map_empty,
+      budget,
+      \(_) -> Err("unexpected host call"),
+    )
+  let recorded = run_pinned(functions, "main", [], budget, [])
+  expect_equal(observed_steps(recorded.result), observed_steps(live))
+
+test fn session_charges_the_same_steps_as_replay() =
+  let functions = function_table([run_fresh(returned_operand)])
+  check_steps(functions, 1)
+  check_steps(functions, 2)
+  check_steps(functions, 3)

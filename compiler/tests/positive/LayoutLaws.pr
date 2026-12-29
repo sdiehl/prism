@@ -1,0 +1,83 @@
+import Common.Refusal (attempt)
+import Core (DataDef, Variant)
+import Data.List (map)
+import Elaborate.Types (layouts, coverage_layouts, layouts_named)
+import Infer.Environment (CtorInfo, mono, index_ctors, extend_ctors)
+import Solve (VCon, VThunk, CFun, CRet, row_closed)
+import Test (expect_equal)
+
+fn ctor(owner : String, name : String, fields : List(String)) =
+  let result = VCon(owner, [])
+  let ty =
+    match fields of
+      [] => result
+      _ =>
+        VThunk(
+            CFun(
+                map(\(n) -> VCon(n, []), fields),
+                CRet(result, row_closed([])),
+              ),
+          )
+  CtorInfo {
+    name = name,
+    symbol = "{owner}.{name}",
+    parent = owner,
+    fields = [],
+    scheme = mono(ty),
+    refusal = None
+  }
+
+fn tags(d : DataDef) =
+  (d.name, map(\(v : Variant) -> (v.symbol, v.tag), d.variants))
+
+test fn interleaved_families_keep_source_order_and_tags() =
+  let z = ctor("Z", "Second", [])
+  let a = ctor("A", "Only", [])
+  let all_ctors = [z, a, ctor("Z", "First", [])]
+  let Ok(ds) = attempt(\() -> layouts([a, z, a], all_ctors, [])) else fail()
+  expect_equal(
+      [("Z", [("Z.Second", 0), ("Z.First", 1)]), ("A", [("A.Only", 0)])],
+      map(tags, ds),
+    )
+
+test fn recursive_fields_reach_only_needed_families() =
+  let entry = ctor("Top", "Wrap", ["Mid", "Mid"])
+  let hidden = ctor("Unused", "Spare", ["Top"])
+  let leaf = ctor("Leaf", "Back", ["Mid"])
+  let mid = ctor("Mid", "Next", ["Leaf"])
+  let Ok(ds) = attempt(\() -> layouts([entry], [hidden, leaf, entry, mid], []))
+  else
+    fail()
+  expect_equal(["Leaf", "Top", "Mid"], map(\(d) -> d.name, ds))
+
+test fn coverage_shares_families_but_keeps_roots_local() =
+  let z = ctor("Z", "Other", [])
+  let a = ctor("A", "Back", ["Z"])
+  let entry = ctor("Z", "Entry", ["A"])
+  let renamed = { entry | name = "Alias" }
+  let duplicate = { entry | symbol = "A.Entry" }
+  let base = index_ctors([z, a, ctor("Hidden", "One", [])])
+  let scope = extend_ctors([renamed, duplicate, entry], base)
+  let Ok(ds) = attempt(\() -> coverage_layouts(scope, ["Z"])) else fail()
+  expect_equal(
+      [("A", [("A.Back", 0)]), ("Z", [("Z.Entry", 0), ("Z.Other", 1)])],
+      map(tags, ds),
+    )
+  let Ok(hidden) = attempt(\() -> coverage_layouts(scope, ["Hidden"]))
+  else
+    fail()
+  expect_equal([("Hidden", [("Hidden.One", 0)])], map(tags, hidden))
+  let Ok(original) = attempt(\() -> coverage_layouts(base, ["Z"])) else fail()
+  expect_equal([("Z", [("Z.Other", 0)])], map(tags, original))
+
+test fn lookup_preserves_ambiguity_and_order() =
+  let a = ctor("A", "Left", [])
+  let b = ctor("B", "Only", [])
+  let Ok([left, other]) = attempt(\() -> layouts([a, b], [a, b], []))
+  else
+    fail()
+  let right = { other | name = "A" }
+  let data = [left, other, right]
+  expect_equal([], map(tags, layouts_named(data, "Missing")))
+  expect_equal([tags(other)], map(tags, layouts_named(data, "B")))
+  expect_equal([tags(left), tags(right)], map(tags, layouts_named(data, "A")))

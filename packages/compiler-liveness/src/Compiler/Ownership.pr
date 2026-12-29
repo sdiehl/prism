@@ -1,0 +1,224 @@
+-- | Read the backend's ownership action tree. Resolve binders before
+-- running backward dataflow. These are diagnostic facts, not permission
+-- to overwrite a value that might still be reachable through the heap.
+import Compiler.Liveness (Block, Live, analyze, aliases)
+import Control.State (State, get, put, exec_state)
+import Data.Map (map_empty, map_insert, map_lookup, map_from_list)
+import Data.List (map, map_accum, concat_map, filter_map, foldl, filter)
+import Data.Foldable (find, elem)
+import Data.String (split)
+import Data.Graph (graph_bfs)
+import Json (Json, JObj, JArr, JStr, JNull, json_children)
+
+-- | A reachable use, including the path of the actual read.
+pub type Witness = Witness { name: String, path: String } deriving (Eq, Show)
+
+-- | The matched parent may be live itself or via a local alias.
+pub type Retention = NoParent | DeadAfter | Retained(Witness) deriving (Eq, Show)
+
+type Point = Point { block: Block, path: String, shell: Option(Int) }
+
+type Build = Build {
+  serial: Int,
+  points: List(Point),
+  names: List((Int, String)),
+  free: Map(String, Int),
+  pairs: List((Int, Int))
+}
+
+type Scope = Scope { env: Map(String, Int), shell: Option(Int) }
+
+-- | Indexed facts for one checked ownership body.
+-- lint: allow(L0203)
+pub type Ownership = Ownership {
+  live: Map(Int, Live),
+  points: Map(Int, Point),
+  edges: Map(Int, List(Int)),
+  links: Map(Int, List(Int)),
+  names: Map(Int, String),
+  paths: Map(String, Int)
+}
+
+fn fresh_name(name) : Int ! {State(Build)} =
+  let s = get()
+  put({ s | serial = s.serial + 1, names = (s.serial, name) :: s.names })
+  s.serial
+
+fn resolve(ctx : Scope, name) : Int ! {State(Build)} =
+  match map_lookup(name, ctx.env) of
+    Some(k) => k
+    None =>
+      let s = get()
+      match map_lookup(name, s.free) of
+        Some(k) => k
+        None =>
+          let k = fresh_name(name)
+          let after = get()
+          put({ after | free = map_insert(name, k, s.free) })
+          k
+
+fn point(ctx : Scope, path, next, reads, writes) : Int ! {State(Build)} =
+  let s = get()
+  let b = Block { id = s.serial, next = next, reads = reads, writes = writes }
+  let p = Point { block = b, path = path, shell = ctx.shell }
+  put({ s | serial = s.serial + 1, points = p :: s.points })
+  s.serial
+
+fn variable(ctx, value) =
+  match value of
+    JObj([(kind, JStr(x))]) if kind == "Var" => Some(resolve(ctx, x))
+    _ => None
+
+fn operands(ctx : Scope, value : Json) : List(Int) ! {State(Build)} =
+  match value of
+    JObj([(kind, JStr(x))]) if kind == "Var" => [resolve(ctx, x)]
+    JObj([(tag, _)]) if tag == "Drop" || tag == "Dup" => []
+    _ => concat_map(\(v) -> operands(ctx, v), json_children(value))
+
+fn record_alias(k, source) : Unit ! {State(Build)} =
+  match source of
+    Some(x) =>
+      let s = get()
+      put({ s | pairs = (k, x) :: s.pairs })
+    None => ()
+
+fn introduce(ctx : Scope, name, k) =
+  { ctx | env = map_insert(name, k, ctx.env) }
+
+fn fields(pat) =
+  match pat of
+    JObj([(kind, JArr([JStr(_), JArr(xs)]))]) if kind == "Ctor" => xs
+    JObj([(kind, JArr(xs))]) if kind == "Tuple" => xs
+    JObj([(kind, JStr(x))]) if kind == "Var" => [JStr(x)]
+    JStr(kind) if kind == "Wild" => []
+    _ => fail()
+
+fn bind_field(pair, field) =
+  match field of
+    JNull => pair
+    JStr(x) =>
+      let k = fresh_name(x)
+      (introduce(fst(pair), x, k), k :: snd(pair))
+    _ => fail()
+
+fn arm(ctx : Scope, shell, prefix, next, row) : Int ! {State(Build), Fail} =
+  let JArr([pat, body]) = row else fail()
+  let (nested, ids) = foldl(bind_field, (ctx, []), fields(pat))
+  let parent =
+    match pat of
+      JObj([(kind, _)]) if kind == "Var" =>
+        let [k] = ids else fail()
+        record_alias(k, shell)
+        None
+      JStr(kind) if kind == "Wild" => None
+      _ => shell
+  let start = walk({ nested | shell = parent }, prefix, next, body)
+  point(ctx, "{prefix}/pattern", [start], [], ids)
+
+fn arms(ctx, shell, path, next, rows) =
+  let (_, numbered) = map_accum(\(i, row) -> (i + 1, (i, row)), 0, rows)
+  map(\((i, row)) -> arm(ctx, shell, "{path}/arm{i}", next, row), numbered)
+
+-- Compile from the continuation backwards. Only the chosen arm reaches
+-- its body. A bound value is defined after its initializer completes.
+fn walk(
+  ctx : Scope,
+  path : String,
+  next : List(Int),
+  j : Json
+) : Int ! {State(Build), Fail} =
+  match j of
+    JObj([(kind, JArr([a, JStr(x), b]))]) if kind == "Bind" =>
+      let k = fresh_name(x)
+      match a of
+        JObj([(kind, v)]) if kind == "Return" =>
+          record_alias(k, variable(ctx, v))
+        _ => ()
+      let tail = walk(introduce(ctx, x, k), "{path}/rest", next, b)
+      let define = point(ctx, "{path}/define", [tail], [], [k])
+      walk(ctx, "{path}/first", [define], a)
+    JObj([(kind, JArr([v, y, n]))]) if kind == "If" =>
+      let yes = walk(ctx, "{path}/then", next, y)
+      let no = walk(ctx, "{path}/else", next, n)
+      point(ctx, "{path}/condition", [yes, no], operands(ctx, v), [])
+    JObj([(kind, JArr([v, JArr(rows)]))]) if kind == "Case" =>
+      let targets = arms(ctx, variable(ctx, v), path, next, rows)
+      point(ctx, "{path}/scrutinee", targets, operands(ctx, v), [])
+    JObj([(kind, JObj(props))]) if kind == "WithReuse" =>
+      let Some(body) = assoc_get(props, "body") else fail()
+      walk(ctx, "{path}/body", next, body)
+    JObj([(kind, JArr([_, v]))]) if kind == "Reuse" =>
+      point(ctx, "{path}/reuse", next, operands(ctx, v), [])
+    JObj([(kind, JArr([f, JArr(args)]))]) if kind == "App" =>
+      let apply = point(ctx, "{path}/0/1", next, operands(ctx, JArr(args)), [])
+      walk(ctx, "{path}/0/0", [apply], f)
+    JObj([(tag, _)]) if elem(tag, ["Return", "Call", "Prim", "Primitive", "Builtin", "Drop", "Dup", "InitAt"]) =>
+      point(ctx, path, next, operands(ctx, j), [])
+    _ => fail()
+
+fn project(body) =
+  let ctx = Scope { env = map_empty, shell = None }
+  let init =
+    Build {
+      serial = 0,
+      points = [],
+      names = [],
+      free = map_empty,
+      pairs = []
+    }
+  exec_state(init, \() -> walk(ctx, "root", [], body))
+
+fn index(s : Build, budget) =
+  let blocks = map(\(p) -> p.block, s.points)
+  let live = analyze(blocks, budget)?
+  Ok(
+      Ownership {
+        live = live,
+        points = map_from_list(map(\(p) -> (p.block.id, p), s.points)),
+        paths = map_from_list(map(\(p) -> (p.path, p.block.id), s.points)),
+        edges = map_from_list(map(\(b) -> (b.id, b.next), blocks)),
+        links = aliases(s.pairs),
+        names = map_from_list(s.names)
+      },
+    )
+
+-- | Analyze once and query all sites on the same post-ownership tree.
+pub fn ownership(body : Json, budget : Int) =
+  handle project(body) with
+    never fail() => Err("unsupported ownership action")
+    return s => index(s, budget)
+
+fn witness(o : Ownership, k, ids : List(Int)) =
+  let Some(p) = map_lookup(k, o.points) else None
+  let Some(x) = find(\(v) -> elem(v, ids), p.block.reads) else None
+  let Some(name) = map_lookup(x, o.names) else None
+  Some(Witness { name = name, path = p.path })
+
+fn retention(o : Ownership, p : Point) =
+  let Some(x) = p.shell else Ok(NoParent)
+  let Some(live) = map_lookup(p.block.id, o.live) else Err("missing facts")
+  let reachable = x :: graph_bfs(o.links, x)
+  let blockers = filter(\(k) -> elem(k, reachable), live.after)
+  match blockers of
+    [] => Ok(DeadAfter)
+    _ =>
+      let later = concat_map(\(k) -> graph_bfs(o.edges, k), p.block.next)
+      match filter_map(\(k) -> witness(o, k, blockers), later) of
+        use :: _ => Ok(Retained(use))
+        _ => Err("missing live use")
+
+-- Operand paths extend an action path by one or more components.
+fn enclosing(paths, prefix : String, parts : List(String)) =
+  match map_lookup(prefix, paths) of
+    Some(k) => Some(k)
+    None =>
+      match parts of
+        [] => None
+        x :: rest => enclosing(paths, "{prefix}/{x}", rest)
+
+-- | Query an allocation path from Compiler.Explain on this revision.
+pub fn at_site(o : Ownership, path : String) =
+  let first :: rest = split(char_at("/", 0), path) else Err("empty path")
+  let Some(k) = enclosing(o.paths, first, rest) else Err("no action for {path}")
+  let Some(p) = map_lookup(k, o.points) else Err("missing action")
+  retention(o, p)

@@ -94,6 +94,26 @@ esac""",
             path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
             path.chmod(0o755)
 
+    def test_manager_copy_failure(self):
+        self.shell_tools()
+        self.env["PRISM_NO_NIX"] = "1"
+        self.package("prismup", "0.10.0", MANAGER)
+        installed = self.current.with_name("prismup")
+        installed.parent.mkdir(parents=True, exist_ok=True)
+        installed.write_text("previous")
+        copy = self.home / "cp"
+        copy.write_text("""#!/bin/sh
+case "$1" in
+  */prismup) echo partial > "$2"; exit 1 ;;
+  *) exec /bin/cp "$@" ;;
+esac
+""")
+        copy.chmod(0o755)
+        failure = self.command("sh", INSTALLER, ok=False)
+        self.assertIn("cannot install prismup", failure.stderr)
+        self.assertEqual(installed.read_text(), "previous")
+        self.assertEqual(list(installed.parent.glob(".prismup.*")), [])
+
     def test_manager_bootstrap(self):
         self.shell_tools()
         self.env["PRISM_NO_NIX"] = "1"

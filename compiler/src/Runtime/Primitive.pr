@@ -1,11 +1,18 @@
 -- | The two native emitters agree on the word ABI and ownership. Only
 -- instruction selection depends on the target.
+import Data.Foldable (elem)
+import Data.List (map)
+import Runtime.Calls (float_calls)
+
+let unary_math = map(snd, float_calls())
+
+-- | Rounding mode for conversion to an integer.
 pub type Rounding = TowardZero | Downward | Upward
 
 -- | A primitive on already evaluated operands.
 pub type Step(a)
   = CallWords(String, List(a))
-  | CallSmall(String, a)
+  | CallInt(String, a)
   | CallDouble(String, a)
   | RandomWord
   | NegDouble(a)
@@ -18,9 +25,9 @@ pub type Step(a)
 pub fn select_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
   match xs of
     [_] if op == "Fatal" => (CallWords("prism_fatal", xs), None)
-    [n] if op == "ErrorInt" => (CallSmall("prism_error_int", n), None)
+    [n] if op == "ErrorInt" => (CallInt("prism_error_int", n), None)
     [] if op == "Rand" => (RandomWord, None)
-    [n] if op == "Srand" => (CallSmall("prism_srand", n), None)
+    [n] if op == "Srand" => (CallInt("prism_srand", n), Some(n))
     [] if op == "PrintNl" => (CallWords("prism_print_nl", xs), None)
     [] if op == "ReadInt" => (CallWords("prism_prim_read_int", xs), None)
     [] if op == "ReadLine" => (CallWords("prism_prim_read_line", xs), None)
@@ -45,5 +52,5 @@ fn numeric_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
     [x] if op == "Truncate" => (ToInteger(TowardZero, x), Some(x))
     [x] if op == "FloorToInt" => (ToInteger(Downward, x), Some(x))
     [x] if op == "CeilToInt" => (ToInteger(Upward, x), Some(x))
-    [x] => (MathFunction(op, x), Some(x))
+    [x] if elem(op, unary_math) => (MathFunction(op, x), Some(x))
     _ => (Unsupported, None)

@@ -111,6 +111,7 @@ pub type Inst
   | Store(Value, Value, Int)
   | Call(Option(Int), Callee, List((Class, Value)), Class)
   | Guard(String, Value)
+  deriving (Show)
 
 -- | How firmly a tail call is promised. A guaranteed call reuses the
 -- caller's frame on every target, so a chain of them runs in constant
@@ -127,6 +128,7 @@ pub type Term
   | TailCall(Tail, String, List(Value))
   | Recur(List(Value))
   | Unreachable
+  deriving (Show)
 
 -- | A labelled run of instructions with one exit.
 pub type Block = Block { label: String, body: List(Inst), term: Term }

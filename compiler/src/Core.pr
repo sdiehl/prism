@@ -90,6 +90,7 @@ pub type IntOp
   | IntLe
   | IntGe
   | IntGt
+  deriving (Eq)
 
 -- | How the backend invokes a runtime primitive: a pure call, a call
 -- that performs IO, a stream or random source operation, or an inline
@@ -321,6 +322,22 @@ pub fn local(hint : String, ty : CoreType) : Local ! {Fresh} =
 
 -- | Reference a local by its lexical identity.
 pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty, [])
+
+-- | Source operators shared by elaboration and checked Core replay.
+pub fn primitive_operator(symbol : String) : Option(IntOp) =
+  match symbol of
+    _ if symbol == "+" => Some(IntAdd)
+    _ if symbol == "-" => Some(IntSub)
+    _ if symbol == "*" => Some(IntMul)
+    _ if symbol == "/" => Some(IntDiv)
+    _ if symbol == "%" => Some(IntRem)
+    _ if symbol == "/=" => Some(IntNe)
+    _ if symbol == ">" => Some(IntGt)
+    _ if symbol == ">=" => Some(IntGe)
+    _ if symbol == "<=" => Some(IntLe)
+    _ if symbol == "==" => Some(IntEq)
+    _ if symbol == "<" => Some(IntLt)
+    _ => None
 
 -- | Stable arithmetic spelling shared by both wire formats and folding.
 pub fn op_tag(op : IntOp) : String =

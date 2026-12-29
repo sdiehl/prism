@@ -9,6 +9,8 @@ import Data.Name (bound_name)
 import Data.List (..)
 import Data.Map (map_from_list, map_lookup, map_empty, map_member)
 import Data.Foldable (elem, any)
+import Lower.StateHandler (Handler, OpKey, key_of, state_handler)
+import Lower.Loop (state_loop)
 import Lower.Resume (invokes)
 import Optimize (describe)
 import Optimize.Facts (cheap, refers, inspect, uses, immediate_node)
@@ -17,71 +19,6 @@ import Optimize.Substitute (scope, Simplify)
 import Optimize.Traverse (rewrite_fn)
 import Common.Refusal (Refusal)
 import Syntax.Source (Span)
-
-type OpKey = OpKey(String, String, List(CoreType)) deriving (Eq)
-
-fn key_of(r : Request) = OpKey(r.op.owner, r.op.name, r.types)
-
-type Handler = Handler {
-  read: OpKey,
-  write: Option(OpKey),
-  payload: CoreType,
-  pair: Bool
-} deriving (Eq)
-
-fn transformer(c : Comp) =
-  match c.node of
-    Return(Thunk(Comp { node = Lam([], [s], b), .. })) => Some((s, b))
-    _ => None
-
--- The two clauses must do exactly k(s)(s) and k(())(value).
-fn transition(arm : ClauseBody, payload : CoreType) =
-  let Some((s, b)) = transformer(arm.body) else None
-  let Bind(first, next, rest) = b.node else None
-  let App(k, [operand]) = first.node else None
-  let App(f, [after]) = rest.node else None
-  if (s.ty /= payload
-      || not(invokes(bound_name(arm.resume.binder), k))
-      || not(invokes(bound_name(next.binder), f))) then
-    None
-  else
-    match (arm.params, operand) of
-      ([], _) if refers(operand, s) && refers(after, s) => Some(true)
-      ([x], _) if x.ty == TUnit && refers(operand, s) && refers(after, s) =>
-        Some(true)
-      ([x], UnitVal) if x.ty == payload && refers(after, x) => Some(false)
-      _ => None
-
-fn state_handler(x : Local, ret : Comp, arms : List(ClauseBody)) =
-  let [a, b] = arms else None
-  let Some((s, body)) = transformer(ret) else None
-  let Return(v) = body.node else None
-  let pair =
-    match v of
-      Product(_, [first, final]) => refers(first, x) && refers(final, s)
-      _ => false
-  if pair || refers(v, x) then
-    rules(a, b, s.ty, pair)
-  else
-    None
-
-fn rules(a : ClauseBody, b : ClauseBody, t, pair) =
-  match (transition(a, t), transition(b, t)) of
-    (Some(left), Some(right)) if left /= right && a.request.op.name /= b.request.op.name =>
-      let (r, w) =
-        if left then
-          (a, b)
-        else
-          (b, a)
-      Some(
-          Handler {
-            read = key_of(r.request),
-            write = Some(key_of(w.request)),
-            payload = t,
-            pair = pair
-          },
-        )
-    _ => None
 
 fn reader(x : Local, ret : Comp, arm : ClauseBody) =
   let Return(v) = ret.node else None
@@ -495,12 +432,24 @@ fn rewrite(
 ) : CoreFn ! {Fresh, State(Copies)} =
   if possible(f.body) then
     let old = get()
-    let body = visit(index, f.body)
-    let after = get()
-    if after.edits > old.edits then
-      simplify({ f | body = body }, span)
+    if (old.remaining > 0
+        && is_nil(f.rows)
+        && is_nil(f.variables)
+        && not(elem(f.name, index.stepped))) then
+      match state_loop(index.functions, index.stepped, f) of
+        Some((worker, body)) =>
+          let cost = inspect(worker.body).cost
+          if cost <= old.remaining then
+            let added = (simplify(worker, span), span) :: old.added
+            put(
+                { old | edits = old.edits + 1, added = added, remaining = old.remaining - cost },
+              )
+            simplify({ f | body = body }, span)
+          else
+            ordinary(index, f, span)
+        None => ordinary(index, f, span)
     else
-      f
+      ordinary(index, f, span)
   elif (f.body.result == TInt
       && not(is_nil(f.row))
       && is_nil(f.rows)
@@ -508,6 +457,15 @@ fn rewrite(
     match accumulate(index, f, span) of
       Some(out) => out
       None => f
+  else
+    f
+
+fn ordinary(index, f : CoreFn, span) : CoreFn ! {Fresh, State(Copies)} =
+  let old = get()
+  let body = visit(index, f.body)
+  let after = get()
+  if after.edits > old.edits then
+    simplify({ f | body = body }, span)
   else
     f
 

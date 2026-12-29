@@ -1,0 +1,66 @@
+-- | Translate public requests to the internal inference report vocabulary.
+import Driver.Policy (Standard, Stepwise, Fast, Bounded)
+import Infer.Coverage (
+  CheckOnly, ParseOnly, ShowTypes, CheckCoverage, ShowSchemes, Interfaces,
+  Reference, CheckProofs, SemanticIndex, SemanticBundle, EmitCore, SessionCore,
+  CoreCoverage, EmitTrace, EmitPlan, EmitOptimized, EmitNative, EmitMachine,
+  AllocationSites, EmitSelected, EmitReadable, EmitConfig, ObserveEntry,
+  StepRuler, RunExample, DocRun, DocCheck
+)
+import Driver.Request (
+  Output, SuiteOutput, IndexOutput, BundleOutput, ParseOutput, TypesOutput,
+  CoverageOutput, SchemesOutput, InterfacesOutput, ReferenceOutput,
+  ProofsOutput, CoreOutput, ReadableCoreOutput, SessionOutput,
+  CoreCoverageOutput, TraceOutput, PlanOutput, OptimizedOutput, SitesOutput,
+  MachineCode, NativeOutput, LoweredOutput, BoundedOutput, CheckOutput,
+  ConfigOutput, ObserveOutput, StepsOutput, ExampleOutput, DocsOutput,
+  TestOutput
+)
+
+fn convention(general) =
+  if general then
+    Stepwise
+  else
+    Fast
+
+-- | Select an inference report, preserving the distinction between raw and selected Core.
+pub fn report_mode(output : Output, selected) =
+  let level =
+    match selected of
+      Some(l) => l
+      None => Standard
+  match output of
+    IndexOutput(objects) => SemanticIndex(objects)
+    BundleOutput => SemanticBundle([], [])
+    ParseOutput => ParseOnly
+    TypesOutput => ShowTypes
+    CoverageOutput => CheckCoverage
+    SchemesOutput => ShowSchemes
+    InterfacesOutput => Interfaces
+    ReferenceOutput => Reference
+    ProofsOutput => CheckProofs
+    CoreOutput =>
+      match selected of
+        Some(l) => EmitSelected(l)
+        None => EmitCore
+    ReadableCoreOutput => EmitReadable(level)
+    SessionOutput(expr) => SessionCore(expr)
+    CoreCoverageOutput => CoreCoverage
+    TraceOutput => EmitTrace
+    PlanOutput(compare) => EmitPlan(level, compare)
+    OptimizedOutput => EmitOptimized
+    SitesOutput(general) => AllocationSites(level, convention(general), None)
+    MachineCode(general, save) => EmitMachine(level, convention(general), save)
+    NativeOutput(general) => EmitNative(level, convention(general), true)
+    LoweredOutput(general) => EmitNative(level, convention(general), false)
+    BoundedOutput => EmitNative(level, Bounded, false)
+    CheckOutput => CheckOnly
+    ConfigOutput => EmitConfig
+    ObserveOutput => ObserveEntry
+    StepsOutput => StepRuler
+    ExampleOutput => RunExample
+    DocsOutput(true) => DocRun
+    DocsOutput(false) => DocCheck
+    TestOutput(SuiteOutput, general) =>
+      EmitNative(level, convention(general), false)
+    TestOutput(_, general) => EmitMachine(level, convention(general), false)

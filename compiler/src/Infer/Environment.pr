@@ -2,7 +2,10 @@
 
 import Control.Fresh (Fresh, gensym)
 import Control.Solve (Solve)
-import Data.Map (map_from_list, map_lookup, map_lookup_default)
+import Data.Map (
+  map_to_list, map_values, map_map_values, map_from_list, map_lookup,
+  map_lookup_default, map_insert
+)
 import Data.Index (group_by)
 import Test (expect_equal)
 import Data.List (..)
@@ -331,19 +334,71 @@ pub type Inputs = Inputs {
   declared: List(Label)
 }
 
+-- | Type names that can make another layout reachable.
+pub fn layout_names(t : VTy) : List(String) =
+  match t of
+    VTuple(xs) => concat_map(layout_names, xs)
+    VCon(n, args) => Cons(n, concat_map(layout_names, args))
+    VThunk(CFun(args, CRet(ret, row))) =>
+      concat_map(
+          layout_names,
+          Cons(ret, append(args, concat_map(\(l) -> l.args, row.labels))),
+        )
+    _ => []
+
+-- Within a parent, keep the last alias per symbol, then the last
+-- symbol per spelling. Both passes iterate in ascending key order.
+fn distinct_family(cs : List(CtorInfo)) =
+  match cs of
+    [] | [_] => cs
+    _ =>
+      let symbols = map_values(map_from_list(map(\(c) -> (c.symbol, c), cs)))
+      map_values(map_from_list(map(\(c) -> (c.name, c), symbols)))
+
+fn dependencies_of(cs : List(CtorInfo)) =
+  concat_map(\(c) -> layout_names(c.scheme.body), cs)
+
 -- | Preserve visibility order including aliases and refused constructors.
 pub type Constructors = Constructors {
   ordered: List(CtorInfo),
   by_name: Map(String, CtorInfo),
-  families: Map(String, List(CtorInfo))
+  families: Map(String, List(CtorInfo)),
+  variants: Map(String, List(CtorInfo)),
+  dependencies: Map(String, List(String))
 }
 
 -- | Build once for all declarations sharing a module scope.
 pub fn index_ctors(xs : List(CtorInfo)) =
+  let families = group_by(\(c : CtorInfo) -> c.parent, xs)
+  let variants = map_map_values(distinct_family, families)
   Constructors {
     ordered = xs,
     by_name = map_from_list(reverse(map(\(c) -> (c.name, c), xs))),
-    families = group_by(\(c : CtorInfo) -> c.parent, xs)
+    families = families,
+    variants = variants,
+    dependencies = map_map_values(dependencies_of, variants)
+  }
+
+-- | Reindex only families touched by local and opened constructors.
+pub fn extend_ctors(prefix : List(CtorInfo), base : Constructors) =
+  let names = foldl(
+      \(acc, c) -> map_insert(c.name, c, acc),
+      base.by_name,
+      reverse(prefix),
+    )
+  let groups = group_by(\(c : CtorInfo) -> c.parent, prefix)
+  let initial =
+    { base | ordered = append(prefix, base.ordered), by_name = names }
+  foldl(extend_family, initial, map_to_list(groups))
+
+fn extend_family(index : Constructors, entry : (String, List(CtorInfo))) =
+  let (parent, cs) = entry
+  let family_cs = append(cs, map_lookup_default(parent, [], index.families))
+  let variants = distinct_family(family_cs)
+  { index
+  | families = map_insert(parent, family_cs, index.families)
+  , variants = map_insert(parent, variants, index.variants)
+  , dependencies = map_insert(parent, dependencies_of(variants), index.dependencies)
   }
 
 -- | A refused constructor still shadows any older spelling.

@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+from dataclasses import dataclass
 from tempfile import TemporaryDirectory
 
 SOURCE = """fn leaf(x : Int) = x + 7
@@ -40,10 +42,28 @@ def read_stage(store, key):
     return obj
 
 
+@dataclass(frozen=True)
+class Historical:
+    driver: Path
+    library: Path
+
+
+def historical(driver, work):
+    # Patch exchange requires identical implicit definitions on both sides.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import seed
+    library = work / "historical"
+    seed.sources("lib", library)
+    return Historical(driver, library)
+
+
 def run(root, tool, *args, fail=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PRISM_")}
     env.update(HOME=str(root), PRISM_STORE="1", PRISM_STORE_PATH=str(root / "store"),
                PRISM_COMPILER_CACHE="0")
+    if isinstance(tool, Historical):
+        env["PRISM_LIB"] = str(tool.library)
+        tool = tool.driver
     p = subprocess.run([tool, *args], env=env, cwd=root, capture_output=True, timeout=90)
     ok = (0 < p.returncode < 128 and (p.stderr or p.stdout)) if fail else p.returncode == 0
     require(ok, f"{tool} {args}: {p.returncode} {p.stderr[:500]}")
@@ -185,6 +205,7 @@ def main():
     ref, installed = args.reference.resolve(strict=True), args.installed.resolve(strict=True)
     with TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
+        installed = historical(installed, base)
         origin = base / "origin"
         origin.mkdir()
         (origin / "Graph.pr").write_text(SOURCE)

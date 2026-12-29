@@ -1,13 +1,14 @@
 -- | Checked expression witnesses and positional constructor layouts.
 import Core (..)
+import Data.Map (map_empty, map_lookup_default, map_lookup, map_insert)
+import Data.Index (group_by)
 import Data.Graph (graph_from_edges, graph_reachable)
-import Data.Set (set_member, set_from_list)
+import Data.Set (set_member, set_from_list, set_insert, set_to_list, set_delete)
 import Data.List (..)
 import Data.Name (bound_name, name_id)
 import Data.Foldable (length, elem, all)
-import Infer.Annotation (unique_strings)
 import Infer.HIR (Term, CheckedBody, retyped)
-import Infer.Environment (CtorInfo)
+import Infer.Environment (CtorInfo, Constructors, layout_names)
 import Infer.Instance (Inferred)
 import Common.Refusal (Refusal, reject)
 import Solve (..)
@@ -452,7 +453,9 @@ fn variant(info : CtorInfo, tag : Int) : Variant ! {Refusal} =
 
 -- | Build a positional layout for a data declaration.
 pub fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
-  let cs = filter(\(c) -> c.parent == name, ctors)
+  family_layout(name, filter(\(c) -> c.parent == name, ctors))
+
+fn family_layout(name : String, cs : List(CtorInfo)) : DataDef ! {Refusal} =
   let first :: _ = cs else reject("no layout for {name}")
   let params = parameters(first.scheme)
   DataDef {
@@ -462,16 +465,46 @@ pub fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
     variants = zip_with(variant, cs, range(0, length(cs)))
   }
 
-fn names(t : VTy) : List(String) =
-  match t of
-    VTuple(xs) => concat_map(names, xs)
-    VCon(n, args) => Cons(n, concat_map(names, args))
-    VThunk(CFun(args, CRet(ret, row))) =>
-      concat_map(
-          names,
-          Cons(ret, append(args, concat_map(\(l) -> l.args, row.labels))),
-        )
-    _ => []
+-- Repeated uses of the same type need no new tree nodes. Keep only
+-- the set of graph roots as we walk the expression witnesses.
+fn add_root(seen : Map(String, Unit), name : String) =
+  if set_member(name, seen) then
+    seen
+  else
+    set_insert(name, seen)
+
+fn add_roots(seen, info : Inferred) =
+  let initial = foldl(add_root, seen, layout_names(info.scheme.body))
+  foldl(
+      \(acc, node) -> foldl(add_root, acc, layout_names(snd(node))),
+      initial,
+      info.nodes,
+    )
+
+-- Parent order follows the first occurrence in the input. Removing a
+-- parent as we visit it keeps that order independent of map iteration.
+fn take_parent(state, c : CtorInfo) =
+  let (remaining, out) = state
+  if set_member(c.parent, remaining) then
+    (set_delete(c.parent, remaining), Cons(c.parent, out))
+  else
+    state
+
+-- | Coverage uses canonical variant order, independent of runtime tags.
+-- Each query shares the scope graph but materializes only reachable families.
+pub fn coverage_layouts(
+  index : Constructors,
+  roots : List(String)
+) : List(DataDef) ! {Refusal} =
+  let root = "$layouts"
+  let graph = map_insert(root, roots, index.dependencies)
+  filter_map(
+      \(parent) -> match map_lookup(parent, index.variants) of { None => None, Some(cs) => Some(family_layout(parent, cs)) },
+      graph_reachable(graph, root),
+    )
+
+-- | Collect witness roots without retaining any per-body data in the index.
+pub fn coverage_roots(info : Inferred) = set_to_list(add_roots(map_empty, info))
 
 -- | Collect the layouts visible to this module.
 pub fn layouts(
@@ -479,25 +512,43 @@ pub fn layouts(
   ctors : List(CtorInfo),
   infos : List(Inferred)
 ) : List(DataDef) ! {Refusal} =
-  let declared = unique_strings(map(\(c) -> c.parent, owned))
-  -- Include imported types even when their only use is a field of
-  -- another imported type. Recursive declarations form cycles here.
+  -- The graph only needs membership. Its traversal order never sets tags.
+  let declared = set_from_list(map(\(c) -> c.parent, owned))
+  let roots = foldl(add_roots, declared, infos)
   let root = "$layouts"
-  let used = concat_map(
-      \(i) -> append(names(i.scheme.body), concat_map(\(node) -> names(snd(node)), i.nodes)),
-      infos,
+  let starts = map(\(n) -> (root, n), set_to_list(roots))
+  -- Imported types may be reachable only through recursive fields.
+  let edges = concat_map(
+      \(c) -> map(\(n) -> (c.parent, n), layout_names(c.scheme.body)),
+      ctors,
     )
-  let starts = map(\(n) -> (root, n), unique_strings(append(declared, used)))
-  let edges =
-    concat_map(\(c) -> map(\(n) -> (c.parent, n), names(c.scheme.body)), ctors)
   let needed = set_from_list(
       graph_reachable(graph_from_edges(append(starts, edges)), root),
     )
-  let available = unique_strings(map(\(c) -> c.parent, ctors))
+  let (_, parents) = foldl(take_parent, (needed, []), ctors)
+  let index = group_by(\(c : CtorInfo) -> c.parent, ctors)
   map(
-      \(n) -> layout(n, ctors),
-      filter(\(n) -> set_member(n, needed), available),
+      \(n) -> family_layout(n, map_lookup_default(n, [], index)),
+      reverse(parents),
     )
+
+-- | Match a layout name in one tail loop. Keep every match so callers
+-- can distinguish absent, unique and ambiguous definitions.
+pub fn layouts_named(data : List(DataDef), name : String) =
+  let found = scan_layouts(data, name, [])
+  match found of
+    [] | [_] => found
+    _ => reverse(found)
+
+fn scan_layouts(
+  data : List(DataDef),
+  name : String,
+  found : List(DataDef)
+) : List(DataDef) =
+  match data of
+    [] => found
+    d :: rest =>
+      scan_layouts(rest, name, if d.name == name then Cons(d, found) else found)
 
 -- | Look up a constructor in the available layouts.
 pub fn variant_named(
@@ -506,7 +557,7 @@ pub fn variant_named(
   key : String
 ) : Option(Variant) =
   match ty of
-    TData(owner, _) => find_variant(filter(\(d) -> d.name == owner, data), key)
+    TData(owner, _) => find_variant(layouts_named(data, owner), key)
     _ => None
 
 -- A constructor of a type that keeps its constructors private is one only

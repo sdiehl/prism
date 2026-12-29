@@ -2,6 +2,7 @@
 -- Slot functions are pure constants. Never replay the effectful expression
 -- that produced a value or parse its user-defined Show representation.
 import Core (..)
+import Core.Locals (local_value)
 import Core.Evaluate (
   Datum, MUnit, MInt, MFloat, MBool, MText, MTuple, MData, MThunk
 )
@@ -74,7 +75,7 @@ fn constant(
         )
       let result = comp(ty, Return(Thunk(body)))
       foldr(
-          \((id, x), rest) -> match map_lookup(id, env) of { Some(d) => bind_result(constant(data, name, x.ty, d), x, rest), None => rest },
+          \((id, x), rest) -> match local_value(id, env) of { Some(d) => bind_result(constant(data, name, x.ty, d), x, rest), None => rest },
           result,
           refs,
         )

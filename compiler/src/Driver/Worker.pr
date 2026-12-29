@@ -1,54 +1,33 @@
--- | Invoke the frontend from the same stage. The caller pins the worker path.
+-- | Invoke the frontend from the same stage. Only a child process needs argv.
 import Driver.Local (local_request)
-import Driver.Policy (level_name)
+import Driver.Request (
+  Inputs, Frontend, ReportRequest, At, CachedOutput, ReceiptRequest,
+  CandidateRequest, TimelineRequest, ProfileRequest, IdentityRequest,
+  EffectRequest, NativeOutput, encode_request
+)
 import Reports.Process (failure)
 import Proc (command, collect, run_proc, Capture, max_capture, check, text)
-import Data.List (concat_map, flatten)
 
--- | Collect one artifact from the matching frontend.
-pub fn artifact(path, mode, source, lib) =
-  artifact_within(path, mode, source, lib, [])
-
--- | Collect one artifact, also searching the package directories in `roots`.
-pub fn artifact_within(path, mode, source, lib, roots) =
-  collect_with(path, mode, (source, lib, roots), [])
-
--- | Select Core before emitting any artifact.
-pub fn artifact_at(path, mode, source, search, level) =
-  let (lib, roots) = search
-  collect_with(path, mode, (source, lib, roots), ["--opt", level_name(level)])
-
--- | A separate request keeps hole deferral out of ordinary compilation.
-pub fn deferred_artifact(path, mode, source, search, level) =
-  let (lib, roots) = search
-  let searched = concat_map(\(dir) -> ["--root", dir], roots)
+fn collect_request(path, op, src : Inputs) =
+  let req = Frontend(op, src)
   run_proc() fn
-    request(path, mode, flatten([
-        ["--opt", level_name(level), "--lib", lib, "--defer-holes"],
-        searched,
-        [source],
-      ]))
+    match local_request(path, req) of
+      Some(answer) => answer
+      None => external_request(path, req)
 
--- | Collect a configuration packet under the same process handler as other artifacts.
-pub fn config_artifact(path, context, entry, format, budget : Int) =
-  collect_with(path, "config-profile", context, [entry, format, show(budget)])
-
-fn collect_with(path, mode, context, flags) =
-  let (source, lib, roots) = context
-  let searched = concat_map(\(dir) -> ["--root", dir], roots)
-  run_proc() fn
-    request(path, mode, flatten([flags, ["--lib", lib], searched, [source]]))
-
-fn request(path, mode, rest) =
-  match local_request(path, mode, rest) of
-    Some(answer) => answer
-    None => external_request(path, mode, rest)
-
-fn external_request(path, mode, rest) =
-  let base = command(path, Cons(mode, rest))
+fn external_request(path, req) =
+  let base = command(path, encode_request(req))
   let outcome = collect({ base | stdout_policy = Capture(max_capture) })
   match check(outcome) of
     Ok(data) =>
+      -- The embedded worker writes its own cache verdict. Preserve it
+      -- when the driver and worker are separate processes too.
+      match req of
+        Frontend(CachedOutput(_, _, _), _) =>
+          match text(outcome.err) of
+            Some(msg) if msg /= "" => run_io(\(_) -> eprint(msg))
+            _ => ()
+        _ => ()
       match text(data) of
         Some(s) => Ok(s)
         None => Err("invalid frontend response")
@@ -57,42 +36,60 @@ fn external_request(path, mode, rest) =
         Some(msg) if msg /= "" => Err(msg)
         _ => Err(failure("frontend", status))
 
+-- | Invoke a typed operation with the resolved search path.
+pub fn request_within(path, op, source, lib, roots) =
+  collect_request(
+      path,
+      op,
+      Inputs { entry = source, library = lib, roots = roots },
+    )
+
+-- | Request a report without extra package roots.
+pub fn artifact(path, out, source, lib) =
+  artifact_within(path, out, source, lib, [])
+
+-- | Request an unconfigured report under a package search path.
+pub fn artifact_within(path, out, source, lib, roots) =
+  request_within(path, ReportRequest(out), source, lib, roots)
+
+-- | Select an explicit optimization level before emission.
+pub fn artifact_at(path, out, source, search, level) =
+  let (lib, roots) = search
+  request_within(path, At(out, level, false), source, lib, roots)
+
+fn within_context(path, op, context) =
+  let (source, lib, roots) = context
+  request_within(path, op, source, lib, roots)
+
+-- | Profile a configuration with a bounded evaluation budget.
+pub fn config_artifact(path, context, entry, format, budget : Int) =
+  within_context(path, ProfileRequest(entry, format, budget), context)
+
 -- | Obtain the linked Core and lowered tree before emitting machine code.
 pub fn load(general : Bool, source, lib) =
   let path = getenv("PRISM_FRONTEND")
-  let mode =
-    if general then
-      "native-general"
-    else
-      "native"
   if path == "" then
     Err("set PRISM_FRONTEND to the frontend executable")
   else
-    artifact(path, mode, source, lib)
+    artifact(path, NativeOutput(general), source, lib)
 
--- | Check a project against a previous receipt.
+-- | Read or explain a check or configuration receipt.
 pub fn cached_artifact(path, mode, search, receipt) =
-  collect_with(path, mode, search, ["--receipt", receipt])
+  within_context(path, ReceiptRequest(mode, receipt), search)
 
--- | Pass function and label as independent arguments, never source text.
+-- | Pass the declaration and effect label as distinct arguments.
 pub fn effect_artifact(path, query, source, lib, roots) =
   let (name, label) = query
-  let search = concat_map(\(dir) -> ["--root", dir], roots)
-  run_proc() fn
-    request(path, "why-effect", flatten([
-        [name, label, "--lib", lib],
-        search,
-        [source],
-      ]))
+  request_within(path, EffectRequest(name, label), source, lib, roots)
 
--- | Check a private replacement with the original file identity and search path.
+-- | Check a private replacement under the original source identity.
 pub fn candidate_artifact(worker, context, candidate, mode) =
-  collect_with(worker, mode, context, [candidate])
+  within_context(worker, CandidateRequest(mode, candidate), context)
 
--- | Resolve one compiler-generated converter in its original package.
+-- | Resolve a generated converter inside its package.
 pub fn converter_identity(worker, source, lib, roots, name) =
-  collect_with(worker, "identity", (source, lib, roots), [name])
+  request_within(worker, IdentityRequest(name), source, lib, roots)
 
--- | Keep recorded inputs out of argv. The driver owns the request file.
+-- | Keep recorded input in a file owned by the driver.
 pub fn timeline_artifact(worker, context, path) =
-  collect_with(worker, "timeline", context, [path])
+  within_context(worker, TimelineRequest(path), context)

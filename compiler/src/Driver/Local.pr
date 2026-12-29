@@ -1,8 +1,10 @@
 -- | Split bootstrap stages keep invoking their independently built worker.
 -- The one-file build supplies this module from single/Local.pr instead.
+import Driver.Request (FrontendRequest)
+
+-- | Delegate to the external worker in a split installation.
 pub fn local_request(
   _path : String,
-  _mode : String,
-  _rest : List(String)
+  _request : FrontendRequest
 ) : Option(Result(String, String)) =
   None

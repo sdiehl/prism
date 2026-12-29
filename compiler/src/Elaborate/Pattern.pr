@@ -1,15 +1,28 @@
--- | Compile ordered pattern rows into shallow Core cases. A column is
--- destructured only when at least one remaining row inspects its value.
+-- | Compile ordered pattern rows into shallow Core cases. The first row
+-- chooses the column to test, and commits once it asks for nothing more.
+-- Different tests can leave the same rows to decide. A large remainder
+-- reached twice becomes a local function of the values it still reads.
 import Control.Fresh (Fresh)
 import Core (..)
+import Elaborate.Types (layouts_named)
 import Data.List (..)
 import Data.Foldable (length, all, any)
+import Data.Map (
+  map_empty, map_insert, map_lookup, map_lookup_default, map_size
+)
+import Data.Maybe (is_none)
+import Data.Name (bound_name)
+import Data.String (str_join)
+import Elaborate.Build (bind_result, comp, suspend)
 import Elaborate.Coverage (coverage_shadowed)
 import Infer.HIR (Term)
+import Optimize.Facts (inspect, uses)
 import Common.Refusal (Refusal, reject)
 import Syntax.Ast (..)
 
+-- The arm is the position of the clause in the source match.
 type Clause = Clause {
+  arm: Int,
   patterns: List(Pat),
   bindings: List((String, Local)),
   condition: Option(Term),
@@ -24,6 +37,17 @@ pub type Matrix = Matrix {
   emit: (List((String, Local)), Term) -> Comp ! {Fresh, Refusal},
   test: (Local, Pat) -> Comp ! {Fresh, Refusal}
 }
+
+-- The rows still in question and the values they inspect. Every column
+-- is inspected by some row, and only the last row can be irrefutable.
+type Goal = Goal { columns: List(Local), rows: List(Clause) }
+
+type Step
+  = Commit(Clause)
+  | Attempt(Clause, Term, Goal)
+  | Cases(Local, List((Branch, Goal)))
+  | Truth(Local, Goal, Goal)
+  | Equal(Local, Pat, Goal, Goal)
 
 fn first_pat(row : Clause) : Pat ! {Refusal} =
   match row.patterns of
@@ -81,17 +105,15 @@ fn specialize(x : Local, v : Variant, row : Clause) : List(Clause) ! {Refusal} =
     _ => reject("unsupported constructor pattern")
 
 fn case_arm(
-  m : Matrix,
   columns : List(Local),
   args : List(CoreType),
   rows : List(Clause),
   v : Variant
-) : (Branch, Comp) ! {Fresh, Refusal} =
+) : (Branch, Goal) ! {Fresh, Refusal} =
   let x :: rest = columns else reject("missing pattern column")
   let fields = map(\(t) -> local("field", t), field_types(v, args))
   let next = concat_map(\(row) -> specialize(x, v, row), rows)
-  let body = decide(m, append(fields, rest), next)
-  (Unpack(v, args, map(Some, fields)), body)
+  (Unpack(v, args, map(Some, fields)), goal(append(fields, rest), next))
 
 -- The constructor a row asks its first column for, if it asks for one.
 fn inspected(row : Clause) : List(String) ! {Refusal} =
@@ -110,12 +132,11 @@ fn default_rows(x : Local, rows : List(Clause)) : List(Clause) ! {Refusal} =
 -- names are all decided by the rows that take any value, so they share one
 -- arm rather than repeating its body once apiece.
 fn case_arms(
-  m : Matrix,
   columns : List(Local),
   args : List(CoreType),
   rows : List(Clause),
   variants : List(Variant)
-) : List((Branch, Comp)) ! {Fresh, Refusal} =
+) : List((Branch, Goal)) ! {Fresh, Refusal} =
   let x :: rest = columns else reject("missing pattern column")
   let asked = concat_map(inspected, rows)
   let (named, others) = partition(
@@ -124,9 +145,9 @@ fn case_arms(
     )
   match others of
     _ :: _ :: _ =>
-      let arms = map(\(v) -> case_arm(m, columns, args, rows, v), named)
-      append(arms, [(Otherwise, decide(m, rest, default_rows(x, rows)))])
-    _ => map(\(v) -> case_arm(m, columns, args, rows, v), variants)
+      let arms = map(\(v) -> case_arm(columns, args, rows, v), named)
+      append(arms, [(Otherwise, goal(rest, default_rows(x, rows)))])
+    _ => map(\(v) -> case_arm(columns, args, rows, v), variants)
 
 fn boolean_row(
   x : Local,
@@ -191,74 +212,314 @@ fn alternatives(row : Clause) : List(Clause) =
         )
     _ => [row]
 
-fn literal_case(
-  m : Matrix,
-  columns : List(Local),
-  rows : List(Clause)
-) : Comp ! {Fresh, Refusal} =
+fn literal_step(columns : List(Local), rows : List(Clause)) : Step ! {Refusal} =
   let x :: rest = columns else reject("missing pattern column")
   let p :: _ = filter(\(q) -> not(plain(q)), map(first_pat, rows))
   else
     reject("missing pattern column")
-  let test = m.test
-  let same = test(x, p)
-  let flag = local("same", TBool)
-  let yes = decide(m, rest, literal_rows(x, p, true, rows))
-  let no = decide(m, columns, literal_rows(x, p, false, rows))
-  let branch =
-    Comp { result = yes.result, node = IfThenElse(use_local(flag), yes, no) }
-  Comp { result = yes.result, node = Bind(same, flag, branch) }
+  let yes = goal(rest, literal_rows(x, p, true, rows))
+  Equal(x, p, yes, goal(columns, literal_rows(x, p, false, rows)))
 
-fn decide(
+fn settled(row : Clause) : Bool = all(plain, row.patterns)
+
+-- No row after an irrefutable one without a guard can be reached.
+fn reachable(rows : List(Clause)) : List(Clause) =
+  match rows of
+    [] => []
+    row :: rest =>
+      if settled(row) && is_none(row.condition) then
+        [row]
+      else
+        Cons(row, reachable(rest))
+
+fn goal(columns : List(Local), rows : List(Clause)) : Goal ! {Refusal} =
+  relevant(columns, reachable(rows))
+
+-- Bind and drop the columns that no row inspects.
+fn relevant(columns : List(Local), rows : List(Clause)) : Goal ! {Refusal} =
+  match columns of
+    [] => Goal { columns = [], rows = rows }
+    x :: rest =>
+      let heads = map(first_pat, rows)
+      if all(plain, heads) then
+        relevant(rest, map(\(row) -> consume(x, row, []), rows))
+      elif is_nil(rest) then
+        Goal { columns = columns, rows = rows }
+      else
+        let tails =
+          map(\(row) -> { row | patterns = drop(1, row.patterns) }, rows)
+        let inner = relevant(rest, tails)
+        let restored = zip_with(
+            \(p, row : Clause) -> { row | patterns = Cons(p, row.patterns) },
+            heads,
+            inner.rows,
+          )
+        Goal { columns = Cons(x, inner.columns), rows = restored }
+
+-- Move the column to test to the front.
+fn focus(i : Int, g : Goal) : Goal =
+  if i == 0 then
+    g
+  else
+    let turn = \(row : Clause) -> { row | patterns = front(i, row.patterns) }
+    Goal { columns = front(i, g.columns), rows = map(turn, g.rows) }
+
+fn front(i : Int, xs : List(a)) : List(a) =
+  append(take(1, drop(i, xs)), append(take(i, xs), drop(i + 1, xs)))
+
+-- Reading a value is pure, so testing a column early or skipping a test
+-- is unobservable. A guard runs as soon as its own row matches, and the
+-- rows after it are compiled where it fails.
+fn step(m : Matrix, g : Goal) : Step ! {Fresh, Refusal} =
+  let first :: more = g.rows else reject("non-exhaustive Core match")
+  if settled(first) then
+    let row = foldl(\(r, x) -> consume(x, r, []), first, g.columns)
+    match row.condition of
+      None => Commit(row)
+      Some(test) => Attempt(row, test, goal(g.columns, more))
+  else
+    let turned = focus(length(take_while(plain, first.patterns)), g)
+    let rows = concat_map(alternatives, turned.rows)
+    if all(plain, map(first_pat, rows)) then
+      step(m, goal(turned.columns, rows))
+    else
+      inspect_column(m, turned.columns, rows)
+
+fn inspect_column(
   m : Matrix,
   columns : List(Local),
-  written : List(Clause)
-) : Comp ! {Fresh, Refusal} =
-  let rows = concat_map(alternatives, written)
-  let first :: more = rows else reject("non-exhaustive Core match")
-  match columns of
-    [] =>
-      let emit_body = m.emit
-      match first.condition of
-        None => emit_body(first.bindings, first.body)
-        Some(test) =>
-          let guard_value = emit_body(first.bindings, test)
-          let flag = local("guard", TBool)
-          let yes = emit_body(first.bindings, first.body)
-          let no = decide(m, [], more)
-          let branch = Comp {
-            result = yes.result,
-            node = IfThenElse(use_local(flag), yes, no)
-          }
-          Comp { result = yes.result, node = Bind(guard_value, flag, branch) }
-    x :: rest =>
-      if all(plain, map(first_pat, rows)) then
-        decide(m, rest, map(\(row) -> consume(x, row, []), rows))
+  rows : List(Clause)
+) : Step ! {Fresh, Refusal} =
+  let x :: rest = columns else reject("missing pattern column")
+  match x.ty of
+    TData(name, args) =>
+      match layouts_named(m.data, name) of
+        [] => literal_step(columns, rows)
+        [d] => Cases(x, case_arms(columns, args, rows, d.variants))
+        _ => reject("missing match layout {name}")
+    TTuple(ts) =>
+      let xs = map(\(t) -> local("item", t), ts)
+      let next = map(\(r) -> tuple_row(x, length(ts), r), rows)
+      Cases(x, [(Split(xs), goal(append(xs, rest), next))])
+    TBool =>
+      Truth(
+          x,
+          goal(rest, boolean_rows(x, rows, true)),
+          goal(rest, boolean_rows(x, rows, false)),
+        )
+    _ => literal_step(columns, rows)
+
+fn remainders(s : Step) : List(Goal) =
+  match s of
+    Commit(_) => []
+    Attempt(_, _, g) => [g]
+    Cases(_, arms) => map(snd, arms)
+    Truth(_, a, b) | Equal(_, _, a, b) => [a, b]
+
+-- The locals that stay in scope wherever a remainder is reached, and the
+-- function already built for each shared remainder.
+type Scope = Scope { outer: List(Local), joins: Map(String, Join) }
+
+-- A shared remainder and which of its live values the body reads.
+type Join = Join { callee: Local, reads: List(Bool) }
+
+fn same_local(x : Local, y : Local) : Bool =
+  bound_name(x.binder) == bound_name(y.binder)
+
+-- The values a remainder reads that its callers must supply.
+fn live(s : Scope, g : Goal) : List(Local) =
+  let read =
+    append(g.columns, concat_map(\(row) -> map(snd, row.bindings), g.rows))
+  let inner = filter(\(x) -> not(any(\(y) -> same_local(x, y), s.outer)), read)
+  reverse(
+      foldl(
+          \(seen, x) -> if any(\(y) -> same_local(x, y), seen) then seen else Cons(x, seen),
+          [],
+          inner,
+        ),
+    )
+
+-- Text that two remainders share exactly when one is the other with its
+-- live values renamed.
+fn identity(s : Scope, g : Goal) : String =
+  let xs = live(s, g)
+  let name = \(x) -> "{position(\(y) -> same_local(x, y), s.outer)}/{position(\(y) -> same_local(x, y), xs)}"
+  let bound = \(pair) -> "{fst(pair)}={name(snd(pair))}"
+  let row = \(r : Clause) -> "{r.arm}({str_join(",", map(written, r.patterns))})[{str_join(",", map(bound, r.bindings))}]"
+  let types = map(\(x : Local) -> show(x.ty), xs)
+  "{str_join(",", types)}|{str_join(",", map(name, g.columns))}|{str_join(";", map(row, g.rows))}"
+
+fn written(p : Pat) : String =
+  let inner = \(ps) -> str_join(",", map(\(q : Sp(Pat)) -> written(q.node), ps))
+  match p of
+    PWild => "_"
+    PVar(x) => x
+    PInt(n, _) => "#{n}"
+    PFloat(x) => "%{x}"
+    PChar(c) => "'{c}'"
+    PBool(b) => show(b)
+    PCtor(name, ps) => "{name}({inner(ps)})"
+    PTuple(ps) => "({inner(ps)})"
+    POr(ps) => "<{inner(ps)}>"
+    PRecord(name, fs, _) =>
+      let field = \(f : PatField) -> "{f.name}:{written(f.pat.node)}"
+      "{name}[{str_join(",", map(field, fs))}]"
+
+-- Remainders in completion order, so each follows the ones it reaches.
+type Survey = Survey {
+  visits: Map(String, Int),
+  finished: List((String, Goal))
+}
+
+fn survey(
+  m : Matrix,
+  s : Scope,
+  seen : Survey,
+  g : Goal
+) : Survey ! {Fresh, Refusal} =
+  let key = identity(s, g)
+  match map_lookup(key, seen.visits) of
+    Some(n) => { seen | visits = map_insert(key, n + 1, seen.visits) }
+    None =>
+      let entered = { seen | visits = map_insert(key, 1, seen.visits) }
+      let after = foldl(
+          \(acc, h) -> survey(m, s, acc, h),
+          entered,
+          remainders(step(m, g)),
+        )
+      { after | finished = Cons((key, g), after.finished) }
+
+-- A smaller body is cheaper to repeat than to call.
+let shared_body = 32
+
+fn renamed(pairs : List((Local, Local)), x : Local) : Local =
+  match pairs of
+    [] => x
+    (old, new) :: rest =>
+      if same_local(old, x) then
+        new
       else
-        match x.ty of
-          TData(name, args) if any(\(d) -> d.name == name, m.data) =>
-            let [d] = filter(\(d) -> d.name == name, m.data)
-            else
-              reject("missing match layout {name}")
-            let arms = case_arms(m, columns, args, rows, d.variants)
-            let (_, body) :: _ = arms else reject("empty datatype")
-            Comp { result = body.result, node = Switch(use_local(x), arms) }
-          TTuple(ts) =>
-            let xs = map(\(t) -> local("item", t), ts)
-            let next = map(\(r) -> tuple_row(x, length(ts), r), rows)
-            let body = decide(m, append(xs, rest), next)
-            Comp {
-              result = body.result,
-              node = Switch(use_local(x), [(Split(xs), body)])
-            }
-          TBool =>
-            let yes = decide(m, rest, boolean_rows(x, rows, true))
-            let no = decide(m, rest, boolean_rows(x, rows, false))
-            Comp {
-              result = yes.result,
-              node = IfThenElse(use_local(x), yes, no)
-            }
-          _ => literal_case(m, columns, rows)
+        renamed(rest, x)
+
+fn rename_goal(pairs : List((Local, Local)), g : Goal) : Goal =
+  let bind = \(pair) -> (fst(pair), renamed(pairs, snd(pair)))
+  Goal {
+    columns = map(\(x) -> renamed(pairs, x), g.columns),
+    rows = map(\(row) -> { row | bindings = map(bind, row.bindings) }, g.rows)
+  }
+
+fn share(
+  m : Matrix,
+  state : (Scope, List((Local, Comp))),
+  entry : (String, Goal)
+) : (Scope, List((Local, Comp))) ! {Fresh, Refusal} =
+  let (s, made) = state
+  let (key, g) = entry
+  let xs = live(s, g)
+  let params = map(\(x : Local) -> local(x.binder.hint, x.ty), xs)
+  let body = expand(m, s, rename_goal(zip(xs, params), g))
+  let facts = inspect(body)
+  if facts.cost <= shared_body then
+    state
+  else
+    let reads =
+      map(\(x : Local) -> uses(facts, bound_name(x.binder)) > 0, params)
+    let closure = suspend([], selected(reads, params), body)
+    let join = Join { callee = local("join", closure.result), reads = reads }
+    let joins = map_insert(key, join, s.joins)
+    ({ s | joins = joins }, Cons((join.callee, closure), made))
+
+fn selected(keep : List(Bool), xs : List(Local)) : List(Local) =
+  map(snd, filter(fst, zip(keep, xs)))
+
+fn decide(m : Matrix, s : Scope, g : Goal) : Comp ! {Fresh, Refusal} =
+  if map_size(s.joins) == 0 then
+    expand(m, s, g)
+  else
+    match map_lookup(identity(s, g), s.joins) of
+      Some(join) => jump(join, live(s, g))
+      None => expand(m, s, g)
+
+fn jump(join : Join, args : List(Local)) : Comp ! {Refusal} =
+  match join.callee.ty of
+    TThunk(TFunction(ids, ts, result, row)) =>
+      let callee =
+        comp(TFunction(ids, ts, result, row), Force(use_local(join.callee)))
+      comp(result, App(callee, map(use_local, selected(join.reads, args))))
+    _ => reject("a shared match remainder must be a function")
+
+fn expand(m : Matrix, s : Scope, g : Goal) : Comp ! {Fresh, Refusal} =
+  let emit_body = m.emit
+  match step(m, g) of
+    Commit(row) => emit_body(row.bindings, row.body)
+    Attempt(row, test, rest) =>
+      let passed = emit_body(row.bindings, test)
+      let flag = local("guard", TBool)
+      let yes = emit_body(row.bindings, row.body)
+      choose(passed, flag, yes, decide(m, s, rest))
+    Cases(x, arms) =>
+      let bodies = map(\(arm) -> (fst(arm), decide(m, s, snd(arm))), arms)
+      let (_, body) :: _ = bodies else reject("empty datatype")
+      comp(body.result, Switch(use_local(x), bodies))
+    Truth(x, a, b) =>
+      let yes = decide(m, s, a)
+      comp(yes.result, IfThenElse(use_local(x), yes, decide(m, s, b)))
+    Equal(x, p, a, b) =>
+      let test = m.test
+      let same = test(x, p)
+      let flag = local("same", TBool)
+      let yes = decide(m, s, a)
+      choose(same, flag, yes, decide(m, s, b))
+
+fn choose(test : Comp, flag : Local, yes : Comp, no : Comp) : Comp =
+  let branch = comp(yes.result, IfThenElse(use_local(flag), yes, no))
+  bind_result(test, flag, branch)
+
+-- Open the enclosing products first. Their fields are then in scope for
+-- every remainder and need not be passed to one.
+fn compile_goal(
+  m : Matrix,
+  outer : List(Local),
+  g : Goal
+) : Comp ! {Fresh, Refusal} =
+  match step(m, g) of
+    Cases(x, [(Split(xs), inner)]) =>
+      let body = compile_goal(m, append(outer, xs), inner)
+      comp(body.result, Switch(use_local(x), [(Split(xs), body)]))
+    _ =>
+      let open = Scope { outer = outer, joins = map_empty }
+      let (s, made) = foldl(
+          \(state, entry) -> share(m, state, entry),
+          (open, []),
+          if flat(g) then [] else repeated(m, open, g),
+        )
+      foldl(
+          \(body, pair) -> bind_result(snd(pair), fst(pair), body),
+          decide(m, s, g),
+          made,
+        )
+
+-- Without guards or nested tests, a match on one value reaches each row once.
+fn flat(g : Goal) : Bool = length(g.columns) <= 1 && all(simple, g.rows)
+
+fn simple(row : Clause) : Bool =
+  is_none(row.condition) && all(shallow, row.patterns)
+
+fn shallow(p : Pat) : Bool =
+  match p of
+    PCtor(_, ps) => all(\(q : Sp(Pat)) -> plain(q.node), ps)
+    PRecord(_, fs, _) => all(\(f : PatField) -> plain(f.pat.node), fs)
+    PTuple(_) | POr(_) => false
+    _ => true
+
+fn repeated(
+  m : Matrix,
+  s : Scope,
+  g : Goal
+) : List((String, Goal)) ! {Fresh, Refusal} =
+  let seen = survey(m, s, Survey { visits = map_empty, finished = [] }, g)
+  let again = \(entry) -> map_lookup_default(fst(entry), 0, seen.visits) > 1
+  reverse(filter(again, seen.finished))
 
 -- A guard spelled `true` cannot fail, so its arm falls through to nothing.
 fn always(guard : Sp(Expr)) : Bool @ noalloc =
@@ -268,7 +529,11 @@ fn always(guard : Sp(Expr)) : Bool @ noalloc =
 
 -- Inference records a guard immediately before its body. They share
 -- bindings, but only the body is evaluated when the guard succeeds.
-fn clauses(arms : List(Arm), terms : List(Term)) : List(Clause) ! {Refusal} =
+fn clauses(
+  index : Int,
+  arms : List(Arm),
+  terms : List(Term)
+) : List(Clause) ! {Refusal} =
   match (arms, terms) of
     ([], []) => []
     (a :: rest, t :: ts) =>
@@ -283,12 +548,13 @@ fn clauses(arms : List(Arm), terms : List(Term)) : List(Clause) ! {Refusal} =
               (Some(t), b, tail)
       Cons(
           Clause {
+            arm = index,
             patterns = [a.pat.node],
             bindings = [],
             condition = condition,
             body = body
           },
-          clauses(rest, remaining),
+          clauses(index + 1, rest, remaining),
         )
     _ => reject("missing match evidence")
 
@@ -302,4 +568,4 @@ pub fn compile_match(
   if coverage_shadowed(m.data, x.ty, arms) then
     reject("unreachable match arm")
   else
-    decide(m, [x], clauses(arms, bodies))
+    compile_goal(m, [x], goal([x], clauses(0, arms, bodies)))

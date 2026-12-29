@@ -1,0 +1,15 @@
+import Incr (..)
+
+fn branch() =
+  let enabled = input(true)
+  let divisor = input(2)
+  let divide = memo(\() -> 10 / get(divisor))
+  let chosen = memo(\() -> if get(enabled) then get(divide) else 42)
+  let first = get(chosen)
+  set(enabled, false)
+  set(divisor, 0)
+  first + get(chosen)
+
+fn main() =
+  println(run_incr(branch))
+  println(run_incr_durable_replay("edit.snap", "edit", branch))

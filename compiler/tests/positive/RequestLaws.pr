@@ -1,0 +1,217 @@
+import Driver.Request (
+  Inputs, Frontend, At, EffectRequest, TypesOutput, MachineCode, encode_request,
+  decode_request
+)
+import Driver.Policy (Full, Selected)
+import Data.List (append)
+import Data.Foldable (all)
+import Test (expect_equal)
+
+fn search_args() =
+  ["--lib", "std lib", "--root", "z", "--root", "a", "--root", "z", "Main.pr"]
+
+fn round_trip(argv) =
+  match decode_request(argv) of
+    None => false
+    Some(req) => encode_request(req) == argv
+
+test fn build_arguments_preserve_search_order() =
+  let inputs =
+    Inputs { entry = "Main.pr", library = "std lib", roots = ["z", "a", "z"] }
+  let cases = [
+      ("machine", false, false),
+      ("machine-general", true, false),
+      ("machine-save", false, true),
+      ("machine-save-general", true, true),
+    ]
+  let valid = \(row) -> check_build(inputs, row)
+  expect_equal(true, all(valid, cases))
+
+fn check_build(inputs, row) =
+  let (name, general, save) = row
+  let argv = append([name, "--opt", "2"], search_args())
+  let req = Frontend(At(MachineCode(general, save), Full, false), inputs)
+  encode_request(req) == argv && decode_request(argv) == Some(req)
+
+test fn snowdrop_reports_remain_readable() =
+  let names = [
+      "semantic-index",
+      "semantic-objects",
+      "semantic-bundle",
+      "parse",
+      "infer",
+      "coverage",
+      "schemes",
+      "interfaces",
+      "reference",
+      "obligations",
+      "core",
+      "readable-core",
+      "session-core",
+      "expression-core",
+      "core-coverage",
+      "trace",
+      "plan",
+      "check-plan",
+      "optimized",
+      "sites",
+      "sites-general",
+      "machine",
+      "machine-general",
+      "machine-save",
+      "machine-save-general",
+      "native",
+      "lowered",
+      "lowered-bounded",
+      "lowered-general",
+      "check",
+      "native-general",
+      "config",
+      "observe",
+      "steps",
+      "example",
+      "doc-run",
+      "doc-check",
+    ]
+  expect_equal(
+      true,
+      all(
+          \(name) -> round_trip([name, "x"]) && round_trip(name :: search_args()),
+          names,
+        ),
+    )
+
+test fn special_requests_round_trip() =
+  let prefixes = [
+      ["test-suite"],
+      ["check-json"],
+      ["check-diagnostics"],
+      ["identity", "symbol"],
+      ["why-effect", "f", "E"],
+      ["timeline", "r"],
+      ["check-candidate", "c"],
+      ["semantic-candidate", "c"],
+      ["behavior-candidate", "c"],
+      ["config-profile", "x", "json", "4"],
+      ["config-cached", "--receipt", "p"],
+      ["check-cached", "--receipt", "p"],
+      ["why-rebuild", "--receipt", "p"],
+      ["why-rebuild-json", "--receipt", "p"],
+    ]
+  expect_equal(
+      true,
+      all(\(p) -> round_trip(append(p, search_args())), prefixes),
+    )
+  expect_equal(true, all(round_trip, [
+      ["x"],
+      ["--primitives"],
+      ["tokens", "x"],
+    ]))
+  let modes = [
+      "test-batch",
+      "test-batch-general",
+      "machine-tests",
+      "machine-tests-general",
+      "test-suite",
+      "test-suite-general",
+      "readable-core",
+      "session-core",
+      "expression-core",
+      "core",
+      "sites",
+      "sites-general",
+      "plan",
+      "check-plan",
+      "native",
+      "native-general",
+      "lowered",
+      "lowered-bounded",
+      "lowered-general",
+    ]
+  expect_equal(
+      true,
+      all(
+          \(name) -> round_trip(append([name, "--opt", "full,simplify,simplify"], search_args())),
+          modes,
+        ),
+    )
+
+test fn checked_import_requests_keep_the_cache_path_separate() =
+  let modes = [
+      "machine",
+      "machine-save-general",
+      "native",
+      "native-general",
+      "lowered",
+      "lowered-bounded",
+    ]
+  let args0 = ["--opt", "1", "--reuse-core", "cache dir"]
+  expect_equal(
+      true,
+      all(\(name) -> round_trip(name :: append(args0, search_args())), modes),
+    )
+
+test fn deferred_requests_and_custom_plans() =
+  let args0 = [
+      "infer",
+      "--opt",
+      "early,cse",
+      "--lib",
+      "L",
+      "--defer-holes",
+      "--root",
+      "R",
+      "x",
+    ]
+  expect_equal(true, round_trip(args0))
+  expect_equal(
+      true,
+      decode_request(args0)
+        == Some(
+            Frontend(
+                At(TypesOutput, Selected(false, ["cse"]), true),
+                Inputs { entry = "x", library = "L", roots = ["R"] },
+              ),
+          ),
+    )
+
+test fn malformed_requests_fail_closed() =
+  let invalid = [
+      [],
+      ["bogus", "file"],
+      ["machine", "--opt", "3", "--lib", "l", "x"],
+      ["check", "--lib", "l"],
+      ["check", "--lib", "l", "--root", "d"],
+      ["check", "--lib", "l", "x", "y"],
+      ["check", "--opt", "0", "--lib", "l", "x"],
+      ["check", "--opt", "1", "--reuse-core", "dir", "--lib", "l", "x"],
+      ["check-cached", "--lib", "l", "x"],
+      ["test-batch", "--lib", "l", "x"],
+      ["machine-tests", "--opt", "1", "--lib", "l", "--defer-holes", "x"],
+      ["config-profile", "f", "json", "bad", "--lib", "l", "x"],
+    ]
+  expect_equal(true, all(\(argv) -> decode_request(argv) == None, invalid))
+
+test fn option_like_names_are_positional() =
+  let inputs = Inputs { entry = "--root", library = "--lib", roots = ["--opt"] }
+  let argv = [
+      "why-effect",
+      "--lib",
+      "--root",
+      "--lib",
+      "--lib",
+      "--root",
+      "--opt",
+      "--root",
+    ]
+  expect_equal(
+      true,
+      decode_request(argv)
+        == Some(Frontend(EffectRequest("--lib", "--root"), inputs)),
+    )
+  expect_equal(true, round_trip(argv))
+
+test fn implicit_core_is_distinct_from_standard_selection() =
+  let bare = decode_request("core" :: search_args())
+  let selected = decode_request(append(["core", "--opt", "1"], search_args()))
+  expect_equal(true, bare /= None && selected /= None && bare /= selected)

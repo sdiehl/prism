@@ -1,5 +1,6 @@
 import Solve (Scheme)
 import Core.Evaluate (Datum)
+import Semantic.Analysis (SourceSnapshot)
 import Core (CoreFn, CoreSignature)
 -- Inference covers bodies. Imports and declaration headers have separate
 -- diagnostics so that a module with no functions cannot hide a failure.
@@ -56,7 +57,8 @@ pub type ReportMode
   | EmitPlan(Level, Bool)
   | EmitOptimized
   | EmitSelected(Level)
-  | AllocationSites(Level, Route)
+  | EmitReadable(Level)
+  | AllocationSites(Level, Route, Option(SourceSnapshot))
   | EmitNative(Level, Route, Bool)
   | EmitMachine(Level, Route, Bool)
   | CoreCoverage

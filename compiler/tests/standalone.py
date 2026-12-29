@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -32,6 +33,12 @@ entry = "%s"
 
 [dependencies]
 """
+
+
+def canonical_locals(text):
+    # Loading a file replaces main, changing fresh IDs. Preserve repeated uses.
+    ids = {}
+    return re.sub(rb"\bv\d+\b", lambda m: b"v%d" % ids.setdefault(m[0], len(ids)), text)
 
 
 def check(image, work, rebuild):
@@ -71,7 +78,7 @@ def check(image, work, rebuild):
     member = src / "M.pr"
     member.write_text("pub fn answer() = 42\n")
     assert not cli("check")
-    core = cli("dump", "core")
+    core = cli("dump", "core", "--json")
     lowered = cli("dump", "lowered")
     original = subprocess.check_output([prefix / "bin/frontend", "native", "--lib",
                                         prefix / "lib", "src/Main.pr"], cwd=project, env=env)
@@ -91,17 +98,35 @@ def check(image, work, rebuild):
     shutil.copy2(ROOT / "fixtures/core/Optimization.pr", sample)
     saved = work / "sample"
     cores = set()
+    displays = set()
     for n in range(3):
         opt = f"-O{n}"
         cli("build", sample, opt, "--backend-opt", "0", "--save-temps", "-o", saved)
         for phase, suffix in (("core", ".core"), ("lowered", ".lowered"), ("llvm", ".ll")):
-            dumped = cli("dump", phase, sample, "-O", str(n))
+            options = ["--json"] if phase == "core" else []
+            dumped = cli("dump", phase, sample, "-O", str(n), *options)
             if phase != "llvm":
                 dumped = dumped.removesuffix(b"\n")
             assert saved.with_suffix(suffix).read_bytes() == dumped
-        cores.add(saved.with_suffix(".core").read_bytes())
+        wire = saved.with_suffix(".core").read_bytes()
+        cores.add(wire)
+        readable = cli("dump", "core", sample, opt)
+        displays.add(canonical_locals(readable))
+        names = [fn["tokens"][0] for fn in json.loads(wire)["functions"]]
+        assert re.findall(r"^fn ([^(]+)\(", readable.decode(), re.M) == names
+        assert "main" in names and b"print(" in readable
+        raw = subprocess.check_output([prefix / "bin/frontend", "readable-core", "--opt",
+                                       str(n), "--lib", prefix / "lib", sample], cwd=project, env=env)
+        assert raw == readable
         assert subprocess.check_output([saved], env=env) == b"42\n"
-    assert len(cores) == 3
+    assert len(cores) == len(displays) == 3
+    loaded = subprocess.run(["prism", "repl"], input=f":load {sample}\n:core\n:q\n".encode(),
+                            cwd=project, env=env, check=True, capture_output=True)
+    session = loaded.stdout.split(b"\nok\n", 1)[1].strip()
+    assert session and b"fn main(" not in session
+    raw_file = cli("dump", "core", sample, "-O0")
+    before_main, header, _ = raw_file.partition(b"\n\nfn main() =")
+    assert header and canonical_locals(session) == canonical_locals(before_main), (session, raw_file)
 
     cli("dump", "unknown", success=False)
     cli("build", success=False, extra={"PRISM_CC": "absent-compiler"})

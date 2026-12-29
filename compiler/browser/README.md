@@ -32,13 +32,13 @@ Run twice to compare cold and warm timings with a fresh cache directory. Omit `-
 
 The production book uses this preprocessor after mdBook expands includes. Its playground runs programs through the self-hosted worker. The same compiler provides tokens, diagnostics, formatting, type signatures, HIR and Core. The native frontend checks the library as a single import graph. `scripts/reference.py` renders the resulting schemes, syntax and spans into the reference chapters and viewer index. The shared `prism-source-v1` digests identify source declarations separately from Core addresses. Building the full site requires pnpm, mdBook and mdbook-tabs. With the two checkouts side by side, run from the compiler checkout:
 
-~~~sh
+```sh
 export PRISM_DOC_COMPILER="$PWD"
 export PRISM_DOC_IMAGE="$image"  # absolute path
 ../prism/docs/scripts/build-book.sh build
 PYTHONPATH=scripts python3 tests/browser.py ../prism/docs/book "$browser"
 PYTHONPATH=scripts python3 tests/playground.py ../prism/docs/book ../prism/web "$browser"
-~~~
+```
 
 Use `check` to skip the browser build or `serve` for live preview. Strict mode checks the generated module pages and hand-written chapters together. The frontend returns inferred expression types with UTF-8 byte ranges. Hidden setup stays in the editable program and is excluded from the displayed ranges. Package references include the local dependency sources used by the editor.
 

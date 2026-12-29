@@ -12,8 +12,9 @@ import Backend.Mangle (
 import Ownership.Borrow (Loans)
 import Optimize.Graph (Proof, decision, Allowed)
 import Common.Refusal (Refusal, reject, attempt)
+import Runtime.ABI (int_word_symbol, int_compare_symbol)
 import Runtime.Primitive (
-  select_primitive, CallWords, CallSmall, CallDouble, RandomWord, CountWord,
+  select_primitive, CallWords, CallInt, CallDouble, RandomWord, CountWord,
   NegDouble, ToInteger, TowardZero, Downward, Upward, MathFunction, Unsupported
 )
 import Data.List (
@@ -152,7 +153,7 @@ fn release(x : Value) : Unit ! {Code} =
   count_word(release_name, x)
   ()
 
-fn untag(x : Value) = binary(ShiftRight, x, Imm(1))
+fn int_word(c, x : Value) = runtime(c, int_word_symbol, [x])
 
 fn retag(x : Value) = binary(Add, binary(Add, x, x), Imm(1))
 
@@ -235,7 +236,7 @@ fn int_op(
     None =>
       match assoc_get(int_tests, op) of
         Some(t) =>
-          retag(compare(t, runtime(c, "prism_rt_int_cmp", [x, y]), Imm(0)))
+          retag(compare(t, runtime(c, int_compare_symbol, [x, y]), Imm(0)))
         None => reject("unknown binary operation {op}")
 
 let hardware =
@@ -258,7 +259,7 @@ fn primitive(
   let result =
     match step of
       CallWords(name, args) => runtime(c, name, args)
-      CallSmall(name, n) => runtime(c, name, [untag(n)])
+      CallInt(name, n) => runtime(c, name, [int_word(c, n)])
       CallDouble(name, n) => runtime(c, name, [float_in(c, n)])
       RandomWord => retag(runtime(c, "prism_prim_rand", []))
       CountWord(name, n) => count_word(name, n)
@@ -288,7 +289,7 @@ fn primitive(
 fn adapt(c : Context, mode : InputMode, x : Value) : Value ! {Code, Refusal} =
   match mode of
     PassWord => x
-    Untag => untag(x)
+    Untag => int_word(c, x)
     Unbox => float_in(c, x)
 
 fn release_all(xs : List(Value)) : Unit ! {Code} =

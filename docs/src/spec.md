@@ -76,24 +76,25 @@ The following are reserved and may not be used as identifiers.
 
 A second set of words is **contextual**: each names a construct only in one grammatical position and stays a valid identifier everywhere else, so no program is broken by one becoming meaningful. They are never reserved.
 
-| Word                    | Contextual position                                                                        |
-| ----------------------- | ------------------------------------------------------------------------------------------ |
-| `total`, `assume`       | a totality claim in the declaration-modifier position before `fn`                          |
-| `never`, `once`, `many` | a resumption grade in an operation declaration; `never`/`once` also prefix handler clauses |
-| `view`, `make`          | the forward and constructor clauses of a `pattern` declaration                             |
-| `resume`                | the continuation binder in a multishot handler clause                                      |
-| `partial`               | the `handle ... with partial` incomplete-handler form                                      |
-| `deprecated`            | an annotation line preceding a declaration                                                 |
-| `test`                  | a test declaration in the modifier position before `fn`                                    |
-| `decreases`             | the ranking-measure clause of a `total fn`                                                 |
-| `frozen`                | a committed shape digest after a stable rung                                               |
-| `upgrade`, `downgrade`  | stable converter directions and migration route fields                                     |
-| `drop_loss`             | the acknowledged field-loss list after a downgrade converter                               |
-| `migrations`            | the migration-route table inside a `stable` block                                          |
-| `auto`, `version`       | derived and explicit routes inside a migration table                                       |
-| `reflect`               | the `reflect fn` and `reflect type` quotation forms                                        |
-| `path`                  | the optic-literal head after `#`                                                           |
-| `Type`, `Row`, `Nat`    | kind names in a data-type parameter annotation                                             |
+| Word                          | Contextual position                                                                        |
+| ----------------------------- | ------------------------------------------------------------------------------------------ |
+| `total`, `assume`             | a totality claim in the declaration-modifier position before `fn`                          |
+| `never`, `once`, `many`       | a resumption grade in an operation declaration; `never`/`once` also prefix handler clauses |
+| `view`, `make`                | the forward and constructor clauses of a `pattern` declaration                             |
+| `resume`                      | the continuation binder in a multishot handler clause                                      |
+| `finally`                     | a cleanup clause in a handler                                                              |
+| `partial`                     | the `handle ... with partial` incomplete-handler form                                      |
+| `deprecated`                  | an annotation line preceding a declaration                                                 |
+| `test`                        | a test declaration in the modifier position before `fn`                                    |
+| `decreases`                   | the ranking-measure clause of a `total fn`                                                 |
+| `frozen`                      | a committed shape digest after a stable rung                                               |
+| `upgrade`, `downgrade`        | stable converter directions and migration route fields                                     |
+| `drop_loss`                   | the acknowledged field-loss list after a downgrade converter                               |
+| `migrations`                  | the migration-route table inside a `stable` block                                          |
+| `auto`, `version`             | derived and explicit routes inside a migration table                                       |
+| `reflect`                     | the `reflect fn` and `reflect type` quotation forms                                        |
+| `path`                        | the optic-literal head after `#`                                                           |
+| `Type`, `Row`, `Nat`, `Shape` | kind names in a data-type parameter annotation                                             |
 
 The built-in type names `Int`, `I64`, `U64`, `Bool`, `Unit`, `Float`, `Char`, and `String` are also reserved. Prelude effect names such as `Console`, `FileSystem`, `Random`, `Entropy`, `Env`, and `Output` are ordinary library names, not lexical keywords ([capability effects](#capability-effects-and-io)). `Preempt` and `Net` are a narrower semantic reservation: the words still lex as identifiers, but user effect declarations with those names are rejected to keep their runtime meanings unambiguous.
 
@@ -463,9 +464,11 @@ The scalar types are `Int` (arbitrary precision), `I64`, `U64`, `Float`, `Bool`,
 
 A type has **kind** `Type` (a type of values) or `Type -> Type` (a type constructor awaiting one argument), and so on; `List` has kind `Type -> Type`, since `List(Int)` is a type only once `Int` is supplied. A class parameter may range over a constructor of kind `Type -> Type`, applied as `f(a)` in method signatures; see [type classes](#type-classes). Each constructor's parameter kinds form an arrow `k1 -> ... -> Type`, and an applied head is checked argument by argument against that arrow: too many arguments, or an argument whose kind does not match the parameter's, is a kind mismatch reported at the annotation. There is no separate global kind-checking phase; the remaining well-kindedness obligations are discharged during **unification**, which requires a constructor and its arguments to agree in arity.
 
-Besides `Type` and its arrows there are two further ground kinds. **`Row`** is inhabited by effect rows rather than types. A type parameter annotated `: Row` ranges over rows, so a data type can carry an effect row as a parameter and thereby store an effectful computation in a field: in `type Cmd(a, e : Row)` a field may name `e` as `! {e}` (or in a tail, `! {IO | e}`), the constructor quantifies `e` with a row-level `forall`, and the applied head `Cmd(a, e)` carries the row in that position. A `Row`-kinded argument is an effect row, written either as a row variable (`Cmd(a, e)`) or a `{ .. }` row literal (`Cmd(Int, {IO})`); supplying a type where a row is expected, or a row where a type is expected, is a kind mismatch reported at the annotation. An unannotated parameter still defaults to `Type`, so `Row` is opt-in and existing types are unchanged. This is the type-system support for storing an effect-polymorphic reified handler, such as the concurrency scheduler of [effects and handlers](#effects-and-handlers).
+**`Row`** is inhabited by effect rows rather than types. A type parameter annotated `: Row` ranges over rows, so a data type can carry an effect row as a parameter and thereby store an effectful computation in a field: in `type Cmd(a, e : Row)` a field may name `e` as `! {e}` (or in a tail, `! {IO | e}`), the constructor quantifies `e` with a row-level `forall`, and the applied head `Cmd(a, e)` carries the row in that position. A `Row`-kinded argument is an effect row, written either as a row variable (`Cmd(a, e)`) or a `{ .. }` row literal (`Cmd(Int, {IO})`); supplying a type where a row is expected, or a row where a type is expected, is a kind mismatch reported at the annotation. An unannotated parameter still defaults to `Type`, so `Row` is opt-in and existing types are unchanged. This is the type-system support for storing an effect-polymorphic reified handler, such as the concurrency scheduler of [effects and handlers](#effects-and-handlers).
 
-The third ground kind is **`Nat`**, inhabited by type-level natural numbers, the dimensions of a **shape-indexed type**. A type parameter annotated `: Nat` ranges over dimensions, so in `type Vec(a, n : Nat)` the length `n` is a compile-time index rather than a stored field; an argument in that position is either a bare natural literal (`Vec(Int, 3)`) or a `Nat`-kinded variable (`Vec(a, n)`). As with `Row`, supplying a type where a dimension is expected, or a dimension literal where a type is expected, is a kind mismatch reported at the annotation.
+**`Nat`** is the kind of type-level natural numbers, the dimensions of a **shape-indexed type**. A type parameter annotated `: Nat` ranges over dimensions, so in `type Vec(a, n : Nat)` the length `n` is a compile-time index rather than a stored field; an argument in that position is either a bare natural literal (`Vec(Int, 3)`) or a `Nat`-kinded variable (`Vec(a, n)`). As with `Row`, supplying a type where a dimension is expected, or a dimension literal where a type is expected, is a kind mismatch reported at the annotation.
+
+**`Shape`** is the kind of a row of named axes. In `Tensor(Float, {i: 2, j: n})`, the dimensions `2` and `n` have kind `Nat`. Each axis name must be unique. An open shape such as `{i: 2 | s}` gives the remaining axes the name `s`.
 
 Dimensions unify **by equality only**: two literals unify when they are equal (`3` with `3`), a variable unifies with whatever dimension it meets, and a clash is a compile error naming both lengths (zipping a `Vec(Int, 3)` with a `Vec(Int, 4)` reports `expected length 3, but got length 4`). There is deliberately no successor structure and no arithmetic on dimensions: `n + m` and `n + 1` in a dimension position are declined at the parser with a pointed message, and this is a decision, not a gap.
 

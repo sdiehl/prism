@@ -1,0 +1,36 @@
+import Terminal (Auto, color_mode, Bold, Foreground, Red, Yellow, paint)
+import Data.String (index_of, str_slice, ends_with)
+
+-- | Exit status for malformed command lines.
+pub let usage_error = 2
+
+-- Receipts stay plain. Choose color only at the final stderr destination.
+-- | Color a diagnostic only when stderr supports it.
+pub fn diagnostic_text(message : String, warning : Bool) =
+  let mode = color_mode(
+      Auto,
+      getenv("PRISM_STDERR_TTY") == "1",
+      getenv("TERM"),
+      getenv("NO_COLOR"),
+    )
+  let start = index_of(if warning then "warning[" else "error[", message)
+  if start < 0 then
+    message
+  else
+    let suffix = str_slice(message, start, byte_len(message))
+    let stop = index_of(":", suffix)
+    if stop < 0 then
+      message
+    else
+      let style = [Bold, Foreground(if warning then Yellow else Red)]
+      let title = paint(mode, style, str_slice(suffix, 0, stop))
+      "{str_slice(message, 0, start)}{title}{str_slice(suffix, stop, byte_len(suffix))}"
+
+-- | Render a command failure and exit with its status.
+pub fn cli_failure(message, code) =
+  let rendered = diagnostic_text(message, false)
+  if ends_with("\n", rendered) then
+    eprint(rendered)
+  else
+    eprintln(rendered)
+  exit(code)

@@ -1,0 +1,26 @@
+import Compiler.Dataflow (solve, Forward, graph)
+import Data.Map (map_from_list, map_to_list)
+import Data.List (reverse)
+import Test (expect, expect_equal)
+
+let cfg = [(0, [2, 1, 2]), (1, [3]), (2, [3]), (3, [1]), (4, [])]
+
+let seed =
+  map_from_list([(0, true), (1, false), (2, false), (3, false), (4, false)])
+
+fn reach(rows, n) = solve(Forward, n, rows, seed, \(_, x) -> x)
+
+test fn forward_law() =
+  let Ok(flow) = reach(cfg, 20) else fail()
+  let Ok(other) = reach(reverse(cfg), 20) else fail()
+  expect_equal(map_to_list(flow.after), map_to_list(other.after))
+  expect_equal(
+      [(0, false), (1, true), (2, true), (3, true), (4, false)],
+      map_to_list(flow.before),
+    )
+
+test fn refusal_law() =
+  expect(is_err(graph([(1, [2])])), "dangling")
+  expect(is_err(graph([(1, []), (1, [])])), "duplicate")
+  expect(is_err(reach([], 10)), "domain")
+  expect(is_err(reach(cfg, 1)), "budget")

@@ -1,0 +1,35 @@
+effect Choose
+  choose() : Float
+
+fn count(n : Int) =
+  var k := 0
+  while k < n do
+    k += 1
+  k
+
+fn retain(n : Int) =
+  let old = tbuf_new(n, 3.0)
+  var b := old
+  var k := 0
+  while k < n do
+    b := tbuf_set(b, k, 9.0)
+    k += 1
+  tbuf_get(old, 0) + tbuf_get(b, n - 1)
+
+fn suspended() =
+  var b := tbuf_new(1, 3.0)
+  var k := 0
+  while k < 1 do
+    b := tbuf_set(b, k, choose() + tbuf_get(b, 0))
+    k += 1
+  tbuf_get(b, 0)
+
+fn main() =
+  println(count(0))
+  println(count(7))
+  println(retain(3))
+  let both =
+    handle suspended() with
+      choose() resume k => k(1.0) + k(2.0)
+      return x => x
+  println(both)

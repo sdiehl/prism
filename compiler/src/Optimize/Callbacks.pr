@@ -1,16 +1,18 @@
 -- | Specialize non-suspending callbacks at a known argument position. Keep the original
--- callee for all other sites and never discover sites in generated bodies.
+-- callee for all other sites. Follow only proven dictionary edges into workers.
 import Core (..)
 import Control.Fresh (Fresh, fresh)
 import Control.State (State, get, put, run_state)
-import Data.Foldable (all, any, length)
+import Data.Foldable (elem, all, any, length)
 import Data.List (..)
 import Data.Map (map_empty, map_member, map_lookup, map_insert, map_delete)
+import Data.Traversal (transform_m)
 import Data.Name (bound_name)
 import Lower.Analysis (Analysis, from_facts, direct, non_suspending)
 import Optimize (describe, definition_index)
 import Optimize.Facts (Instance, inspect, uses)
 import Optimize.Specialize (Definition, closed)
+import Optimize.Join (lift_joins)
 import Optimize.ListFusion (fuse_lists)
 import Optimize.Substitute (scope, Simplify)
 import Optimize.Traverse (rewrite_fn)
@@ -42,6 +44,7 @@ type Copies = Copies {
   private_workers: Map(String, (CoreFn, CoreFn)),
   budget: Int,
   order_budget: Int,
+  loop_budget: Int,
   added: List((CoreFn, Span)),
   stepped: List(String)
 }
@@ -79,6 +82,17 @@ let shared_limit = 512
 
 let body_limit = 128
 
+-- Large programs can exhaust the one-site budget before their hot walks
+-- are visited. Reserve at most one extra node per sixteen input nodes
+-- for workers that remove a callback from an actual recursive edge.
+let loop_divisor = 16
+
+fn loop_allowance(ds : List(Definition)) =
+  foldl(\(n, d) -> n + d.facts.cost, 0, ds) / loop_divisor
+
+fn can_afford(copies : Copies, cost : Int) =
+  cost <= copies.budget || cost <= copies.loop_budget
+
 fn unused(p : Plan) : String ! {Fresh} =
   let name = "$callback.{fresh()}"
   if map_member(name, p.index) then
@@ -107,7 +121,13 @@ fn redirects(s : Site, c : Comp) : Comp =
               { c | node = Direct(name, ts, [], vs, []) }
             Lifted(cb) =>
               { c
-              | node = Direct(cb.name, [], [], append(s.captures, vs), cb.row)
+              | node = Direct(
+                    cb.name,
+                    map(TParam, cb.variables),
+                    [],
+                    append(s.captures, vs),
+                    cb.row,
+                  )
               }
         _ => c
     Direct(name, ts, rs, vs, row) =>
@@ -147,7 +167,7 @@ fn attempt(
   let cost = candidate.cost
   let copies = get()
   if (cost > body_limit
-      || cost > copies.budget
+      || not(can_afford(copies, cost))
       || d.facts.quantified
       || not(all(\(x : Local) -> closed(x.ty), captures))
       || not(eligible(p, cb))) then
@@ -169,7 +189,14 @@ fn attempt(
         let params = map(\(v : Local) -> local(v.binder.hint, v.ty), captures)
         let body = redirects(
             Site {
-              edge = Some(Edge { key = key, slot = slot, worker = name, types = [] }),
+              edge = Some(
+                  Edge {
+                    key = key,
+                    slot = slot,
+                    worker = name,
+                    types = map(TParam, cb.variables)
+                  },
+                ),
               formal = x,
               target = Lifted(cb),
               forwarded = None,
@@ -180,10 +207,14 @@ fn attempt(
         let facts = inspect(body)
         let used = any(\(i : Instance) -> i.target == cb.name, facts.calls)
         -- Escapes, partial applications and unhandled uses retain the closure.
-        if uses(facts, bound_name(x.binder)) > 0 || not(used) then
+        let reserve = cost > copies.budget
+        let recursive = any(\(i : Instance) -> i.target == name, facts.calls)
+        if (uses(facts, bound_name(x.binder)) > 0
+            || not(used)
+            || reserve && not(recursive)) then
           None
         else
-          let w = { copy | name = name, variables = [], rows = [], params = append(params, xs), body = body }
+          let w = { copy | name = name, variables = cb.variables, rows = [], params = append(params, xs), body = body }
           -- A changed callback can make a cycle through the original
           -- function. Only trust edges already direct before cloning.
           let unsafe_edge = \(i : Instance) -> not(i.target == name || i.target == cb.name || direct(p.analysis, i.target))
@@ -199,7 +230,10 @@ fn attempt(
                   else copies.private_workers,
                 orders = copies.orders,
                 order_budget = copies.order_budget,
-                budget = copies.budget - cost,
+                budget = if reserve then copies.budget else copies.budget - cost,
+                loop_budget = if reserve
+                  then copies.loop_budget - cost
+                  else copies.loop_budget,
                 added = (w, d.span) :: (cb, candidate.span) :: copies.added,
                 stepped = stepped
               },
@@ -234,7 +268,12 @@ fn first_edge(key, arms : List((Branch, Comp))) =
         None => first_edge(key, rest)
         found => found
 
--- Only direct applications or the same closed instance may share a
+-- A callback can stay polymorphic in its owner's type parameters.
+-- Never lift a local quantifier or generalize an effect tail.
+fn within(vars : List(Int), ty : CoreType) =
+  is_nil(open_tails(ty)) && all(\(i) -> elem(i, vars), type_parameters(ty))
+
+-- Only direct applications or the same instantiated edge may share a
 -- lifted callback. A different row, argument position, or captured use
 -- leaves a reference behind and cancels the entire tentative rewrite.
 fn specialize(
@@ -250,7 +289,9 @@ fn specialize(
   let chosen =
     match edge(id, c) of
       None =>
-        if (not(eligible(p, cb))
+        if (not(is_nil(cb.variables))
+            || candidate.cost > saved.budget
+            || not(eligible(p, cb))
             || not(all(\(v : Local) -> closed(v.ty), captures))) then
           None
         else
@@ -261,7 +302,10 @@ fn specialize(
       Some((key, slot)) =>
         let Some(d) = map_lookup(key.target, p.index) else None
         let Some(formal) = nth(slot, d.fn_body.params) else None
-        if (not(all(closed, key.types) && all(\(r) -> closed(TRow(r)), key.rows))) then
+        if (not(
+              all(\(t) -> within(cb.variables, t), key.types)
+                && all(\(r) -> closed(TRow(r)), key.rows),
+            )) then
           None
         else
           let edges = uses(d.facts, bound_name(formal.binder))
@@ -269,7 +313,16 @@ fn specialize(
           let Some(w) = attempt(p, d, key, slot, { candidate | cost = cost })
           else
             None
-          Some(Some(Edge { key = key, slot = slot, worker = w, types = [] }))
+          Some(
+              Some(
+                  Edge {
+                    key = key,
+                    slot = slot,
+                    worker = w,
+                    types = map(TParam, cb.variables)
+                  },
+                ),
+            )
   let Some(route) = chosen else None
   let out = redirects(
       Site {
@@ -292,26 +345,31 @@ fn site(
   visible : List(Local),
   binding : (Local, Comp, Int),
   call : Comp,
-  span : Span
+  owner : Definition
 ) : Option(Comp) ! {Fresh, State(Copies)} =
   let (x, lam, count) = binding
   let Lam([], ps, body) = lam.node else None
   let TFunction([], _, _, row) = lam.result else None
   let copies = get()
-  if copies.budget <= 0 || not(closed(lam.result)) then
+  let vars =
+    if closed(lam.result) then
+      []
+    else
+      owner.fn_body.variables
+  if not(can_afford(copies, 1)) || not(within(vars, lam.result)) then
     None
   else
     let facts = inspect(body)
     let captures =
       filter(\(v : Local) -> uses(facts, bound_name(v.binder)) > 0, visible)
     let cost = facts.cost + count * length(captures)
-    if cost > body_limit || cost > copies.budget then
+    if cost > body_limit || not(can_afford(copies, cost)) then
       None
     else
       let cb =
         CoreFn {
           name = unused(p),
-          variables = [],
+          variables = vars,
           rows = [],
           params = append(captures, ps),
           body = body,
@@ -322,11 +380,11 @@ fn site(
           x,
           call,
           Candidate {
-            single = count == 1,
+            single = count == 1 && is_nil(vars),
             callback = cb,
             captures = captures,
             cost = cost,
-            span = span
+            span = owner.span
           },
         )
 
@@ -371,6 +429,40 @@ fn redirect_order(site : Site, params : List(Local), original) =
         _ => (redirects(site, original), params, false)
     [] => (redirects(site, original), params, false)
 
+-- Both literal and forwarded dictionaries must agree with the instantiated
+-- key slot. The remaining type arguments stay in their original order.
+fn ordered_call(
+  p : Plan,
+  order : Comparator,
+  c : Comp
+) : Comp ! {Fresh, State(Copies)} =
+  let Direct(name, ts, [], _ :: rest, row) = c.node else c
+  match ordering(p, name, order) of
+    Some(w) if nth(w.key_slot, ts) == Some(order_type(order)) =>
+      let actuals =
+        if w.omit_next then
+          drop(1, rest)
+        else
+          rest
+      { c
+      | node = Direct(w.name, without_slot(w.key_slot, ts), [], actuals, row)
+      }
+    _ => c
+
+-- The copy has fresh lexical identities. A captured dictionary can be
+-- forwarded under a lambda, but a shadowing binder cannot match it.
+fn forward_order(
+  p : Plan,
+  order : Comparator,
+  formal : Local,
+  owner : String,
+  c : Comp
+) : Comp ! {Fresh, State(Copies)} =
+  match c.node of
+    Direct(name, _, [], Var(k, _, []) :: _, _) if name /= owner && k == bound_name(formal.binder) =>
+      ordered_call(p, order, c)
+    _ => c
+
 -- Specialize only the key. The same worker serves every payload type.
 fn order_worker(
   p : Plan,
@@ -403,33 +495,37 @@ fn order_worker(
       forwarded = None,
       captures = []
     }
-  let (body, params, omit) = redirect_order(site, rest, copy.body)
+  let forwarded = transform_m(
+      \(node) -> forward_order(p, order, formal, f.name, node),
+      copy.body,
+    )
+  let (body, params, omit) = redirect_order(site, rest, forwarded)
   let facts = inspect(body)
   let recur = \(i : Instance) -> i.target == name
-  if (uses(facts, bound_name(formal.binder)) > 0 || not(any(recur, facts.calls))) then
+  let copies = get()
+  let worker = \(i : Instance) -> any(\(entry) -> fst(entry).name == i.target, copies.added)
+  if (uses(facts, bound_name(formal.binder)) > 0
+      || not(any(\(i) -> recur(i) || worker(i), facts.calls))) then
     None
   else
     let w =
       { copy | name = name, variables = vars, params = params, body = body }
-    let copies = get()
     let stepped =
       if (pending_call(name, body)
           || any(
-              \(i) -> not(recur(i) || direct(p.analysis, i.target)),
+              \(i) -> not(recur(i) || direct(p.analysis, i.target) || worker(i) && not(elem(i.target, copies.stepped))),
               facts.calls,
             )) then
         name :: copies.stepped
       else
         copies.stepped
-    put(
-        { copies | order_budget = copies.order_budget - d.facts.cost, added = (w, d.span) :: copies.added, stepped = stepped },
-      )
+    put({ copies | added = (w, d.span) :: copies.added, stepped = stepped })
     Some(Ordering { name = name, key_slot = slot, omit_next = omit })
 
 fn discover_order(
   p : Plan,
   name : String,
-  budget : Int,
+  copies : Copies,
   order : Comparator
 ) : Option(Ordering) ! {Fresh, State(Copies)} =
   let Some(d) = map_lookup(name, p.index) else None
@@ -438,18 +534,27 @@ fn discover_order(
   let TThunk(TFunction([], [TParam(id), TParam(other)], TInt, [])) = formal.ty
   else
     None
+  -- Forwarding wrappers cannot drain the reserve for recursive comparisons.
+  let reserve = d.facts.cost > copies.order_budget
   if (id /= other
       || not(is_nil(f.rows))
       || d.facts.quantified
       || d.facts.cost > body_limit
-      || d.facts.cost > budget
-      || not(any(\(i : Instance) -> i.target == name, d.facts.calls))) then
+      || reserve
+        && (d.facts.cost > copies.loop_budget
+          || not(any(\(i : Instance) -> i.target == name, d.facts.calls)))
+      || is_nil(d.facts.calls)
+      || uses(d.facts, bound_name(formal.binder)) == 0) then
     None
   else
     let slot = length(take_while(\(v) -> v /= id, f.variables))
     if slot == length(f.variables) then
       None
     else
+      if reserve then
+        put({ copies | loop_budget = copies.loop_budget - d.facts.cost })
+      else
+        put({ copies | order_budget = copies.order_budget - d.facts.cost })
       order_worker(p, d, slot, id, order)
 
 fn cached_order(order, entries : List((Comparator, Option(Ordering)))) =
@@ -474,8 +579,15 @@ fn ordering(
   match cached_order(order, entries) of
     Some(answer) => answer
     None =>
-      let answer = discover_order(p, name, copies.order_budget, order)
-      let after = get()
+      -- Break mutual forwarding cycles. Reserve the body budget before
+      -- descending and discard speculative workers if a use escapes.
+      let pending = map_insert(name, (order, None) :: entries, copies.orders)
+      put({ copies | orders = pending })
+      let answer = discover_order(p, name, get(), order)
+      let after =
+        match answer of
+          None => copies
+          Some(_) => get()
       put(
           { after | orders = map_insert(name, (order, answer) :: entries, after.orders) },
         )
@@ -536,14 +648,14 @@ fn replace_workers(copies : Copies, first, second, worker : CoreFn) =
       { copies | added = kept, private_workers = map_delete(second, map_delete(first, copies.private_workers)), stepped = filter(\(n) -> n /= first, copies.stepped) },
     )
 
-fn next_operand(p, visible, binding : (Local, Comp, Int), b : Comp, span) =
+fn next_operand(p, visible, binding : (Local, Comp, Int), b : Comp, owner) =
   let (x, _, _) = binding
   let key = bound_name(x.binder)
   -- Inspect just the next operand, never the whole remaining
   -- suffix. A unique use here leaves the continuation intact.
   let Bind(first, y, rest) = b.node else None
   let Some(_) = edge(key, first) else None
-  let Some(out) = site(p, visible, binding, first, span) else None
+  let Some(out) = site(p, visible, binding, first, owner) else None
   Some({ b | node = Bind(out, y, rest) })
 
 fn visit(
@@ -560,9 +672,9 @@ fn visit(
             let key = bound_name(x.binder)
             let count = uses(d.facts, key)
             if profitable(d, key, count, b) then
-              site(p, visible, (x, lam, count), b, d.span)
+              site(p, visible, (x, lam, count), b, d)
             elif count == 1 && d.facts.cost > body_limit then
-              next_operand(p, visible, (x, lam, count), b, d.span)
+              next_operand(p, visible, (x, lam, count), b, d)
             else
               None
           _ => None
@@ -586,19 +698,9 @@ fn visit(
               ),
           )
       }
-    Direct(name, ts, [], Thunk(lam) :: rest, row) =>
+    Direct(_, _, [], Thunk(lam) :: _, _) =>
       let Some(order) = comparator(p, lam) else c
-      match ordering(p, name, order) of
-        Some(w) if nth(w.key_slot, ts) == Some(order_type(order)) =>
-          let actuals =
-            if w.omit_next then
-              drop(1, rest)
-            else
-              rest
-          { c
-          | node = Direct(w.name, without_slot(w.key_slot, ts), [], actuals, row)
-          }
-        _ => c
+      ordered_call(p, order, c)
     _ => c
 
 -- | Return the checked-program candidate and workers requiring step calls.
@@ -607,9 +709,10 @@ pub fn callbacks(entries : List((CoreFn, Span))) : (List((CoreFn, Span)), List(S
 
 -- | Specialize callbacks under the selected optimization policy.
 pub fn callbacks_with(
-  entries : List((CoreFn, Span)),
+  program : List((CoreFn, Span)),
   fusion : Bool
 ) : (List((CoreFn, Span)), List(String)) ! {Fresh} =
+  let entries = lift_joins(program)
   let fs = map(fst, entries)
   match function_index(fs) of
     Err(_) => (entries, [])
@@ -628,6 +731,7 @@ pub fn callbacks_with(
           added = [],
           stepped = [],
           order_budget = shared_limit,
+          loop_budget = loop_allowance(ds),
           budget = growth_limit
         }
       let (out, copies) = run_state(

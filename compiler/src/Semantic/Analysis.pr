@@ -1,0 +1,36 @@
+-- | Source identities retained alongside, but never serialized into, Core.
+import Json (JObj, JStr, JBool)
+import Data.List (map)
+
+-- | Project files and original test declarations before lowering.
+pub type SourceSnapshot = SourceSnapshot {
+  entry: String,
+  environment: String,
+  sources: List((String, String, String)),
+  declarations: List((String, String, Bool))
+} deriving (Eq, Show)
+
+-- | Only the linked revision carries the source map.
+pub fn snapshot_json(s : SourceSnapshot) =
+  JObj([
+      ("entry", JStr(s.entry)),
+      ("environment", JStr(s.environment)),
+      (
+          "sources",
+          JObj(
+              map(
+                  \((key, file, stamp)) -> (key, JObj([("file", JStr(file)), ("source", JStr(stamp))])),
+                  s.sources,
+                ),
+            ),
+        ),
+      (
+          "declarations",
+          JObj(
+              map(
+                  \((name, owner, test_case)) -> (name, JObj([("module", JStr(owner)), ("test", JBool(test_case))])),
+                  s.declarations,
+                ),
+            ),
+        ),
+    ])

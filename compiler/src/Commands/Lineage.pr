@@ -1,0 +1,119 @@
+import Cli (
+  Command, Tree, arg_str, arg_str_default, opt_str, switch, build2, build3,
+  map_p
+)
+import Tool.ShowLineage (
+  check_certificate, show_lineage, verify_lineage, replay_lineage, why_lineage
+)
+import Tool.Check (check_cache, check_cached)
+import Data.String (split)
+import Commands.Arguments (leaf)
+import Commands.Context (newline_byte, diagnose)
+import Commands.Run (replay_check)
+
+-- | Arguments for lineage commands.
+pub type LineageRequest
+  = Recompiled(String)
+  | Lineage(String, Bool)
+  | VerifyLineage(String, String, Bool)
+  | CheckCertificate(String, String)
+  | WhyLineage(String, String, Bool)
+
+fn why_command(json, output) =
+  build3(
+      \(f) -> \(o) -> \(j) -> WhyLineage(f, o, j),
+      arg_str("FILE", "Artifact or lineage sidecar"),
+      output,
+      json,
+    )
+
+-- | Parse lineage commands.
+pub fn lineage_commands(lift, json) =
+  let show_graph = build2(
+      \(f) -> \(j) -> Lineage(f, j),
+      arg_str("FILE", "Artifact or lineage sidecar"),
+      json,
+    )
+  Command {
+    name = "lineage",
+    about = "Inspect recorded inputs and outputs",
+    body = Tree([
+        leaf(lift, "show", "Render a lineage graph", show_graph),
+        leaf(
+            lift,
+            "why-recompiled",
+            "Explain reuse of the last checked module graph",
+            map_p(Recompiled, arg_str_default("FILE", "Project or entry", "")),
+          ),
+        leaf(
+            lift,
+            "verify",
+            "Rehash recorded files",
+            build3(
+                \(f) -> \(c) -> \(r) -> VerifyLineage(f, c, r),
+                arg_str("FILE", "Lineage graph"),
+                opt_str(
+                    "certify",
+                    "",
+                    "CERT",
+                    "Write evidence after verification",
+                    "",
+                  ),
+                switch(
+                    "replay",
+                    "",
+                    "Re-execute the pinned native trace without live host operations",
+                  ),
+              ),
+          ),
+        leaf(
+            lift,
+            "check-cert",
+            "Check a certificate binding",
+            build2(
+                \(c) -> \(f) -> CheckCertificate(c, f),
+                arg_str("CERT", "Certificate"),
+                arg_str("FILE", "Lineage graph"),
+              ),
+          ),
+        leaf(
+            lift,
+            "why",
+            "Explain an output",
+            why_command(json, arg_str("OUTPUT", "Recorded path or stdout")),
+          ),
+      ])
+  }
+
+-- | Parse output command.
+pub fn output_command(lift, json) =
+  leaf(
+      lift,
+      "why-output",
+      "Explain an output",
+      why_command(
+          json,
+          arg_str_default("OUTPUT", "Recorded path or stdout", ""),
+        ),
+    )
+
+-- | Run a parsed lineage command.
+pub fn execute_lineage(request : LineageRequest) =
+  match request of
+    VerifyLineage(file, cert, replay) =>
+      if replay then
+        replay_lineage(file, cert, replay_check)
+      else
+        verify_lineage(file, cert)
+    CheckCertificate(cert, file) => check_certificate(cert, file)
+    WhyLineage(file, out, json) => why_lineage(file, out, json)
+    Lineage(file, json) => show_lineage(file, json)
+    Recompiled(source) =>
+      diagnose(source) fn(worker, lib, entry, roots)
+        let response = check_cached(check_cache(lib), worker, entry, lib, roots)?
+        match split(newline_byte, response) of
+          reason :: _ if reason == "hit" => Ok("reused <root>")
+          reason :: _ if reason == "full cold" =>
+            Ok("recompiled <root>: no previous successful module query")
+          reason :: _ => Ok("recompiled <root>: {reason}")
+          _ => Err("empty check receipt")

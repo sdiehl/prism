@@ -203,3 +203,8 @@
 {"file": "tests/fixtures/programs/unformatted/soundness/portable_capture_wrapped_closure.pr", "code": "E6060", "span": [156, 170]}
 {"file": "tests/fixtures/programs/unformatted/verify/logic_shadow.pr", "code": "E8000", "span": [73, 79]}
 {"file": "tests/fixtures/programs/unformatted/verify/runtime_clash.pr", "code": "E8005", "span": [6, 35]}
+{"file": "tests/negative/SuffixMismatch.pr", "code": "E1022", "span": [14, 49]}
+{"file": "tests/negative/WrongWidth.pr", "code": "E1022", "span": [14, 52]}
+{"file": "tests/negative/UnsignedOverflow.pr", "code": "E1005", "span": [32, 55]}
+{"file": "tests/negative/SignedUnderflow.pr", "code": "E1005", "span": [32, 55]}
+{"file": "tests/negative/NegativeWord.pr", "code": "E1005", "span": [32, 37]}

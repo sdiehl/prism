@@ -84,7 +84,7 @@ pub fn nth(n : Int, borrow xs : List(a)) : Option(a) =
 -- [1, 2]
 -- ```
 pub fn take(n : Int, xs : List(a)) : List(a) =
-  if n == 0 then
+  if n <= 0 then
     Nil
   else
     match xs of
@@ -101,7 +101,7 @@ pub fn take(n : Int, xs : List(a)) : List(a) =
 -- [3, 4]
 -- ```
 pub fn drop(n : Int, xs : List(a)) : List(a) =
-  if n == 0 then
+  if n <= 0 then
     xs
   else
     match xs of

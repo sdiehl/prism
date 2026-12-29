@@ -194,6 +194,7 @@ static long prism_net_intern(int fd, int kind) {
 /* The descriptor for a live handle, or -1 for a handle that was never issued or
  * has already been closed. */
 static int prism_net_fd(long handle) {
+    if (handle <= 0) return -1;
     for (long i = 0; i < PRISM_NET_SLOTS; i++) {
         if (prism_net_ids[i] == handle) return prism_net_fds[i];
     }
@@ -203,6 +204,7 @@ static int prism_net_fd(long handle) {
 /* As above, but only for a handle of the kind the operation can act on. A live
  * handle of the other kind answers -1, and so reports `Closed`. */
 static int prism_net_fd_of(long handle, int kind) {
+    if (handle <= 0) return -1;
     for (long i = 0; i < PRISM_NET_SLOTS; i++) {
         if (prism_net_ids[i] == handle) return prism_net_kinds[i] == kind ? prism_net_fds[i] : -1;
     }

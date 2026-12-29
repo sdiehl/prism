@@ -1,0 +1,130 @@
+-- | Challenge constructor allocation explanations with an independent
+-- liveness query over exactly the ownership tree that was instrumented.
+import Compiler.Analysis (allocation_evidence)
+import Compiler.Explain (
+  SelfHosted, Site, Report, Attempt, explain, report_json, with_profile
+)
+import Compiler.Profile (product_bytes)
+import Compiler.Ownership (ownership, at_site, NoParent, DeadAfter, Retained)
+import Data.List (map, sort_by, zip, reverse, foldl)
+import Json (Json, JObj, JArr, JStr, JInt, JNull, JBool, decode, encode)
+
+let visit_limit = 100000
+
+fn field(j, k) =
+  let JObj(xs) = j else JNull
+  match assoc_get(xs, k) of
+    None => JNull
+    Some(x) => x
+
+fn validate_owner(name, tree) =
+  let JStr(owner) = field(tree, "function") else Err("missing owner")
+  let JStr(schema) = field(tree, "format") else Err("missing format")
+  if owner == name && schema == "prism-ownership-body/1" then
+    Ok(())
+  else
+    Err("different ownership projection")
+
+fn checked(doc, tree) =
+  let JStr(name) = field(doc, "function") else Err("missing function")
+  let JStr(origin) = field(doc, "origin") else Err("missing origin")
+  let JStr(unit) = field(tree, "unit") else Err("missing unit")
+  validate_owner(name, tree)?
+  let r = explain(SelfHosted, name, origin, field(tree, "body"), unit)
+  let JStr(subject) = field(doc, "subject") else Err("missing subject")
+  if r.truncated || subject /= r.subject then
+    Err("stale or incomplete ownership tree")
+  else
+    Ok(r)
+
+fn measured(report : Report, profile, build) =
+  match profile of
+    None => Ok(report)
+    Some(raw) =>
+      let Ok(doc) = decode(raw) else Err("invalid profile")
+      let JStr(name) = field(doc, "function")
+      else
+        Err("missing profile function")
+      let JStr(backend) = field(doc, "backend")
+      else
+        Err("missing profile backend")
+      if encode(field(doc, "build")) /= encode(build) then
+        Err("different compiler or build inputs")
+      elif name /= report.function || backend /= report.backend then
+        Err("wrong profile target")
+      else
+        with_profile(report, raw)
+
+fn detail(s : Site) =
+  match s.observed of
+    None => (-1, JNull, "unmeasured")
+    Some(c) =>
+      let amount = product_bytes(s.words, c.fresh)
+      let kind =
+        if s.outcome /= Attempt then
+          "static_refusal"
+        elif c.misses > 0 then
+          "runtime_uniqueness_miss"
+        else
+          "reuse_hit"
+      (amount, JInt(amount), kind)
+
+fn render(live, item : (Site, (Json, Json))) =
+  let (s, (site, point)) = item
+  let JStr(path) = field(point, "site") else Err("missing ownership site")
+  if path /= s.path then
+    Err("different site order")
+  else
+    let evidence = at_site(live, path)?
+    let (amount, cost, kind) = detail(s)
+    let retention =
+      match evidence of
+        NoParent => JNull
+        DeadAfter => JObj([("live_after", JBool(false))])
+        Retained(w) =>
+          JObj([
+              ("live_after", JBool(true)),
+              ("local", JStr(w.name)),
+              ("use", JStr(w.path)),
+            ])
+    let row = JObj([
+        ("site", JStr(path)),
+        ("origin", field(point, "origin")),
+        ("origin_id", field(point, "origin_id")),
+        ("outcome", field(site, "outcome")),
+        ("reason", field(site, "reason")),
+        ("observed", field(site, "observed")),
+        ("fresh_bytes", cost),
+        ("classification", JStr(kind)),
+        ("parent", retention),
+      ])
+    Ok((amount, row))
+
+fn add(live, acc, item) =
+  let rows = acc?
+  let pair = render(live, item)?
+  Ok(pair :: rows)
+
+-- | Verify the report against the supplied projection and optional
+-- measurements. Keep unobserved sites separate from measured zeroes.
+pub fn investigate(raw, projection, profile : Option(String)) =
+  let (doc, points, build) = allocation_evidence(raw)?
+  let Ok(tree) = decode(projection) else Err("invalid ownership tree")
+  let r = checked(doc, tree)?
+  let actual = measured(r, profile, build)?
+  if report_json(actual) /= encode(doc) then
+    Err("allocation evidence disagrees")
+  else
+    rank(actual, tree, doc, points)
+
+fn rank(actual : Report, tree, doc, points) =
+  let JArr(sites) = field(doc, "sites") else Err("missing sites")
+  let live = ownership(field(tree, "body"), visit_limit)?
+  let items = zip(actual.sites, zip(sites, points))
+  let rows = foldl(\(acc, item) -> add(live, acc, item), Ok([]), items)?
+  let ranked = sort_by(\(a, b) -> cmp(fst(b), fst(a)), reverse(rows))
+  Ok(encode(JObj([
+      ("function", JStr(actual.function)),
+      ("subject", JStr(actual.subject)),
+      ("sites", JArr(map(snd, ranked))),
+    ])))

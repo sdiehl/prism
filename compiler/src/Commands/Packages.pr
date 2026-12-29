@@ -1,0 +1,204 @@
+import Cli (
+  Command, Tree, arg_str, pure_p, arg_str_default, opt_str, opt_int, switch,
+  build2, build4, ap_p, map_p
+)
+import Tool.Config (configure)
+import Tool.Vendor (add_package, vendor, export_source)
+import Tool.Packages (init_package, why_package)
+import Tool.World (check_world, accept_usage)
+import Tool.Registry (publish_source, audit_registry)
+import Data.Foldable (all)
+import Tool.Library (project_units)
+import Driver.Source (with_target)
+import Driver.Request (CheckOutput)
+import Driver.Worker (artifact_within)
+import Data.List (map)
+import Commands.Arguments (leaf)
+import Commands.Context (package_query, package_action, bundle)
+
+-- | Arguments for packages commands.
+pub type PackagesRequest
+  = Configure(String, String, Int, Bool)
+  | VendorPackage(String, String)
+  | ExportPackage(String, String)
+  | PublishPackage(String, String, String, String)
+  | AuditPackage(Bool)
+  | CheckWorld(String, (Bool, Bool, Bool, String))
+  | AcceptUsage(String)
+  | InitPackage
+  | WhyPackage(String)
+  | AddPackage(String)
+
+let config_budget = 1000000
+
+fn evaluation(s) =
+  \(f) -> \(n) -> \(j) -> Configure(s, if f == "check" then "" else f, n, j)
+
+-- | Parse config commands.
+pub fn config_commands(lift, json) =
+  let selector = arg_str("FILE[:DEF]", "Configuration entry (default config)")
+  let check =
+    build2(\(s) -> \(j) -> Configure(s, "check", 0, j), selector, json)
+  let evaluate = build4(
+      evaluation,
+      selector,
+      opt_str("format", "", "FORMAT", "wire or json", "wire"),
+      opt_int("max-steps", "", "N", "Evaluation budget", config_budget),
+      json,
+    )
+  Command {
+    name = "config",
+    about = "Check or evaluate pure configurations",
+    body = Tree([
+        leaf(lift, "check", "Validate without evaluating", check),
+        leaf(lift, "eval", "Write the encoded value to stdout", evaluate),
+      ])
+  }
+
+fn publish_request(file) =
+  \(tag) -> \(name) -> \(origin) -> PublishPackage(file, tag, name, origin)
+
+fn world_request(path, json) =
+  \(strict) -> \(usage) -> \(baseline) -> CheckWorld(path, (json, strict, usage, baseline))
+
+-- | Parse package commands.
+pub fn package_commands(lift) =
+  Command {
+    name = "pkg",
+    about = "Manage packages",
+    body = Tree([
+        leaf(
+            lift,
+            "add",
+            "Pin a digest or signed release and vendor its closure",
+            map_p(
+                AddPackage,
+                arg_str("TARGET", "Content digest or signed ORIGIN@TAG"),
+              ),
+          ),
+        leaf(
+            lift,
+            "vendor",
+            "Pin a local package or restore its bundles",
+            build2(
+                \(n) -> \(d) -> VendorPackage(n, d),
+                arg_str("NAME", "Package name"),
+                arg_str_default("DIR", "Local package", ""),
+              ),
+          ),
+        leaf(
+            lift,
+            "export",
+            "Export a checked namespace",
+            build2(
+                \(f) -> \(d) -> ExportPackage(f, d),
+                arg_str("FILE", "Source file"),
+                opt_str("out", "o", "DIR", "Destination", "target/export"),
+              ),
+          ),
+        leaf(
+            lift,
+            "accept-usage",
+            "Refresh the checked usage summary",
+            map_p(
+                AcceptUsage,
+                arg_str_default("PATH", "Package or source", "."),
+              ),
+          ),
+        leaf(
+            lift,
+            "check-world",
+            "Compare checked package namespaces and public API",
+            ap_p(
+                build4(
+                    \(path) -> \(json) -> world_request(path, json),
+                    arg_str_default(
+                        "PATH",
+                        "Package or directory of packages",
+                        "packages",
+                      ),
+                    switch("json", "", "Emit a machine-readable report"),
+                    switch("strict", "", "Fail on incompatibilities"),
+                    switch(
+                        "strict-usage",
+                        "",
+                        "Include usage drift in strict mode",
+                      ),
+                  ),
+                opt_str("baseline", "", "BASELINE", "Previous JSON report", ""),
+              ),
+          ),
+        leaf(
+            lift,
+            "publish",
+            "Publish a signed source bundle in the local store",
+            build4(
+                publish_request,
+                arg_str("FILE", "Source or project"),
+                opt_str("tag", "", "TAG", "Release tag", ""),
+                opt_str("name", "", "NAME", "Module name", ""),
+                opt_str("origin", "", "ORIGIN", "Publisher identity", ""),
+              ),
+          ),
+        leaf(
+            lift,
+            "audit",
+            "Verify the local package index, objects and transparency log",
+            map_p(
+                AuditPackage,
+                switch(
+                    "allow-unsigned",
+                    "",
+                    "Accept an unsigned development index",
+                  ),
+              ),
+          ),
+        leaf(
+            lift,
+            "init",
+            "Create a package interactively",
+            pure_p(InitPackage),
+          ),
+        leaf(
+            lift,
+            "why",
+            "Explain a locked dependency",
+            map_p(WhyPackage, arg_str("TARGET", "Name or digest")),
+          ),
+      ])
+  }
+
+fn export_file(file, dir) =
+  let semantic = bundle(file)?
+  export_source(file, dir, semantic)
+
+fn publish_package(file, tag, name, origin) =
+  if tag == "" then
+    Err("publication requires --tag")
+  else
+    with_target(file) fn(worker, lib, entry, roots)
+      let raw = read_file(entry)
+      let units = project_units(entry, raw, roots)?
+      let _checked = artifact_within(worker, CheckOutput, entry, lib, roots)?
+      let unchanged = map(\(u) -> read_file(u.file) == u.raw, units)
+      if all(\(same) -> same, unchanged) then
+        publish_source((entry, raw), tag, name, origin, units)
+      else
+        Err("dependency changed during publication")
+
+-- | Run a parsed packages command.
+pub fn execute_packages(request : PackagesRequest) =
+  match request of
+    AddPackage(spec) => package_action(\() -> add_package(spec))
+    Configure(selector, format, budget, machine) =>
+      configure(selector, format, budget, machine)
+    VendorPackage(name, dir) => package_action(\() -> vendor(name, dir))
+    ExportPackage(file, dir) => export_file(file, dir)
+    CheckWorld(file, flags) =>
+      package_query(\(w, l) -> check_world(w, l, file, flags))
+    AcceptUsage(file) => package_query(\(w, l) -> accept_usage(w, l, file))
+    AuditPackage(allow) => audit_registry(allow)
+    PublishPackage(file, tag, name, origin) =>
+      publish_package(file, tag, name, origin)
+    InitPackage => init_package()
+    WhyPackage(package_key) => why_package(package_key)

@@ -1,0 +1,112 @@
+import Compiler.Ownership (ownership, at_site, Retained, DeadAfter, Witness)
+import Json (JObj, JArr, JStr, JInt)
+import Compiler.Liveness (
+  Block, Live, analyze, aliases, usage, LastUse, AliasLive, LiveOut, Unused
+)
+import Data.List (range, append)
+import Data.Foldable (all, elem)
+import Data.Map (map_lookup)
+import Test (expect, expect_equal)
+
+fn node(block, next, reads, writes) =
+  Block { id = block, next = next, reads = reads, writes = writes }
+
+let fuel = 100
+
+let cycle =
+  [node(0, [1, 2], [5], []), node(1, [0], [6], [5]), node(2, [], [7], [])]
+
+test fn loop_law() =
+  let Ok(rows) = analyze(cycle, fuel) else fail()
+  let Some(start) = map_lookup(0, rows) else fail()
+  expect_equal([5, 6, 7], start.before)
+  expect_equal([6, 7], start.after)
+  expect_equal(Ok(LastUse), usage(rows, aliases([]), 0, 5))
+  expect_equal(Ok(LiveOut), usage(rows, aliases([]), 1, 6))
+  expect_equal(Ok(Unused), usage(rows, aliases([]), 2, 6))
+  expect(is_err(usage(rows, aliases([]), 4, 6)), "missing block")
+
+test fn alias_law() =
+  let Ok(rows) = analyze(cycle, fuel) else fail()
+  let links = aliases([(8, 5), (7, 8), (8, 6)])
+  expect_equal(Ok(AliasLive(6)), usage(rows, links, 0, 5))
+  expect_equal(Ok(LastUse), usage(rows, links, 2, 7))
+  expect(is_err(analyze(cycle, 1)), "incomplete")
+
+test fn buffer_alias() =
+  let store = node(0, [1], [5], [6])
+  let exit = node(1, [], [6, 7], [])
+  let Ok(rows) = analyze([store, exit], fuel) else fail()
+  expect_equal(Ok(LastUse), usage(rows, aliases([]), 0, 5))
+  expect_equal(Ok(AliasLive(7)), usage(rows, aliases([(5, 7)]), 0, 5))
+  expect_equal(Ok(Unused), usage(rows, aliases([]), 0, 7))
+
+-- Exhaust both possible edges and the read/write flags of each block.
+-- A simple path from either block has at most one hop to another read.
+fn bit(code : Int, i : Int) = code / 2 ^ i % 2 == 1
+
+fn present(flag, n) =
+  if flag then
+    [n]
+  else
+    []
+
+fn tiny(block : Int, code : Int) =
+  let edges = append(present(bit(code, 0), 0), present(bit(code, 1), 1))
+  node(block, edges, present(bit(code, 2), 0), present(bit(code, 3), 0))
+
+fn reads(b : Block) = elem(0, b.reads)
+
+fn needed(a : Block, b : Block) =
+  reads(a) || not(elem(0, a.writes)) && elem(b.id, a.next) && reads(b)
+
+fn agrees(rows : Map(Int, Live), a : Block, b : Block) =
+  let Some(r) = map_lookup(a.id, rows) else false
+  let out =
+    elem(a.id, a.next) && needed(a, b) || elem(b.id, a.next) && needed(b, a)
+  r.before == present(needed(a, b), 0)
+    && r.after == present(out, 0)
+    && r.last == present(reads(a) && not(out), 0)
+
+fn sample(i) =
+  let a = tiny(0, i % 16)
+  let b = tiny(1, i / 16)
+  let Ok(rows) = analyze([a, b], fuel) else false
+  agrees(rows, a, b) && agrees(rows, b, a)
+
+test fn exhaustive_pairs() =
+  expect(all(sample, range(0, 256)), "two-block path oracle")
+
+fn var_ref(x) = JObj([("Var", JStr(x))])
+
+fn yield_value(v) = JObj([("Return", v)])
+
+fn bind_value(x, v, rest) =
+  JObj([("Bind", JArr([yield_value(v), JStr(x), rest]))])
+
+fn inspect_parent(body) =
+  let pat = JObj([("Ctor", JArr([JStr("tag 1"), JArr([])]))])
+  let arms = JArr([JArr([pat, body])])
+  JObj([("Case", JArr([var_ref("x"), arms]))])
+
+let product = JObj([("Ctor", JArr([JStr("tag 0"), JInt(0), JArr([])]))])
+
+test fn later_alias_read() =
+  let body = bind_value(
+      "y",
+      var_ref("x"),
+      bind_value("z", product, yield_value(var_ref("y"))),
+    )
+  let Ok(o) = ownership(inspect_parent(body), fuel) else fail()
+  let expected = Witness { name = "y", path = "root/arm0/rest/rest" }
+  expect_equal(Ok(Retained(expected)), at_site(o, "root/arm0/rest/first/0"))
+
+test fn other_branch_and_shadow() =
+  let yes = bind_value("x", product, yield_value(var_ref("x")))
+  let body =
+    JObj([("If", JArr([var_ref("b"), yes, yield_value(var_ref("x"))]))])
+  let Ok(o) = ownership(inspect_parent(body), fuel) else fail()
+  expect_equal(Ok(DeadAfter), at_site(o, "root/arm0/then/first/0"))
+  expect(is_err(at_site(o, "root/missing")), "missing action")
+  expect(is_err(ownership(inspect_parent(body), 1)), "incomplete")
+  expect(is_err(ownership(JStr("future"), fuel)), "unknown action")

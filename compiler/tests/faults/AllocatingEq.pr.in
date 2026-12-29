@@ -1,0 +1,8 @@
+type T = Wrap(Int)
+
+instance eqT : Eq(T)
+  fn eq(a, b) = length([a, b]) == 2
+
+fn f(a : T, b : T) : Bool @ noalloc = a == b
+
+fn main() = println(f(Wrap(1), Wrap(2)))

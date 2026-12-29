@@ -1,0 +1,77 @@
+-- | Diagnostic history is never an input to inference. Read snapshots through
+-- the fallible filesystem interface because eviction can race any lookup.
+import Common.Content (digest)
+import Data.List (map, filter, foldl)
+import Data.String (ends_with)
+import Filesystem (run_filesystem, read_text, inspect, list_dir, File, Entry)
+import Json (JObj, JStr, JInt, JArr, JNull, encode, decode)
+import Path (path, join, relative)
+import Tool.Atomic (publish_text)
+import Tool.Evidence (field)
+import Tool.Host (utility)
+
+let schema = "prism.checked-reuse/1"
+
+-- | Missing, unreadable and malformed files all permit recompilation.
+pub fn read_snapshot(file) =
+  let Ok(p) = path(file) else None
+  run_filesystem() fn
+    match inspect(p) of
+      Some(info) if info.kind == File =>
+        match read_text(p) of
+          Ok(s) => Some(s)
+          Err(_) => None
+      _ => None
+
+fn history(dir : String, file) =
+  let Ok(cwd) = utility("/bin/pwd", ["-P"]) else None
+  let key = digest(encode(JArr([JStr(cwd), JStr(file)])))
+  Some("{dir}/reuse-{key}.json")
+
+-- | Record a single complete worker observation, even when modules race.
+pub fn record_reuse(dir, file, text, modules, graph) =
+  let Some(dest) = history(dir, file) else ()
+  let report = JObj([
+      ("schema", JStr(schema)),
+      ("entry", JStr(file)),
+      ("source", JStr(digest(text))),
+      ("modules", JArr(modules)),
+      ("graph", JStr(graph)),
+    ])
+  let _saved = publish_text(dest, encode(report))
+  ()
+
+fn last(dir, file) =
+  let Some(dest) = history(dir, file) else JNull
+  let Some(text) = read_snapshot(dest) else JNull
+  let Ok(doc) = decode(text) else JNull
+  match (field(doc, "schema"), field(doc, "entry")) of
+    (JStr(v), JStr(f)) if v == schema && f == file => doc
+    _ => JNull
+
+fn usage(dir, suffix) =
+  let Ok(p) = path(dir) else None
+  run_filesystem() fn
+    let Ok(entries) = list_dir(p) else None
+    let sizes = map(
+        \(e : Entry) -> match inspect(join(p, relative([e.name]))) of { Some(i) if i.kind == File => i.size, _ => 0 },
+        filter(
+            \(e : Entry) -> e.kind == File && ends_with(suffix, e.name),
+            entries,
+          ),
+      )
+    Some(foldl(\(n, size) -> n + size, 0, sizes))
+
+fn space(dir, suffix) =
+  match usage(dir, suffix) of
+    Some(n) => JInt(n)
+    None => JNull
+
+-- | Measure only published snapshots. Ignore abandoned staging directories.
+pub fn reuse_report(dir : String, file) =
+  JObj([
+      ("last_worker", last(dir, file)),
+      ("project_bytes", space(dir, ".core")),
+      ("graph_bytes", space(dir, ".graph")),
+      ("library_bytes", space("{dir}/std", ".core")),
+    ])

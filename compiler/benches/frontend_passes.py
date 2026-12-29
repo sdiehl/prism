@@ -95,34 +95,52 @@ FIELDS = ("cells", "allocated_bytes", "rc_inc", "rc_dec")
 
 
 def instrument(src, dest, driver=False):
-    names = labels(driver)
+    instrument_phases(src, dest, labels(driver), DRIVER if driver else BOUNDARIES,
+                      [] if driver else TRANSITIONS)
+
+
+def instrument_phases(src, dest, names, boundaries, transitions, *, groups=False):
     points = defaultdict(list)
-    for name, fn in (DRIVER if driver else BOUNDARIES):
+    for name, fn in boundaries:
         points[fn].append(("mark", name, len(points[fn]) + 1))
-    for name, fn, allowed in ([] if driver else TRANSITIONS):
+    for name, fn, allowed in transitions:
         mask = sum(1 << names.index(key) for key in allowed)
         points[fn].append(("transition", name, mask))
     if len(names) > 63:
         raise ValueError("phase mask overflow")
     points = {"prismfn_" + fn.replace(".", "Zd"): actions for fn, actions in points.items()}
+    # Current compilers check methods and audit the prelude after solving
+    # the last group. Older frozen sources only expose emit_project.
+    stop = "finish_project" if "prismfn_InferZdProjectZdfinish_project" in points else "emit_project"
+    markers = {"prismfn_InferZdProjectZdcheck_group": "%arg1",
+               f"prismfn_InferZdProjectZd{stop}": "0"} if groups else {}
     pending = []
+    marker = None
     with src.open() as inp, dest.open("w") as out:
         for line in inp:
             if line.startswith("define "):
                 symbol = line.split("@", 1)[1].split("(", 1)[0]
                 pending = points.pop(symbol, [])
+                marker = markers.pop(symbol, None)
+                if marker == "%arg1" and "i64 %arg1," not in line:
+                    raise ValueError("unexpected check_group signature")
             out.write(line)
+            if marker and line.strip() == "entry:":
+                out.write(f"  call void @frontend_group(i64 {marker})\n")
+                marker = None
             if pending and line.strip() == "entry:":
                 for action, name, argument in pending:
                     index = names.index(name)
                     out.write(f"  call void @frontend_{action}(i64 {index}, i64 {argument})\n")
                 pending = []
-            if pending and line.startswith("}"):
+            if (pending or marker) and line.startswith("}"):
                 raise ValueError(f"unsupported body for {symbol}")
         out.write("declare void @frontend_mark(i64, i64)\n"
                   "declare void @frontend_transition(i64, i64)\n")
-    if points:
-        raise ValueError(f"missing frontend functions {list(points)}")
+        if groups:
+            out.write("declare void @frontend_group(i64)\n")
+    if points or markers:
+        raise ValueError(f"missing frontend functions {[*points, *markers]}")
 
 
 def build(stage, runtime, folder, cc, timed, tool):

@@ -38,9 +38,12 @@ def exercise(image, directory):
         assert data["stopped_at"] == stop, data
         assert (data["previous"] == data["current"]) == (decision == "hit")
         assert before == {p.name: p.read_bytes() for p in cache.glob("*")}
+        deps = data["dependencies"]
+        assert deps["schema"] == "prism.dependencies/1"
+        return deps["units"]
 
     def core():
-        result = run("dump", "core")
+        result = run("dump", "core", "--json")
         assert result.returncode == 0 and result.stdout, result
         return result.stdout
 
@@ -52,12 +55,19 @@ def exercise(image, directory):
     original = "fn private_value() = 42\npub fn answer() = private_value()\n"
     leaf.write_text(original)
     check("full cold")
-    why("hit", [])
+    original_units = why("hit", [])
+    assert all(u["action"] == "reuse-check" for u in original_units.values())
     first = core()
     check("hit")
     edited = original.replace("42", "43")
     leaf.write_text(edited)
-    why("unchanged interfaces Leaf", ["Leaf", "Middle", "Main"], "Leaf")
+    units = why("unchanged interfaces Leaf", ["Leaf", "Middle", "Main"], "Leaf")
+    assert units["Leaf"]["action"] == "check"
+    assert units["Middle"]["action"] == units["Main"]["action"] == "reuse-check"
+    before, = original_units["Middle"]["imports"]
+    after, = units["Middle"]["imports"]
+    assert before["interface"] and before["interface"] == after["interface"]
+    assert before["body"] != after["body"] == units["Leaf"]["source"]
     check("unchanged interfaces Leaf")
     block = edited.replace("= 43", "=\n  let x = 43\n  x")
     leaf.write_text(block)
@@ -84,6 +94,9 @@ def exercise(image, directory):
     main.write_text("import Middle (value)\nfn main() = value()\n")
     check("unchanged interfaces Main")
     leaf.write_text(original.replace("42", "true"))
+    units = why("full interface changed Leaf", ["Leaf", "Middle", "Main"])
+    assert all(u["action"] == "check" for u in units.values())
+    assert units["Leaf"]["interface"] != original_units["Leaf"]["interface"]
     check("full interface changed Leaf")
     check("hit")
     # The consumer still returns Int after Leaf changes type. The entry
@@ -91,7 +104,9 @@ def exercise(image, directory):
     middle.write_text("import Leaf (answer)\npub fn value() = let x = answer() in 7\n")
     check("full interface changed Middle")
     leaf.write_text(original)
-    why("interface changed Leaf, stopped at Middle", ["Leaf", "Middle", "Main"], "Middle")
+    units = why("interface changed Leaf, stopped at Middle", ["Leaf", "Middle", "Main"], "Middle")
+    assert units["Leaf"]["action"] == units["Middle"]["action"] == "check"
+    assert units["Main"]["action"] == "reuse-check"
     check("interface changed Leaf, stopped at Middle")
     check("hit")
     leaf.write_text(edited)

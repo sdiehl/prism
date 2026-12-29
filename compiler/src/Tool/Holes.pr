@@ -1,4 +1,5 @@
 -- | Bounded expression generation and source-preserving hole replacement.
+import Driver.Request (CheckEdit)
 import Syntax.Ast (..)
 import Syntax.Parse (parse_source)
 import Syntax.Source (line_col)
@@ -116,7 +117,7 @@ fn recheck(ctx : Context, temp, input) =
       ctx.worker,
       (ctx.file, ctx.lib, ctx.roots),
       temp,
-      "check-candidate",
+      CheckEdit,
     )
 
 fn verified(

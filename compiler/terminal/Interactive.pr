@@ -24,7 +24,7 @@ import Filesystem (read_text, run_filesystem)
 import Tool.Execution (scratch, launch)
 import Tool.Host (setting, c_compiler)
 import Tool.Package (on_disk, sources_near, folder)
-import Main (prepare_session)
+import Driver.Repl (prepare_session)
 import Infer.Coverage (
   Report, LiveBinding, LiveContext, SessionValue, EmitMachine, SessionCore,
   CheckOnly, Interfaces

@@ -11,7 +11,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 from archive import digest, TARGETS
-from seed import STANDARD
+from seed import RELEASE_ROOT
 
 
 def verify(dist, stage, version, target):
@@ -23,7 +23,7 @@ def verify(dist, stage, version, target):
     if (receipt["compiler"], receipt["backend"], receipt["core_opt"], receipt["backend_opt"]) != (
             version, "llvm", 2, 2):
         raise ValueError("wrong version or compiler settings")
-    if receipt["stdlib"] != STANDARD or not receipt["sections"]["removed_symbols"]:
+    if receipt["stdlib"] != RELEASE_ROOT or not receipt["sections"]["removed_symbols"]:
         raise ValueError("wrong library or missing section elimination evidence")
     name = f"prism-{version}-{target}"
     archive = dist / f"{name}.tar.gz"
@@ -62,7 +62,7 @@ def verify(dist, stage, version, target):
         if stage:
             stage.mkdir(parents=True, exist_ok=True)
             shutil.copy2(binary, stage / "prism")
-            (stage / "stdlib-merkle-root.txt").write_text(STANDARD + "\n")
+            (stage / "stdlib-merkle-root.txt").write_text(RELEASE_ROOT + "\n")
     print(expected, end="")
 
 

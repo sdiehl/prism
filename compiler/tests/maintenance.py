@@ -22,6 +22,12 @@ def exercise(image, root):
             raise AssertionError((args, p.returncode, p.stdout[:300], p.stderr[:500]))
         return p.stdout
 
+    host = image / "bin/store-host"
+    if not host.is_file():
+        host = root / "bin/store-host"
+        host.parent.mkdir()
+        host.symlink_to(image / "bin/prism")
+
     # Refusal must precede publication, including journal removal.
     link = root / "linked-parent"
     link.symlink_to(store, target_is_directory=True)
@@ -30,7 +36,7 @@ def exercise(image, root):
     dest = store / "existing"
     dest.write_bytes(b"old")
     for args in (["replace", stage, link / dest.name], ["forget", link / dest.name]):
-        result = subprocess.run([image / "bin/store-host", *args], capture_output=True)
+        result = subprocess.run([host, *args], capture_output=True)
         assert result.returncode == 1 and dest.read_bytes() == b"old"
         assert stage.read_bytes() == b"new"
     dest.unlink()
@@ -58,6 +64,15 @@ def exercise(image, root):
     os.utime(stale, (1, 1))
     assert b"would remove 1 query bindings, 1 objects, 1 metadata" in run("store", "gc", "--dry-run")
     assert dead.exists() and stale.exists()
+    partial = store / "index/.tmp.txn..abcdefgh/value"
+    partial.parent.mkdir()
+    partial.write_bytes(b"interrupted")
+    run("store", "gc", "--dry-run")
+    assert partial.read_bytes() == b"interrupted"
+    unexpected = partial.with_name("unknown")
+    unexpected.touch()
+    run("store", "gc", fails=True)
+    unexpected.unlink()
     journal = store / "index/pending-test"
     journal.touch()
     run("store", "gc", fails=True)
@@ -130,7 +145,12 @@ def exercise(image, root):
     graph = json.loads((root / doc).read_bytes())
     # Relocation is transparent, but a same-length stdlib change invalidates the graph.
     lib = root / "relocated"
-    shutil.copytree(image / "lib", lib)
+    if (image / "lib").is_dir():
+        shutil.copytree(image / "lib", lib)
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import seed
+        seed.sources("lib", lib, release=True)
     env["PRISM_LIB"] = str(lib) + "/"
     run("docs", source.name, "-o", "docs", "--verify-manifest")
     unit = lib / "std/Data/List.pr"
@@ -222,7 +242,11 @@ entry = "src/Main.pr"
     config.write_text(template.format("app") + '\n[dependencies]\ndep = { path = "dep" }\n')
     run("pkg", "vendor", "dep", cwd=toml)
     assert "prism-core-hash-v2:" in config.read_text()
-    std = (image / "lib/compiler.lock").read_text().splitlines()[1].split("\t")[-1]
+    std = (toml / "prism.lock").read_text().splitlines()[1].split("\t")[-1]
+    receipt = image / "build.json"
+    if receipt.is_file():
+        info = json.loads(receipt.read_text())
+        assert std == info.get("abi", info.get("stdlib"))
     if std == "66386c40e7bccbe5838b68726b91afe2eb7416edb1d68ca76b3794b4c78e4a50":
         assert "a0e523fafaea8768f72ab1986203a2deb9c0032a5c94b7775ddd81d87fa23375" in config.read_text()
 

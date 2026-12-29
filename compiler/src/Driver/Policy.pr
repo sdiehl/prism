@@ -17,6 +17,13 @@ pub type Route = Stepwise | Fast | Bounded deriving (Eq)
 -- | A policy crosses the frontend boundary as an explicit argument.
 pub type Policy = Policy { level: Level, general: Bool, backend: String }
 
+-- | Independent opt-in directories for checked declarations and native code.
+pub type BuildCache = BuildCache { core: String, objects: String, groups: String }
+
+-- | Disable reuse at every compilation stage.
+pub let uncached_build : BuildCache =
+  BuildCache { core = "", objects = "", groups = "" }
+
 -- | A custom plan crosses the same worker boundary as a numbered level.
 -- The first field controls the late lowering passes. The remaining fields
 -- describe the exact early sequence, including repeated simplification.

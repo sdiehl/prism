@@ -2,8 +2,12 @@
 -- Specialize unused ambient row tails to empty at this closed module boundary.
 import Control.Fresh (Fresh, fresh)
 import Core (..)
+import Core.Template (Receipt, Captured, Replayed, variants, restore)
+import Control.Writer (Writer, tell)
+import Infer.CheckedEvidence (measured)
+import Infer.CheckedImport (Replay, restore_function)
 import Elaborate.Session (snapshot)
-import Core.Display (session_core)
+import Core.Display (session_core, file_core)
 import Infer.IntegerRange (fits_signed, fits_unsigned)
 import Core.EffectTrace (trace_effect)
 import Driver.Policy (Raw)
@@ -18,14 +22,16 @@ import Data.Map (
 import Data.Set (set_member, set_from_list)
 import Elaborate.Traverse (Traversal, visit_call, traversal_functions)
 import Data.Name (bound_name, name_id)
-import Core.Wire (check_fragment, document, checked_document, verify_module)
+import Core.Wire (
+  check_fragment, document, checked_document, verify_module, verified_entries
+)
 import Execution.Report (observation, run_example, step_ruler, timeline)
 import Infer.Coverage (
   ReportMode, Identify, SemanticIndex, SemanticBundle, TraceEffect,
   CoreCoverage, EmitTrace, EmitPlan, EmitOptimized, EmitNative, EmitMachine,
   LiveContext, AllocationSites, SessionCore, SessionValue, EmitSelected,
-  EmitConfig, ConfigProfile, ConfigRefusal, ObserveEntry, EmitHir, EmitBrowser,
-  RunExample, StepRuler, Timeline
+  EmitReadable, EmitConfig, ConfigProfile, ConfigRefusal, ObserveEntry, EmitHir,
+  EmitBrowser, RunExample, StepRuler, Timeline
 )
 import Driver.Configure (
   config_steps, config_entry, projection, profile_result, profile_fault
@@ -37,7 +43,7 @@ import Driver.Native (
 import Optimize.Trace (trace_documents, optimized_document)
 import Data.List (..)
 import Data.Foldable (length, any, elem)
-import Data.String (ends_with, str_slice)
+import Data.String (contains, ends_with, str_slice)
 import Infer.Environment (
   CtorInfo, EnvEntry, BValue, Global, Goal, scope_items, loop_break_op,
   loop_continue_op
@@ -69,13 +75,14 @@ import Infer.HIR (
 )
 import Elaborate.Types (
   checked_term, variables, effect_row, core_type, instantiation, value_rows,
-  call_arguments, least_rows, respelled, layout, layouts, variant_named,
-  bound_at
+  call_arguments, least_rows, respelled, layout, layouts, layouts_named,
+  variant_named, bound_at
 )
 import Elaborate.Pattern (Matrix, compile_match)
 import Infer.Instance (Inferred, parents)
 import Common.Refusal (
-  Refusal, attempt, refuse, or_reject, invariant, unsupported_at
+  Refusal, capture_problem, attempt, refuse, or_reject, invariant,
+  unsupported_at
 )
 import Reports.Problem (owner_of, located, Site)
 import Core.Contracts (runtime_index)
@@ -153,6 +160,12 @@ fn header(rules : List(Rule), found : CheckedBody) : Header ! {Refusal} =
       \(id) -> elem(id, used),
       map(\(b) -> name_id(bound_name(b)), scheme.rowvars),
     )
+  let groups =
+    match info.qualified of
+      [] => []
+      goals =>
+        let items = scope_items(input.scope)
+        map(\(g) -> evidence_needs(rules, items, g), goals)
   Header {
     scope = input.scope,
     row = filter(
@@ -161,11 +174,12 @@ fn header(rules : List(Rule), found : CheckedBody) : Header ! {Refusal} =
       ),
     rows = rows,
     predicates = info.qualified,
-    needs = evidence_needs(rules, scope_items(input.scope), info.qualified),
-    groups = map(
-        \(g) -> evidence_needs(rules, scope_items(input.scope), [g]),
-        info.qualified,
-      ),
+    needs = match groups of {
+      [] => [],
+      [single] => single,
+      _ => unique_needs(flatten(groups))
+    },
+    groups = groups,
     key = d.name,
     name = name,
     params = params,
@@ -200,7 +214,8 @@ fn superclasses(
   key : String
 ) : List(String) =
   match parents(items, key) of
-    [] => concat_map(\(i) -> imported_parents(rules, key, i), items)
+    [] if contains(".", key) =>
+      concat_map(\(i) -> imported_parents(rules, key, i), items)
     found => found
 
 fn qualified_class(rules : List(Rule), prefix : String, p : String) : String =
@@ -212,12 +227,13 @@ fn qualified_class(rules : List(Rule), prefix : String, p : String) : String =
 fn evidence_needs(
   rules : List(Rule),
   items : List(Item),
-  goals : List(Goal)
+  goal : Goal
 ) : List(Need) ! {Refusal} =
-  let needs = concat_map(
-      \(g) -> concat_map(\(e) -> obligations(rules, e), entailed(rules, items, g)),
-      goals,
+  unique_needs(
+      concat_map(\(e) -> obligations(rules, e), entailed(rules, items, goal)),
     )
+
+fn unique_needs(needs : List(Need)) =
   foldr(
       \(n, rest) -> Cons(n, filter(\(other) -> not(n == other), rest)),
       [],
@@ -261,37 +277,10 @@ fn local_in(
         local_in(rest, key)
 
 fn primitive(site : Site, symbol : String) : IntOp ! {Refusal} =
-  if symbol == "+" then
-    IntAdd
-  elif symbol == "-" then
-    IntSub
-  elif symbol == "*" then
-    IntMul
-  elif symbol == "/" then
-    IntDiv
-  elif symbol == "%" then
-    IntRem
+  let Some(op) = primitive_operator(symbol)
   else
-    let Some(op) = integer_comparison(symbol)
-    else
-      unsupported_at(site, "unsupported Core operator {symbol}")
-    op
-
-fn integer_comparison(symbol : String) : Option(IntOp) =
-  if symbol == "/=" then
-    Some(IntNe)
-  elif symbol == ">" then
-    Some(IntGt)
-  elif symbol == ">=" then
-    Some(IntGe)
-  elif symbol == "<=" then
-    Some(IntLe)
-  elif symbol == "==" then
-    Some(IntEq)
-  elif symbol == "<" then
-    Some(IntLt)
-  else
-    None
+    unsupported_at(site, "unsupported Core operator {symbol}")
+  op
 
 fn binary(site : Site, op : IntOp, vs : List(Value)) : Comp ! {Refusal} =
   match vs of
@@ -742,7 +731,7 @@ fn record_variant(
   ty : CoreType
 ) : (Variant, List(CoreType)) ! {Refusal} =
   let TData(owner, ts) = ty else unsupported_at(site, "expected a record")
-  let [d] = filter(\(d) -> d.name == owner, data)
+  let [d] = layouts_named(data, owner)
   else
     unsupported_at(site, "missing record {owner}")
   let [v] = d.variants else unsupported_at(site, "ambiguous projection {owner}")
@@ -1466,6 +1455,8 @@ fn lower_control(
     _ => unsupported_at(ctx.site, "unsupported Core expression")
 
 type BodyScope = BodyScope {
+  templates: Map(String, Option(String)),
+  layouts: Map((String, String), Variant),
   slots: Map(String, CoreSignature),
   preserve_result: Bool,
   display_result: Bool,
@@ -1643,7 +1634,7 @@ pub fn elaborate_module(
   input : ModuleInput,
   mode : ReportMode,
   live : Option(LiveContext)
-) : (String, List(CoreFn)) ! {Fresh, Refusal} =
+) : (String, List(CoreFn)) ! {Fresh, Refusal, Writer((String, Receipt))} =
   let every = append(input.implementations, input.methods)
   let implementations = map(\(m) -> widened(every, m), input.implementations)
   let methods = map(\(m) -> widened(every, m), input.methods)
@@ -1668,7 +1659,7 @@ fn lowered(
   input : ModuleInput,
   mode : ReportMode,
   live : Option(LiveContext)
-) : (String, List(CoreFn)) ! {Fresh, Refusal} =
+) : (String, List(CoreFn)) ! {Fresh, Refusal, Writer((String, Receipt))} =
   let ops = input.ops
   let wired = unshadowed(input)
   let items = input.items
@@ -1710,6 +1701,8 @@ fn lowered(
     let fs = reverse(headers)
     let scope =
       BodyScope {
+        templates = map_empty,
+        layouts = map_empty,
         slots = map_empty,
         preserve_result = false,
         display_result = false,
@@ -2118,8 +2111,9 @@ fn provider(
 fn link_methods(
   callers : List((CoreFn, Span)),
   pending : List((String, Provider)),
+  restored : Map(String, Replay),
   scope : BodyScope
-) : List((CoreFn, Span)) ! {Fresh, Refusal} =
+) : List((CoreFn, Span)) ! {Fresh, Refusal, Writer((String, Receipt))} =
   let names =
     set_from_list(concat_map(\(p) -> direct_calls(fst(p).body), callers))
   let (used, rest) = partition(\(p) -> set_member(fst(p), names), pending)
@@ -2127,10 +2121,10 @@ fn link_methods(
     callers
   else
     let entries = map(
-        \(p) -> match snd(p) of { Generated(s) => derive_body(s, scope.rules), Handwritten(h) => function_body(scope, h) },
+        \(p) -> match snd(p) of { Generated(s) => derive_body(s, scope.rules), Handwritten(h) => materialize(scope, restored, map_empty, h) },
         used,
       )
-    append(callers, link_methods(entries, rest, scope))
+    append(callers, link_methods(entries, rest, restored, scope))
 
 -- Core retains the constructor but erases the newtype distinction.
 fn transparent_constructor(site : (String, Item)) =
@@ -2192,11 +2186,39 @@ fn module_rules(input : ModuleInput) =
     with_visitors(append(found, declared_rules(found, input)), visitors)
   (data, rules, implementations, specs, visitors, pending)
 
+fn materialize(scope, restored, retained, h : Header) =
+  match map_lookup(h.name, restored) of
+    Some(saved) => (restore_function(saved), h.decl.span)
+    _ =>
+      match map_lookup(h.name, retained) of
+        Some(body) => (body, h.decl.span)
+        None => cached_function(scope, h)
+
+fn cached_function(scope : BodyScope, h : Header) =
+  match map_lookup(h.name, scope.templates) of
+    Some(previous) if is_nil(h.needs) && is_nil(h.variables) && is_nil(h.rows) && is_nil(h.row) && not(scope.tracing) =>
+      match previous of
+        Some(text) =>
+          match (restore(text, h.name, h.params, h.result, scope.layouts)) of
+            Some(f) =>
+              tell((h.name, Replayed))
+              (f, h.decl.span)
+            None => function_body(scope, h)
+        None =>
+          let (result, first, draws) =
+            measured(\() -> capture_problem(\() -> function_body(scope, h)))
+          match result of
+            Err(fault) => refuse(fault)
+            Ok(pair) =>
+              tell((h.name, Captured(first, draws)))
+              pair
+    _ => function_body(scope, h)
+
 fn emit_module(
   input : ModuleInput,
   mode : ReportMode,
   live : Option(LiveContext)
-) : (String, List(CoreFn)) ! {Fresh, Refusal} =
+) : (String, List(CoreFn)) ! {Fresh, Refusal, Writer((String, Receipt))} =
   let ops = input.ops
   let (data, rules, implementations, specs, visitors, pending) =
     module_rules(input)
@@ -2215,13 +2237,15 @@ fn emit_module(
       None => (map_empty, map_empty)
   let scope =
     BodyScope {
+      templates = input.templates,
+      layouts = if input.capture then variants(data) else map_empty,
       slots = slots,
       preserve_result = mode == ObserveEntry
         || mode == RunExample
         || mode == SessionValue
         || mode == SessionCore(true),
       display_result = mode == EmitBrowser,
-      tracing = match mode of { AllocationSites(_, _) => true, _ => false },
+      tracing = match mode of { AllocationSites(_, _, _) => true, _ => false },
       methods = method_index(rules),
       visitors = visitors,
       ops = ops,
@@ -2231,10 +2255,7 @@ fn emit_module(
       runtime = runtime_index()
     }
   let entries = append(
-      map(
-          \(f) -> match map_lookup(f.name, retained) of { Some(body) => (body, f.decl.span), None => function_body(scope, f) },
-          fs,
-        ),
+      map(\(h) -> materialize(scope, input.restored, retained, h), fs),
       append(derived, concat_map(traversal_functions, visitors)),
     )
   let helpers =
@@ -2245,12 +2266,22 @@ fn emit_module(
     )
   let functions =
     index_headers(fs, index_headers(imports, index_headers(helpers, map_empty)))
-  let linked =
-    link_methods(entries, candidates, { scope | functions = functions })
+  let linked = link_methods(
+      entries,
+      candidates,
+      input.restored,
+      { scope | functions = functions },
+    )
   let program = link_loops(linked)
   let headers = append(fs, imports)
   let obligations = map(\(h : Header) -> (h.name, h.needs), headers)
   let resolved = resolve_visitors(program, obligations, visitors)
+  let captured =
+    if input.capture then
+      -- Include library bodies reached by the linker, before loop and visitor rewrites.
+      map(fst, linked)
+    else
+      []
   match mode of
     SessionCore(expression) =>
       let functions = map(fst, resolved)
@@ -2265,8 +2296,8 @@ fn emit_module(
         match live of
           Some(state) => snapshot(data, slots, state.values, resolved)
           None => resolved
-      (output_module(input, mode, data, closed, headers), [])
-    _ => (output_module(input, mode, data, resolved, headers), [])
+      (output_module(input, mode, data, closed, headers), captured)
+    _ => (output_module(input, mode, data, resolved, headers), captured)
 
 fn link_loops(linked : List((CoreFn, Span))) =
   let loops = concat_map(
@@ -2320,11 +2351,14 @@ fn output_module(
       pass_documents(ops, data, program, level, compare)
     EmitTrace => trace_documents(ops, data, program)
     EmitOptimized => optimized_document(ops, data, program)
+    EmitReadable(level) =>
+      let checked = selected_core(level, data, program)
+      file_core(map(fst, verified_entries(checked)))
     EmitSelected(level) =>
       checked_document(ops, data, selected_core(level, data, program))
-    AllocationSites(level, route) =>
+    AllocationSites(level, route, sources) =>
       native_module(
-          (level, route, true, true),
+          (level, route, true, sources),
           cell_names(input),
           ops,
           data,
@@ -2341,7 +2375,7 @@ fn output_module(
         )
     EmitNative(level, route, save) =>
       native_module(
-          (level, route, save, false),
+          (level, route, save, None),
           cell_names(input),
           ops,
           data,

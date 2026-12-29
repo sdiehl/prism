@@ -1,0 +1,176 @@
+import Cli (
+  arg_str, arg_str_default, opt_str, switch, build2, build3, build4, map_p
+)
+import Tool.World (summary)
+import Reports.Problem (problem)
+import Reports.Render (render_problem)
+import Tool.Host (remove_tree)
+import Tool.Package (build_directory)
+import Driver.Source (frontend, with_target)
+import Driver.Build (requested_build)
+import Driver.Request (
+  At, MachineCode, LoweredOutput, CoreOutput, ReadableCoreOutput
+)
+import Driver.Policy (Policy, BuildCache)
+import Backend.Cross (Cross)
+import Machine.Pipeline (machine_text)
+import Commands.Arguments (leaf, settings, generator)
+import Commands.Context (package_action)
+import Commands.Watch (watchable)
+
+-- | Arguments for build commands.
+pub type BuildRequest
+  = Build(String, String, Result(Policy, String), ((Bool, Bool, String), Cross), BuildCache)
+  | CleanBuild(String)
+  | Dump(String, String, Result(Policy, String), Bool)
+
+fn build_request(s) = \(o) -> \(l) -> \(k) -> Build(s, o, l, fst(k), snd(k))
+
+fn build_options(file, out, level, general) =
+  let save =
+    switch("save-temps", "", "Retain LLVM intermediates or the native object")
+  build4(
+      build_request,
+      file,
+      out,
+      settings(level, general, "2"),
+      build3(
+          \(flags) -> \(cross) -> \(dir) -> ((flags, cross), dir),
+          build3(
+              \(s) -> \(j) -> \(b) -> (s, j, b),
+              save,
+              switch("json", "", "Emit build diagnostics as JSON"),
+              generator(),
+            ),
+          build2(
+              \(t) -> \(r) -> Cross { triple = t, sysroot = r },
+              opt_str(
+                  "target",
+                  "",
+                  "TRIPLE",
+                  "Cross-compile with LLVM (x86_64-linux-gnu, aarch64-linux-gnu or x86_64-apple-macosx13)",
+                  "",
+                ),
+              opt_str(
+                  "sysroot",
+                  "",
+                  "DIR",
+                  "Target C library and headers (default zig for Linux, the SDK for macOS)",
+                  "",
+                ),
+            ),
+          build3(
+              \(core) -> \(objects) -> \(groups) -> BuildCache { core = core, objects = objects, groups = groups },
+              opt_str(
+                  "reuse-core",
+                  "",
+                  "DIR",
+                  "Reuse checked imports in DIR (experimental)",
+                  "",
+                ),
+              opt_str(
+                  "reuse-objects",
+                  "",
+                  "D",
+                  "Reuse native leaf objects in directory D (experimental)",
+                  "",
+                ),
+              opt_str(
+                  "reuse-groups",
+                  "",
+                  "D",
+                  "Reuse optimized and owned functions in directory D (experimental)",
+                  "",
+                ),
+            ),
+        ),
+    )
+
+fn dump(phase, source, opts : Policy, json) =
+  let general = opts.general
+  let lowered = At(LoweredOutput(general), opts.level, false)
+  match phase of
+    _ if phase == "core" && general => Err("--general applies after Core")
+    _ if phase == "core" =>
+      let output =
+        if json then
+          CoreOutput
+        else
+          ReadableCoreOutput
+      frontend(source, At(output, opts.level, false))
+    _ if json => Err("--json applies only to dump core")
+    _ if phase == "usage-summary" || phase == "usage-summary-md" || phase == "usage-summary-json" =>
+      with_target(source) fn(worker, lib, entry, roots)
+        summary(worker, lib, entry, roots, phase)
+    _ if phase == "lowered" => frontend(source, lowered)
+    _ if phase == "machine" =>
+      let text = frontend(source, lowered)?
+      machine_text(text)
+    _ if phase == "llvm" =>
+      frontend(source, At(MachineCode(general, false), opts.level, false))
+    _ => Err("Codegen Error[E7403]: dump: unknown phase {phase}")
+
+fn finish_json(result, json) =
+  if json then
+    match result of
+      Err(msg) =>
+        println(render_problem(problem("build", msg), [], true))
+        exit(1)
+      Ok(_) => println("[]")
+  result
+
+fn clean_build(start) =
+  let dest = package_action(\() -> build_directory(start))?
+  if file_exists(dest) then
+    remove_tree(dest)?
+    println("removed {dest}")
+    Ok(())
+  else
+    println("nothing to clean ({dest} absent)")
+    Ok(())
+
+-- | Parse build command.
+pub fn build_command(lift, file, level, general) =
+  let out = build2(
+      \(long) -> \(short) -> if long == "" then short else long,
+      opt_str("out", "", "PATH", "Executable path", ""),
+      opt_str("output", "o", "PATH", "Executable path", "a.out"),
+    )
+  let build_parser = build_options(file, out, level, general)
+  leaf(lift, "build", "Build a native executable", watchable(build_parser))
+
+fn dump_request(phase) =
+  \(file) -> \(selection) -> \(json) -> Dump(phase, file, selection, json)
+
+-- | Parse dump command.
+pub fn dump_command(lift, file, selection) =
+  let phase = arg_str("PHASE", "core, lowered, machine or llvm")
+  let json = switch("json", "", "Emit the typed Core token stream (core only)")
+  let dump_parser = build4(dump_request, phase, file, selection, json)
+  leaf(lift, "dump", "Print a compiler artifact", dump_parser)
+
+-- | Parse clean command.
+pub fn clean_command(lift) =
+  leaf(
+      lift,
+      "clean",
+      "Remove the package build directory",
+      map_p(CleanBuild, arg_str_default("DIR", "Package directory", ".")),
+    )
+
+-- | Run a parsed build command.
+pub fn execute_build(request : BuildRequest) =
+  match request of
+    CleanBuild(start) => clean_build(start)
+    Dump(phase, source, selection, json) =>
+      let opts = selection?
+      let output = dump(phase, source, opts, json)?
+      print(output)
+      Ok(())
+    Build(source, out, level, flags, cache) =>
+      let result =
+        match level of
+          Err(msg) => Err(msg)
+          Ok(chosen) => requested_build(source, out, chosen, flags, cache)
+      let ((_, json, _), _) = flags
+      finish_json(result, json)

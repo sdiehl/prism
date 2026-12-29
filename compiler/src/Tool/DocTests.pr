@@ -1,5 +1,6 @@
 -- | Run doc-comment examples in the bounded Core evaluator. Keep the raw
 -- comment lines until an explicit acceptance updates an output fence.
+import Driver.Request (DocsOutput)
 import Tool.Library (Library, Source)
 import Tool.Execution (scratch)
 import Tool.Atomic (publish_text)
@@ -82,11 +83,7 @@ fn example(
   write_file(file, "{implicit}{header}\n{source}\n")?
   let negative = elem("compile_fail", flags)
   let run = executable && not(negative || elem("no_run", flags))
-  let mode =
-    if run then
-      "doc-run"
-    else
-      "doc-check"
+  let mode = DocsOutput(run)
   match artifact_within(lib.worker, mode, file, lib.lib, lib.roots) of
     Err(msg) if negative && contains("error[", msg) && not(contains("missing module", msg)) =>
       Ok(None)

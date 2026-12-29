@@ -1,0 +1,12 @@
+ok
+ok
+[custom, custom] : List(Paint)
+[custom, custom] : List(Paint)
+41 : Int
+ok
+42 : Int
+"word" : String
+"word" : String
+"word" : String
+<function> : (Int) -> Int
+42 : Int

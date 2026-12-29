@@ -1,0 +1,115 @@
+-- | Cache the library fixed point and the dependency order together.
+-- The driver pins imports, interfaces, instances, prelude and library files.
+-- A project body may change, so check its resolved outgoing edges as well.
+import Common.Content (digest)
+import Common.Refusal (attempt, reject)
+import Data.Foldable (length, any)
+import Data.List (map, is_nil, flatten)
+import Data.Map (map_from_list, map_lookup, map_size, map_to_list)
+import Data.Set (set_from_list, set_to_list, set_size)
+import Infer.Declaration (components)
+import Syntax.Ast (Decl)
+import Json (Json, JArr, JStr, JInt, JBool, encode, decode)
+
+-- | Resolved dependency order and reachable library and prelude declarations.
+pub type Plan = Plan {
+  key: String,
+  called: Map(String, Unit),
+  used: Map(String, Unit),
+  library: Map(String, List(Int)),
+  world: Map(String, Unit),
+  prelude: Map(String, Unit),
+  wrapped: Bool,
+  groups: List(List(String))
+}
+
+fn names(ns) = JArr(map(JStr, ns))
+
+-- | Include every root, even functions with no outgoing edges. The
+-- adjacency list keeps source order and the original resolved names.
+pub fn topology(roots : List((String, List(String))), methods) =
+  digest(encode(JArr([
+      names(methods),
+      JArr(map(\(p) -> JArr([JStr(fst(p)), names(snd(p))]), roots)),
+    ])))
+
+-- | Serialize the plan with deterministic ordering for name sets.
+pub fn packet(plan : Plan) =
+  encode(JArr([
+      JStr(plan.key),
+      names(set_to_list(plan.called)),
+      names(set_to_list(plan.used)),
+      JArr(
+          map(
+              \((path, counts)) -> JArr([JStr(path), JArr(map(JInt, counts))]),
+              map_to_list(plan.library),
+            ),
+        ),
+      names(set_to_list(plan.world)),
+      names(set_to_list(plan.prelude)),
+      JBool(plan.wrapped),
+      JArr(map(names, plan.groups)),
+    ]))
+
+fn read_names(j : Json) =
+  let JArr(xs) = j else reject("expected graph names")
+  map(
+      \(v) -> match v of { JStr(n) => n, _ => reject("invalid graph name") },
+      xs,
+    )
+
+fn read_module(row) =
+  let JArr([JStr(path), JArr(counts)]) = row else reject("invalid library plan")
+  let draws = map(
+      \(n) -> match n of { JInt(i) if i >= 0 => i, _ => reject("invalid binder count") },
+      counts,
+    )
+  (path, draws)
+
+-- | Decode a saved plan, treating malformed data as a cache miss.
+pub fn unpack(text) =
+  let Ok(JArr([JStr(key), called, used, JArr(modules), world, prelude, JBool(wrapped), JArr(groups)])) =
+    decode(text)
+  else
+    None
+  let Ok(plan) = attempt(
+      \() -> Plan { key = key, called = set_from_list(read_names(called)), used = set_from_list(read_names(used)), library = map_from_list(map(read_module, modules)), world = set_from_list(read_names(world)), prelude = set_from_list(read_names(prelude)), wrapped = wrapped, groups = map(read_names, groups) },
+    )
+  else
+    None
+  Some(plan)
+
+-- Never restore a declaration or its binders from this graph. Require a
+-- permutation of the current declarations, with no missing or empty groups.
+fn rebound(ds : List((Decl, Bool)), groups : List(List(String))) =
+  let index = map_from_list(map(\(p) -> (fst(p).name, p), ds))
+  let keys = flatten(groups)
+  if (map_size(index) /= length(ds)
+      || length(keys) /= map_size(index)
+      || set_size(set_from_list(keys)) /= length(keys)
+      || any(is_nil, groups)) then
+    None
+  else
+    let Ok(rows) = attempt(
+        \() -> map(\(group) -> map(\(n) -> match map_lookup(n, index) of { Some(p) => p, None => reject("missing graph member") }, group), groups),
+      )
+    else
+      None
+    Some(rows)
+
+-- | World wrapping can introduce a new edge even with unchanged imports.
+pub fn ordered(ds, wrapped, plan : Option(Plan)) =
+  match plan of
+    None => (components(ds), None)
+    Some(p) =>
+      let previous =
+        if p.wrapped == wrapped then
+          rebound(ds, p.groups)
+        else
+          None
+      match previous of
+        Some(groups) => (groups, Some((true, p)))
+        None =>
+          let groups = components(ds)
+          let keys = map(\(g) -> map(\(pair) -> fst(pair).name, g), groups)
+          (groups, Some((false, { p | wrapped = wrapped, groups = keys })))

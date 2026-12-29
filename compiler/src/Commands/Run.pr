@@ -1,0 +1,416 @@
+import Cli (Command, Tree, arg_str, opt_str, switch, build2, build3, build4)
+import Tool.Atomic (publish_text)
+import Tool.Lineage (run_graph)
+import Tool.Execution (launch, scratch, launch_example)
+import Tool.Holes (deferred_target)
+import Tool.Console (display_steps)
+import Tool.Checkpoint (
+  Session, cut_target, suspend_run, resume_run, show_ruler, live_run
+)
+import Tool.Debugger (debug_log, replay_output)
+import Tool.Recorded (replay_legacy, legacy_file, migrate_legacy)
+import Tool.Host (matching, setting)
+import Tool.Package (Target)
+import Driver.Source (with_target)
+import Driver.Build (build, runtime_path, emit_program, build_at)
+import Driver.Request (CoreOutput, StepsOutput)
+import Driver.Policy (Policy, Standard, Raw)
+import Data.String (str_slice)
+import Data.List (partition, map, sort_by, is_nil)
+import Commands.Arguments (leaf, generator)
+import Commands.Context (bundle_for)
+
+-- | Arguments for run commands.
+pub type RunRequest
+  = Examples(String, Result(Policy, String), Playback, List(String), String)
+  | RunProgram(String, Result(Policy, String), Playback, List(String))
+  | LiveRun(String)
+  | MigrateRun(String, String, String)
+  | ConsoleRun(String, Bool, Bool)
+  | PauseRun(String, (String, String, String), String)
+  | ResumeRun(String, String)
+
+fn run_request(source, extra) =
+  \(opts) -> \(mode) -> \(flags) -> example_request(source, opts, mode, extra, flags)
+
+fn recording_request(backend) =
+  \(trace) -> \(journal) -> \(lineage) -> recording(backend, trace, journal, lineage)
+
+type Playback
+  = PlainRun(String)
+  | RecordRun(String, String, String)
+  | DurableRun(String, String)
+  | Deferred(Playback)
+  | InvalidRun(String)
+  | ReplayRun(String, String, Bool)
+
+fn recording(backend, trace, journal, lineage) =
+  if journal /= "" && trace /= "" then
+    InvalidRun("--durable conflicts with --record")
+  elif lineage /= "" && trace == "" then
+    InvalidRun("--lineage requires --record")
+  elif lineage /= "" && lineage == trace then
+    InvalidRun("expected a fresh lineage path")
+  elif journal /= "" then
+    DurableRun(backend, journal)
+  elif trace == "" then
+    PlainRun(backend)
+  else
+    RecordRun(backend, trace, lineage)
+
+-- | Parse run command.
+pub fn run_command(lift, file, selection, extra) =
+  let recording_options = build4(
+      recording_request,
+      generator(),
+      opt_str("record", "", "TRACE", "Create a private execution trace", ""),
+      opt_str(
+          "durable",
+          "",
+          "LOG",
+          "Resume a private native observation log",
+          "",
+        ),
+      opt_str("lineage", "", "PATH", "Write the recorded run graph", ""),
+    )
+  let mode = build2(
+      \(m) -> \(d) -> if d then Deferred(m) else m,
+      recording_options,
+      switch("defer-holes", "", "Fault on reaching a typed hole"),
+    )
+  leaf(
+      lift,
+      "run",
+      "Build and run a native program",
+      build4(
+          \(source) -> run_request(source, extra),
+          file,
+          selection,
+          mode,
+          build2(
+              \(every) -> \(input) -> (every, input),
+              switch(
+                  "examples",
+                  "",
+                  "Run all examples in FILE (default examples/)",
+                ),
+              opt_str(
+                  "stdin",
+                  "",
+                  "POLICY",
+                  "Example input: fixture or empty",
+                  "",
+                ),
+            ),
+        ),
+    )
+
+fn example_request(source, opts, mode, argv, flags) =
+  let (every, input) = flags
+  if every || input /= "" then
+    Examples(
+        if every then if source == "" then "examples" else source else "",
+        opts,
+        mode,
+        argv,
+        input,
+      )
+  else
+    RunProgram(source, opts, mode, argv)
+
+fn playback_request(debug) =
+  \(s) -> \(o) -> \(b) -> replay_request(s, o, b, debug)
+
+fn replay_request(s, o, b, debug) =
+  \(t) -> RunProgram(s, o, ReplayRun(b, t, debug), [])
+
+-- | Parse exec command.
+pub fn exec_command(lift, file, selection) =
+  let trace = arg_str("TRACE", "Recorded execution")
+  let playback = \(debug) -> build4(playback_request(debug), file, selection, generator(), trace)
+  let stop = build3(
+      \(s) -> \(f) -> \(op) -> (s, f, op),
+      opt_str("at", "", "STEP", "Pause before the next step", ""),
+      opt_str("at-call", "", "DEF[:K]", "Pause on entry to a definition", ""),
+      opt_str("at-op", "", "OP[:K]", "Pause before an operation", ""),
+    )
+  let pause = build3(
+      \(f) -> \(at) -> \(out) -> PauseRun(f, at, out),
+      file,
+      stop,
+      opt_str("out", "o", "PATH", "New checkpoint", ""),
+    )
+  let resume_file = build2(
+      \(f) -> \(path) -> ResumeRun(f, path),
+      file,
+      arg_str("SNAPSHOT", "Saved checkpoint"),
+    )
+  Command {
+    name = "exec",
+    about = "Inspect recorded executions",
+    body = Tree([
+        leaf(
+            lift,
+            "interpret",
+            "Evaluate a closed program with the Core console",
+            build2(
+                \(f) -> \(live) -> if live then LiveRun(f) else ConsoleRun(f, false, false),
+                file,
+                switch(
+                    "live",
+                    "",
+                    "Allow console input, filesystem access, environment, clocks and randomness",
+                  ),
+              ),
+          ),
+        leaf(
+            lift,
+            "steps",
+            "Show console observations and Core step numbers",
+            build2(
+                \(f) -> \(j) -> ConsoleRun(f, true, j),
+                file,
+                switch("json", "", "Print the step ruler as JSON"),
+              ),
+          ),
+        leaf(
+            lift,
+            "replay",
+            "Replay without repeating external effects",
+            playback(false),
+          ),
+        leaf(
+            lift,
+            "debug",
+            "Step through a verified recording",
+            playback(true),
+          ),
+        leaf(
+            lift,
+            "migrate",
+            "Validate a legacy durable log and write a new native journal",
+            build3(
+                \(f) -> \(log) -> \(dest) -> MigrateRun(f, log, dest),
+                file,
+                trace,
+                opt_str("out", "o", "PATH", "New durable journal", ""),
+              ),
+          ),
+        leaf(
+            lift,
+            "suspend",
+            "Pause a Core program at a named cut or step",
+            pause,
+          ),
+        leaf(lift, "resume", "Resume a Core checkpoint", resume_file),
+      ])
+  }
+
+-- Pin verified Core before optimization. Neither route nor register
+-- allocation participates in the identity of a recorded program.
+fn trace_identity(source) =
+  let lib = setting("PRISM_LIB", "{getenv("PRISM_HOME")}/lib")
+  let lock = "{lib}/compiler.lock"
+  if not(file_exists(lock)) then
+    Err("E7501: missing library pin")
+  else
+    let core = emit_program(
+        source,
+        CoreOutput,
+        Policy { level = Raw, general = false, backend = "0" },
+      )?
+    Ok(
+        blake3(
+            "prism.trace.program/1\n{blake3(core)}\n{blake3(read_file(lock))}",
+          ),
+      )
+
+fn traced_program(source, opts, binary, request, argv) =
+  let (backend, mode, trace) = request
+  if (backend /= "llvm"
+      && backend /= "native"
+      && backend /= "native-stack"
+      && backend /= "native-scan") then
+    Err("E7501: unsupported replay backend")
+  else
+    let identity = trace_identity(source)?
+    let runtime = "{runtime_path()}/replay"
+    let result =
+      build_at(source, binary, opts, (false, false, backend), runtime)
+    match result of
+      Err(msg) =>
+        Err("E7501: unsupported operation or missing trace runtime\n{msg}")
+      Ok(_) => launch(binary, mode :: trace :: identity :: argv)
+
+-- | Validate a recorded execution for lineage verification.
+pub fn replay_check(source, trace) =
+  scratch() fn(dir)
+    let log = "{dir}/events"
+    let opts = Policy { level = Standard, general = false, backend = "0" }
+    let status = traced_program((source, None), opts, "{dir}/program", ("llvm", "debug", trace), [
+        log,
+      ])?
+    if status == 0 then
+      replay_output(log)
+    else
+      Err("replay failed")
+
+fn native_program(
+  input : (String, Option(Target)),
+  opts : Policy,
+  mode : Playback,
+  argv : List(String),
+  dir : String
+) : Result(Int, String) ! {Console, Env, FileSystem, IO} =
+  let source = fst(input)
+  let binary = "{dir}/program"
+  match mode of
+    PlainRun(backend) =>
+      build_at(input, binary, opts, (false, false, backend), runtime_path())?
+      launch(binary, argv)
+    InvalidRun(msg) => Err(msg)
+    Deferred(inner) =>
+      let (aim, warnings) = with_target(source, \(_worker, lib, f, rs) -> deferred_target(f, rs, lib))?
+      let _warnings = map(\(msg) -> eprintln(msg), warnings)
+      native_program((source, Some(aim)), opts, inner, argv, dir)
+    DurableRun(backend, journal) =>
+      traced_program(input, opts, binary, (backend, "durable", journal), argv)
+    RecordRun(backend, trace, lineage) =>
+      if lineage /= "" && file_exists(lineage) then
+        Err("refusing to overwrite {lineage}")
+      else
+        let projection = "{dir}/stdout"
+        let (verb, words) =
+          if lineage == "" then
+            ("record", argv)
+          else
+            ("record-graph", projection :: argv)
+        let status = traced_program(input, opts, binary, (backend, verb, trace), words)?
+        finish_recording(source, (lineage, projection, trace), argv, status)
+    ReplayRun(backend, trace, debug) =>
+      if not(file_exists(trace)) then
+        Err("E7501: missing trace")
+      elif legacy_file(trace) then
+        let _played = session_command(source, dir, Legacy(trace, debug))?
+        Ok(0)
+      elif debug then
+        let log = "{dir}/events"
+        let status = traced_program(input, opts, binary, (backend, "debug", trace), [log])?
+        if status == 0 then
+          debug_log(log)
+        else
+          Ok(status)
+      else
+        traced_program(input, opts, binary, (backend, "replay", trace), [])
+
+fn finish_recording(source, files : (String, String, String), argv, status) =
+  let (lineage, projection, trace) = files
+  if lineage == "" then
+    Ok(status)
+  elif file_exists(lineage) then
+    Err("refusing to overwrite {lineage}")
+  elif not(file_exists(projection) && file_exists(trace)) then
+    Err("incomplete lineage recording")
+  else
+    let graph = run_graph(source, trace, lineage, argv, read_file_bytes(projection))?
+    publish_text(lineage, graph)?
+    Ok(status)
+
+type Control
+  = Pause((String, String, String), String)
+  | ContinueFile(String)
+  | Live
+  | Ruler(Bool)
+  | Legacy(String, Bool)
+
+fn session_command(source, dir, control) =
+  let session = with_target(
+      source,
+      \(worker, lib, entry, roots) -> Ok(Session(dir, worker, (entry, lib, roots))),
+    )?
+  match control of
+    Pause((step, name, op), file) =>
+      let cut = cut_target(step, name, op)?
+      suspend_run(session, cut, file)
+    ContinueFile(file) => resume_run(session, file)
+    Live => live_run(session)
+    Ruler(json) => show_ruler(session, json)
+    Legacy(file, debug) =>
+      replay_legacy(session, file, debug)?
+      Ok(0)
+
+fn controlled(source, control) =
+  let status = scratch(\(dir) -> session_command(source, dir, control))?
+  if status /= 0 then
+    exit(status)
+  Ok(())
+
+fn run_examples(root, selection, mode, argv, input) =
+  let opts = selection?
+  let PlainRun(backend) = mode else Err("cannot record an example suite")
+  if root == "" then
+    Err("--stdin requires --examples")
+  elif not(is_nil(argv)) then
+    Err("unexpected program arguments for --examples")
+  elif input /= "" && input /= "empty" && input /= "fixture" then
+    Err("expected fixture or empty")
+  else
+    run_example_files(root, opts, backend, input)
+
+fn run_example_files(root, opts, backend, input) =
+  let paths = matching(root, "**/*.pr")?
+  if is_nil(paths) then
+    Err("no examples under {root}")
+  else
+    let results = map(
+        \(path) -> scratch(\(dir) -> run_example(path, opts, backend, input, dir)),
+        sort_by(cmp, paths),
+      )
+    let (failures, _) =
+      partition(\(r) -> match r of { Err(_) => true, _ => false }, results)
+    match failures of
+      Err(msg) :: _ => Err(msg)
+      _ => Ok(())
+
+fn run_example(path : String, opts, backend, input, dir : String) =
+  println("running {path}")
+  let stem = str_slice(path, 0, byte_len(path) - byte_len(".pr"))
+  let fixture = "{stem}.in"
+  let binary = "{dir}/program"
+  build(path, binary, opts, (false, false, backend))?
+  launch_example(
+      binary,
+      if input /= "empty" && file_exists(fixture) then fixture else "/dev/null",
+    )
+
+fn run_native(source, selection, mode, argv) =
+  let opts = selection?
+  let status = scratch(\(dir) -> native_program((source, None), opts, mode, argv, dir))?
+  if status /= 0 then
+    exit(status)
+  Ok(())
+
+-- | Run a parsed run command.
+pub fn execute_run(request : RunRequest) =
+  match request of
+    Examples(root, selection, mode, argv, input) =>
+      run_examples(root, selection, mode, argv, input)
+    RunProgram(source, selection, mode, argv) =>
+      run_native(source, selection, mode, argv)
+    PauseRun(source, at, file) => controlled(source, Pause(at, file))
+    ResumeRun(source, file) => controlled(source, ContinueFile(file))
+    MigrateRun(source, file, dest) =>
+      let identity = trace_identity((source, None))?
+      scratch() fn(dir)
+        with_target(source) fn(worker, lib, entry, roots)
+          migrate_legacy(
+              Session(dir, worker, (entry, lib, roots)),
+              file,
+              dest,
+              identity,
+            )
+    LiveRun(source) => controlled(source, Live)
+    ConsoleRun(source, true, json) => controlled(source, Ruler(json))
+    ConsoleRun(source, ruler, json) =>
+      let text = bundle_for(source, StepsOutput)?
+      display_steps(text, ruler, json)

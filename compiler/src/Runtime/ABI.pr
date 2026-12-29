@@ -1,6 +1,12 @@
 -- | Runtime prototypes for the native word ABI.
 import Data.List (flatten, replicate)
 
+-- | Borrow an Int and return its low machine word.
+pub let int_word_symbol = "prism_int_word"
+
+-- | Order two canonical Ints without promoting either operand.
+pub let int_compare_symbol = "prism_int_compare"
+
 let nullary = 0
 
 let unary = 1
@@ -93,6 +99,8 @@ fn declarations3() : List((String, String, List(String))) =
       words("prism_int_of_i64", unary),
       words("prism_int_of_long", unary),
       words("prism_int_to_float", unary),
+      words(int_word_symbol, unary),
+      words(int_compare_symbol, binary),
       words("prism_int_of_u64", unary),
       ("prism_m_acos", "Double", ["Double"]),
       ("prism_m_asin", "Double", ["Double"]),

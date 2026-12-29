@@ -1,0 +1,102 @@
+import Test (fail_with)
+import Test.Complexity (growth, Flat, Linear, Quadratic, UnknownGrowth)
+import Test.Performance (Budget, Costs, regression, reduce_regression)
+import Test.Differential (Agree, Different, Inconclusive)
+import Test.Reduce (Strategy)
+import Compiler.Profile (rank, counts, Cost)
+import Data.List (map)
+
+fn expect(condition, msg) =
+  if condition then
+    ()
+  else
+    fail_with(msg)
+
+let sizes = [1, 2, 4, 8, 16]
+
+fn classify(f) = growth(map(\(n) -> (n, f(n)), sizes))
+
+test fn growth_laws() =
+  expect(classify(\(_) -> 3) == Flat, "constant")
+  expect(classify(\(n) -> 40 + n * 7) == Linear, "linear")
+  expect(classify(\(n) -> 40 + 600 * n + n * n) == Quadratic, "mixed")
+  expect(classify(\(n) -> n * n * n) == UnknownGrowth, "cubic")
+  expect(growth([(1, 1), (2, 2), (4, 4)]) == UnknownGrowth, "too few points")
+  expect(
+      growth([(1, 1), (2, 2), (3, 4), (8, 8)]) == UnknownGrowth,
+      "bad spacing",
+    )
+  expect(
+      growth([(1, 1), (2, 2), (4, 4), (8, 9), (16, 15)]) == UnknownGrowth,
+      "bad fit",
+    )
+
+let limit = Budget { metric = "instructions", minimum = 5, percent = 20 }
+
+fn compare(a, b) = regression(limit, Costs { baseline = a, candidate = b })
+
+test fn paired_counts() =
+  expect(compare([100], [119]) == Agree, "percent floor")
+  expect(compare([1], [4]) == Agree, "absolute floor")
+  expect(compare([0, 100, 200], [0, 150, 300]) == Agree, "noise")
+  expect(
+      compare([100, 100, 100], [120, 120, 900])
+        == Different("instructions +5 +20%"),
+      "median",
+    )
+  match compare([], []) of
+    Inconclusive(_) => ()
+    _ => fail_with("missing counters")
+  match compare([1], [8, 8]) of
+    Inconclusive(_) => ()
+    _ => fail_with("unpaired counters")
+
+fn previous(n, i) =
+  if i == 0 && n > 0 then
+    Some(n - 1)
+  else
+    None
+
+test fn shrink_cost() =
+  let strategy =
+    Strategy { key = \(n) -> show(n), size = \(n) -> n, child = previous }
+  let run = \(n) -> if n == 6 then Err("wrong output") else Ok(Costs { baseline = [0], candidate = [n] })
+  match reduce_regression(9, limit, 20, strategy, run) of
+    Ok(r) => expect(r.value == 7 && r.unknown == 1, "semantic guard")
+    Err(msg) => fail_with(msg)
+  expect(
+      is_err(reduce_regression(1, limit, 20, strategy, run)),
+      "no initial regression",
+    )
+  expect(
+      is_err(reduce_regression(6, limit, 20, strategy, run)),
+      "blocked initial trial",
+    )
+
+test fn counter_validation() =
+  let line = "prism: 1 cells allocated\n"
+  let report = "{line}prism: 33 cell bytes allocated\nprism: 2 rc increments\nprism: 4 rc decrements\n"
+  expect(is_err(counts(line)), "truncated")
+  expect(is_err(counts("{line}{report}")), "duplicate")
+  match counts(report) of
+    Ok(c) =>
+      expect(
+          c.cells == 1
+            && c.bytes == 33
+            && c.increments == 2
+            && c.decrements == 4,
+          "fields",
+        )
+    Err(msg) => fail_with(msg)
+
+test fn phase_ranking() =
+  let report = "\{\"instructions\":\{\"parse\":2,\"solve\":5\}\}"
+  expect(
+      rank(report, "instructions")
+        == Ok([
+            Cost { phase = "solve", amount = 5 },
+            Cost { phase = "parse", amount = 2 },
+          ]),
+      "ranking",
+    )
+  expect(is_err(rank(report, "seconds")), "unavailable")

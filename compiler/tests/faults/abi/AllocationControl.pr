@@ -1,0 +1,15 @@
+fn less(x : Int, y : Int) : Bool @ noalloc = x < y
+
+fn seed(x : Int) : Unit @ noalloc ! {IO} = srand(x)
+
+fn count(lo : Int, hi : Int, n : Int, acc : Int) : Int ! {IO} =
+  if n == 0 then
+    acc
+  else
+    seed(hi)
+    let inside = less(lo, n) && less(n, hi) && less(lo, hi)
+    count(lo, hi, n - 1, if inside then acc + 1 else acc)
+
+fn main() =
+  let hi = 2 ^ 70
+  println(count(0 - hi, hi, read_int(), 0))

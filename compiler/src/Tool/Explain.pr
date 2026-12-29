@@ -96,7 +96,7 @@ fn entry_for(doc, name) =
         None => name
     _ => name
 
-fn analysis_steps(doc, name, convention) =
+fn analysis_steps(doc, name, convention, sources) =
   let route = field(field(doc, "routes"), name)
   let rows =
     match field(doc, "analysis") of
@@ -110,6 +110,11 @@ fn analysis_steps(doc, name, convention) =
     map_accum(\(before, row) -> fact_step(before, row, key), JNull, rows)
   JObj([
       ("definition", JStr(key)),
+      ("snapshot", sources),
+      (
+          "linked",
+          match rows of { first :: _ if word(first, "pass") == "linked" => field(first, "definitions"), _ => JNull },
+        ),
       ("history", JArr(history)),
       ("lowering", route),
       ("ownership", convention),
@@ -137,7 +142,7 @@ fn program_subject(doc) =
       _ => []
   let program = JObj(
       filter(
-          \(pair) -> fst(pair) /= "analysis" && fst(pair) /= "routes",
+          \(pair) -> fst(pair) /= "analysis" && fst(pair) /= "routes" && fst(pair) /= "snapshot",
           fields,
         ),
     )
@@ -146,12 +151,19 @@ fn program_subject(doc) =
 fn allocation_report(name : String, source : String, capture) =
   let (core, lowered) = unpack_report(capture)?
   let header = packet(core)?
+  let doc = packet(lowered)?
+  let sources = field(doc, "snapshot")
+  let decl = field(field(sources, "declarations"), name)
+  let unit = field(field(sources, "sources"), word(decl, "module"))
+  let file =
+    match field(unit, "file") of
+      JStr(path) => path
+      _ => source
   let span = location(header, name)
   let origin =
     match span of
-      JArr([JInt(lo), JInt(hi)]) => "{source} bytes {lo}..{hi}"
+      JArr([JInt(lo), JInt(hi)]) => "{file} bytes {lo}..{hi}"
       _ => "no source declaration"
-  let doc = packet(lowered)?
   let subject = program_subject(doc)
   let entry = entry_for(doc, name)
   let (inserted, convention) = phase_body(entry, "borrow", lowered)?
@@ -161,7 +173,12 @@ fn allocation_report(name : String, source : String, capture) =
   let report =
     explain(SelfHosted, name, origin, without_origins(reused), subject)
   let passes = ownership_steps((inserted, before), (reused, report), JStr(digest(core)))?
-  Ok((report, subject, span, (passes, analysis_steps(doc, entry, convention))))
+  Ok((
+      report,
+      subject,
+      span,
+      (passes, analysis_steps(doc, entry, convention, sources)),
+    ))
 
 fn ownership_steps(first, second, linked) =
   let (inserted, before) = first

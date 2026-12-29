@@ -1,0 +1,54 @@
+import Tool.Evidence (field)
+import Json (JStr)
+import Tool.Library (library)
+import Tool.Host (setting)
+import Tool.Package (Packages, Target, on_disk, target)
+import Driver.Source (frontend, with_target)
+import Driver.Request (ReportRequest, BundleOutput)
+import Data.String (trim)
+
+-- | Separator in worker check receipts.
+pub let newline_byte = 10
+
+-- | Supply the installed worker and library to a package query.
+pub fn package_query(action) =
+  let home = getenv("PRISM_HOME")
+  action(
+      setting("PRISM_FRONTEND", "{home}/bin/frontend"),
+      setting("PRISM_LIB", "{home}/lib"),
+    )
+
+-- | Recognize a warning in a structured diagnostic.
+pub fn warning_diagnostic(item) =
+  match field(item, "severity") of
+    JStr(kind) => kind == "warning"
+    _ => false
+
+-- | Run a query on the resolved entry and print its answer.
+pub fn diagnose(source, query) =
+  let answer = with_target(source, query)?
+  println(trim(answer))
+  Ok(())
+
+-- | Resolve package operations against the installed worker and library.
+pub fn package_action(action : () -> a ! {Env, FileSystem, IO, Packages}) : a ! {Env, FileSystem, IO} =
+  let home = getenv("PRISM_HOME")
+  on_disk(
+      setting("PRISM_FRONTEND", "{home}/bin/frontend"),
+      setting("PRISM_LIB", "{home}/lib"),
+      action,
+    )
+
+-- | Choose the standard library or the resolved project library.
+pub fn library_for(source, standard, many) =
+  if standard then
+    library(true, Target { entry = "", roots = [] }, false)
+  else
+    let aim = package_action(\() -> target(source))?
+    library(false, aim, many)
+
+-- | Request the source bundle for a project entry.
+pub fn bundle(source : String) = bundle_for(source, BundleOutput)
+
+-- | Request a specific report from the frontend.
+pub fn bundle_for(source, mode) = frontend(source, ReportRequest(mode))

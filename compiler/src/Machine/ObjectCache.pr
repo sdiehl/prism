@@ -1,0 +1,79 @@
+-- | One private, relocatable object for closed native functions. The caller
+-- always verifies the whole machine module before asking for this group.
+import Machine.IR (Function, Block, mentions, successors)
+import Data.List (map, is_nil)
+import Data.String (starts_with)
+import Data.Bytes (read_bytes, bytes_to_string)
+import Json (JArr, JStr, JInt, encode)
+import Tool.Atomic (publish_bytes, publish_text)
+import Tool.Host (ensure_dir)
+
+-- | Location and content key of an independently compiled object.
+pub type Entry = Entry { file: String, key: String }
+
+-- | Keep generated dispatch, closures, calls and references to local data
+-- together in the ordinary object. Calls *to* these leaves are relocations.
+pub fn independent(f : Function) =
+  starts_with("prismfn_", f.name)
+    && f.name /= "prismfn_main"
+    && f.convention.captures == None
+    && is_nil(mentions(f))
+
+-- Closed instructions contain only registers, immediates and opcodes.
+-- Frame arbitrary labels separately from the derived instruction tags.
+fn block_key(b : Block) =
+  JArr([
+      JStr(b.label),
+      JArr(map(\(i) -> JStr(show(i)), b.body)),
+      JStr(show(b.term)),
+      JArr(map(JStr, successors(b.term))),
+    ])
+
+fn function_key(f : Function) =
+  JArr([
+      JStr(f.name),
+      JArr(map(JInt, f.params)),
+      JStr(show(f.convention)),
+      JArr(map(block_key, f.blocks)),
+    ])
+
+-- | Selection is a pure function of the verified bodies, ISA and allocator.
+-- No linker output or runtime archive is cached.
+pub fn entry(dir : String, format : String, scan : Bool, fs) =
+  let compiler = "{getenv("PRISM_HOME")}/bin/compiler"
+  if not(file_exists(compiler)) then
+    None
+  else
+    let binary = read_file_bytes(compiler)
+    if buf_len(binary) == 0 then
+      None
+    else
+      let key = blake3(encode(JArr([
+          JStr("prism.native-leaves/1"),
+          JStr(buf_hash(binary)),
+          JStr(format),
+          JStr(show(scan)),
+          JArr(map(function_key, fs)),
+        ])))
+      Some(Entry { file = "{dir}/{key}.o", key = key })
+
+fn seal(e : Entry, bytes : Buf) = blake3("{e.key}:{buf_hash(bytes)}")
+
+-- | Verify and link the same bytes, even when another writer replaces a file.
+pub fn restore(e : Entry) =
+  let receipt = "{e.file}.seal"
+  if not(file_exists(receipt) && file_exists(e.file)) then
+    None
+  else
+    let Some(expected) = bytes_to_string(read_bytes(receipt)) else None
+    let bytes = read_file_bytes(e.file)
+    if buf_len(bytes) > 0 && seal(e, bytes) == expected then
+      Some(bytes)
+    else
+      None
+
+-- | Publish the object before its verification seal.
+pub fn store(dir, e : Entry, bytes : Buf) =
+  ensure_dir(dir)?
+  publish_bytes(e.file, bytes)?
+  publish_text("{e.file}.seal", seal(e, bytes))

@@ -1,0 +1,22 @@
+[package]
+name = "compiler-profile"
+version = "0.1.0"
+authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+maintainers = ["stephen.m.diehl@gmail.com"]
+license = "MIT"
+description = "Read compiler phase costs and reduce measured performance regressions."
+changes-files = ["../../CHANGELOG.md"]
+license-files = ["../../LICENSE"]
+readme-files = ["README.md"]
+homepage = "https://github.com/sdiehl/prism"
+issues = "https://github.com/sdiehl/prism/issues"
+online-doc = "https://sdiehl.github.io/prism/packages/compiler-profile/index.html"
+repo = "git+https://github.com/sdiehl/prism.git"
+
+[bin]
+entry = "src/Main.pr"
+
+[dependencies]
+compiler-analysis = { path = "../compiler-analysis" }
+compiler-explain = { path = "../compiler-explain" }
+compiler-liveness = { path = "../compiler-liveness" }

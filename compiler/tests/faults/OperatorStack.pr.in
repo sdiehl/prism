@@ -1,0 +1,14 @@
+type T = Wrap(Int)
+
+instance eqT : Eq(T)
+  fn eq(a, b) =
+    match a of
+      Wrap(n) =>
+        if n == 0 then
+          true
+        else
+          not(eq(Wrap(n - 1), b))
+
+fn f(a : T, b : T) : Bool @ bounded_stack = a == b
+
+fn main() = println(f(Wrap(100000000), Wrap(0)))

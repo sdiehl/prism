@@ -177,7 +177,7 @@ def exercise(image, root):
     source.write_text("fn main() = println(arg(0))\n")
     p = run("--opt", "2", "run", "--backend-opt=0", "Main.pr", "--", "--no-inline")
     assert p.stdout == b"--no-inline\n"
-    result = run("--time-compile", "dump", "core", "Main.pr", "--dump-core", "phases",
+    result = run("--time-compile", "dump", "core", "--json", "Main.pr", "--dump-core", "phases",
                  "--passes", "late:Simplify,Inline,Cse", "--no-inline", "--opt-stats", "--verify-opt")
     assert b"verify-opt simplify bounded=" in result.stderr
     assert b"command elapsed" in result.stderr and b"opt simplify" in result.stderr

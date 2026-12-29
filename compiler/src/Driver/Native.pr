@@ -2,7 +2,9 @@
 import Control.Fresh (Fresh)
 import Core (CoreFn, DataDef, Operation)
 import Syntax.Source (Span)
-import Json (encode, Json)
+import Json (encode, Json, JObj)
+import Semantic.Analysis (SourceSnapshot, snapshot_json)
+import Data.Maybe (is_some)
 import Core.Wire (
   Verified, verified_entries, checked_document, verify_module, reverify
 )
@@ -90,7 +92,7 @@ fn select_program(
   audit : Bool
 ) : ((Verified, List(String)), List(Json)) ! {Fresh, Refusal} =
   let original = verify_module(data, entries)
-  let start = snapshot(audit, [], "linked", entries)
+  let start = snapshot(audit, [], "linked", verified_entries(original))
   match level of
     Raw => ((original, []), start)
     _ =>
@@ -135,13 +137,14 @@ fn for_lowering(level, route, chosen) =
 
 -- | Lower exactly the Core that a saved build records.
 pub fn native_module(
-  options : (Level, Route, Bool, Bool),
+  options : (Level, Route, Bool, Option(SourceSnapshot)),
   cells : List(String),
   ops : List(Operation),
   data : List(DataDef),
   entries : List((CoreFn, Span))
 ) : String ! {Fresh, Refusal} =
-  let (level, route, save, audit) = options
+  let (level, route, save, sources) = options
+  let audit = is_some(sources)
   let (chosen, history) = select_program(level, data, entries, audit)
   let core =
     if save then
@@ -154,7 +157,12 @@ pub fn native_module(
       snd(chosen),
     ))
   if save then
-    "{core}\n{encode(lowered)}"
+    let output =
+      match (sources, lowered) of
+        (Some(s), JObj(fields)) =>
+          JObj(("snapshot", snapshot_json(s)) :: fields)
+        _ => lowered
+    "{core}\n{encode(output)}"
   else
     encode(lowered)
 

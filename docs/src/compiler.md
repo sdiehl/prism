@@ -68,15 +68,15 @@ There are two fairly different senses in which a compiler can fail. If you made 
 
 ### Intermediate Representations {#intermediate-representations}
 
-| Representation       | What you can see here                                      | How to inspect it                                                       |
-| -------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------- |
-| Source               | Layout, spelling and comments                              | Open the file.                                                          |
-| Checked HIR          | The type of a use and the evidence picked for it           | `Infer.HIR` in the compiler                                             |
-| Typed Core           | Values, computations, explicit calls and handlers          | `:core` in the shell, or `prism dump core FILE` for the structured form |
-| Lowered Core         | Calling conventions, closures and the suspension machinery | `prism dump lowered FILE`                                               |
-| Owned program        | Transfers, drops and opportunities to reuse a cell         | `prism why-alloc FUNCTION FILE`                                         |
-| Machine instructions | Blocks, operands and external calls                        | `prism dump machine FILE`                                               |
-| LLVM IR              | The text passed to Clang                                   | `prism dump llvm FILE`                                                  |
+| Representation       | What you can see here                                      | How to inspect it                                                  |
+| -------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------ |
+| Source               | Layout, spelling and comments                              | Open the file.                                                     |
+| Checked HIR          | The type of a use and the evidence picked for it           | `Infer.HIR` in the compiler                                        |
+| Typed Core           | Values, computations, explicit calls and handlers          | `:core` in the shell or `prism dump core FILE` at the command line |
+| Lowered Core         | Calling conventions, closures and the suspension machinery | `prism dump lowered FILE`                                          |
+| Owned program        | Transfers, drops and opportunities to reuse a cell         | `prism why-alloc FUNCTION FILE`                                    |
+| Machine instructions | Blocks, operands and external calls                        | `prism dump machine FILE`                                          |
+| LLVM IR              | The text passed to Clang                                   | `prism dump llvm FILE`                                             |
 
 The dumps are views. A normal build doesn't write each of these files and then read it back in. Try [the same little program at several stages](#dump-phases).
 
@@ -106,7 +106,7 @@ A local binding can hide an imported name. The resolver has to remember which on
 
 ## 5. Desugaring {#desugaring}
 
-Desugaring gives a small language a fairly generous wardrobe. Look at the source in each example, then switch to Core to see which bits survived. The Core tabs use the same printer as `:core` in the shell. We've picked out the relevant functions. The numbers on the local variables can change between runs.
+Desugaring gives a small language a fairly generous wardrobe. Look at the source in each example, then switch to Core to see which bits survived. The Core tabs show selected functions from `prism dump core -O0 FILE`. This uses the same printer as `:core` in the shell. The numbers on the local variables can change between runs.
 
 `Frontend.Desugar` expands the surface forms before inference. Some choices need a type or a dictionary, so you'll see their consequences only after [elaboration](#elaboration).
 
@@ -128,8 +128,8 @@ Function composition lowers to a lambda, kept as sugar only so the operator surv
 fn main() =
   return 10 to v3984
   return thunk (lambda (v3980) -> return v3980 to v3981
-      inc(v3981) to v3982
-      dbl(v3982)) to v3983
+    inc(v3981) to v3982
+    dbl(v3982)) to v3983
   (force v3983)(v3984) to v3985
   print(v3985) to v3986
   newline
@@ -159,12 +159,12 @@ fn main() =
   return 5 to v4041
   enum_from_to(v4040, v4041) to v4062
   Data.Foldable.sum(thunk (lambda (v4042, v4043, v4044) -> return v4042 to v4045
-      return v4043 to v4046
-      return v4044 to v4047
-      $prelude.$instance.foldableList.fold_r(v4045, v4046, v4047)), thunk (lambda (v4048, v4049, v4050) -> return v4048 to v4051
-      return v4049 to v4052
-      return v4050 to v4053
-      $prelude.$instance.foldableList.fold_l(v4051, v4052, v4053)), thunk (lambda (v4054, v4055) -> $prelude.$instance.numInt.plus(v4054, v4055)), thunk (lambda (v4056, v4057) -> $prelude.$instance.numInt.minus(v4056, v4057)), thunk (lambda (v4058, v4059) -> $prelude.$instance.numInt.times(v4058, v4059)), thunk (lambda (v4060) -> $prelude.$instance.numInt.negated(v4060)), thunk (lambda (v4061) -> $prelude.$instance.numInt.from_int(v4061)), v4062) to v4063
+    return v4043 to v4046
+    return v4044 to v4047
+    $prelude.$instance.foldableList.fold_r(v4045, v4046, v4047)), thunk (lambda (v4048, v4049, v4050) -> return v4048 to v4051
+    return v4049 to v4052
+    return v4050 to v4053
+    $prelude.$instance.foldableList.fold_l(v4051, v4052, v4053)), thunk (lambda (v4054, v4055) -> $prelude.$instance.numInt.plus(v4054, v4055)), thunk (lambda (v4056, v4057) -> $prelude.$instance.numInt.minus(v4056, v4057)), thunk (lambda (v4058, v4059) -> $prelude.$instance.numInt.times(v4058, v4059)), thunk (lambda (v4060) -> $prelude.$instance.numInt.negated(v4060)), thunk (lambda (v4061) -> $prelude.$instance.numInt.from_int(v4061)), v4062) to v4063
   print(v4063) to v4064
   newline to v4065
   return 1 to v4066
@@ -172,12 +172,12 @@ fn main() =
   return 9 to v4068
   enum_from_then_to(v4066, v4067, v4068) to v4089
   Data.Foldable.sum(thunk (lambda (v4069, v4070, v4071) -> return v4069 to v4072
-      return v4070 to v4073
-      return v4071 to v4074
-      $prelude.$instance.foldableList.fold_r(v4072, v4073, v4074)), thunk (lambda (v4075, v4076, v4077) -> return v4075 to v4078
-      return v4076 to v4079
-      return v4077 to v4080
-      $prelude.$instance.foldableList.fold_l(v4078, v4079, v4080)), thunk (lambda (v4081, v4082) -> $prelude.$instance.numInt.plus(v4081, v4082)), thunk (lambda (v4083, v4084) -> $prelude.$instance.numInt.minus(v4083, v4084)), thunk (lambda (v4085, v4086) -> $prelude.$instance.numInt.times(v4085, v4086)), thunk (lambda (v4087) -> $prelude.$instance.numInt.negated(v4087)), thunk (lambda (v4088) -> $prelude.$instance.numInt.from_int(v4088)), v4089) to v4090
+    return v4070 to v4073
+    return v4071 to v4074
+    $prelude.$instance.foldableList.fold_r(v4072, v4073, v4074)), thunk (lambda (v4075, v4076, v4077) -> return v4075 to v4078
+    return v4076 to v4079
+    return v4077 to v4080
+    $prelude.$instance.foldableList.fold_l(v4078, v4079, v4080)), thunk (lambda (v4081, v4082) -> $prelude.$instance.numInt.plus(v4081, v4082)), thunk (lambda (v4083, v4084) -> $prelude.$instance.numInt.minus(v4083, v4084)), thunk (lambda (v4085, v4086) -> $prelude.$instance.numInt.times(v4085, v4086)), thunk (lambda (v4087) -> $prelude.$instance.numInt.negated(v4087)), thunk (lambda (v4088) -> $prelude.$instance.numInt.from_int(v4088)), v4089) to v4090
   print(v4090) to v4091
   newline
 ```
@@ -206,17 +206,17 @@ fn main() =
   return 6 to v4077
   srange(v4076, v4077) to v4081
   return thunk (lambda (v4078) -> return v4078 to v4079
-      return v4078 to v4080
-      v4079 * v4080) to v4082
+    return v4078 to v4080
+    v4079 * v4080) to v4082
   smap(v4081, v4082) to v4083
   scollect(v4083) to v4104
   Data.Foldable.sum(thunk (lambda (v4084, v4085, v4086) -> return v4084 to v4087
-      return v4085 to v4088
-      return v4086 to v4089
-      $prelude.$instance.foldableList.fold_r(v4087, v4088, v4089)), thunk (lambda (v4090, v4091, v4092) -> return v4090 to v4093
-      return v4091 to v4094
-      return v4092 to v4095
-      $prelude.$instance.foldableList.fold_l(v4093, v4094, v4095)), thunk (lambda (v4096, v4097) -> $prelude.$instance.numInt.plus(v4096, v4097)), thunk (lambda (v4098, v4099) -> $prelude.$instance.numInt.minus(v4098, v4099)), thunk (lambda (v4100, v4101) -> $prelude.$instance.numInt.times(v4100, v4101)), thunk (lambda (v4102) -> $prelude.$instance.numInt.negated(v4102)), thunk (lambda (v4103) -> $prelude.$instance.numInt.from_int(v4103)), v4104) to v4105
+    return v4085 to v4088
+    return v4086 to v4089
+    $prelude.$instance.foldableList.fold_r(v4087, v4088, v4089)), thunk (lambda (v4090, v4091, v4092) -> return v4090 to v4093
+    return v4091 to v4094
+    return v4092 to v4095
+    $prelude.$instance.foldableList.fold_l(v4093, v4094, v4095)), thunk (lambda (v4096, v4097) -> $prelude.$instance.numInt.plus(v4096, v4097)), thunk (lambda (v4098, v4099) -> $prelude.$instance.numInt.minus(v4098, v4099)), thunk (lambda (v4100, v4101) -> $prelude.$instance.numInt.times(v4100, v4101)), thunk (lambda (v4102) -> $prelude.$instance.numInt.negated(v4102)), thunk (lambda (v4103) -> $prelude.$instance.numInt.from_int(v4103)), v4104) to v4105
   print(v4105) to v4106
   newline
 ```
@@ -532,7 +532,7 @@ fn describe(v3993) =
   return v3994 to v3995
   view@OnXAxis(v3995) to v3996
   case v3996 of
-    None() => return v3994 to v3997
+    None() => return v3994 to v3999
     return -1
     Some(v3998) => return v3998
 ```
@@ -1264,7 +1264,7 @@ fn unwrap(v3971) =
   return v3971 to v3972
   case v3972 of
     Non() => return 0
-    Som(v3973) => return v3973
+    Som(v3974) => return v3974
 ```
 
 {{#endtab }}
@@ -1384,12 +1384,12 @@ fn bump(v4033) =
   return v4033 to v4034
   case v4034 of
     Nil() => return Nil
-    Cons(v4035, v4036) => return v4035 to v4037
-    return 1 to v4038
-    v4037 + v4038 to v4040
-    return v4036 to v4039
-    bump(v4039) to v4041
-    return Cons(v4040, v4041)
+    Cons(v4037, v4038) => return v4037 to v4039
+    return 1 to v4040
+    v4039 + v4040 to v4042
+    return v4038 to v4041
+    bump(v4041) to v4043
+    return Cons(v4042, v4043)
 ```
 
 {{#endtab }}
@@ -1890,13 +1890,14 @@ For the two optimization knobs see [optimization levels](#optimization-levels). 
 Try the following on the same source file.
 
 ```sh
-prism dump core Main.pr > core.json
+prism dump core Main.pr
+prism dump core Main.pr --json > core.json
 prism dump lowered Main.pr > lowered.json
 prism dump machine Main.pr > machine.txt
 prism dump llvm Main.pr > main.ll
 ```
 
-The first two are JSON. For something you can read over coffee, load the file in the shell and try `:core inc(41)`. The Core examples earlier in this chapter use the shell's notation.
+The first command shows the program, including `main`, after simplification. Use `-O0` to see what elaboration produced. In the shell, `:core inc(41)` prints just the expression. For tools, `--json` emits the typed Core token stream at the same optimization level.
 
 To inspect usage information, the three spellings are `usage-summary`, `usage-summary-md` and `usage-summary-json`.
 

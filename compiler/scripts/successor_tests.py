@@ -64,7 +64,7 @@ def discovery(driver, modules):
         print(f"{label} discovery: {elapsed:.2f}s for {sum(actual.values())} tests", flush=True)
 
 
-def run(driver, shard, total, batch_size=1, profile=False):
+def run(driver, shard, total, batch_size=1, profile=False, reuse=None):
     if not 1 <= shard <= total or batch_size <= 0:
         raise ValueError("expected a one-based shard and positive batch size")
     modules = list(inventory())
@@ -86,6 +86,8 @@ def run(driver, shard, total, batch_size=1, profile=False):
                 manifest.write_text("".join(f"{path}\n" for path in paths))
                 selection = ["--files-from", manifest, "--batch-size", str(batch_size)]
             command = [driver, "test", *selection, "--backend-opt", "0"]
+            if reuse:
+                command.extend(["--reuse-tests", reuse])
             if paths[0] in STRESS_MODULES:
                 command.extend(["--max-steps", str(STRESS_STEPS)])
             result = subprocess.run(command, stdout=subprocess.PIPE, text=True)
@@ -116,5 +118,6 @@ if __name__ == "__main__":
     parser.add_argument("total", type=int)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--profile", action="store_true", help="verify and time discovery and report peak child RSS")
+    parser.add_argument("--reuse-tests", type=Path, help="private executable cache for local runs")
     args = parser.parse_args()
-    run(args.driver.resolve(strict=True), args.shard, args.total, args.batch_size, args.profile)
+    run(args.driver.resolve(strict=True), args.shard, args.total, args.batch_size, args.profile, args.reuse_tests)

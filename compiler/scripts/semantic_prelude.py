@@ -39,9 +39,12 @@ def render(rows, schemes):
             f"pub let implicit_rows =\n  {quoted}\n")
 
 
-def require_library(lib):
+RELEASE_LIBRARY = "33d83cbe545f16c1ff3a47492db215f401c73936ce71b24a75974e91b9a42bd4"
+
+
+def require_library(lib, *, release=False):
     pair = tree_digest(lib / "prelude.pr") + tree_digest(lib / "std")
-    if sha256(pair.encode()).hexdigest() != LIBRARY:
+    if sha256(pair.encode()).hexdigest() != (RELEASE_LIBRARY if release else LIBRARY):
         raise ValueError("cannot reuse the published ABI for a changed library")
 
 
@@ -92,7 +95,12 @@ def generate(previous, lib, work, env):
         shutil.copyfile(ROOT / "src" / (name + ".pr"), local)
     shutil.copyfile(ROOT / "scripts/Ambient.pr", work / "Ambient.pr")
     (work / "Empty.pr").write_text("fn main() = ()\n")
-    schemes = subprocess.check_output([previous / "bin/frontend", "schemes", "--lib", lib, "Empty.pr"],
+    worker = previous / "bin/frontend"
+    if not worker.is_file():
+        worker = work / "bin/frontend"
+        worker.parent.mkdir()
+        worker.symlink_to(previous / "bin/prism")
+    schemes = subprocess.check_output([worker, "schemes", "--lib", lib, "Empty.pr"],
                                       cwd=work, env=env, text=True)
     subprocess.run([previous / "bin/prism", "build", "Ambient.pr", "--backend-opt", "0",
                     "-o", "ambient"], cwd=work, env=env, check=True)

@@ -1,0 +1,64 @@
+-- | Retain the typed environment between interactive requests.
+import Common.Refusal (attempt, or_reject)
+import Data.String (str_join)
+import Frontend.Parser (parse_source_items, parse_file_items)
+import Frontend.Resolve (Search, read_sources_for)
+import Infer.Project (session_inference)
+import Frontend.Resolve (intercepts_output)
+import Syntax.Ast (Item, IImport)
+import Infer.Coverage (LiveContext, Report)
+import Runtime.Primitives (primitive_types, program_signatures)
+import Data.List (replicate, append)
+import Data.Foldable (any)
+import Driver.Frontend (wired_types)
+
+-- | Retain the parsed prelude and the default library environment. Imports
+-- can change both the dependencies and host operations, so rebuild for them.
+pub fn prepare_session(file : String, lib : String) =
+  attempt() fn
+    let raw = read_file("{lib}/prelude.pr")
+    let base = or_reject(parse_source_items("{raw}{wired_types}"))
+    let standard = session_library((file, ""), Search(lib, ["."]), [], base)
+    let prepare = \(roots, defs) -> attempt(\() -> session_declarations((file, lib), roots, defs, base, standard))
+    (base, prepare)
+
+fn session_library(source, search, declarations, base) =
+  let deps =
+    or_reject(read_sources_for(source, search, declarations, base, false))
+  let routed = intercepts_output(append(deps.library, deps.modules))
+  let types = or_reject(primitive_types(program_signatures(routed)))
+  session_inference(deps, base, types)
+
+fn session_declarations(location, roots, defs, base, standard) =
+  let (file, lib) = location
+  let declarations =
+    if defs == "" then
+      []
+    else
+      or_reject(parse_file_items("<repl>", defs, false))
+  let imported =
+    any(\(i) -> match i of { IImport { .. } => true, _ => false }, declarations)
+  let library =
+    if imported then
+      session_library((file, defs), Search(lib, roots), declarations, base)
+    else
+      standard
+  let evaluate = library(declarations)
+  let pad = str_join("", replicate(byte_len(defs), " "))
+  \(text, live) -> session_response(("<repl>", defs, pad), declarations, text, live, evaluate)
+
+fn session_response(
+  source : (String, String, String),
+  declarations : List(Item),
+  text : String,
+  live : LiveContext,
+  evaluate : (List(Item), (String, String), LiveContext) -> Result(Report, String)
+) : Result(Report, String) =
+  let (file, defs, pad) = source
+  let parsed =
+    if text == "" then
+      Ok([])
+    else
+      parse_file_items(file, "{pad}\n{text}", false)
+  let items = parsed?
+  evaluate(append(declarations, items), (file, "{defs}\n{text}"), live)

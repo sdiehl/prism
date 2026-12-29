@@ -1,0 +1,68 @@
+-- | Finite control flow with stable node identities. Each block declares
+-- all normal and exceptional successors, including loop back edges.
+import Data.Dataflow (forward, backward)
+import Data.Graph (graph_reverse, graph_successors)
+import Data.List (map)
+import Data.Foldable (all, length)
+import Data.Map (map_from_list, map_keys, map_member, map_size)
+import Data.Set (set_from_list, set_to_list)
+import Data.Lattice (Semilattice, lat_joins)
+import Data.Fixpoint (fix_at)
+
+-- | Travel with control flow or against it.
+pub type Direction = Forward | Backward deriving (Eq, Show)
+
+-- | Facts immediately before and after each block. Maps lack structural equality.
+-- lint: allow(L0203)
+pub type Flow(a) = Flow { before: Map(Int, a), after: Map(Int, a) }
+
+-- | Reject duplicate blocks and dangling edges. Canonicalize successor order.
+pub fn graph(rows : List((Int, List(Int)))) =
+  let edges =
+    map_from_list(map(\((k, xs)) -> (k, set_to_list(set_from_list(xs))), rows))
+  if map_size(edges) /= length(rows) then
+    Err("duplicate block")
+  elif (not(all(\((_, xs)) -> all(\(x) -> map_member(x, edges), xs), rows))) then
+    Err("missing successor")
+  else
+    Ok(edges)
+
+-- | Seeds are lower bounds on outputs for forward analysis and inputs for
+-- backward analysis. Transfer must be monotone. Fail never returns partial facts.
+pub fn solve(
+  direction : Direction,
+  budget : Int,
+  rows : List((Int, List(Int))),
+  seed : Map(Int, a),
+  transfer : (Int, a) -> a ! {Fail}
+) : Result(Flow(a), String) given Semilattice(a) =
+  let edges = graph(rows)?
+  if map_keys(edges) /= map_keys(seed) then
+    Err("seed domain mismatch")
+  elif budget < 0 then
+    Err("negative visit budget")
+  else
+    handle calculate(direction, budget, edges, seed, transfer) with
+      never fail() => Err("transfer failed or visit budget exhausted")
+      return result => Ok(result)
+
+fn calculate(
+  direction : Direction,
+  budget : Int,
+  edges : Map(Int, List(Int)),
+  seed : Map(Int, a),
+  transfer : (Int, a) -> a ! {Fail}
+) : Flow(a) ! {Fail} given Semilattice(a) =
+  let (facts, neighbors) =
+    match direction of
+      Forward => (forward(budget, edges, seed, transfer), graph_reverse(edges))
+      Backward => (backward(budget, edges, seed, transfer), edges)
+  let joined = map_from_list(
+      map(
+          \(k) -> (k, lat_joins(map(\(x) -> fix_at(facts, x), graph_successors(neighbors, k)))),
+          map_keys(edges),
+        ),
+    )
+  match direction of
+    Forward => Flow { before = joined, after = facts }
+    Backward => Flow { before = facts, after = joined }

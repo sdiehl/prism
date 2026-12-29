@@ -13,7 +13,7 @@ import Backend.Mangle (
   literal_name, arm_label, native_symbol, lambda_symbol, apply_symbol
 )
 import Backend.Runtime (
-  binary_op, primitive, release, rc_guards, builtin_call, math_declarations
+  binary_op, primitive, release, runtime_guards, builtin_call, math_declarations
 )
 import Data.List (append, map, range, zip, flatten)
 import Data.Index (group_by)
@@ -251,7 +251,7 @@ fn generate(p : Program) =
       externals(c),
       math_declarations(),
       strings,
-      rc_guards(c),
+      runtime_guards(c),
       entries,
       lambdas,
       dispatchers,

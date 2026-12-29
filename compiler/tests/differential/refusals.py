@@ -45,11 +45,15 @@ def main(reference, successor, rust, output):
         names = [name]
         if name == "ImportedStack":
             names.append("Slow")
+        if name in ("ImportedCallback", "QualifiedCallback"):
+            names.append("Demand")
         if name == "CheckerControl":
             names.append("Safe")
         files = {f"{x}.pr": (CASES / f"{x}.pr.in").read_bytes() for x in names}
-        # Tinsel fails constructing Core. Require a source diagnostic on the successor.
-        old = "E9996" if name == "RepeatedField" else code
+        # Pin v39 independently. It misses piped recursion, reports a different
+        # alias error and rejects duplicate fields only during Core construction.
+        old = {"PipeStack": None, "AliasedCallback": "E6087",
+               "RepeatedField": "E9996"}.get(name, code)
         pair(f"{name}.pr", files, old, code)
     # Observe both the binding and the generated wildcard fallback without
     # depending on the reference parser's private AST representation.
