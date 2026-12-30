@@ -86,17 +86,13 @@ test fn immediate_normal_forms_are_idempotent() =
   check_immediate(0)
   check_immediate(41)
 
--- The same arithmetic expression occurs twice. Canonicalization resolves the
--- alias introduced by CSE and rejects references to unbound local names.
-fn shared_shape(arg, x, y, capture) =
-  let add = increment_op(NamedLocal(arg))
-  let pair =
-    Direct("pair", [NamedLocal(x), NamedLocal(if capture then arg else y)])
-  let body = Bind(add, x, Bind(add, y, pair))
+let word_bytes = 8
+
+fn sample_program(entries, lambdas) =
   let layout =
     Layout {
-      word = 8,
-      header = 8,
+      word = word_bytes,
+      header = word_bytes,
       tag = 0,
       static_cell = 0,
       string_tag = 0,
@@ -104,15 +100,23 @@ fn shared_shape(arg, x, y, capture) =
       builtins = map_empty,
       runtime = []
     }
+  Program {
+    layout = layout,
+    entries = entries,
+    lambdas = lambdas,
+    strings = [],
+    applications = []
+  }
+
+-- The same arithmetic expression occurs twice. Canonicalization resolves the
+-- alias introduced by CSE and rejects references to unbound local names.
+fn shared_shape(arg, x, y, capture) =
+  let add = increment_op(NamedLocal(arg))
+  let pair =
+    Direct("pair", [NamedLocal(x), NamedLocal(if capture then arg else y)])
+  let body = Bind(add, x, Bind(add, y, pair))
   let entry = Entry { name = "f", params = [arg], body = simplify_body(body) }
-  let p =
-    Program {
-      layout = layout,
-      entries = [entry],
-      lambdas = [],
-      strings = [],
-      applications = []
-    }
+  let p = sample_program([entry], [])
   match attempt(\() -> unique(p)) of
     Ok(q) =>
       match q.entries of
@@ -135,3 +139,25 @@ test fn sharing_commutes_with_alpha_renaming() =
   expect_equal(true, base /= None)
   expect_equal(base, fresh)
   expect_equal(false, base == changed)
+
+-- A longer first function must not change a later entry or lifted body.
+-- Distinct formals are essential because the loan set spans all entries.
+fn names_after(first) =
+  let x = NamedLocal("x")
+  let body = Bind(increment_op(x), "n", Yield(NamedLocal("n")))
+  let f = Entry { name = "f", params = ["x"], body = first }
+  let g = Entry { name = "g", params = ["x"], body = body }
+  let h = Lifted { id = 0, captures = ["x"], params = [], body = body }
+  let Ok(p) = attempt(\() -> unique(sample_program([f, g], [h]))) else fail()
+  let [a, b] = p.entries else fail()
+  let [c] = p.lambdas else fail()
+  let Bind(_, local, _) = b.body else fail()
+  let Bind(_, inner, _) = c.body else fail()
+  expect_equal(false, a.params == b.params)
+  expect_equal(false, b.params == c.captures)
+  [b.params, [local], c.captures, [inner]]
+
+test fn unrelated_binders_leave_group_names_stable() =
+  let simple = Yield(NamedLocal("x"))
+  let longer = Bind(increment_op(NamedLocal("x")), "y", simple)
+  expect_equal(names_after(simple), names_after(longer))

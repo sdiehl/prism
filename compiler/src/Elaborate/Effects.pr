@@ -3,6 +3,7 @@
 import Control.Fresh (Fresh)
 import Core (..)
 import Data.List (..)
+import Data.Map (map_from_list, map_lookup)
 import Data.Foldable (length, any, elem)
 import Data.Name (bound_name, name_id)
 import Elaborate.Build (comp, bind_result, operands, widen_closure, pure_unit)
@@ -10,7 +11,8 @@ import Elaborate.Types (variables, core_type, recovered, value_rows, used_rows)
 import Infer.HIR (Term)
 import Infer.Instance (CellInfo, Alias)
 import Infer.Environment (
-  EnvEntry, operation_get, loop_break_op, loop_continue_op
+  EnvEntry, BOperation, operation_get, lookup_scheme, loop_break_op,
+  loop_continue_op
 )
 import Common.Refusal (Refusal, reject)
 import Solve (..)
@@ -114,16 +116,37 @@ pub fn visible_ops(
   ops : List(Operation),
   scope : List(EnvEntry)
 ) : List(Operation) =
-  map(\(op) -> visible_op(op, scope), ops)
+  if is_nil(ops) then
+    []
+  else
+    -- Scan the scope once per body. Operations have a separate namespace
+    -- and the nearest binding wins, just as in operation_get.
+    let index = map_from_list(operation_pairs(scope, []))
+    map(\(op) -> visible_op(op, scope, map_lookup(op.local_name, index)), ops)
 
-fn visible_op(op : Operation, scope : List(EnvEntry)) : Operation =
-  match operation_get(op.local_name, scope) of
+fn operation_pairs(scope : List(EnvEntry), acc) =
+  match scope of
+    [] => acc
+    BOperation(k, _, scheme) :: rest =>
+      operation_pairs(rest, (k, scheme) :: acc)
+    _ :: rest => operation_pairs(rest, acc)
+
+fn visible_op(
+  op : Operation,
+  scope : List(EnvEntry),
+  resolved : Option(Scheme)
+) : Operation =
+  match resolved of
     Some(s) =>
       match s.body of
         VThunk(CFun(_, CRet(_, row))) if any(\(l) -> l.name == op.owner && length(l.args) == op.arity, row.labels) =>
           op
         _ =>
           { op | local_name = if op.name == op.local_name then "" else op.name }
+    -- An entry module's unqualified operation must not capture a prelude
+    -- value used by a different module in the same linked program.
+    None if op.name == op.local_name && lookup_scheme(op.name, scope) /= None =>
+      { op | local_name = "" }
     None => { op | local_name = op.name }
 
 -- | Check whether the operation matches the requested name. An operation

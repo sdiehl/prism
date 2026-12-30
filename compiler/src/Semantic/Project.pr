@@ -1,0 +1,385 @@
+-- | A versioned project root over linked Core and the module graph. The
+-- exact source is a separate projection, cut at declaration boundaries.
+-- The root names the Core index, so the references between definitions
+-- travel with it. A file the build reads that is not a module is external:
+-- the root holds its digest and the projection does not carry its bytes.
+-- Comments and layout move only the projection. A meaning change moves the
+-- root. Neither record mentions an absolute path, a clock or a host.
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Syntax.Format (unparse_item, unparse_ty)
+import Semantic.Graph (schema)
+import Common.Content (digest)
+import Common.Refusal (Refusal, reject)
+import Data.List (..)
+import Data.Map (map_from_list, map_lookup, map_to_list)
+import Data.Graph (graph_from_edges, graph_scc)
+import Data.String (split, str_join, str_slice)
+import Data.Foldable (elem, length, all)
+import Data.Maybe (unwrap_or)
+
+-- | Identity domain of the semantic project record.
+pub let project_scheme = "prism.project-root/1"
+
+-- | Identity domain of the source projection record.
+pub let projection_scheme = "prism.source-projection/1"
+
+let tab = 9
+
+let newline = 10
+
+-- | One project module. The entry has the empty name, like its Core keys.
+-- The file is relative to the project directory.
+pub type Member = Member {
+  name: String,
+  file: String,
+  raw: String,
+  items: List(Item)
+}
+
+-- | Per file: declarations, those without a Core identity, and whether the
+-- declaration spans tile the file.
+pub type Coverage = Coverage {
+  file: String,
+  declarations: Int,
+  open: List(String),
+  tiled: Bool
+}
+
+-- | Both records, every object either one names, and the mapping report.
+pub type Snapshot = Snapshot {
+  root: String,
+  projection: String,
+  record: String,
+  files: String,
+  objects: List((String, String)),
+  coverage: List(Coverage),
+  carried: Int,
+  external: Int
+}
+
+type Index = Index {
+  root: String,
+  addresses: Map(String, String),
+  edges: List((String, List(String)))
+}
+
+-- A source item, the Core subjects it must own and its exact extent. Each
+-- subject lists the spellings a public or private owner may take.
+type Claim = Claim {
+  label: String,
+  subjects: List(List(String)),
+  core: Bool,
+  span: Span,
+  item: Item
+}
+
+fn ascending(xs : List(String)) : List(String) =
+  sort_by(\(a, b) -> cmp(a, b), xs)
+
+fn read_row(line : String) =
+  match split(tab, line) of
+    key :: address :: _ :: links =>
+      (key, address, filter(\(l) -> l /= "", links))
+    _ => reject("invalid Core index row")
+
+fn read_index(text : String) : Index ! {Refusal} =
+  let header :: rest = split(newline, text) else reject("missing Core index")
+  let [tag, root] = split(tab, header) else reject("invalid Core header")
+  if tag /= schema then
+    reject("wrong Core identity domain")
+  let rows = map(read_row, filter(\(s) -> s /= "", rest))
+  Index {
+    root = root,
+    addresses = map_from_list(map(\((k, h, _)) -> (k, h), rows)),
+    edges = map(\((k, _, links)) -> (k, links), rows)
+  }
+
+-- A component is recursive when it has several members or a self reference.
+fn group_rows(index : Index) : List(String) =
+  let pairs =
+    concat_map(\((k, links)) -> map(\(l) -> (k, l), links), index.edges)
+  let looped =
+    map_from_list(map(\((k, links)) -> (k, elem(k, links)), index.edges))
+  let recursive = \(names) -> match names of { [k] => unwrap_or(false, map_lookup(k, looped)), _ => true }
+  let row = \(names) -> "group\t{digest(str_join("\n", ascending(names)))}\t{length(names)}"
+  ascending(map(row, filter(recursive, graph_scc(graph_from_edges(pairs)))))
+
+fn pin_row(line : String) : List(String) =
+  match split(tab, line) of
+    name :: scheme :: h :: _ => ["pin\t{name}\t{scheme}\t{h}"]
+    _ => []
+
+fn spellings(kind : String, owner : String, name : String) : List(String) =
+  if owner == "" then
+    ["{kind} {name}"]
+  else
+    ["{kind} {owner}.{name}", "{kind} {owner}@{name}"]
+
+fn claim(owner : String, item : Item) : Claim =
+  let plain = \(label, s) -> Claim { label = label, subjects = [], core = false, span = s, item = item }
+  match item of
+    IImport { path = parts, span = s, .. } =>
+      plain("import {str_join(".", parts)}", s)
+    IData { nt = erased, name = n, span = s, .. } =>
+      Claim {
+        label = "data {n}",
+        subjects = [spellings("data", owner, n)],
+        core = not(erased),
+        span = s,
+        item = item
+      }
+    IEffect { name = n, ops = ops, span = s, .. } =>
+      Claim {
+        label = "effect {n}",
+        subjects = map(\(op : EffOp) -> spellings("op", owner, op.name), ops),
+        core = true,
+        span = s,
+        item = item
+      }
+    IInstance { name = n, decls = ds, span = s, .. } =>
+      Claim {
+        label = "instance {n}",
+        subjects = map(
+            \(d : Decl) -> spellings("def", owner, "$instance.{n}.{d.name}"),
+            ds,
+          ),
+        core = true,
+        span = s,
+        item = item
+      }
+    IDecl { decl = d, .. } =>
+      if d.is_test then
+        plain("test {d.name}", d.span)
+      else
+        Claim {
+          label = "def {d.name}",
+          subjects = [spellings("def", owner, d.name)],
+          core = true,
+          span = d.span,
+          item = item
+        }
+    IError { name = n, span = s, .. } => plain("error {n}", s)
+    IEffAlias { name = n, span = s, .. } => plain("effects {n}", s)
+    ISynonym { name = n, span = s, .. } => plain("alias {n}", s)
+    IClass { name = n, span = s, .. } => plain("class {n}", s)
+    ICanonical { name = n, span = s, .. } => plain("canonical {n}", s)
+    IPattern { name = n, span = s, .. } => plain("pattern {n}", s)
+    IStable { name = n, span = s, .. } => plain("stable {n}", s)
+
+-- | Associate a subject with the declaration that owns it for a live diff.
+-- Keep both exported and module-private spellings. Generated helpers may
+-- have no corresponding declaration.
+pub fn source_fragments(units : List(Member)) =
+  map_from_list(concat_map(fragments, units))
+
+fn fragments(u : Member) = concat_map(\(item) -> fragment(u, item), u.items)
+
+fn fragment(u : Member, item) =
+  let c = claim(u.name, item)
+  let text = str_slice(u.raw, c.span.lo, c.span.hi)
+  concat_map(\(names) -> map(\(key) -> (key, text), names), c.subjects)
+
+fn bound(index : Index, spelled : List(String)) : Option(String) =
+  let row = \(k) -> match map_lookup(k, index.addresses) of { Some(h) => Some("bind\t{k}\t{h}"), None => None }
+  match filter_map(row, spelled) of
+    first :: _ => Some(first)
+    [] => None
+
+-- An item with a complete Core identity commits to addresses alone, so a
+-- consistent renaming of its locals leaves the root in place. Any other
+-- item commits to its canonical text, which carries no comment or layout.
+fn meaning(index : Index, c : Claim) : (List(String), Bool) =
+  let found = map(\(s) -> bound(index, s), c.subjects)
+  let rows = filter_map(\(r) -> r, found)
+  if not(is_nil(found)) && length(rows) == length(found) then
+    (rows, true)
+  else
+    (
+        Cons("shape\t{c.label}\t{digest(unparse_item(c.item))}", rows),
+        not(c.core),
+      )
+
+fn visibility(vis : Option(String), label : String) : List(String) =
+  match vis of
+    Some(v) => ["export\t{label}\t{v}"]
+    None => []
+
+fn interface(c : Claim) : List(String) =
+  match c.item of
+    IImport {
+      path = parts,
+      mod_alias = a,
+      names = ns,
+      glob = g,
+      reexport = r,
+      ..
+    } =>
+      let selected =
+        match ns of
+          Some(names) => str_join(" ", ascending(names))
+          None => "-"
+      [
+          "import\t{str_join(".", parts)}\t{unwrap_or("-", a)}\t{selected}\t{g}\t{r}",
+        ]
+    IInstance { name = n, cls = cls, head = ty, .. } =>
+      ["instance\t{n}\t{cls}\t{unparse_ty(ty)}"]
+    IData { vis = v, .. } => visibility(v, c.label)
+    IEffect { vis = v, .. } => visibility(v, c.label)
+    IError { vis = v, .. } => visibility(v, c.label)
+    IEffAlias { vis = v, .. } => visibility(v, c.label)
+    ISynonym { vis = v, .. } => visibility(v, c.label)
+    IClass { vis = v, .. } => visibility(v, c.label)
+    IPattern { vis = v, .. } => visibility(v, c.label)
+    IStable { vis = v, .. } => visibility(v, c.label)
+    IDecl { vis = v, .. } => visibility(v, c.label)
+    ICanonical { .. } => []
+
+fn declared(c : Claim) : Bool =
+  match c.item of
+    IImport { .. } => false
+    _ => true
+
+-- Imports, exports, instances and definitions of one module, order free.
+fn module_record(index : Index, u : Member, claims : List(Claim)) =
+  -- An import is its normalized row. The order of its names means nothing.
+  let judged = map(
+      \(c) -> (c, if declared(c) then meaning(index, c) else ([], true)),
+      claims,
+    )
+  let rows =
+    concat_map(\((c, (meant, _))) -> append(interface(c), meant), judged)
+  let open = filter_map(
+      \((c, (_, mapped))) -> if mapped then None else Some(c.label),
+      judged,
+    )
+  ("module\t{u.name}\n{str_join("\n", ascending(rows))}\n", open)
+
+-- Cut the file at declaration extents. The text between two declarations
+-- is its own segment, so comments and blank lines survive verbatim.
+fn interstice(raw : String, lo : Int, hi : Int) : List((String, String)) =
+  if lo == hi then
+    []
+  else
+    [("-", str_slice(raw, lo, hi))]
+
+fn piece(raw : String, from : Int, c : Claim) : List((String, String)) =
+  append(interstice(raw, from, c.span.lo), [
+      (c.label, str_slice(raw, c.span.lo, c.span.hi)),
+    ])
+
+fn in_order(size : Int, state : (Bool, Int), c : Claim) : (Bool, Int) =
+  let (ok, cursor) = state
+  let fits = c.span.lo >= cursor && c.span.hi > c.span.lo && c.span.hi <= size
+  (ok && fits, c.span.hi)
+
+fn tile(raw : String, claims : List(Claim)) : Option(List((String, String))) =
+  let size = byte_len(raw)
+  let (ordered, end) =
+    foldl(\(state, c) -> in_order(size, state, c), (true, 0), claims)
+  let starts = Cons(0, map(\(c : Claim) -> c.span.hi, claims))
+  let pieces =
+    concat_map(\(pair) -> piece(raw, fst(pair), snd(pair)), zip(starts, claims))
+  if ordered then
+    Some(append(pieces, interstice(raw, end, size)))
+  else
+    None
+
+type Module = Module {
+  row: String,
+  file: String,
+  objects: List((String, String)),
+  coverage: Coverage
+}
+
+fn stored(text : String) : (String, String) = (digest(text), text)
+
+fn claims_of(u : Member) =
+  sort_by(
+      \(a : Claim, b : Claim) -> cmp(a.span.lo, b.span.lo),
+      map(\(i) -> claim(u.name, i), u.items),
+    )
+
+fn projection(u : Member, claims) =
+  let cut = tile(u.raw, claims)
+  let segments = unwrap_or([("file", u.raw)], cut)
+  let pieces = map(\((label, text)) -> (label, stored(text)), segments)
+  let table = str_join("", map(\((label, (h, _))) -> "{label}\t{h}\n", pieces))
+  let row = "file\t{u.file}\t{u.name}\t{digest(table)}"
+  (row, Cons(stored(table), map(snd, pieces)), cut /= None)
+
+-- | Compute the expected projection independently of module resolution.
+pub fn projection_row(u : Member) =
+  let (row, _, _) = projection(u, claims_of(u))
+  row
+
+fn project_module(index : Index, u : Member) : Module =
+  let claims = claims_of(u)
+  let (record, open) = module_record(index, u, claims)
+  let (row, objects, tiled) = projection(u, claims)
+  Module {
+    row = "module\t{u.name}\t{digest(record)}",
+    file = row,
+    objects = Cons(stored(record), objects),
+    coverage = Coverage {
+      file = u.file,
+      declarations = length(filter(declared, claims)),
+      open = open,
+      tiled = tiled
+    }
+  }
+
+fn listed(file : String) : Bool =
+  all(
+      \(part) -> part /= "" && part /= "." && part /= "..",
+      split(ord('/'), file),
+    )
+
+-- | Bind the linked Core index, the dependency lock and the parsed modules
+-- into one semantic root and one source projection. A carried file is
+-- stored whole in the projection. An external file enters the root by
+-- digest alone. External inputs pair each path with its byte digest.
+pub fn project_snapshot(
+  core : String,
+  lock : String,
+  units : List(Member),
+  carried : List((String, String)),
+  external : List((String, String))
+) : Snapshot ! {Refusal} =
+  let index = read_index(core)
+  let named = append(
+      map(fst, append(carried, external)),
+      map(\(u : Member) -> u.file, units),
+    )
+  if not(all(listed, named)) then
+    reject("source outside the project directory")
+  let modules = map(\(u) -> project_module(index, u), units)
+  let pins = concat_map(pin_row, split(newline, lock))
+  let declared_rows =
+    append(group_rows(index), ascending(map(\(m : Module) -> m.row, modules)))
+  let outside =
+    ascending(map(\((file, h)) -> "external\t{file}\t{h}", external))
+  let rows = Cons(
+      "core\t{index.root}\t{digest(core)}",
+      append(ascending(pins), append(outside, declared_rows)),
+    )
+  let record = "{project_scheme}\n{str_join("\n", rows)}\n"
+  let kept = map(\((file, text)) -> "carried\t{file}\t{digest(text)}", carried)
+  let paths = ascending(append(kept, map(\(m : Module) -> m.file, modules)))
+  let files = "{projection_scheme}\n{str_join("\n", paths)}\n"
+  let whole = Cons(stored(core), map(\((_, text)) -> stored(text), carried))
+  let objects = map_to_list(
+      map_from_list(
+          append(whole, concat_map(\(m : Module) -> m.objects, modules)),
+        ),
+    )
+  Snapshot {
+    root = digest(record),
+    projection = digest(files),
+    record = record,
+    files = files,
+    objects = objects,
+    coverage = map(\(m : Module) -> m.coverage, modules),
+    carried = length(carried),
+    external = length(external)
+  }

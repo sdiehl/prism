@@ -1,0 +1,81 @@
+import Data.List (map)
+import Data.String (str_join)
+import Control.State (State, get, put)
+
+fn replace(next : Int) : Int ! {State(Int)} =
+  let old = get()
+  put(next)
+  old
+
+fn exchange(initial : Int, next : Int) : (Int, Int) =
+  var cell := initial
+  let result =
+    handle replace(next) with
+      get() resume k => k(cell)
+      put(value) resume k =>
+        cell := value
+        k(())
+      return v => v
+  (result, cell)
+
+fn write_read(initial : Int, next : Int) : (Int, Int) =
+  var cell := initial
+  let result =
+    handle let _ = put(next) in get() with
+      get() resume k => k(cell)
+      put(value) resume k =>
+        cell := value
+        k(())
+      return v => v
+  (result, cell)
+
+-- Changing the clause must change both observations.
+fn adjusted(initial : Int, next : Int) : (Int, Int) =
+  var cell := initial
+  let result =
+    handle let _ = put(next) in get() with
+      get() resume k => k(cell)
+      put(value) resume k =>
+        cell := value + 1
+        k(())
+      return v => v
+  (result, cell)
+
+fn checked(x : Int) : Int ! {Fail} =
+  if x < 0 then
+    fail()
+  else
+    x
+
+fn recover(x : Int, fallback : Int) : Int =
+  handle checked(x) + 1 with
+    never fail() => fallback
+    return v => v + 1
+
+-- The write depends on the value returned by the first read.
+fn update(initial : Int, delta : Int) : Int =
+  var cell := initial
+  handle let old = get() in let _ = put(old + delta) in get() with
+    get() resume k => k(cell)
+    put(value) resume k =>
+      cell := value
+      k(())
+    return v => v
+
+fn observe(a : Int, b : Int) =
+  let (x, y) = exchange(a, b)
+  let (s, t) = write_read(a, b)
+  let (u, v) = adjusted(a, b)
+  let next = update(a, b)
+  let result = recover(a, b)
+  "{x} {y} {s} {t} {u} {v} {next} {result}"
+
+fn number(s) =
+  let Some(n) = parse_int(s) else exit(1)
+  n
+
+fn main() =
+  let numbers = map(number, args())
+  let rows =
+    map(\(a) -> str_join("\n", map(\(b) -> observe(a, b), numbers)), numbers)
+  println(str_join("\n", rows))

@@ -1,5 +1,6 @@
 """Exercise a frozen Rust store and self-hosted typed Core generations."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -155,8 +156,18 @@ fn countdown(n : Int) = if n == 0 then via(n) else countdown(n - 1)
 fn main() = println(countdown(1) + other(1))
 """)
     produce = ("store", "produce", work / "objects", source)
-    root = Path(cli(*produce))
+    # Writers of the same generation converge even if several have staged
+    # their objects before the first directory rename.
+    with ThreadPoolExecutor(4) as pool:
+        roots = list(pool.map(lambda _: Path(cli(*produce)), range(4)))
+    root = roots[0]
+    assert all(r == root for r in roots)
     assert Path(cli(*produce)) == root
+    names = root / "index/names"
+    saved = names.read_bytes()
+    names.write_bytes(saved + b"drift")
+    cli(*produce, error="existing namespace snapshot differs")
+    names.write_bytes(saved)
     expected, rows = read_index(image, source)
 
     def read(name):

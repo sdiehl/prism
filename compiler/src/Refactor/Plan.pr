@@ -1,0 +1,77 @@
+-- | Resolve the entire batch against the original namespace. Later operations
+-- can refer to a moved or renamed definition by its original identity.
+import Refactor.Bindings (Binding, DefId, key, token)
+import Json (Json, JObj, JStr)
+import Common.Refusal (reject)
+import Data.List (map, concat_map)
+import Data.Map (map_from_list, map_lookup, map_size)
+import Data.Foldable (length)
+import Syntax.Token (TIdent, TUid)
+import Syntax.Lex (lex_raw)
+
+-- | A constructor fragment names the enclosing data declaration.
+pub type Definition = Definition { source: String, parent: String }
+
+-- | Modules and names are locations. Only a new declaration needs a new id.
+pub type Edit
+  = Add(String, Definition)
+  | Replace(DefId, Definition)
+  | Delete(DefId)
+  | Rename(DefId, String)
+  | Move(DefId, String)
+
+fn field(fields, name : String) =
+  match map_lookup(name, fields) of
+    Some(JStr(s)) => s
+    _ => reject("expected string field {name}")
+
+fn definition(fields) =
+  let parent =
+    match map_lookup("type", fields) of
+      None => ""
+      _ => field(fields, "type")
+  Definition { source = field(fields, "source"), parent = parent }
+
+fn identifier(name) =
+  let Ok(doc) = lex_raw(name) else reject("invalid identifier")
+  let [t] = doc.tokens else reject("expected one identifier")
+  if t.kind /= TIdent && t.kind /= TUid || t.value /= Some(name) then
+    reject("invalid name {name}")
+  name
+
+fn operation(index, row : Json) =
+  let JObj(pairs) = row else reject("expected edit object")
+  let fields = map_from_list(pairs)
+  if map_size(fields) /= length(pairs) then
+    reject("duplicate edit field")
+  let op = field(fields, "op")
+  if op == "add" then
+    Add(field(fields, "module"), definition(fields))
+  else
+    targeted(index, fields, op)
+
+fn targeted(index, fields, op : String) =
+  let target = field(fields, "target")
+  let Some(uid) = map_lookup(target, index)
+  else
+    reject("unknown definition {target}")
+  if op == "replace" then
+    Replace(uid, definition(fields))
+  elif op == "delete" then
+    Delete(uid)
+  elif op == "rename" then
+    Rename(uid, identifier(field(fields, "name")))
+  elif op == "move" then
+    Move(uid, field(fields, "module"))
+  else
+    reject("unknown edit {op}")
+
+-- | A qualified source key is shorthand for its id in this generation.
+pub fn operations(bindings, rows) =
+  let index = map_from_list(
+      concat_map(
+          \(b : Binding) -> [(key(b), b.id), (token(b), b.id)],
+          bindings,
+        ),
+    )
+  map(\(row) -> operation(index, row), rows)

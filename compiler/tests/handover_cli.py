@@ -98,6 +98,11 @@ def exercise(image, root):
     impact = json.loads(run("diff", "Main.pr", "other/Main.pr", "--json").stdout)
     assert {d["id"]: d["status"] for d in impact["entries"]} == {
         "Lib.incremented": "changed", "mid": "cone", "main": "cone"}, impact
+    review = run("diff", "Main.pr", "other/Main.pr").stdout
+    assert b"1 changed" in review and b"2 affected (main, mid)" in review, review
+    assert b"~ Lib.incremented" in review and b"~ main" not in review, review
+    assert b"- fn incremented(a : Int) = a + 1" in review and b"+ fn incremented(a : Int) = a + 2" in review, review
+    run("diff", "Main.pr", fail=True)
     print("module metadata and source impact passed", flush=True)
 
     if shutil.which("ssh-keygen"):

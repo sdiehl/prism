@@ -91,8 +91,11 @@ fn select_program(
   entries : List((CoreFn, Span)),
   audit : Bool
 ) : ((Verified, List(String)), List(Json)) ! {Fresh, Refusal} =
-  let original = verify_module(data, entries)
-  let start = snapshot(audit, [], "linked", verified_entries(original))
+  select_verified(level, verify_module(data, entries), audit)
+
+fn select_verified(level, original : Verified, audit) =
+  let entries = verified_entries(original)
+  let start = snapshot(audit, [], "linked", entries)
   match level of
     Raw => ((original, []), start)
     _ =>
@@ -141,11 +144,11 @@ pub fn native_module(
   cells : List(String),
   ops : List(Operation),
   data : List(DataDef),
-  entries : List((CoreFn, Span))
+  original : Verified
 ) : String ! {Fresh, Refusal} =
   let (level, route, save, sources) = options
   let audit = is_some(sources)
-  let (chosen, history) = select_program(level, data, entries, audit)
+  let (chosen, history) = select_verified(level, original, audit)
   let core =
     if save then
       checked_document(ops, data, fst(chosen))

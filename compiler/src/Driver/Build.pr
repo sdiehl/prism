@@ -2,7 +2,8 @@
 -- sysroot, runtime, backend optimization and output belong to the linker.
 import Driver.Source (frontend, with_target)
 import Driver.Request (
-  At, CachedOutput, MachineCode, NativeOutput, LoweredOutput, BoundedOutput
+  At, CachedOutput, MachineCode, NativeOutput, DebugOutput, LoweredOutput,
+  BoundedOutput
 )
 import Driver.Worker (request_within, artifact_at)
 import Driver.Policy (Policy, BuildCache, uncached_build)
@@ -83,7 +84,7 @@ fn build_cross(
       )) then
     Err("missing {cross.triple} runtime archives in {runtime}")
   else
-    link_cross_program(program((source, None), cache.core), out, opts, (save, json, cache.groups), (
+    link_cross_program(program((source, None), cache.core), out, opts, (save, json, cache), (
         cross,
         runtime,
       ))
@@ -99,26 +100,29 @@ pub fn build_output(backend, general, save, groups : String) =
     MachineCode(general, save)
   elif backend == "wasm" && not(general) then
     BoundedOutput
+  elif save && backend /= "wasm" then
+    DebugOutput(general)
   else
     LoweredOutput(general)
 
 -- LLVM is target-independent here. Only the subsequent link needs the triple.
-fn llvm_program(input, opts : Policy, save, groups : String) =
+fn llvm_program(input, opts : Policy, save, cache : BuildCache) =
+  let groups = cache.groups
   let output = build_output("llvm", opts.general, save, groups)
   let text = emit_input(input, output, opts)?
   if groups == "" then
     Ok(text)
   elif save then
     let (core, lowered) = unpack_report(text)?
-    let ir = group_ir(groups, lowered)?
+    let ir = group_ir(groups, cache.report, lowered)?
     Ok("{core}\n{lowered}\n{ir}")
   else
-    group_ir(groups, text)
+    group_ir(groups, cache.report, text)
 
 fn link_cross_program(spec, out, opts : Policy, flags, target_runtime) =
-  let (save, json, groups) = flags
+  let (save, json, cache) = flags
   let (cross, runtime) = target_runtime
-  let text = llvm_program(spec, opts, save, groups)?
+  let text = llvm_program(spec, opts, save, cache)?
   let saved =
     if save then
       save_machine(text, out)
@@ -300,7 +304,7 @@ fn build_using(input, out, settings : BuildSettings, flags, runtime) =
         "expected llvm, native, native-scan, native-stack or wasm, not {backend}",
       )
   else
-    build_llvm(spec, out, opts, runtime, (save, json, cache.groups))
+    build_llvm(spec, out, opts, runtime, (save, json, cache))
 
 fn build_machine(input, out, settings : BuildSettings, runtime, flags) =
   let opts = settings.policy
@@ -311,21 +315,23 @@ fn build_machine(input, out, settings : BuildSettings, runtime, flags) =
       build_output(backend, opts.general, save, cache.groups),
       opts,
     )?
-  let native_options = Options {
-    keep = save,
-    scan = backend /= "native-stack",
-    objects = cache.objects,
-    groups = cache.groups
-  }
+  let native_options =
+    Options {
+      keep = save,
+      scan = backend /= "native-stack",
+      objects = cache.objects,
+      groups = cache.groups,
+      report = cache.report
+    }
   link_result(
       linked(\(cc) -> link_machine(runtime, out, cc, native_options, lowered)),
       json,
     )
 
 fn build_llvm(input, out, opts : Policy, runtime, flags) =
-  let (save, json, groups) = flags
+  let (save, json, cache) = flags
   let level = opts.backend
-  let text = llvm_program(input, opts, save, groups)?
+  let text = llvm_program(input, opts, save, cache)?
   let result = linked(
       \(cc) -> if save then save_native(text, runtime, out, cc, level) else link_ir(runtime, out, cc, "-O{level}", Some(text)),
     )

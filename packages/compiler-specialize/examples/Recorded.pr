@@ -1,0 +1,102 @@
+import Compiler.Specialize (Budget, Input, Num, Slot)
+import Compiler.Specialize.Spine (
+  Function, LookupKey, WriteValue, Finish, Request, Cell, End
+)
+import Compiler.Specialize.Replay (
+  Completed, Mismatch, Exhausted, Recording, Read, Closed, Forward, read_live,
+  specialize_recorded, verify_recorded, execute_recorded
+)
+
+let key = 8
+
+let first = 12
+
+let second = 34
+
+let third = 56
+
+let last_key = 6
+
+let private_key = 5
+
+let keys = [(private_key, Some(1))]
+
+let output_tag = 1
+
+let stop_tag = 2
+
+let fixed_tag = 3
+
+let usage_error = 2
+
+let nodes = 512
+
+let bytes = 8192
+
+let guest =
+  Function(Input, [
+      LookupKey(1, Slot(0)),
+      WriteValue(0, Input),
+      Finish(0, Input),
+      LookupKey(0, Num(private_key)),
+    ])
+
+let req = Request(guest, [], [], 0, Budget(nodes, bytes))
+
+fn tape(mode) =
+  if mode == "empty" then
+    Recording([], Closed)
+  else
+    recorded(mode)
+
+fn recorded(mode) =
+  let policy =
+    if mode == "closed" then
+      Closed
+    elif mode == "open" || mode == "miss" then
+      Forward
+    else
+      exit(usage_error)
+  Recording(
+      [
+          Read(key, Some(first)),
+          Read(key, Some(second)),
+          Read(last_key, if mode == "miss" then None else Some(third)),
+        ],
+      policy,
+    )
+
+fn cells(raw : List(String)) =
+  match raw of
+    [] => End
+    s :: more =>
+      let rest = cells(more)
+      if s == "stop" then
+        Cell(stop_tag, [], rest)
+      elif s == "fixed" then
+        Cell(fixed_tag, [], rest)
+      else
+        let Some(n) = parse_int(s) else exit(usage_error)
+        Cell(0, [n], Cell(output_tag, [], rest))
+
+fn main() =
+  let mode :: options = args() else exit(usage_error)
+  let recording = tape(mode)
+  match options of
+    [] =>
+      let Ok(m) = specialize_recorded(req, keys, recording) else exit(1)
+      let Ok(code) = verify_recorded(req, keys, recording, m) else exit(1)
+      print(code)
+    _ =>
+      let xs = cells(options)
+      let r =
+        handle execute_recorded(req, keys, recording, xs, 0) with
+          read_live(n) resume k =>
+            println("live {n}")
+            k(if n < 0 then None else Some(n + 1))
+          return v => v
+      let Ok(value) = r else exit(1)
+      match value of
+        Completed(i, answer) => println("done {i} {show(answer)}")
+        Mismatch(i, a, b) => println("mismatch {i} {a} {b}")
+        Exhausted(i, n) => println("exhausted {i} {n}")

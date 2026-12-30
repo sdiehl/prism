@@ -4,7 +4,7 @@ fn config() : Project =
   { project("app", "0.1.0")
   | authors = ["A <a@example.com>"]
   , maintainers = ["a@example.com"]
-  , license = "MIT"
+  , license = MIT
   , dependencies = [path_dependency("geo", "../geo")]
   , lints = [lint_allow("L0202")]
   }

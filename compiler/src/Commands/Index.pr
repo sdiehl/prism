@@ -1,14 +1,20 @@
-import Cli (arg_str, opt_str, switch, build3, build4)
-import Tool.CodeIndex (source_index, source_diff, library_index, write_index)
-import Tool.IndexFiles (merge_indexes, diff_indexes, source_impact)
+import Cli (arg_str_default, opt_str, switch, build3, build4)
+import Tool.CodeIndex (source_index, library_index, write_index)
+import Tool.IndexFiles (merge_indexes, diff_indexes)
 import Tool.ShowLineage (lineage_diff)
 import Driver.Source (with_target)
 import Driver.Request (BundleOutput)
 import Driver.Worker (artifact_within)
-import Data.String (ends_with)
+import Data.String (ends_with, str_slice)
 import Data.List (is_nil)
 import Commands.Arguments (leaf)
-import Commands.Context (library_for, bundle)
+import Commands.Context (library_for)
+import Tool.ProjectDiff (project_diff, source_impact)
+import Store.Tree (project_store)
+import Tool.Package (selected_manifest)
+import Tool.Execution (scratch)
+import Tool.Host (search_tool, utility)
+import Path (Path, parent, path, path_str)
 
 -- | Arguments for index commands.
 pub type IndexRequest
@@ -31,11 +37,11 @@ pub fn diff_command(lift, json) =
   leaf(
       lift,
       "diff",
-      "Compare source identities or lineage receipts",
+      "Compare sources, project snapshots or lineage receipts. Defaults to Git HEAD and the working tree.",
       build3(
           \(a) -> \(b) -> \(j) -> DiffSource(a, b, j),
-          arg_str("OLD", "Prior source or receipt"),
-          arg_str("NEW", "New source or receipt"),
+          arg_str_default("OLD", "Prior source, generation or receipt", ""),
+          arg_str_default("NEW", "New source, generation or receipt", ""),
           json,
         ),
     )
@@ -119,15 +125,80 @@ pub fn execute_index(request : IndexRequest) =
   match request of
     SourceIndex(paths, out, hide, check, mode) =>
       index_output(paths, out, hide, check, mode)
-    DiffSource(before, after, json) if ends_with(".prl", before) || ends_with(".plineage", before) =>
-      lineage_diff(before, after, json)
-    DiffSource(before, after, true) =>
-      let old = indexed_source(before, false)?
-      let new = indexed_source(after, false)?
-      let report = source_impact(old, new)?
-      println(report)
-      Ok(())
-    DiffSource(before, after, _) =>
-      let left = bundle(before)?
-      let right = bundle(after)?
-      source_diff(left, right)
+    DiffSource(before, after, json) =>
+      if before == "" && after == "" then
+        git_diff(json)
+      elif before == "" || after == "" then
+        Err("diff expects either OLD NEW or no revisions")
+      elif project_store(before) || project_store(after) then
+        if not(project_store(before) && project_store(after)) then
+          Err("compare two snapshot generation directories")
+        else
+          let report = project_diff(before, after, json)?
+          println(report)
+          Ok(())
+      elif (ends_with(".prl", before) || ends_with(".plineage", before)) then
+        lineage_diff(before, after, json)
+      else
+        source_diff(before, after, json)
+
+fn revision(file) =
+  if (ends_with("/prism.pr", file)
+      || ends_with("/prism.toml", file)
+      || file == "prism.pr"
+      || file == "prism.toml") then
+    let Ok(p) = path(file) else Err("invalid manifest path")
+    let Some(dir) = parent(p) else Err("invalid manifest directory")
+    Ok(path_str(dir))
+  else
+    Ok(file)
+
+fn source_diff(before, after, json) =
+  let left = revision(before)?
+  let right = revision(after)?
+  let report = source_impact(left, right, json)?
+  println(report)
+  Ok(())
+
+-- Git supplies a path relative to the repository. Walk up to the nearest
+-- package and preserve sibling path dependencies in the private HEAD tree.
+fn enclosing(root : String, p : Path) : Result(String, String) ! {FileSystem} =
+  let dir = path_str(p)
+  match selected_manifest("{root}/{dir}") of
+    Some(_) => Ok(dir)
+    None =>
+      match parent(p) of
+        Some(up) => enclosing(root, up)
+        None =>
+          Err("prism diff needs a project manifest or two explicit revisions")
+
+fn git_line(git, flag) =
+  let line = utility(git, ["rev-parse", flag])?
+  if not(ends_with("\n", line)) then
+    Err("invalid Git directory")
+  else
+    Ok(str_slice(line, 0, byte_len(line) - 1))
+
+fn git_diff(json) =
+  let git = search_tool("git")?
+  let top = git_line(git, "--show-toplevel")?
+  let prefix = git_line(git, "--show-prefix")?
+  let Ok(p) = path("{prefix}.") else Err("invalid project directory")
+  let dir = enclosing(top, p)?
+  compare_head(git, top, dir, json)
+
+fn compare_head(git, top : String, dir : String, json) =
+  let tar = search_tool("tar")?
+  scratch() fn(work)
+    let archive = "{work}/head.tar"
+    utility(git, [
+        "-C",
+        top,
+        "archive",
+        "--format=tar",
+        "--output",
+        archive,
+        "HEAD",
+      ])?
+    utility(tar, ["-xf", archive, "-C", work])?
+    source_diff("{work}/{dir}", "{top}/{dir}", json)

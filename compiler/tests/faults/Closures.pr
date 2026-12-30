@@ -1,0 +1,156 @@
+-- | Each sample exercises every storage shape. The test driver checks the
+-- | answers independently, including the order of the two effects.
+import Quickcheck (gen_int)
+import Test.Generator (campaign, Complete, Stopped)
+import Test.Differential (Agree, Different)
+import Test.Metamorphic (check_law)
+import Test.Observation (observe)
+import Proc (command, Exited, text, run_proc)
+import Data.String (contains)
+import Data.List (append)
+
+let timeout_ms = 60000
+
+let output_limit = 65536
+
+let sample_size = 1000
+
+let samples = 3
+
+let usage_error = 2
+
+fn emit(n : Int) =
+  let value = abs(n) + 1
+  let literal = show_int(value)
+  let twice = "\\(x) -> x + x"
+  let tuple =
+    if n < 0 then
+      "let p = (0, {twice})\n  let (_, f) = p"
+    else
+      "let p = ({twice}, 0)\n  let (f, _) = p"
+  let record = "type R = R \{ f: (Int) -> Int ! \{IO\}, n: Int \}\n"
+  let instance_body = "type Box = Box(Int)\ninstance visitBox : Traverse(Box)\n  fn traverse_children(b, visit) = visit(b)\n"
+  let run = "fn main() =\n  "
+  write_file("Tuple.pr", "{run}{tuple}\n  println(f({literal}))\n")
+  write_file("NotNumeric.pr", "{run}{tuple}\n  println(f(\"a\"))\n")
+  let number = "fn number(x : Int) =\n  println(x)\n  x\n"
+  let first =
+    "let r = R \{ n = number(1), f = (let t = number(2) in \\(x) -> x + t) \}"
+  let second =
+    "let s = \{ r | n = number(3), f = (let t = number(4) in \\(x) -> x + t) \}"
+  write_file(
+      "FieldOrder.pr",
+      "{record}{number}{run}{first}\n  {second}\n  println((s.f)(s.n))\n",
+    )
+  write_file(
+      "Record.pr",
+      "{record}{run}let r = R \{ n = {literal}, f = {twice} \}\n  println((r.f)(r.n))\n",
+    )
+  write_file(
+      "Update.pr",
+      "{record}{run}let r = R(\\(x) -> x, {literal})\n  let s = \{ r | f = {twice} \}\n  println((s.f)(s.n))\n",
+    )
+  write_file(
+      "Visit.pr",
+      "{instance_body}{run}let Box(y) = traverse_children(Box({literal}), \\(Box(x)) -> Box(x + x))\n  println(y)\n",
+    )
+  let pre = "effect Ask\n  ask() : Int\nfn body() =\n  let x = ask()\n  println(x)\n  x + x\n"
+  let suffix = "{run}let y = handle body() with\n    ask() resume k =>\n      let Saved(f) = Saved(k)\n      f({literal})\n  println(y)\n"
+  write_file(
+      "Allowed.pr",
+      "{pre}type Saved = Saved((Int) -> Int ! \{IO\})\n{suffix}",
+    )
+  write_file(
+      "Denied.pr",
+      "{pre}type Saved = Saved((Int) -> Int ! \{\})\n{suffix}",
+    )
+  let pre = "fn both(g) = g() + g()\nfn use_it(k : (() -> Int) @ once) =\n  "
+  let suffix = "\nfn main() = println(use_it(\\() -> {literal}))\n"
+  write_file("Direct.pr", "{pre}if {literal} > 0 then k() else k(){suffix}")
+  write_file("Alias.pr", "{pre}let g = k\n  g() + g(){suffix}")
+  write_file("Unpack.pr", "{pre}let (g, _) = (k, 0)\n  g() + g(){suffix}")
+  write_file("Forward.pr", "{pre}both(k){suffix}")
+  let subject =
+    if n < 0 then
+      "0"
+    else
+      "-1"
+  let arms = "match {subject} of\n    x if k() == x => 0\n    "
+  write_file("Guard.pr", "{pre}{arms}_ => {literal}{suffix}")
+  write_file(
+      "TwoGuards.pr",
+      "{pre}{arms}y if k() == y => 0\n    _ => 1{suffix}",
+    )
+  let lam = "{run}let use_it = \\(k : (() -> Int) @ once) -> "
+  let invoke = "\n  println(use_it(\\() -> {literal}))\n"
+  write_file("Lambda.pr", "{lam}k(){invoke}")
+  write_file("Repeated.pr", "{lam}k() + k(){invoke}")
+  let action =
+    if n < 0 then
+      "ask()"
+    else
+      "indirect()"
+  let pure = "fn increment(x : Int) : Int ! \{\} = x + 1\n"
+  write_file(
+      "PurePrefix.pr",
+      "{pure}{pre}let x = increment(0)\n  x * k(){suffix}",
+    )
+  let op = "effect Ask\n  ask() : Int\nfn indirect() = ask()\n{pre}"
+  let resume = "\nfn main() =\n  let y = handle use_it(\\() -> {literal}) with\n    ask() resume cont => cont(0) + cont(0)\n  println(y)\n"
+  write_file("Before.pr", "{op}let x = k()\n  x + {action}{resume}")
+  write_file("After.pr", "{op}let x = {action}\n  x + k(){resume}")
+  println(value)
+
+fn diagnose(driver, mode, name : String, code : String) =
+  let file = "{name}.pr"
+  let r = run_proc(
+      \() -> observe(command(driver, append(mode, [file])), timeout_ms, output_limit),
+    )
+  match (r.status, text(r.err)) of
+    (Exited(0), _) => "accepted"
+    (Exited(1), Some(msg)) if contains("error[{code}]", msg) && contains("{file}:", msg) =>
+      code
+    _ => "unexpected result for {file}: {show(r.status)} {show(text(r.err))}"
+
+fn pair(driver, mode, good : String, bad : String, code : String) =
+  check_law("closure contract", good, \(_) -> Some(bad), \(name) -> diagnose(driver, mode, name, code)) fn(a, b)
+    if a == "accepted" && b == code then
+      Agree
+    else
+      Different("{good} vs {bad} at {show(mode)}: {a}, {b}")
+
+fn pairs(driver, mode, cases) =
+  match cases of
+    [] => Agree
+    (good, bad, code) :: rest =>
+      match pair(driver, mode, good, bad, code) of
+        Agree => pairs(driver, mode, rest)
+        other => other
+
+fn trial(driver, value) =
+  emit(value)
+  let cases = [
+      ("Tuple", "NotNumeric", "E3012"),
+      ("Allowed", "Denied", "E1998"),
+      ("Direct", "Alias", "E6059"),
+      ("Direct", "Unpack", "E6059"),
+      ("Direct", "Forward", "E6059"),
+      ("Guard", "TwoGuards", "E6059"),
+      ("Lambda", "Repeated", "E6059"),
+      ("Before", "After", "E6059"),
+      ("PurePrefix", "After", "E6059"),
+    ]
+  match pairs(driver, ["check"], cases) of
+    Agree =>
+      pairs(driver, ["build", "--backend-opt", "0", "-o", "candidate"], cases)
+    other => other
+
+fn main() =
+  let [driver, seed] = args() else exit(usage_error)
+  let Some(i) = parse_int(seed) else exit(usage_error)
+  match (campaign(gen_int, to_u64(i), sample_size, samples, \(n) -> trial(driver, n))) of
+    Complete(count) if count == samples => ()
+    Stopped(_, _, _, reason) =>
+      eprintln(show(reason))
+      exit(1)
+    _ => exit(1)

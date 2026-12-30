@@ -1,0 +1,95 @@
+-- | Shared immutable inputs and results of project inference.
+
+import Infer.Coverage (LiveContext, Verdict, Audit)
+import Infer.CheckedGraph (Plan)
+import Infer.CheckedImport (OpenedNames, Replay, Outcome)
+import Reports.Problem (Problem)
+import Frontend.Resolve (ModuleSource, Names)
+import Data.List (..)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (CtorInfo, Constructors, EnvEntry)
+import Infer.Certificates (CertificateTable)
+import Infer.Instance (Inferred)
+import Infer.Declaration (SourceDecl)
+import Infer.Module (
+  Export, MethodScope, ModuleContext, ModuleIndex, Implementation
+)
+
+-- | Library bindings retained across interactive submissions.
+pub type SessionLibrary = SessionLibrary {
+  names: Names,
+  globals: List(EnvEntry),
+  constructors: Constructors,
+  entry: ModuleContext,
+  graph: Map(String, List(String)),
+  prelude_graph: Map(String, List(String)),
+  known: Map(String, Inferred),
+  resolved: Map(String, SourceDecl),
+  plans: List(FilePlan),
+  support: List(Audit),
+  standard: List(Implementation),
+  helpers: List((SourceDecl, Inferred))
+}
+
+-- | Global names, imports and prior evidence for one check.
+pub type Project = Project {
+  session: Option(SessionLibrary),
+  live: Option(LiveContext),
+  deferred: Bool,
+  files: List(ModuleSource),
+  modules: List(ModuleSource),
+  wired: List(CtorInfo),
+  base: List(EnvEntry),
+  exports: List(Export),
+  index: ModuleIndex,
+  constructors: Constructors,
+  certificates: CertificateTable,
+  openings: Map(String, OpenedNames),
+  previous: Option(Plan),
+  entry: String,
+  implicit: List(Item),
+  prelude: List(Item)
+}
+
+-- | Resolved members and module-level diagnostics.
+pub type FilePlan = FilePlan {
+  local: List(CtorInfo),
+  methods: MethodScope,
+  source: ModuleSource,
+  members: List((Decl, Result(SourceDecl, Verdict))),
+  issues: List(String),
+  problems: List(Problem)
+}
+
+-- | Successful declarations in source order.
+pub fn inputs_of(plan : FilePlan) : List(SourceDecl) =
+  concat_map(\(p) -> accepted(snd(p)), plan.members)
+
+-- | Keep the resolved source of a successful member.
+pub fn accepted(result : Result(SourceDecl, Verdict)) : List(SourceDecl) =
+  match result of
+    Ok(input) => [input]
+    Err(_) => []
+
+-- | Evidence retained for one checked declaration.
+pub type Observation
+  = Kept(Option(String))
+  | Observed(Int, Int, String)
+  | Component(Outcome)
+
+-- | Accumulated solutions and observations in dependency order.
+pub type Run = Run {
+  graph: Option((Bool, Plan)),
+  records: Map(String, Observation),
+  capture: Bool,
+  restored: Map(String, Replay),
+  contracts: Map(String, Inferred),
+  missing_show: Bool,
+  extra: List(SourceDecl),
+  checked: List((String, Inferred)),
+  solved: List(EnvEntry),
+  published: Map(String, EnvEntry),
+  lines: List(String),
+  statuses: List((String, Verdict))
+}

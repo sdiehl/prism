@@ -1,0 +1,62 @@
+import Json (to_json_string)
+import Allocation (analysis)
+import Compiler.Specialize (
+  Artifact, Budget, Divide, Plus, Times, Num, Slot, Input, Binary
+)
+import Compiler.Specialize.Spine (
+  Request, Function, Recur, Finish, specialize_spine, verify_spine
+)
+
+let header_words = 3
+
+let word_bytes = 8
+
+let node_limit = 512
+
+let byte_limit = 4096
+
+let usage_error = 2
+
+let factor = 3
+
+let initial = 5
+
+fn example(n) =
+  let add = Recur(1, Binary(Plus, Input, Slot(0)))
+  let multiply = Recur(1, Binary(Times, Input, Slot(0)))
+  let done = Finish(0, Input)
+  let fault = Finish(0, Binary(Divide, Num(1), Num(0)))
+  Request {
+    program = Function(Input, [add, multiply, done, fault]),
+    facts = [],
+    prefix = [(0, [initial]), (1, [factor])],
+    unfold = n,
+    budget = Budget(node_limit, byte_limit)
+  }
+
+fn receipts(arms, facts : List((Int, Int)), proofs : List(Artifact)) =
+  match (arms, proofs) of
+    ([], []) => ()
+    (arm :: rest, a :: more) =>
+      let Recur(n, e) = arm else exit(1)
+      println(to_json_string((n, ((e, facts), a))))
+      receipts(rest, facts, more)
+    _ => exit(1)
+
+fn main() =
+  let mode :: options = args() else exit(usage_error)
+  let req =
+    if mode == "allocation" then
+      analysis(header_words, word_bytes)
+    else
+      let Some(n) = parse_int(mode) else exit(usage_error)
+      example(n)
+  let Ok(m) = specialize_spine(req) else exit(1)
+  let Ok(source) = verify_spine(req, m) else exit(1)
+  match options of
+    [] => print(source)
+    [cmd] if cmd == "traversal" => println(to_json_string((req, m)))
+    [option] if mode == "allocation" && option == "certificate" =>
+      let _ :: rest = m.proofs else exit(1)
+      receipts(req.program.arms, req.facts, rest)
+    _ => exit(usage_error)

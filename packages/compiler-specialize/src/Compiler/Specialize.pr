@@ -1,0 +1,328 @@
+-- | Partial evaluation of strict integer expressions. Input stays dynamic.
+-- Slots are lexical identities. A binding shadows an outer fact in its body.
+import Data.List (tabulate)
+import Data.String (str_join)
+import Json (ToJson, FromJson)
+import Data.Map (map_empty, map_lookup, map_insert)
+
+-- | Integer arithmetic with Prism division and remainder semantics.
+pub type Op
+  = Plus
+  | Minus
+  | Times
+  | Divide
+  | Remainder
+  deriving (Eq, Show, ToJson, FromJson)
+
+-- | Input is the dynamic integer. Bind introduces a slot in its body only.
+pub type Expr
+  = Num(Int)
+  | Input
+  | Slot(Int)
+  | Binary(Op, Expr, Expr)
+  | IfLess(Expr, Expr, Expr, Expr)
+  | Bind(Int, Expr, Expr)
+  deriving (Eq, Show, ToJson, FromJson)
+
+-- | Maximum source nodes plus facts, and maximum emitted UTF-8 bytes.
+pub type Budget = Budget {
+  steps: Int,
+  bytes: Int
+} deriving (Eq, Show, ToJson, FromJson)
+
+-- | Admission or resource failure. No partial output is usable.
+pub type Refusal
+  = StepLimit
+  | SizeLimit
+  | DepthLimit
+  | NumberLimit
+  | DuplicateFact(Int)
+  | MissingSlot(Int)
+  | InvalidArity(Int)
+  | InvalidTag(Int)
+  | InvalidPrefix
+  | UnsupportedHandler
+  deriving (Eq, Show, ToJson)
+
+-- | Children occur in evaluation order. A selected arm has no sibling proof.
+pub type Trace
+  = Literal(Int)
+  | Dynamic
+  | Lookup(Int, Int)
+  | Reference(Int)
+  | Fold(Op, Trace, Trace, Int)
+  | Keep(Op, Trace, Trace)
+  | Select(Trace, Trace, Bool, Trace)
+  | Branch(Trace, Trace, Trace, Trace)
+  | Substitute(Int, Trace, Trace)
+  | Share(Int, Trace, Trace)
+  deriving (Eq, Show, ToJson, FromJson)
+
+-- | Residual, emitted module and evidence for a particular specialization.
+pub type Artifact = Artifact {
+  original: String,
+  residual: Expr,
+  source: String,
+  digest: String,
+  trace: Trace,
+  steps: Int
+} deriving (Eq, Show, ToJson, FromJson)
+
+-- | Cap each operand before arithmetic. In particular, repeated squaring
+-- through static lets must not turn a tiny tree into an unbounded integer.
+let radix = 2
+
+let bits = 512
+
+let magnitude = radix ^ bits
+
+let max_depth = 128
+
+-- | Bound intermediate magnitude, including constants supplied by a trace.
+pub fn fits(n : Int) =
+  let max_immediate = 4611686018427387903
+  let size = abs(n)
+  size <= max_immediate || size < magnitude
+
+fn facts_env(
+  facts : List((Int, Int)),
+  env : Map(Int, Option(Int)),
+  fuel : Int
+) : Result((Map(Int, Option(Int)), Int), Refusal) =
+  match facts of
+    [] => Ok((env, fuel))
+    (k, v) :: rest =>
+      if fuel <= 0 then
+        Err(StepLimit)
+      elif not(fits(v) && fits(k)) then
+        Err(NumberLimit)
+      else
+        match map_lookup(k, env) of
+          Some(_) => Err(DuplicateFact(k))
+          None => facts_env(rest, map_insert(k, Some(v), env), fuel - 1)
+
+-- Validate both arms before hashing, including the arm skipped at runtime.
+-- One unit per fact and source node bounds traversal and receipt size.
+fn count(
+  e : Expr,
+  env : Map(Int, Option(Int)),
+  fuel : Int,
+  depth : Int
+) : Result(Int, Refusal) =
+  if fuel <= 0 then
+    Err(StepLimit)
+  elif depth <= 0 then
+    Err(DepthLimit)
+  else
+    let left = fuel - 1
+    let d = depth - 1
+    match e of
+      Num(n) =>
+        if fits(n) then
+          Ok(left)
+        else
+          Err(NumberLimit)
+      Input => Ok(left)
+      Slot(k) =>
+        match map_lookup(k, env) of
+          None => Err(MissingSlot(k))
+          Some(_) => Ok(left)
+      Binary(_, a, b) =>
+        let more = count(a, env, left, d)?
+        count(b, env, more, d)
+      Bind(k, a, b) =>
+        if not(fits(k)) then
+          Err(NumberLimit)
+        else
+          let more = count(a, env, left, d)?
+          count(b, map_insert(k, None, env), more, d)
+      IfLess(a, b, yes, no) =>
+        let f = count(a, env, left, d)?
+        let g = count(b, env, f, d)?
+        let h = count(yes, env, g, d)?
+        count(no, env, h, d)
+
+-- | Bound generated constructor and function arities.
+pub let max_fields = 32
+
+fn dynamic_env(n : Int) : Map(Int, Option(Int)) =
+  if n == 0 then
+    map_empty
+  else
+    map_insert(n - 1, None, dynamic_env(n - 1))
+
+-- | Slots below arity are dynamic fields. Fixed facts cannot override them.
+pub fn prepare_fields(
+  e : Expr,
+  facts : List((Int, Int)),
+  budget : Budget,
+  arity : Int
+) =
+  if arity < 0 || arity > max_fields then
+    Err(InvalidArity(arity))
+  else
+    let (env, fuel) = facts_env(facts, dynamic_env(arity), budget.steps - arity)?
+    let left = count(e, env, fuel, max_depth)?
+    Ok((env, budget.steps - left))
+
+-- | Validate the complete input, even when specialization skips a branch.
+pub fn prepare(e : Expr, facts : List((Int, Int)), budget : Budget) =
+  prepare_fields(e, facts, budget, 0)
+
+fn calculate(op : Op, x : Int, y : Int) =
+  match op of
+    Plus => Some(x + y)
+    Minus => Some(x - y)
+    Times => Some(x * y)
+    Divide =>
+      if y == 0 then
+        None
+      else
+        Some(x / y)
+    Remainder =>
+      if y == 0 then
+        None
+      else
+        Some(x % y)
+
+fn reduce(
+  e : Expr,
+  env : Map(Int, Option(Int))
+) : Result((Expr, Trace), Refusal) =
+  match e of
+    Num(n) => Ok((e, Literal(n)))
+    Input => Ok((e, Dynamic))
+    Slot(k) =>
+      match map_lookup(k, env) of
+        Some(Some(v)) => Ok((Num(v), Lookup(k, v)))
+        Some(None) => Ok((e, Reference(k)))
+        None => Err(MissingSlot(k))
+    Binary(op, a, b) =>
+      let (x, l) = reduce(a, env)?
+      let (y, r) = reduce(b, env)?
+      let value =
+        match (x, y) of
+          (Num(i), Num(j)) => calculate(op, i, j)
+          _ => None
+      match value of
+        Some(v) if fits(v) => Ok((Num(v), Fold(op, l, r, v)))
+        Some(_) => Err(NumberLimit)
+        None => Ok((Binary(op, x, y), Keep(op, l, r)))
+    IfLess(a, b, yes, no) =>
+      let (x, l) = reduce(a, env)?
+      let (y, r) = reduce(b, env)?
+      match (x, y) of
+        (Num(i), Num(j)) =>
+          let take_yes = i < j
+          let (arm, proof) = reduce(if take_yes then yes else no, env)?
+          Ok((arm, Select(l, r, take_yes, proof)))
+        _ =>
+          let (u, t) = reduce(yes, env)?
+          let (v, f) = reduce(no, env)?
+          Ok((IfLess(x, y, u, v), Branch(l, r, t, f)))
+    Bind(k, a, b) =>
+      let (rhs, l) = reduce(a, env)?
+      match rhs of
+        Num(n) =>
+          let (body, r) = reduce(b, map_insert(k, Some(n), env))?
+          Ok((body, Substitute(k, l, r)))
+        _ =>
+          let (body, r) = reduce(b, map_insert(k, None, env))?
+          Ok((Bind(k, rhs, body), Share(k, l, r)))
+
+fn symbol(op) =
+  match op of
+    Plus => "+"
+    Minus => "-"
+    Times => "*"
+    Divide => "/"
+    Remainder => "%"
+
+fn render(
+  e : Expr,
+  env : Map(Int, Int),
+  depth : Int
+) : Result(String, Refusal) =
+  match e of
+    Input => Ok("x")
+    Num(n) => Ok(if n < 0 then "({n})" else show(n))
+    Slot(k) =>
+      match map_lookup(k, env) of
+        Some(i) => Ok("v{i}")
+        None => Err(MissingSlot(k))
+    Binary(op, a, b) =>
+      let x = render(a, env, depth)?
+      let y = render(b, env, depth)?
+      Ok("({x} {symbol(op)} {y})")
+    Bind(k, a, b) =>
+      let rhs = render(a, env, depth)?
+      let body = render(b, map_insert(k, depth, env), depth + 1)?
+      Ok("(let v{depth} = {rhs} in {body})")
+    IfLess(a, b, yes, no) =>
+      let x = render(a, env, depth)?
+      let y = render(b, env, depth)?
+      let u = render(yes, env, depth)?
+      let v = render(no, env, depth)?
+      Ok("(if {x} < {y} then {u} else {v})")
+
+fn names(n : Int) : Map(Int, Int) =
+  if n == 0 then
+    map_empty
+  else
+    map_insert(n - 1, n - 1, names(n - 1))
+
+-- | Render a branch with x and positional fields v0 through v(arity-1).
+pub fn expression(e : Expr, arity : Int) =
+  if arity < 0 || arity > max_fields then
+    Err(InvalidArity(arity))
+  else
+    render(e, names(arity), arity)
+
+-- | Generate a function over the accumulator and explicit dynamic fields.
+pub fn emit_fields(e : Expr, arity : Int) =
+  let body = expression(e, arity)?
+  let params = str_join("", tabulate(arity, \(i) -> ", v{i} : Int"))
+  Ok("pub fn residual(x : Int{params}) : Int = {body}\n")
+
+-- | Generate a closed function. No caller-provided text enters the module.
+pub fn emit(e : Expr) = emit_fields(e, 0)
+
+-- | Bind identity to the complete original program, ordered facts and budget.
+pub fn identity(e : Expr, facts : List((Int, Int)), budget : Budget) =
+  blake3("compiler-specialize/1 {show(e)} {show(facts)} {show(budget)}")
+
+-- | Preserve existing closed receipts and pin the field interface when open.
+pub fn field_identity(e, facts, budget, arity : Int) =
+  let base = identity(e, facts, budget)
+  if arity == 0 then
+    base
+  else
+    blake3("fields/{arity}/{base}")
+
+-- | Partially evaluate one pattern arm with its payload still dynamic.
+pub fn specialize_fields(
+  e : Expr,
+  facts : List((Int, Int)),
+  budget : Budget,
+  arity : Int
+) : Result(Artifact, Refusal) =
+  let (env, steps) = prepare_fields(e, facts, budget, arity)?
+  let (residual, trace) = reduce(e, env)?
+  let source = emit_fields(residual, arity)?
+  if byte_len(source) > budget.bytes then
+    Err(SizeLimit)
+  else
+    Ok(
+        Artifact {
+          original = field_identity(e, facts, budget, arity),
+          residual = residual,
+          source = source,
+          digest = blake3(source),
+          trace = trace,
+          steps = steps
+        },
+      )
+
+-- | On refusal retain the original program. Never run a guest fault here.
+pub fn specialize(e : Expr, facts : List((Int, Int)), budget : Budget) =
+  specialize_fields(e, facts, budget, 0)

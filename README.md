@@ -8,7 +8,7 @@
 
 Prism is an impure functional language whose type system tracks side effects. Effect rows are inferred and compose through ordinary calls, with no monads. An effect handled inside a function disappears from its type, so internally effectful code can be reused as pure code.
 
-The compiler is built for determinism. Definitions and packages are content-addressed, runs can be recorded and replayed, and suspended continuations carry the identity of the code they resume against. Native code is generated through LLVM and checked byte for byte against a reference interpreter modeled in Lean.
+The compiler is built for determinism. Definitions and packages are content-addressed, runs can be recorded and replayed, and suspended continuations carry the identity of the code they resume against. The default backend generates native code through LLVM. The Lean model covers a subset of Core.
 
 Try it in the browser at the [Prism playground](https://sdiehl.github.io/prism/play/).
 
@@ -46,14 +46,14 @@ docker run ghcr.io/sdiehl/prism --version
 
 # Debian / Ubuntu (LLVM repository, then package)
 curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s 22
-curl -fLO https://github.com/sdiehl/prism/releases/download/v0.41.0/prism_0.41.0_amd64.deb && sudo apt install ./prism_0.41.0_amd64.deb
+curl -fLO https://github.com/sdiehl/prism/releases/download/v0.42.0/prism_0.42.0_amd64.deb && sudo apt install ./prism_0.42.0_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install https://github.com/sdiehl/prism/releases/download/v0.41.0/prism-0.41.0-1.x86_64.rpm
+sudo dnf install https://github.com/sdiehl/prism/releases/download/v0.42.0/prism-0.42.0-1.x86_64.rpm
 
 # Arch (prebuilt package or local PKGBUILD)
-sudo pacman -U https://github.com/sdiehl/prism/releases/download/v0.41.0/prism-0.41.0-1-x86_64.pkg.tar.zst
-curl -fLO https://github.com/sdiehl/prism/releases/download/v0.41.0/PKGBUILD && makepkg -si
+sudo pacman -U https://github.com/sdiehl/prism/releases/download/v0.42.0/prism-0.42.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/sdiehl/prism/releases/download/v0.42.0/PKGBUILD && makepkg -si
 ```
 
 ### From Source

@@ -1,0 +1,75 @@
+-- Compare the complete check report against the ordinary full checker.
+import Driver.CheckSession (Session, check_edit)
+import Driver.Incremental (incremental)
+import Driver.Frontend (wired_types)
+import Frontend.Resolve (Search)
+import Data.String (split, str_join, trim)
+import Json (encode, JArr, JStr, JInt)
+
+let newline_byte = 10
+
+let usage_error = 2
+
+let cache_error = 3
+
+fn ordinary(file, search, cache, cold) =
+  let path =
+    if cold then
+      "{cache}.cold"
+    else
+      cache
+  let result = incremental(file, search, wired_types, path)?
+  match split(newline_byte, result) of
+    tag :: _ if tag == "hit" => Ok(("hit", ""))
+    status :: checksum :: header :: lines =>
+      if not(cold) then
+        let Ok(_) =
+          write_file(path, str_join("\n", Cons(checksum, Cons(header, lines))))
+        else
+          exit(cache_error)
+        ()
+      Ok((status, str_join("\n", lines)))
+    _ => Err("invalid incremental response")
+
+fn cycle_check(
+  file : String,
+  search : Search,
+  cache : String,
+  old : Option(Session)
+) : Unit ! {IO, FileSystem, Console} =
+  let rules = trim(read_line())
+  if rules /= "" then
+    let start = prim_mono_now()
+    let result = check_edit(old, file, search, rules, wired_types)
+    let middle = prim_mono_now()
+    let baseline = ordinary(file, search, "{cache}.{blake3(rules)}", false)
+    let next = prim_mono_now()
+    let reference = ordinary(file, search, cache, true)
+    let finish = prim_mono_now()
+    let (saved, decision, answer) =
+      match result of
+        Ok((s, status, report)) => (Some(s), status, Ok(report))
+        Err(msg) => (old, "error", Err(msg))
+    let expected =
+      match reference of
+        Ok((_, body)) => Ok(body)
+        Err(msg) => Err(msg)
+    let status =
+      match baseline of
+        Ok((why, _)) => why
+        Err(_) => "error"
+    if (answer /= expected || (status == "error") /= (decision == "error")) then
+      eprintln("check disagreement {decision} {status}")
+      exit(1)
+    println(encode(JArr([
+        JStr(decision),
+        JStr(status),
+        JInt(middle - start),
+        JInt(next - middle),
+        JInt(finish - next),
+      ])))
+    cycle_check(file, search, cache, saved)
+
+fn main() =
+  let [file, lib, cache] = args() else exit(usage_error)
+  cycle_check(file, Search(lib, []), cache, None)

@@ -1,0 +1,206 @@
+-- Eleven distinct assignments in an eleven-slot schedule fill every slot.
+-- The linear verification fragment has scalar parameters and no named constants.
+-- lint: allow(L0108)
+logic fn slot(x : Int) : Bool = x >= 0 && x < 11
+
+-- lint: allow(L0103)
+logic fn schedule(
+  a : Int,
+  b : Int,
+  c : Int,
+  d : Int,
+  e : Int,
+  f : Int,
+  g : Int,
+  h : Int,
+  i : Int,
+  j : Int,
+  k : Int
+) : Bool =
+  slot(a)
+    && slot(b)
+    && slot(c)
+    && slot(d)
+    && slot(e)
+    && slot(f)
+    && slot(g)
+    && slot(h)
+    && slot(i)
+    && slot(j)
+    && slot(k)
+    && a /= b
+    && a /= c
+    && a /= d
+    && a /= e
+    && a /= f
+    && a /= g
+    && a /= h
+    && a /= i
+    && a /= j
+    && a /= k
+    && b /= c
+    && b /= d
+    && b /= e
+    && b /= f
+    && b /= g
+    && b /= h
+    && b /= i
+    && b /= j
+    && b /= k
+    && c /= d
+    && c /= e
+    && c /= f
+    && c /= g
+    && c /= h
+    && c /= i
+    && c /= j
+    && c /= k
+    && d /= e
+    && d /= f
+    && d /= g
+    && d /= h
+    && d /= i
+    && d /= j
+    && d /= k
+    && e /= f
+    && e /= g
+    && e /= h
+    && e /= i
+    && e /= j
+    && e /= k
+    && f /= g
+    && f /= h
+    && f /= i
+    && f /= j
+    && f /= k
+    && g /= h
+    && g /= i
+    && g /= j
+    && g /= k
+    && h /= i
+    && h /= j
+    && h /= k
+    && i /= j
+    && i /= k
+    && j /= k
+
+-- lint: allow(L0103)
+fn checksum(
+  a : Int,
+  b : Int,
+  c : Int,
+  d : Int,
+  e : Int,
+  f : Int,
+  g : Int,
+  h : Int,
+  i : Int,
+  j : Int,
+  k : Int
+) : Int
+  requires schedule(a, b, c, d, e, f, g, h, i, j, k)
+  ensures |r| r == 55
+  = a + (b + (c + (d + (e + (f + (g + (h + (i + (j + k)))))))))
+
+-- lint: allow(L0103)
+fn occupied(
+  q : Int,
+  a : Int,
+  b : Int,
+  c : Int,
+  d : Int,
+  e : Int,
+  f : Int,
+  g : Int,
+  h : Int,
+  i : Int,
+  j : Int,
+  k : Int
+) : Bool
+  requires schedule(a, b, c, d, e, f, g, h, i, j, k)
+  requires slot(q)
+  ensures |r| r == true
+  =
+    q == a
+      || (q == b
+        || (q == c
+          || (q == d
+            || (q == e
+              || (q == f
+                || (q == g || (q == h || (q == i || (q == j || q == k)))))))))
+
+-- lint: allow(L0103)
+fn latest(
+  a : Int,
+  b : Int,
+  c : Int,
+  d : Int,
+  e : Int,
+  f : Int,
+  g : Int,
+  h : Int,
+  i : Int,
+  j : Int,
+  k : Int
+) : Int
+  requires schedule(a, b, c, d, e, f, g, h, i, j, k)
+  ensures |r| r == 10
+  =
+    let mk =
+      if k <= 0 then
+        0
+      else
+        k
+    let mj =
+      if j <= mk then
+        mk
+      else
+        j
+    let mi =
+      if i <= mj then
+        mj
+      else
+        i
+    let mh =
+      if h <= mi then
+        mi
+      else
+        h
+    let mg =
+      if g <= mh then
+        mh
+      else
+        g
+    let mf =
+      if f <= mg then
+        mg
+      else
+        f
+    let me =
+      if e <= mf then
+        mf
+      else
+        e
+    let md =
+      if d <= me then
+        me
+      else
+        d
+    let mc =
+      if c <= md then
+        md
+      else
+        c
+    let mb =
+      if b <= mc then
+        mc
+      else
+        b
+    let ma =
+      if a <= mb then
+        mb
+      else
+        a
+    ma
+
+fn main() = ()

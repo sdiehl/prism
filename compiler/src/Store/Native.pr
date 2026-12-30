@@ -38,9 +38,9 @@ type Graph = Graph {
 pub fn native_store(root : String) =
   file_exists("{root}/VERSION") && read_file("{root}/VERSION") == version
 
-fn row(key, address, raw, links) =
+fn indexed(key, address, body, links) =
   if (not(valid_digest(address))
-      || raw == ""
+      || not(valid_digest(body))
       || not(
           starts_with("def ", key)
             || starts_with("op ", key)
@@ -53,10 +53,16 @@ fn row(key, address, raw, links) =
     else
       links
   Row {
-    subject = Subject { key = key, body = digest(raw), links = refs },
+    subject = Subject { key = key, body = body, links = refs },
     address = address,
-    raw = raw
+    raw = ""
   }
+
+fn row(key, address, raw, links) =
+  if raw == "" then
+    reject("empty Core object")
+  let r = indexed(key, address, digest(raw), links)
+  { r | raw = raw }
 
 fn render(r : Row) =
   let s = r.subject
@@ -108,15 +114,24 @@ fn from_worker(fields) =
     key :: h :: raw :: links => row(key, h, raw, links)
     _ => reject("invalid Core object")
 
+fn bodies(g : Graph) =
+  map_to_list(
+      map_from_list(
+          map(\((_, r)) -> (r.subject.body, r.raw), map_to_list(g.rows)),
+        ),
+    )
+
+-- | Reuse the same verified bodies and index in project generations.
+-- Keep the worker's final newline. The project root commits to every byte.
+pub fn core_objects(text) =
+  let g = parse_graph(text, object_schema, from_worker)
+  ((g.files.names, bodies(g)), linked_rows(g))
+
 -- | Independently relink the worker response before publishing any files.
 pub fn produce(parent, text) =
   attempt() fn
     let g = parse_graph(text, object_schema, from_worker)
-    let bodies = map_from_list(
-        map(\((_, r)) -> (r.subject.body, r.raw), map_to_list(g.rows)),
-      )
-    let objects =
-      map(\((h, raw)) -> (h, buf_of_string(raw)), map_to_list(bodies))
+    let objects = map(\((h, raw)) -> (h, buf_of_string(raw)), bodies(g))
     run_filesystem(\() -> generation(parent, g.namespace, g.files, objects))
 
 fn from_disk(root : String, fields) =
@@ -156,23 +171,64 @@ fn select(g : Graph, name : String) =
 pub fn read_native(root, name, json : Bool) =
   attempt() fn
     let g = reopen(root)
-    let r = select(g, name)
-    let s = r.subject
-    let uses = graph_successors(g.reverse_edges, s.key)
+    describe(g, select(g, name), (native_scheme, g.namespace), ("lookup", json))
+
+fn describe(g : Graph, r : Row, identity, request) =
+  let (domain, namespace) = identity
+  let (verb, json) = request
+  let s = r.subject
+  let uses = graph_successors(g.reverse_edges, s.key)
+  if verb == "dependencies" || verb == "dependents" then
+    let names =
+      if verb == "dependencies" then
+        s.links
+      else
+        uses
     if json then
-      encode(JObj([
-          ("schema", JStr(native_scheme)),
-          ("namespace", JStr(g.namespace)),
-          ("root", JStr(g.root)),
-          ("name", JStr(s.key)),
-          ("address", JStr(r.address)),
-          ("body", JStr(s.body)),
-          ("object", JStr(r.raw)),
-          ("dependencies", JArr(map(JStr, s.links))),
-          ("dependants", JArr(map(JStr, uses))),
-        ]))
+      encode(JArr(map(JStr, names)))
     else
-      "{r.address} {s.key}\ndependencies {str_join(", ", s.links)}\ndependants {str_join(", ", uses)}"
+      str_join("\n", names)
+  elif json then
+    encode(JObj([
+        ("schema", JStr(domain)),
+        ("namespace", JStr(namespace)),
+        ("root", JStr(g.root)),
+        ("name", JStr(s.key)),
+        ("address", JStr(r.address)),
+        ("body", JStr(s.body)),
+        ("object", JStr(r.raw)),
+        ("dependencies", JArr(map(JStr, s.links))),
+        (
+            if verb == "show" then "dependents" else "dependants",
+            JArr(map(JStr, uses)),
+          ),
+      ]))
+  elif verb == "show" then
+    "{r.address} {s.key}\nbody {s.body}\ndependencies {str_join(", ", s.links)}\ndependents {str_join(", ", uses)}"
+  else
+    "{r.address} {s.key}\ndependencies {str_join(", ", s.links)}\ndependants {str_join(", ", uses)}"
+
+-- Relink the compact manifest. A query reads only its selected body.
+fn manifest(text) =
+  parse_graph(text, schema) fn(fields)
+    match fields of
+      key :: h :: body :: links => indexed(key, h, body, links)
+      _ => reject("invalid Core object binding")
+
+-- | Resolve a subject in a sealed project index without source or a frontend.
+pub fn inspect_core(root, text, identity, name, request) =
+  let g = manifest(text)
+  let r = select(g, name)
+  let raw = text_object(root, r.subject.body)
+  if digest(raw) /= r.subject.body then
+    reject("corrupt Core object {r.subject.body}")
+  (r.subject.key, describe(g, { r | raw = raw }, identity, request), raw)
+
+-- | Return normalized subjects and their dependency-substituted identities.
+pub fn core_subjects(text) = linked_rows(manifest(text))
+
+fn linked_rows(g : Graph) =
+  map(\((_, r)) -> (r.subject, r.address), map_to_list(g.rows))
 
 -- | Pin patch reads to the stored generation, traversing by source name
 -- so identical definitions never steal one another's importers.

@@ -18,10 +18,10 @@ import Data.List (append, concat_map, drop, filter, foldl, map, sort_by)
 import Data.Maybe (map_option)
 import Data.Set (set_from_list, set_to_list)
 import Data.String (ends_with, split, str_join, trim)
-import Path (join, parent, path, path_str)
+import Path (Path, file_name, join, parent, path, path_str)
 import Proc (command)
 import Project (
-  Dependency, Local, Git, Pinned, Project, pin_digest, project_of_json
+  Dependency, Local, Git, Pinned, Project, pin_digest, project, project_of_json
 )
 import Project.Resolve (
   Need, Package, PinConflict, PinMissing, PinStale, World, refusal_message,
@@ -376,18 +376,28 @@ pub fn folder(file : String) : String =
         None => "."
     Err(_) => "."
 
--- The nearest directory at or above `dir` that is a package.
+-- Walk lexical parents, keeping the path back down to the source directory.
+fn ancestors(dir : Path, prefix : String) : List((String, String)) =
+  let here = (path_str(dir), prefix)
+  match (parent(dir), file_name(dir)) of
+    (Some(up), Some(name)) => Cons(here, ancestors(up, "{name}/{prefix}"))
+    _ => [here]
+
+-- | Pick the nearest package using either a disk or a sealed tree lookup.
+-- The result carries the base, source prefix and selected manifest.
+pub fn project_layout(start, lookup) =
+  let Ok(dir) = path(start) else None
+  foldl(
+      \(found, pair) -> match found of { Some(_) => found, None => map_option(\(manifest) -> (fst(pair), snd(pair), manifest), lookup(fst(pair))) },
+      None,
+      ancestors(dir, ""),
+    )
+
 fn owner(dir : String) : Option(String) ! {Packages} =
-  match manifest_in(dir) of
-    Some(_) => Some(dir)
-    None =>
-      let above =
-        match path(dir) of
-          Ok(p) => map_option(path_str, parent(p))
-          Err(_) => None
-      match above of
-        Some(up) => owner(up)
-        None => None
+  map_option(
+      \((base, _, _)) -> base,
+      project_layout(dir, \(d) -> manifest_in(d)),
+    )
 
 -- A module of a bundle as the file it is laid down in and its text.
 fn filed(m : (String, String)) : (String, String) ! {Refusal} =
@@ -550,14 +560,23 @@ fn kept_from(dir : String) : List(Kept) ! {Packages, Refusal} =
 pub fn kept(dir : String) : Result(List(Kept), String) ! {Packages} =
   attempt(\() -> kept_from(dir))
 
+-- | Manifest precedence is shared by live and stored projects.
+pub let manifest_names = ["prism.pr", "prism.toml"]
+
+-- | Find the preferred manifest by its basename.
+pub fn manifest_name(present) =
+  foldl(
+      \(chosen, name) -> match chosen of { Some(_) => chosen, None => if present(name) then Some(name) else None },
+      None,
+      manifest_names,
+    )
+
 -- | Select the same on-disk manifest for resolution and build receipts.
 pub fn selected_manifest(dir : String) : Option(String) ! {FileSystem} =
-  if file_exists("{dir}/prism.pr") then
-    Some("{dir}/prism.pr")
-  elif file_exists("{dir}/prism.toml") then
-    Some("{dir}/prism.toml")
-  else
-    None
+  map_option(
+      \(name : String) -> "{dir}/{name}",
+      manifest_name(\(name : String) -> file_exists("{dir}/{name}")),
+    )
 
 fn read_manifest(cache, worker : String, lib : String, file : String) =
   if ends_with(".pr", file) then
@@ -644,17 +663,18 @@ pub fn package_root(start : String) : Result(String, String) ! {Packages} =
     None => Err("no package containing {start}")
     Some(dir) => Ok(dir)
 
--- | Read lint overrides without unpacking dependencies.
-pub fn lint_levels(start : String) : Result(List(Project.Lint), String) ! {Packages} =
+-- | Read the lint policy without unpacking dependencies. Files outside a
+-- package get the defaults of an empty manifest.
+pub fn lint_policy(start : String) : Result(Project, String) ! {Packages} =
+  let defaults = project("", "")
   match home_of(start) of
-    None => Ok([])
+    None => Ok(defaults)
     Some(home) =>
       match owner(home) of
-        None => Ok([])
+        None => Ok(defaults)
         Some(dir) =>
           let Some(file) = manifest_in(dir) else Err("missing package manifest")
-          let config = described(file)?
-          Ok(config.lints)
+          described(file)
 
 -- | Validate an offline package closure before copying any bundles.
 pub fn bundle_inputs(dir, extra) =

@@ -1,0 +1,131 @@
+-- | Determine whether the entry needs the implicit world handler.
+
+import Infer.Eligibility (variable_names, without_params)
+import Infer.CheckedGraph (Plan)
+import Common.Refusal (Refusal)
+import Control.Fresh (Fresh, gensym)
+import Data.Set (set_from_list, set_member)
+import Data.Graph (graph_from_edges, graph_reachable)
+import Data.Foldable (all, any)
+import Data.List (..)
+import Solve (..)
+import Infer.Environment (lookup_scheme, string_member)
+import Infer.Expression (generated_call, state_lambda)
+import Infer.Declaration (SourceDecl)
+import Infer.ProjectTypes (FilePlan, inputs_of)
+import Infer.Library (body_edges, final_segment)
+
+-- | Check whether a reachable definition requires world handling.
+pub fn world_entry(
+  owner : String,
+  printing : Bool,
+  plans : List(FilePlan),
+  saved : Option(Plan),
+  beyond : (Unit) -> List(FilePlan) ! {Fresh, Refusal}
+) : (Bool, List(SourceDecl), Option(Plan)) ! {Fresh, Refusal} =
+  let key = "{owner}.main"
+  let inputs = concat_map(inputs_of, plans)
+  -- Reuse reachability, but examine current resolved references on hits.
+  let graph =
+    match saved of
+      Some(p) if is_nil(p.groups) =>
+        let reached = set_from_list(world_names(inputs, key))
+        let live = filter(\(d) -> set_member(d.decl.name, reached), inputs)
+        Some({ p | world = set_from_list(map(\(d) -> d.decl.name, live)) })
+      _ => saved
+  match filter(\(d) -> d.decl.name == key, inputs) of
+    [entry] =>
+      let printers =
+        if printing then
+          ["print", "println"]
+        else
+          []
+      let wrappers = [
+          "read_int",
+          "read_line",
+          "read_file",
+          "read_file_bytes",
+          "file_exists",
+          "rand",
+          "entropy",
+          "getenv",
+          "args_count",
+          "arg",
+          "args",
+        ]
+      let triggers = append(printers, wrappers)
+      let needs_io =
+        if lookup_scheme("run_io", entry.scope) == None then
+          false
+        else
+          match graph of
+            Some(p) => needs_world(triggers, p.world, plans)
+            None => reaches_world(owner, triggers, plans, beyond)
+      if needs_io then
+        let body =
+          generated_call("run_io", [state_lambda(gensym("@"), entry.decl.body)])
+        (
+            true,
+            map(
+                \(d) -> if d.decl.name == key then { d | decl = { d.decl | body = body } } else d,
+                inputs,
+              ),
+            graph,
+          )
+      else
+        (false, inputs, graph)
+    _ => (false, inputs, graph)
+
+fn world_names(inputs, key) =
+  graph_reachable(graph_from_edges(concat_map(body_edges, inputs)), key)
+
+-- The declarations of the project answer first. A call that leaves them
+-- is followed into the modules it reaches only when they did not.
+fn reaches_world(
+  owner : String,
+  triggers : List(String),
+  plans : List(FilePlan),
+  beyond : (Unit) -> List(FilePlan) ! {Fresh, Refusal}
+) : Bool ! {Fresh, Refusal} =
+  let key = "{owner}.main"
+  let inputs = concat_map(inputs_of, plans)
+  let near = world_names(inputs, key)
+  let own = set_from_list(map(\(d : SourceDecl) -> d.decl.name, inputs))
+  if needs_world(triggers, set_from_list(near), plans) then
+    true
+  elif all(\(n) -> set_member(n, own) || final_segment(n) == n, near) then
+    false
+  else
+    -- Linked builds already include the complete slice.
+    let additional = beyond(())
+    if is_nil(additional) then
+      false
+    else
+      let wider = append(plans, additional)
+      let far = graph_reachable(
+          graph_from_edges(
+              concat_map(body_edges, concat_map(inputs_of, wider)),
+            ),
+          key,
+        )
+      needs_world(triggers, set_from_list(far), wider)
+
+-- A local or imported binding with the same spelling is not a request
+-- to the world. Only unqualified references to the prelude wrappers count.
+fn needs_world(
+  triggers : List(String),
+  live : Map(String, Unit),
+  plans : List(FilePlan)
+) : Bool =
+  any(
+      \(plan : FilePlan) -> any(\(input) -> requests_world(triggers, live, input), inputs_of(plan)),
+      plans,
+    )
+
+fn requests_world(triggers, live, input : SourceDecl) =
+  let d = input.decl
+  set_member(d.name, live)
+    && any(
+        \(n) -> string_member(n, triggers),
+        without_params(d.params, variable_names(d.body)),
+      )

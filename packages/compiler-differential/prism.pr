@@ -4,7 +4,7 @@ fn config() : Project =
   { project("compiler-differential", "0.1.0")
   | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
   , maintainers = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
-  , license = "MIT"
+  , license = MIT
   , description = Some("Compare compilers and reduce reproducible disagreements.")
   , changes_files = ["../../CHANGELOG.md"]
   , license_files = ["../../LICENSE"]

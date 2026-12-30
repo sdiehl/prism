@@ -1,0 +1,71 @@
+-- | Comments and blank lines. They leave the token stream before parsing and
+-- come back attached to source ranges, so a formatter loses nothing.
+
+-- lint: allow-file(L0108)
+import Data.List (filter, reverse)
+
+-- | A comment token or a run of blank lines, with its source range.
+pub type Event(t) = Note(Int, t, Int) | Blank(Int, Int) deriving (Eq, Show)
+
+let lf : Int = 10
+
+fn newlines(s : String, i : Int, end : Int, n : Int) : Int =
+  if i >= end then
+    n
+  else
+    newlines(s, i + 1, end, if byte_at(s, i) == lf then n + 1 else n)
+
+-- | The tokens that are not comments.
+pub fn without_comments(
+  is_comment : (t) -> Bool,
+  tokens : List((Int, t, Int))
+) : List((Int, t, Int)) =
+  filter(\((_, t, _)) -> not(is_comment(t)), tokens)
+
+fn gap(
+  s : String,
+  from : Int,
+  to : Int,
+  out : List(Event(t))
+) : List(Event(t)) =
+  if newlines(s, from, to, 0) > 1 then
+    Blank(from, to) :: out
+  else
+    out
+
+-- lint: allow(L0105)
+fn collect(
+  is_comment : (t) -> Bool,
+  s : String,
+  tokens : List((Int, t, Int)),
+  from : Int,
+  out : List(Event(t))
+) : List(Event(t)) =
+  match tokens of
+    [] => reverse(gap(s, from, byte_len(s), out))
+    (lo, t, hi) :: rest =>
+      let next = gap(s, from, lo, out)
+      collect(
+          is_comment,
+          s,
+          rest,
+          hi,
+          if is_comment(t) then Note(lo, t, hi) :: next else next,
+        )
+
+-- | The comments and blank lines of a token stream, in source order.
+pub fn trivia(
+  is_comment : (t) -> Bool,
+  s : String,
+  tokens : List((Int, t, Int))
+) : List(Event(t)) =
+  collect(is_comment, s, tokens, 0, [])
+
+-- | Split raw tokens before layout. Blank lines are measured from physical
+-- token edges, never from an inserted separator.
+pub fn split_trivia(
+  is_comment : (t) -> Bool,
+  s : String,
+  tokens : List((Int, t, Int))
+) : (List((Int, t, Int)), List(Event(t))) =
+  (without_comments(is_comment, tokens), trivia(is_comment, s, tokens))

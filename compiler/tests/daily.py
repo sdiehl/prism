@@ -62,7 +62,7 @@ def exercise(exe, root):
     assert not bad.stdout and json.loads(bad.stderr)["code"] == "ConfigEncodingError"
     assert run("config", "eval", "Limits.pr").stdout
 
-    stdin = 'demo\nnew directory\n0.1.0\nA {name}\nB\nMIT\n'
+    stdin = 'demo\nnew directory\n0.1.0\nA {name}\nB\nApache-2.0 WITH LLVM-exception\n'
     run("pkg", "init", stdin=stdin)
     project = root / "new directory"
     entry = project / "src/main.pr"
@@ -72,7 +72,7 @@ def exercise(exe, root):
     entry.write_text("do not replace")
     run("pkg", "init", stdin=stdin, fails=True)
     assert entry.read_text() == "do not replace"
-    run("pkg", "init", stdin=stdin.replace("new directory", "bad").replace("MIT", "unknown"), fails=True)
+    run("pkg", "init", stdin=stdin.replace("new directory", "bad").replace("Apache", "unknown"), fails=True)
     assert not (root / "bad").exists()
     h = names["caller"]
     (project / "prism.lock").write_text(f"prism-lock\tv2\ndemo\tprism-core-hash-v2\t{h}\thash {h}\n")

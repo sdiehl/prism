@@ -10,6 +10,10 @@ CASES = Path(__file__).with_name("faults")
 REJECTIONS = {"Duplicate": "E5008", "Incomplete": "E5011", "Escape": "E6061", "EscapeInit": "E6061", "Missing": "E3012"}
 # Both the cheap checker and the elaborating path must refuse at the source.
 CHECKER = {
+    "OnceCapture": "E6059",
+    "OnceUnrestricted": "E6059",
+    "OnceTwice": "E6059",
+    "ResidualRow": "E1998",
     "PathConflict": "E1010",
     "GroupDefault": "E1022",
     "GroupReverse": "E1022",
@@ -35,7 +39,18 @@ CHECKER = {
     "LambdaType": "E1001",
 }
 ANSWERS = {
+    "OnceForward": b"42\n",
+    "TupleClosure": b"2\n",
+    "ManualTraverse": b"3\n4\n6\n",
+    "StoredCleanup": b"cleanup\ncleanup\n5\n",
+    "ConditionalRow": b"7\n14\nmissing\nsecond\n",
+    "GuardedFs": b"true\ntrue\nfalse\nfalse\n",
+    "ParseAction": b'Ok([0, 1])\nErr("parse")\n',
+    "SharedWalk": b"[0, 1, 0, 2, 3]\n6\n6\n11\n",
+    "StoredResidual": b"42\n42\n",
+    "ByteBounds": b"-1\n-1\n97\n",
     "Alternatives": b"5\n",
+    "BoundedEquality": b"true\ntrue\nfalse\ntrue\n",
     "BareNone": b"Some(0)\n",
     "ConcreteOption": b"x\n",
     "DirectOperation": b"ok\n",
@@ -43,6 +58,7 @@ ANSWERS = {
     "LocalList": b"42\n",
     "LocalPrint": b"101\n",
     "LocalCallback": b"6\n",
+    "TopClosure": b"2\nhi\n1\n2\n3\n",
     "LoopClosure": b"1\n2\n",
     "Finally": b"released\n6\ncaught\nreleased\n-1\n",
     "ResumeCleanup": b"cleanup\ncleanup\n5\n",
@@ -71,15 +87,47 @@ def checker_probes(run, driver, root):
         # well typed without it, without executing the deep recursion.
         if name in ("MethodStack", "OperatorStack"):
             source.write_text(source.read_text().replace(" @ bounded_stack", ""))
-            accepted = run(driver, "check", source)
-            if accepted.returncode:
-                raise RuntimeError((source.name, "ordinary dispatch", accepted.stderr[:500]))
+            for args in (("check",), ("build", "-o", root / "ordinary")):
+                accepted = run(driver, *args, source)
+                if accepted.returncode:
+                    raise RuntimeError((source.name, "ordinary dispatch", accepted.stderr[:500]))
+
+    loop = root / "BadLoop.pr"
+    loop.write_text("fn main() =\n  for x in [1, 2] do\n    println(x)\n")
+    result = run(driver, "check", loop)
+    if result.returncode != 1 or b"BadLoop.pr:2:12" not in result.stderr or b"E1017" not in result.stderr:
+        raise RuntimeError(("generated loop call", result))
+
+    logic = root / "LogicSort.pr"
+    logic.write_text("logic fn bad(x : U64) : U64 = x\n"
+                     "fn good(x : Int) : Int ensures |r| r == x = x\n"
+                     "fn main() = println(good(1))\n")
+    result = run(driver, "verify", logic)
+    if (result.returncode != 1 or b"LogicSort.pr:1:" not in result.stderr
+            or b"LogicSort.bad" not in result.stderr or b"E8000" not in result.stderr):
+        raise RuntimeError(("unlocated logic refusal", result))
+    for option in ([], ["--contracts"]):
+        result = run(driver, "extract", "lean", logic, "good", *option)
+        if result.returncode or b"def " not in result.stdout or (option and b"ensures1" not in result.stdout):
+            raise RuntimeError(("unrelated extraction", option, result))
+
+    world = root / "World.pr"
+    for program, wrapped in [
+        ("fn f(args : Int) = args\nfn main() = println(f(42))", False),
+        ("fn f(items : Int) = items\nfn main() = println(f(42))", False),
+        ("fn main() = println(args())", True),
+    ]:
+        world.write_text(program + "\n")
+        result = run(driver, "dump", "core", world)
+        if result.returncode or (b"run_io(" in result.stdout) != wrapped:
+            raise RuntimeError(("world selection", program, result))
 
     valid = root / "SafeCallback.pr"
     valid.write_bytes((CASES / "SafeCallback.pr.in").read_bytes())
-    result = run(driver, "check", valid)
-    if result.returncode:
-        raise RuntimeError(("certified callback alias", result))
+    for args in (("check",), ("build", "-o", root / "alias")):
+        result = run(driver, *args, valid)
+        if result.returncode:
+            raise RuntimeError(("certified callback alias", result))
 
     # Imported certificates, disjoint paths, partial patterns and loop-local
     # control effects remain valid when used together.
@@ -132,6 +180,9 @@ def certificate_campaign(run, driver, root):
 
 def check_answer(run, driver, file, expected, oracle=False, *, status=0, native=False):
     tmp = file.parent
+    checked = run(driver, "check", file)
+    if checked.returncode:
+        raise RuntimeError((file.name, "check", checked.stderr))
     if oracle:
         report = run(*worker(driver, tmp, "observe", file))
         lines = b", ".join(expected.splitlines())
@@ -151,6 +202,41 @@ def check_answer(run, driver, file, expected, oracle=False, *, status=0, native=
             result = run(binary)
             if result.returncode != status or result.stderr or result.stdout != expected:
                 raise RuntimeError((file.name, level, flags, result))
+
+
+def operation_shadowing(run, driver, root):
+    # Deliberate L0201 collisions. Ordinary must still call the prelude.
+    for name in ("OperationPrelude", "Ordinary"):
+        (root / f"{name}.pr").write_bytes((CASES / f"{name}.pr.in").read_bytes())
+    source = root / "OperationPrelude.pr"
+    expected = b"6\n7\n"
+    check_answer(run, driver, source, expected, oracle=True, native=True)
+    result = run(driver, "run", source)
+    if result.returncode or result.stdout != expected:
+        raise RuntimeError((source.name, result))
+
+
+def closure_campaign(run, driver, root, seed=42):
+    source = root / "Closures.pr"
+    source.write_bytes((CASES / source.name).read_bytes())
+    suite = root / "closures"
+    built = run(driver, "build", source, "--backend", "native", "-o", suite)
+    if built.returncode:
+        raise RuntimeError(("closure generator", built.stderr))
+    result = run(suite, driver, str(seed), timeout=300)
+    if result.returncode:
+        raise RuntimeError(("closure campaign", seed, result.stderr))
+    # The generator checks every pair on each draw and leaves the last draw for execution.
+    n = int(result.stdout.splitlines()[-1])
+    single, double = f"{n}\n".encode(), f"{2*n}\n".encode()
+    for name, expected in [("Tuple", double), ("Record", double), ("Update", double),
+                           ("Guard", single), ("Lambda", single), ("Before", double),
+                           ("PurePrefix", single),
+                           ("Visit", double), ("Allowed", single + double), ("Direct", single),
+                           ("FieldOrder", b"1\n2\n3\n4\n7\n")]:
+        file = root / f"{name}.pr"
+        check_answer(run, driver, file, expected, oracle=True, native=True)
+    print(f"Closure campaign passed at seed {seed}", flush=True)
 
 
 def integer_abi(run, driver, root):
@@ -188,7 +274,7 @@ def exercise(image):
     driver = image.resolve() / "bin/prism"
     with TemporaryDirectory() as tmp:
         env = {k: v for k, v in os.environ.items() if not k.startswith("PRISM_")}
-        env.update(HOME=tmp, TMPDIR=tmp)
+        env.update(HOME=tmp, TMPDIR=tmp, PWD=tmp)
 
         def run(*command, stdin=None, stats=False, timeout=90):
             child = dict(env, PRISM_ALLOC_STATS="1", PRISM_CHECK_LEAKS="1") if stats else env
@@ -196,7 +282,9 @@ def exercise(image):
                                   env=child, input=stdin)
 
         certificate_campaign(run, driver, Path(tmp))
+        closure_campaign(run, driver, Path(tmp))
         checker_probes(run, driver, Path(tmp))
+        operation_shadowing(run, driver, Path(tmp))
         integer_abi(run, driver, Path(tmp))
         for name, code in REJECTIONS.items():
             file = Path(tmp) / f"{name}.pr"
@@ -215,8 +303,18 @@ def exercise(image):
             if not input_path.exists():
                 input_path = CASES / "replay" / (file.name + ".in")
             file.write_bytes(input_path.read_bytes())
-            oracle = name in ("LocalCallback", "ShadowOperation", "LoopClosure", "Mask", "Promoted", "Finally", "ResumeCleanup")
-            check_answer(run, driver, file, expected, oracle)
+            if name == "TopClosure":
+                result = run(driver, "run", file)
+                if result.returncode or result.stdout != expected:
+                    raise RuntimeError((name, result))
+            oracle = name in (
+                "ByteBounds", "TupleClosure", "ManualTraverse", "StoredResidual",
+                "LocalCallback", "ShadowOperation", "LoopClosure", "Mask", "Promoted",
+                "Finally", "ResumeCleanup", "StoredCleanup", "ConditionalRow",
+            )
+            check_answer(run, driver, file, expected, oracle, native=name in (
+                "TopClosure", "BoundedEquality", "StoredCleanup", "ConditionalRow", "GuardedFs", "SharedWalk",
+            ))
     print("Frontend refusals and both native routes passed")
 
 

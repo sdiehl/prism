@@ -1,5 +1,7 @@
 -- | Typed Core. A computation's result type is explicit.
 -- Suspensions and callable closures are distinct even at arity zero.
+
+-- lint: allow-file(L0110)
 import Data.Name (Binder, Name, bound_name, fresh_binder, name_id)
 import Control.Fresh (Fresh)
 import Data.Map (map_lookup, map_empty, map_insert, map_member)

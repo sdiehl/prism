@@ -1,0 +1,32 @@
+effect Refusal
+  never reject(String) : Int
+
+let fallback = 10
+
+let left_value = 3
+
+let right_value = 4
+
+fn required(value) =
+  let Some(n) = value else reject("missing")
+  n
+
+fn choose(test, first, second) =
+  let n =
+    if test then
+      required(first)
+    else
+      fallback
+  let Some(m) = second else reject("second")
+  n + m
+
+fn exercise(test, first, second) =
+  handle choose(test, first, second) with
+    never reject(msg) => println(msg)
+    return n => println(n)
+
+fn main() =
+  exercise(true, Some(left_value), Some(right_value))
+  exercise(false, None, Some(right_value))
+  exercise(true, None, None)
+  exercise(false, Some(left_value), None)

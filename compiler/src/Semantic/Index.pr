@@ -1,10 +1,12 @@
 -- | A dependency-addressed index of verified Core. This is a separate
 -- domain from store objects, whose published encoding is untyped.
 import Common.Content (digest, framed)
+import Infer.Instance (Inferred, CellInfo, Alias)
 import Core (CoreFn, Operation, DataDef)
 import Core.Wire (
-  CoreToken, Scalar, Slot, Target, Nominal, OperationRef, definition_tokens,
-  predicate_tokens, operation_tokens, layout_tokens, verified_entries, Verified
+  CoreToken, Scalar, Slot, Target, Nominal, OperationRef, EffectName,
+  definition_tokens, predicate_tokens, operation_tokens, layout_tokens,
+  verified_entries, Verified
 )
 import Data.List (..)
 import Data.Map (
@@ -13,8 +15,45 @@ import Data.Map (
 )
 import Data.String (str_join)
 import Semantic.Graph (Subject, schema, object_schema, link_subjects)
-import Json (encode)
+import Json (encode, JStr)
 import Common.Refusal (reject)
+
+-- The solver allocates fresh private operations across the whole run.
+-- Give them lexical positions within their definition only in the index.
+-- Keep ordinary effect declarations and string literals byte-exact.
+type Names = Names {
+  layouts: Map(String, Unit),
+  operations: Map(String, String),
+  owners: Map(String, String)
+}
+
+fn cell_names(key : String, i : Int, c : CellInfo) =
+  let label = "$cell.{key}.{i}"
+  let ops = [(c.read, "{label}.read"), (c.write, "{label}.write")]
+  (i + 1, (ops, (c.owner, label)))
+
+fn alias_names(key : String, owners, a : Alias) =
+  let index = map_lookup_default(a.owner, map_size(owners), owners)
+  let label = "$instance.{key}.{index}"
+  let ops = [(a.name, "{label}.{a.source}")]
+  (map_insert(a.owner, index, owners), (ops, (a.owner, label)))
+
+fn private_names(pair : (String, Inferred)) =
+  let (key, info) = pair
+  let (_, cells) = map_accum(\(i, c) -> cell_names(key, i, c), 0, info.cells)
+  let (_, aliases) =
+    map_accum(\(m, a) -> alias_names(key, m, a), map_empty, info.aliases)
+  append(cells, aliases)
+
+fn operation_name(names : Names, n) = map_lookup_default(n, n, names.operations)
+
+fn effect_name(names : Names, n) = map_lookup_default(n, n, names.owners)
+
+fn stable_operation(names, op : Operation) =
+  { op
+  | name = operation_name(names, op.name)
+  , owner = effect_name(names, op.owner)
+  }
 
 -- Number identities in first-occurrence order within one definition.
 -- Callee identity is supplied by the graph, never its source spelling.
@@ -25,11 +64,7 @@ fn index_link(slots : Map(String, Int), key : String) =
       let i = map_size(slots)
       (map_insert(key, i, slots), ("l{i};", [key]))
 
-fn normalize(
-  layouts : Map(String, Unit),
-  slots : Map(String, Int),
-  t : CoreToken
-) =
+fn normalize(names : Names, slots : Map(String, Int), t : CoreToken) =
   match t of
     Scalar(j) => (slots, ("s{framed(encode(j))}", []))
     Slot(space, serial) =>
@@ -38,15 +73,17 @@ fn normalize(
       (map_insert(key, i, slots), ("b{space}{i};", []))
     Target(n) => index_link(slots, "def {n}")
     Nominal(n) =>
-      if map_member(n, layouts) then
+      if map_member(n, names.layouts) then
         index_link(slots, "data {n}")
       else
         (slots, ("d{framed(n)}", []))
-    OperationRef(n) => index_link(slots, "op {n}")
+    OperationRef(n) => index_link(slots, "op {operation_name(names, n)}")
+    EffectName(n) =>
+      (slots, ("s{framed(encode(JStr(effect_name(names, n))))}", []))
 
-fn subject(layouts, key : String, tokens : List(CoreToken)) =
+fn subject(names, key : String, tokens : List(CoreToken)) =
   let (_, chunks) =
-    map_accum(\(m, t) -> normalize(layouts, m, t), map_empty, tokens)
+    map_accum(\(m, t) -> normalize(names, m, t), map_empty, tokens)
   let raw = concat_all(map(fst, chunks))
   (
       Subject {
@@ -76,19 +113,28 @@ fn line(
 -- | Named roots commit to membership. Individual addresses are invariant
 -- under consistent renaming, including within a recursive component.
 pub fn core_index(
-  ops : List(Operation),
+  operations : (List(Operation), List((String, Inferred))),
   data : List(DataDef),
   verified : Verified,
   predicates,
   objects : Bool
 ) =
+  let (ops, checked) = operations
+  let private_ops = concat_map(private_names, checked)
   let layouts = map_from_list(map(\(d) -> (d.name, ()), data))
+  let names = Names {
+    layouts = layouts,
+    operations = map_from_list(concat_map(fst, private_ops)),
+    owners = map_from_list(map(snd, private_ops))
+  }
   let types =
-    map(\(d) -> subject(layouts, "data {d.name}", layout_tokens(d)), data)
-  let effects =
-    map(\(op) -> subject(layouts, "op {op.name}", operation_tokens(op)), ops)
+    map(\(d) -> subject(names, "data {d.name}", layout_tokens(d)), data)
+  let effects = map(
+      \(op) -> subject(names, "op {op.name}", operation_tokens(op)),
+      map(\(op) -> stable_operation(names, op), ops),
+    )
   let functions = map(
-      \(f : CoreFn) -> let goals = map_lookup_default(f.name, [], predicates) in subject(layouts, "def {f.name}", append(definition_tokens(f), concat_map(predicate_tokens, goals))),
+      \(f : CoreFn) -> let goals = map_lookup_default(f.name, [], predicates) in subject(names, "def {f.name}", append(definition_tokens(f), concat_map(predicate_tokens, goals))),
       map(fst, verified_entries(verified)),
     )
   let all = append(types, append(effects, functions))

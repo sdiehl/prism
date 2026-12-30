@@ -1,0 +1,76 @@
+{"file": "tests/cases/fuse/degrade_take.pr", "stdout": "1023\n"}
+{"file": "tests/cases/fuse/degrade_tolist.pr", "stdout": "[1, 4, 9, 16, 25]\n"}
+{"file": "tests/cases/fuse/filter_count.pr", "stdout": "39\n"}
+{"file": "tests/cases/fuse/map_filter_sum.pr", "stdout": "1554\n"}
+{"file": "tests/cases/fuse/map_product.pr", "stdout": "5040\n"}
+{"file": "tests/cases/fuse/nested.pr", "stdout": "3550\n"}
+{"file": "tests/cases/perf/arena_noescape.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/arena_promote_linear.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/arena_promote_none.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/arena_promote_ordinary.pr", "stdout": "9\n"}
+{"file": "tests/cases/perf/arena_promote_shared.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/arena_region_fill.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/arena_region_loop.pr", "stdout": "16640\n"}
+{"file": "tests/cases/perf/arena_shared_builder.pr", "stdout": "10\n1000\n"}
+{"file": "tests/cases/perf/arena_stencil.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/borrowed_search.pr", "stdout": "19980\n"}
+{"file": "tests/cases/perf/borrowed_walk.pr", "stdout": "9990000\n"}
+{"file": "tests/cases/perf/buf_chunks.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/buffer_write.pr", "stdout": "43\n"}
+{"file": "tests/cases/perf/bytes_body_decode.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/bytes_codec_slope.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/comp_map_fused.pr", "stdout": "140\n"}
+{"file": "tests/cases/perf/comp_map_guarded.pr", "stdout": "140\n"}
+{"file": "tests/cases/perf/deep_abort.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/deep_resume.pr", "stdout": "80\n"}
+{"file": "tests/cases/perf/each_update_reuse.pr", "stdout": "125750\n"}
+{"file": "tests/cases/perf/flat_early_return.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/flat_lu.pr", "stdout": "699.0588782753773\n"}
+{"file": "tests/cases/perf/flat_var_for.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/flat_var_while.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/grid_heat.pr", "golden": "grid_heat.stdout"}
+{"file": "tests/cases/perf/heat.pr", "golden": "heat.stdout"}
+{"file": "tests/cases/perf/json_array.pr", "stdout": "153\n"}
+{"file": "tests/cases/perf/json_escape_runs.pr", "stdout": "26\n"}
+{"file": "tests/cases/perf/local_scalar.pr", "stdout": "3\n0\n10\n4\n45\n3\n1\n0\n3\n6\n"}
+{"file": "tests/cases/perf/lu_update.pr", "stdout": "1.5\n"}
+{"file": "tests/cases/perf/matmul_bounds.pr", "stdout": "4\n"}
+{"file": "tests/cases/perf/nested_local.pr", "stdout": "80\n"}
+{"file": "tests/cases/perf/nested_lu.pr", "stdout": "279.43576414526405\n"}
+{"file": "tests/cases/perf/or_null_list.pr", "stdout": "33\n"}
+{"file": "tests/cases/perf/param_passing_state.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/pull_sequence_module.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/pure_reified_prefix.pr", "stdout": "11\n"}
+{"file": "tests/cases/perf/range_loop.pr", "stdout": "19.5\n0\n"}
+{"file": "tests/cases/perf/scheduler_yield.pr", "stdout": "0\n"}
+{"file": "tests/cases/perf/stack_break_while.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/stack_continue_while.pr", "stdout": "20\n"}
+{"file": "tests/cases/perf/stack_early_return.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/stack_local.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/stack_tail_recursion.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/stack_var_for.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/stack_var_while.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/stencil.pr", "stdout": "0.608734130859375\n"}
+{"file": "tests/cases/perf/str_slice_window.pr", "stdout": "36\n"}
+{"file": "tests/cases/perf/string_builder.pr", "stdout": "128\n"}
+{"file": "tests/cases/perf/tensor_bounds.pr", "stdout": "4\n"}
+{"file": "tests/cases/perf/tensor_chain.pr", "stdout": "9728\n9728\n"}
+{"file": "tests/cases/perf/tensor_matmul.pr", "stdout": "9437184\n"}
+{"file": "tests/cases/perf/wire_decode.pr", "stdout": "8\n"}
+{"file": "tests/cases/perf/wire_encode.pr", "stdout": "25\n"}
+{"file": "tests/cases/prism_test/assertions.pr", "exit": 1, "tests": {"bare_fail": "failed", "equal_fails": "failed", "equal_passes": "passed", "expect_fails": "failed", "fail_with_fails": "failed", "skipped": "skipped", "tagged": "passed", "text_fails": "failed"}}
+{"file": "tests/cases/prism_test/bad_effect.pr", "exit": 0, "tests": {"reads_console": "passed"}}
+{"file": "tests/cases/prism_test/bad_main_name.pr", "exit": 1, "tests": {}, "error": "may not be named"}
+{"file": "tests/cases/prism_test/bad_param.pr", "exit": 1, "tests": {}, "error": "must take no parameters"}
+{"file": "tests/cases/prism_test/bad_pragma.pr", "exit": 1, "tests": {}, "error": "invalid test pragma"}
+{"file": "tests/cases/prism_test/bad_return.pr", "exit": 1, "tests": {}, "error": "E1022"}
+{"file": "tests/cases/prism_test/duplicate.pr", "exit": 1, "tests": {}, "error": "E6000"}
+{"file": "tests/cases/prism_test/empty.pr", "exit": 1, "tests": {}, "error": "E7204"}
+{"file": "tests/cases/prism_test/faults.pr", "exit": 1, "tests": {"before": "passed", "hangs": "failed", "overflows": "failed", "settled": "passed"}}
+{"file": "tests/cases/prism_test/isolation.pr", "exit": 0, "tests": {"counts_to_one": "passed", "counts_to_three": "passed"}}
+{"file": "tests/cases/prism_test/outcomes.pr", "exit": 1, "tests": {"exits_nonzero": "failed", "exits_zero": "failed", "fails": "failed", "faults": "failed", "passes": "passed", "prints_and_passes": "passed", "prints_then_fails": "failed"}}
+{"file": "tests/cases/prism_test/passing.pr", "exit": 0, "tests": {"double_of_three_is_six": "passed", "double_of_zero_is_zero": "passed"}}
+{"file": "tests/cases/prism_test/poly_return.pr", "exit": 1, "tests": {}, "error": "E1022"}
+{"file": "tests/cases/prism_test/shrink_laws.pr", "exit": 0, "tests": {"bounded_cycle": "passed", "direct_case": "passed", "ordered_reduction": "passed", "primitives": "passed"}}
+{"file": "tests/cases/prism_test/shrinking.pr", "exit": 1, "tests": {"reverse_identity": "failed"}}
+{"file": "tests/cases/prism_test/with_main.pr", "exit": 0, "tests": {"helper_doubles": "passed"}}

@@ -1,0 +1,81 @@
+import Test (expect_equal)
+import Machine.IR (
+  Function, Block, Call, External, Word, Reg, Imm, Return, Branch, TailCall,
+  MustTail, ordinary
+)
+import Machine.Object (
+  Object, assemble, Pushed, Anchored, Saved, Popped, ResumeFrame
+)
+import Machine.Unwind (frames)
+import Machine.Arm64.Select as Arm
+import Machine.X86.Select as X86
+import Common.Refusal (attempt)
+import Data.List (map, filter_map)
+
+-- Keep a parameter live across a call. Each successor leaves the frame,
+-- one through a tail jump and one through a normal return.
+fn sample() =
+  Function {
+    name = "choose",
+    params = [0],
+    convention = ordinary(1),
+    blocks = [
+        Block {
+          label = "entry",
+          body = [Call(Some(1), External("test"), [], Word)],
+          term = Branch(Reg(1), "again", "done")
+        },
+        Block {
+          label = "again",
+          body = [],
+          term = TailCall(MustTail, "choose", [Reg(0)])
+        },
+        Block { label = "done", body = [], term = Return(Reg(0)) },
+      ]
+  }
+
+fn describe(o : Object) =
+  let changes = filter_map(
+      \((at, rule)) -> match rule of { Pushed => Some(("push", at)), Anchored => Some(("anchor", at)), Popped => Some(("leave", 0)), ResumeFrame => Some(("resume", 0)), Saved(_, _) => None },
+      o.rules,
+    )
+  let slots = filter_map(
+      \((_, rule)) -> match rule of { Saved(reg, depth) => Some((reg, depth)), _ => None },
+      o.rules,
+    )
+  (changes, slots)
+
+fn changes(push, anchor) =
+  [
+      ("push", push),
+      ("anchor", anchor),
+      ("leave", 0),
+      ("resume", 0),
+      ("leave", 0),
+      ("resume", 0),
+    ]
+
+test fn arm_frame_rules_follow_both_exits() =
+  let result = attempt(
+      \() -> let o = assemble(Arm.select_functions([sample()], true), []) in describe(o),
+    )
+  expect_equal(result, Ok((changes(4, 8), [(19, 4)])))
+
+test fn x86_rules_count_bytes_and_include_the_return_address() =
+  let result = attempt(
+      \() -> let o = assemble(X86.select_functions([sample()], true), []) in describe(o),
+    )
+  expect_equal(result, Ok((changes(1, 4), [(12, 4), (13, 3)])))
+
+test fn a_frameless_leaf_still_gets_an_unwind_entry() =
+  let leaf =
+    Function {
+      name = "leaf",
+      params = [],
+      convention = ordinary(0),
+      blocks = [Block { label = "entry", body = [], term = Return(Imm(9)) }]
+    }
+  let result = attempt(
+      \() -> let o = assemble(Arm.select_functions([leaf, sample()], true), []) in map(snd, frames(o, false, false).refs),
+    )
+  expect_equal(result, Ok(["leaf", "choose"]))

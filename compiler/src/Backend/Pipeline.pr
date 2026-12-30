@@ -33,13 +33,13 @@ pub fn analyzed_program(mode, document) =
   with_conventions(mode, raw, late)
 
 -- | Both host emitters share the verified post-effect cache.
-pub fn analyzed_groups(dir, document) =
+pub fn analyzed_groups(dir, report, document) =
   let (raw, late) = prepared_input(document)?
-  cached_program(dir, raw, late)
+  cached_program(dir, raw, late, report)
 
 -- | Emit LLVM for a program that can reuse verified function groups.
-pub fn group_ir(dir, document) =
-  let (checked, _) = analyzed_groups(dir, document)?
+pub fn group_ir(dir, report, document) =
+  let (checked, _) = analyzed_groups(dir, report, document)?
   let llvm = emit_module(checked)?
   Ok(render(llvm))
 

@@ -1,0 +1,157 @@
+import Compiler.Specialize (
+  Num, Input, Slot, Binary, Bind, IfLess, Plus, Divide, Times, Remainder, Minus,
+  Budget, StepLimit, SizeLimit, DepthLimit, NumberLimit, MissingSlot,
+  DuplicateFact, specialize, Literal, Fold, Dynamic, Select, Substitute,
+  Reference
+)
+import Compiler.Specialize.Check (verify)
+import Compiler.Specialize.Interpret (interpret)
+import Test (expect, expect_equal)
+
+let node_limit = 512
+
+let source_limit = 1024
+
+let limits = Budget { steps = node_limit, bytes = source_limit }
+
+test fn fixed_facts() =
+  let e = Bind(1, Binary(Plus, Slot(1), Num(2)), Binary(Times, Slot(1), Input))
+  let facts = [(1, 3)]
+  let Ok(a) = specialize(e, facts, limits) else fail()
+  expect_equal(Binary(Times, Num(5), Input), a.residual)
+  expect_equal(Ok(a.source), verify(e, facts, limits, a))
+  expect(is_err(verify(e, [(1, 4)], limits, a)), "changed fact")
+  expect_equal(Ok(-35), interpret(e, facts, -7))
+
+test fn lazy_branch() =
+  let bad = Binary(Divide, Num(1), Num(0))
+  let e = IfLess(Num(2), Num(3), Input, bad)
+  let Ok(a) = specialize(e, [], limits) else fail()
+  expect_equal(Input, a.residual)
+  expect_equal(Ok(a.source), verify(e, [], limits, a))
+  let wrong = Select(Literal(2), Literal(3), false, Dynamic)
+  expect(is_err(verify(e, [], limits, { a | trace = wrong })), "wrong arm")
+  expect(
+      is_err(verify(IfLess(Num(2), Num(3), Input, Input), [], limits, a)),
+      "different dead arm",
+    )
+
+test fn preserve_faults() =
+  let e = Bind(3, Binary(Remainder, Num(9), Num(0)), Num(1))
+  let Ok(a) = specialize(e, [], limits) else fail()
+  expect_equal(e, a.residual)
+  expect_equal(Ok(a.source), verify(e, [], limits, a))
+  let bad = Fold(Remainder, Literal(9), Literal(0), 0)
+  expect(
+      is_err(
+          verify(e, [], limits, { a | trace = Substitute(3, bad, Literal(1)) }),
+        ),
+      "invalid arithmetic",
+    )
+  let pending = Bind(3, Input, Slot(3))
+  let Ok(b) = specialize(pending, [], limits) else fail()
+  expect(
+      is_err(
+          verify(
+              pending,
+              [],
+              limits,
+              { b | trace = Substitute(3, Dynamic, Reference(3)) },
+            ),
+        ),
+      "pending substitution",
+    )
+
+test fn tampering() =
+  let e = Binary(Minus, Num(7), Num(2))
+  let Ok(a) = specialize(e, [], limits) else fail()
+  let swapped = Fold(Minus, Literal(2), Literal(7), 5)
+  let forged = Fold(Minus, Literal(7), Literal(2), 6)
+  expect(is_err(verify(e, [], limits, { a | trace = swapped })), "reordered")
+  expect(
+      is_err(verify(e, [], limits, { a | trace = forged, residual = Num(6) })),
+      "changed result",
+    )
+  expect(is_err(verify(e, [], limits, { a | trace = Literal(5) })), "dropped")
+  expect(is_err(verify(e, [], limits, { a | steps = 0 })), "steps")
+  expect(
+      is_err(
+          verify(
+              e,
+              [],
+              limits,
+              { a | source = "other", digest = blake3("other") },
+            ),
+        ),
+      "changed text",
+    )
+  expect(is_err(verify(e, [], limits, { a | digest = "" })), "digest")
+
+fn nest(n, e) =
+  if n == 0 then
+    e
+  else
+    nest(n - 1, Binary(Plus, Num(1), e))
+
+test fn refusal() =
+  let e = Binary(Times, Input, Num(9))
+  expect_equal(Err(StepLimit), specialize(e, [], { limits | steps = 2 }))
+  expect_equal(Err(SizeLimit), specialize(e, [], { limits | bytes = 1 }))
+  expect_equal(Err(DepthLimit), specialize(nest(150, Input), [], limits))
+  expect_equal(
+      Err(NumberLimit),
+      specialize(Binary(Times, Num(2 ^ 300), Num(2 ^ 300)), [], limits),
+    )
+  expect_equal(Err(MissingSlot(4)), specialize(Slot(4), [], limits))
+  expect_equal(
+      Err(DuplicateFact(0)),
+      specialize(Input, [(0, 3), (0, 5)], limits),
+    )
+  expect_equal(Ok(27), interpret(e, [], 3))
+
+test fn signed_arithmetic() =
+  let numerator = Num(-17)
+  let divisor = Num(5)
+  let a = Binary(Divide, numerator, divisor)
+  let b = Binary(Remainder, numerator, divisor)
+  let Ok(q) = specialize(a, [], limits) else fail()
+  let Ok(r) = specialize(b, [], limits) else fail()
+  expect_equal(Num(-3), q.residual)
+  expect_equal(Num(-2), r.residual)
+  expect_equal(Ok(q.source), verify(a, [], limits, q))
+  expect_equal(Ok(r.source), verify(b, [], limits, r))
+
+test fn nested_shadowing() =
+  let inner = Bind(0, Binary(Plus, Slot(0), Num(1)), Slot(0))
+  let outer = Bind(0, Input, Binary(Times, inner, Slot(0)))
+  let Ok(a) = specialize(outer, [(0, 42)], limits) else fail()
+  expect_equal(Ok(a.source), verify(outer, [(0, 42)], limits, a))
+  expect_equal(Ok(12), interpret(a.residual, [], 3))
+  expect_equal(Ok(12), interpret(outer, [(0, 42)], 3))
+  expect_equal(
+      Err(SizeLimit),
+      specialize(outer, [], { limits | bytes = byte_len(a.source) - 1 }),
+    )
+  let Ok(exact) = specialize(
+      outer,
+      [],
+      Budget { steps = a.steps - 1, bytes = byte_len(a.source) },
+    )
+  else
+    fail()
+  expect_equal(a.source, exact.source)
+
+test fn magnitude_boundaries() =
+  let limit = 2 ^ 512
+  let edge = 2 ^ 62
+  expect_equal(Err(NumberLimit), specialize(Num(limit), [], limits))
+  expect_equal(Err(NumberLimit), specialize(Num(-limit), [], limits))
+  expect_equal(Err(NumberLimit), specialize(Num(2 ^ 513), [], limits))
+  let Ok(a) = specialize(Num(1 - limit), [], limits) else fail()
+  let Ok(b) = specialize(Num(limit - 1), [], limits) else fail()
+  let Ok(c) = specialize(Num(-edge), [], limits) else fail()
+  let Ok(d) = specialize(Num(edge), [], limits) else fail()
+  expect_equal(Num(1 - limit), a.residual)
+  expect_equal(Num(limit - 1), b.residual)
+  expect_equal(Num(-edge), c.residual)
+  expect_equal(Num(edge), d.residual)

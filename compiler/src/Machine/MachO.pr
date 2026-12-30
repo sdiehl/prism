@@ -1,11 +1,13 @@
 -- | Write a relocatable Mach-O object for arm64.
 -- lint: allow-file(L0108)
+import Machine.Unwind (frames, ranges, Extent)
+import Machine.Debug (Debug)
 import Machine.Object (
   Object, Reloc, Fixup, CallSite, JumpSite, AddressSite, PageOffset12,
   LoadOffset64, put32, put64, pad, zeros, copy, align, number, undefined, count
 )
-import Data.List (map, foldl, append)
-import Data.Map (map_from_list, map_lookup, map_to_list)
+import Data.List (map, foldl, append, reverse)
+import Data.Map (map_from_list, map_lookup_default, map_lookup, map_to_list)
 import Data.Set (set_empty, set_to_list)
 
 let magic = 4277009103
@@ -43,7 +45,7 @@ let dysymtab_unused = 12
 
 let command_count = 4
 
-let section_count = 2
+let text_and_const = 2
 
 let name_bytes = 16
 
@@ -95,7 +97,7 @@ fn fixed_name(out : Buf, s : String) : Buf =
 
 fn section(
   out : Buf,
-  name : String,
+  names : (String, String),
   place : (Int, Int, Int),
   relocs : (Int, Int),
   shape : (Int, Int)
@@ -103,7 +105,7 @@ fn section(
   let (align, flags) = shape
   let (address, size, offset) = place
   let (reloc_offset, reloc_count) = relocs
-  let named = fixed_name(fixed_name(out, name), "__TEXT")
+  let named = fixed_name(fixed_name(out, fst(names)), snd(names))
   let placed = put32(put32(put64(put64(named, address), size), offset), align)
   zeros(put32(put32(put32(placed, reloc_offset), reloc_count), flags), 12)
 
@@ -142,43 +144,87 @@ fn symbols(
     [] => state
     row :: rest => symbols(symbol(state, row), rest)
 
--- | The bytes of an object file with a text and a constant section.
--- Constants are local. Functions are visible to the linker.
-pub fn object_file(o : Object) : Buf =
-  let text_size = buf_len(o.text)
-  let const_address = align(text_size, word_bytes)
-  let const_size = buf_len(o.constants)
-  let commands = segment_bytes
-    + section_count * section_bytes
-    + build_version_bytes
-    + symtab_bytes
-    + dysymtab_bytes
-  let start = header_bytes + commands
-  let content = const_address + const_size
-  let reloc_offset = align(start + content, word_bytes)
-  let reloc_count = count(o.relocs, 0)
-  let symbol_offset = reloc_offset + reloc_count * reloc_bytes
-  let locals = map(
-      \(pair) -> (fst(pair), defined_local, const_section, const_address + snd(pair)),
-      map_to_list(map_from_list(o.data)),
-    )
-  let globals = map(
-      \(pair) -> (fst(pair), defined_external, text_section, snd(pair)),
-      map_to_list(map_from_list(o.functions)),
-    )
-  let defined = map_from_list(append(o.data, o.functions))
-  let missing = map(
-      \(name) -> (name, undefined_external, 0, 0),
-      set_to_list(undefined(defined, o.relocs, set_empty)),
-    )
-  let rows = append(locals, append(globals, missing))
-  let numbers = map_from_list(number(rows, 0, []))
-  let (table, strings) = symbols((buf_empty(), buf_push(buf_empty(), 0)), rows)
-  let local_count = count(locals, 0)
-  let global_count = count(globals, 0)
-  let missing_count = count(missing, 0)
-  let symbol_count = local_count + global_count + missing_count
-  let string_offset = symbol_offset + symbol_count * symbol_bytes
+-- The linker resolves the DWARF mode entries against __eh_frame and
+-- constructs __unwind_info. A local text relocation names each start.
+fn compact(fs : List(Extent), out, refs) =
+  match fs of
+    [] => (out, refs)
+    f :: rest =>
+      let position = buf_len(out)
+      let head = put32(put64(out, f.start), f.end - f.start)
+      let row = zeros(put32(head, 0x03000000), 16)
+      compact(rest, row, position :: refs)
+
+fn absolute(out, positions) =
+  match positions of
+    [] => out
+    pos :: rest =>
+      absolute(put32(put32(out, pos), 0x06000000 + text_section), rest)
+
+-- A signed pointer from an FDE field to a function is the difference
+-- between two symbols minus the field offset stored in the table.
+fn differences(numbers : Map(String, Int), out, refs) =
+  match refs of
+    [] => out
+    (at, name) :: rest =>
+      let base = put32(put32(out, at), 0x1e000000)
+      let sym = map_lookup_default(name, 0, numbers)
+      differences(numbers, put32(put32(base, at), 0x0e000000 + sym), rest)
+
+type Extra = Extra { name: String, segment: String, data: Buf, refs: Buf }
+
+fn dwarf(name, data, refs) =
+  Extra {
+    name = name,
+    segment = "__DWARF",
+    data = data,
+    refs = absolute(buf_empty(), map(fst, reverse(refs)))
+  }
+
+fn extras(o, numbers, source : Option(Debug)) =
+  let frames_data = frames(o, false, true)
+  let (rows, positions) = compact(ranges(o), buf_empty(), [])
+  let more =
+    match source of
+      None => []
+      Some(d) =>
+        [
+            dwarf("__debug_abbrev", d.abbrev, []),
+            dwarf("__debug_info", d.info.bytes, d.info.refs),
+            dwarf("__debug_line", d.lines.bytes, d.lines.refs),
+          ]
+  Extra { name = "__eh_frame", segment = "__TEXT", data = frames_data.bytes, refs = differences(numbers, buf_empty(), reverse(frames_data.refs)) } :: Extra { name = "__compact_unwind", segment = "__LD", data = rows, refs = absolute(buf_empty(), positions) } :: more
+
+fn place(rows : List(Extra), offsets, headers, data, refs) =
+  match rows of
+    [] => (headers, data, refs)
+    r :: rest =>
+      let (start, base, reloc) = offsets
+      let address = base + buf_len(data)
+      let span = (address, buf_len(r.data), start + address)
+      let fixups =
+        if buf_len(r.refs) == 0 then
+          (0, 0)
+        else
+          (reloc + buf_len(refs), buf_len(r.refs) / reloc_bytes)
+      let flags =
+        if r.name == "__eh_frame" then
+          0x6800000b
+        else
+          0x02000000
+      let next = section(headers, (r.name, r.segment), span, fixups, (
+          word_alignment,
+          flags,
+        ))
+      place(
+          rest,
+          offsets,
+          next,
+          pad(copy(data, r.data, 0), word_bytes),
+          copy(refs, r.refs, 0),
+        )
+
+fn segment_header(commands, section_count, content, start) =
   let header = foldl(put32, buf_empty(), [
       magic,
       cpu_arm64,
@@ -197,17 +243,69 @@ pub fn object_file(o : Object) : Buf =
       "",
     )
   let segment_place = foldl(put64, segment_head, [0, content, start, content])
-  let segment =
-    foldl(put32, segment_place, [all_access, all_access, section_count, 0])
-  let text_header = section(segment, "__text", (0, text_size, start), (reloc_offset, reloc_count), (
+  foldl(put32, segment_place, [all_access, all_access, section_count, 0])
+
+-- | Unwind tables are present even without a source map.
+pub fn object_file(o : Object) : Buf = with_debug(o, None)
+
+-- | The bytes of an object file with a text and a constant section.
+-- Constants are local. Functions are visible to the linker.
+pub fn with_debug(o : Object, source : Option(Debug)) : Buf =
+  let text_size = buf_len(o.text)
+  let const_address = align(text_size, word_bytes)
+  let const_size = buf_len(o.constants)
+  let base = align(const_address + const_size, word_bytes)
+  -- Local symbol zero anchors all subtractor relocations in section three.
+  let anchor = ("prism_eh_frame", defined_local, 3, base)
+  let locals = anchor :: map(\(pair) -> (fst(pair), defined_local, const_section, const_address + snd(pair)), map_to_list(map_from_list(o.data)))
+  let globals = map(
+      \(pair) -> (fst(pair), defined_external, text_section, snd(pair)),
+      map_to_list(map_from_list(o.functions)),
+    )
+  let defined = map_from_list(append(o.data, o.functions))
+  let missing = map(
+      \(name) -> (name, undefined_external, 0, 0),
+      set_to_list(undefined(defined, o.relocs, set_empty)),
+    )
+  let rows = append(locals, append(globals, missing))
+  let numbers = map_from_list(number(rows, 0, []))
+  let more = extras(o, numbers, source)
+  let section_count = count(more, text_and_const)
+  let commands = segment_bytes
+    + section_count * section_bytes
+    + build_version_bytes
+    + symtab_bytes
+    + dysymtab_bytes
+  let start = header_bytes + commands
+  let content =
+    foldl(\(n, r) -> n + align(buf_len(r.data), word_bytes), base, more)
+  let reloc_offset = start + content
+  let reloc_count = count(o.relocs, 0)
+  let after_text = reloc_offset + reloc_count * reloc_bytes
+  let (headers, data, refs) = place(
+      more,
+      (start, base, after_text),
+      buf_empty(),
+      buf_empty(),
+      buf_empty(),
+    )
+  let symbol_offset = after_text + buf_len(refs)
+  let (table, strings) = symbols((buf_empty(), buf_push(buf_empty(), 0)), rows)
+  let local_count = count(locals, 0)
+  let global_count = count(globals, 0)
+  let missing_count = count(missing, 0)
+  let symbol_count = local_count + global_count + missing_count
+  let string_offset = symbol_offset + symbol_count * symbol_bytes
+  let segment = segment_header(commands, section_count, content, start)
+  let text_header = section(segment, ("__text", "__TEXT"), (0, text_size, start), (reloc_offset, reloc_count), (
       text_alignment,
       text_flags,
     ))
-  let const_header = section(text_header, "__const", (const_address, const_size, start + const_address), (0, 0), (
+  let const_header = section(text_header, ("__const", "__TEXT"), (const_address, const_size, start + const_address), (0, 0), (
       word_alignment,
       0,
     ))
-  let build = foldl(put32, const_header, [
+  let build = foldl(put32, copy(const_header, headers, 0), [
       lc_build_version,
       build_version_bytes,
       platform_macos,
@@ -236,5 +334,5 @@ pub fn object_file(o : Object) : Buf =
   let loaded = zeros(dysymtab, dysymtab_unused * 4)
   let with_text = pad(copy(loaded, o.text, 0), word_bytes)
   let with_const = pad(copy(with_text, o.constants, 0), word_bytes)
-  let with_relocs = relocs(numbers, with_const, o.relocs)
-  copy(copy(with_relocs, table, 0), strings, 0)
+  let with_relocs = relocs(numbers, copy(with_const, data, 0), o.relocs)
+  copy(copy(copy(with_relocs, refs, 0), table, 0), strings, 0)

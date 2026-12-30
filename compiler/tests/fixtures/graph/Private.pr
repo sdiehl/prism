@@ -1,0 +1,22 @@
+effect Ask
+  ask() : Int
+
+fn earlier(x : Int) = x + 1
+
+fn later(x : Int) =
+  var first := x
+  var second := 2
+  first := first + second
+  second := first + second
+  second
+
+fn main() =
+  let answer = 2
+  with f <- handler
+    ask() resume k => k(1)
+    return r => r
+  with g <- handler
+    ask() resume k => k(answer)
+    return r => r
+  println(later(earlier(f.ask())) + g.ask())
+  println("get@first")

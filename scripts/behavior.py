@@ -1,12 +1,14 @@
 """Schedule independent observations through compiler-differential."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import time
+
+import fixture_contracts
 
 ROOT = Path(__file__).resolve().parents[1]
 ROUTES = ("evaluator", "llvm", "native", "native-scan")
@@ -23,7 +25,7 @@ def records(group):
     return list(map(json.loads, rows))
 
 
-def inventory():
+def inventory(extra=None):
     cases = {}
     for group in ("negative/cases", "programs/check", "programs/cases",
                   "regressions/cases", "runtime/cases"):
@@ -37,12 +39,43 @@ def inventory():
                 raise ValueError(f"missing observation for {path}")
             cases[path] = row
     for folder in {path.parent for path in cases}:
-        extra = set(folder.glob("*.pr")) - cases.keys()
-        if extra:
-            raise ValueError(f"unclassified fixtures: {sorted(extra)}")
+        unlisted = set(folder.glob("*.pr")) - cases.keys()
+        if unlisted:
+            raise ValueError(f"unclassified fixtures: {sorted(unlisted)}")
     missing = SMOKE - {path.stem for path in cases}
     if missing:
         raise ValueError(f"missing smoke cases: {sorted(missing)}")
+    # Nine historical examples have no input_file header. Their explicit
+    # paths disambiguate the copies used in the documentation.
+    examples = {}
+    for row in records("programs/examples"):
+        path = ROOT / row["file"]
+        if path.name in examples or path in cases or not path.is_file():
+            raise ValueError(f"duplicate or missing example {path}")
+        examples[path.name] = path
+        cases[path] = row
+    linked = set()
+    for snap in (ROOT / "tests/snapshots").glob("*.snap"):
+        if not snap.name.startswith("snapshots__interpreter@"):
+            raise ValueError(f"unclassified snapshot: {snap}")
+        _, header, output = snap.read_text().split("---\n", 2)
+        source = next((line.removeprefix("input_file: ") for line in header.splitlines()
+                       if line.startswith("input_file: ")), None)
+        path = ROOT / source if source else examples.pop(snap.stem.split("@", 1)[1])
+        row = cases[path]
+        expected = row["stdout"] + "=> " + str(row.get("value", "()")) + "\n"
+        if row.get("status") == 1:
+            expected = "ERROR: runtime: " + row["stderr"].removeprefix("prism: ")
+        if output != expected or path in linked:
+            raise ValueError(f"interpreter oracle differs: {snap}")
+        linked.add(path)
+    if examples or len(linked) != 254:
+        raise ValueError(f"expected 254 linked interpreter snapshots, found {len(linked)}")
+    if extra is None:
+        extra = fixture_contracts.inventory(records("toolchain/templates"))
+    uncovered = set((ROOT / "tests/cases").rglob("*.pr")) - cases.keys() - extra.keys()
+    if uncovered or cases.keys() & extra.keys():
+        raise ValueError(f"unexpected fixture coverage: {sorted(uncovered | (cases.keys() & extra.keys()))}")
     return cases
 
 
@@ -50,7 +83,20 @@ def check(driver, path, case):
     result = subprocess.run([driver, "check", "--json", path], capture_output=True, timeout=60)
     errors = json.loads(result.stdout)
     if "code" not in case:
-        return "pass" if result.returncode == 0 and errors == [] else str(errors)[:300]
+        if result.returncode or errors:
+            return f"check failed ({result.returncode}): {str(errors)[:300]}"
+        with tempfile.TemporaryDirectory() as tmp:
+            source = path
+            if case.get("library"):
+                # Standalone declaration fixtures need an entry point to link.
+                source = Path(tmp) / path.name
+                source.write_bytes(path.read_bytes() + b"\nfn main() = ()\n")
+            artifact = Path(tmp) / "program"
+            build = subprocess.run([driver, "build", source, "--backend-opt", "0", "-o", artifact],
+                                   capture_output=True, timeout=90)
+            if build.returncode or not artifact.is_file():
+                return f"check passed but build failed ({build.returncode}): {build.stderr[-600:]!r}"
+        return "pass"
     if result.returncode == 1 and errors:
         error = errors[0]
         loc = error["primary"]
@@ -96,18 +142,49 @@ def execute(tool, driver, route, path, case, flags):
     return "pass" if result.returncode == 0 else f"exit {result.returncode}: {reason[:250]}"
 
 
+def run_jobs(group, jobs, run, workers, fail_fast):
+    # Bound outstanding work so a slow earlier case cannot hide a later failure.
+    results = [None] * len(jobs)
+    remaining = iter(enumerate(jobs))
+    with ThreadPoolExecutor(workers) as pool:
+        pending = {}
+        completed = 0
+        while completed < len(jobs):
+            while len(pending) < workers:
+                item = next(remaining, None)
+                if item is None:
+                    break
+                index, job = item
+                pending[pool.submit(run, job)] = index
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                index = pending.pop(future)
+                results[index] = future.result()
+                if fail_fast and results[index] != "pass":
+                    path, route = jobs[index]
+                    print(path.relative_to(ROOT), route, results[index], flush=True)
+                    raise SystemExit(1)
+                completed += 1
+                if completed % 50 == 0 or completed == len(jobs):
+                    print(f"{group}: {completed}/{len(jobs)} completed", flush=True)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     default = ROOT / "compiler/target/standalone/bin/prism"
     parser.add_argument("--driver", default=os.getenv("PRISM_HOST", str(default)))
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--fail-fast", action="store_true",
+                        help="report the first failure and stop scheduling new cases")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--opt", choices=("0", "1", "2"), default="1")
     parser.add_argument("--general", action="store_true")
     parser.add_argument("--group", choices=("check", "execution", "properties", "all"), default="all")
     args = parser.parse_args()
     driver = Path(args.driver).resolve(strict=True)
-    cases = inventory()
+    extra = fixture_contracts.inventory(records("toolchain/templates"))
+    cases = inventory(extra)
     flags = ["--opt", args.opt, "--backend-opt", "0"]
     if args.general:
         flags.append("--general")
@@ -168,24 +245,24 @@ def main():
             jobs = [(path, route) for path, case in cases.items()
                     if ("stdout" in case) == (group == "execution")
                     and (args.full or path.stem in SMOKE) for route in routes]
+            if group == "check" and args.full:
+                routes = [*routes, "fixture"]
+                jobs.extend((path, "fixture") for path in extra)
             if not jobs:
                 raise ValueError(f"empty {group} selection")
 
             def run(job):
                 path, route = job
                 try:
+                    if route == "fixture":
+                        return fixture_contracts.exercise(driver, path, extra[path])
                     if route == "check":
                         return check(driver, path, cases[path])
                     return execute(tool, driver, route, path, cases[path], flags)
                 except (subprocess.TimeoutExpired, ValueError, KeyError) as error:
                     return str(error)[:250]
 
-            with ThreadPoolExecutor(args.jobs) as pool:
-                results = []
-                for index, outcome in enumerate(pool.map(run, jobs), 1):
-                    results.append(outcome)
-                    if index % 50 == 0 or index == len(jobs):
-                        print(f"{group}: {index}/{len(jobs)} completed", flush=True)
+            results = run_jobs(group, jobs, run, args.jobs, args.fail_fast)
             for route in routes:
                 observed = [r for (_, selected), r in zip(jobs, results) if selected == route]
                 print(f"{route}: {observed.count('pass')}/{len(observed)} passed", flush=True)

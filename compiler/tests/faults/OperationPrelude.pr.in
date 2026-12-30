@@ -1,0 +1,22 @@
+import Ordinary (ordinary)
+
+effect Numbers
+  min() : Int
+  max() : Int
+  const() : Int
+  flip() : Int
+  abs() : Int
+
+fn request() = min() + max() + const() + flip() + abs()
+
+fn main() =
+  let min = \(x : Int) -> x + 1
+  let answer =
+    handle request() with
+      min() resume k => k(min(1))
+      max() resume k => k(1)
+      const() resume k => k(1)
+      flip() resume k => k(1)
+      abs() resume k => k(1)
+  println(answer)
+  println(ordinary())

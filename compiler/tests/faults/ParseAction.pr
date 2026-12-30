@@ -1,0 +1,23 @@
+import Control.Fresh (fresh, run_fresh)
+import Data.List (map)
+import Syntax.Parse (parse_source)
+
+effect Refusal
+  never refuse(String) : a
+
+fn attempt(action : () -> a ! {Refusal | e}) : Result(a, String) ! { | e} =
+  handle action() with
+    never refuse(msg) => Err(msg)
+    return value => Ok(value)
+
+fn signature(text) =
+  match parse_source(text) of
+    Ok(_) => fresh()
+    Err(_) => refuse("parse")
+
+fn exercise(inputs) = run_fresh(\() -> attempt(\() -> map(signature, inputs)))
+
+fn main() =
+  let good = "fn f(x : List((Int, Bool))) : Option(Int) = None"
+  println(exercise([good, good]))
+  println(exercise([good, "fn f(x : List("]))

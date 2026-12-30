@@ -1,0 +1,19 @@
+-- The recursive link of derived equality must be a tail call.
+fn same(xs : List(Int), ys : List(Int)) : Bool @ bounded_stack = xs == ys
+
+fn one(xs : List(Int)) : Bool @ bounded_stack = xs == [1]
+
+fn direct(xs : List(Int)) : Bool @ bounded_stack = eq(xs, [1])
+
+type Token = Token(Int)
+
+instance tokenEq : Eq(Token)
+  fn eq(_a, _b) : Bool @ bounded_stack = true
+
+fn equal(a : Token, b : Token) : Bool @ bounded_stack = a == b
+
+fn main() =
+  println(same(range(0, 100000), range(0, 100000)))
+  println(one([1]))
+  println(direct([2]))
+  println(equal(Token(0), Token(1)))

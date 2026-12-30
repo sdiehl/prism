@@ -1,7 +1,7 @@
 import Core (..)
 import Control.Fresh (Fresh, run_fresh)
 import Core.Evaluate (
-  Datum, Exhausted, Illformed, Forbidden, Stuck, Trapped, MInt, MFloat,
+  Datum, Exhausted, Illformed, Forbidden, Stuck, Trapped, MInt, MFloat, MBuf,
   function_table, run_function, run_pinned, run_session, TraceMismatch
 )
 import Execution.Trace (
@@ -174,10 +174,24 @@ test fn an_effectful_primitive_is_refused() =
       answer([reading()], "reading", [], 1000),
     )
 
-test fn a_read_past_the_end_traps() =
+test fn a_byte_read_past_the_end_returns_minus_one() =
+  expect_equal(Ok(-1), answer([past_the_end()], "past", [], 1000))
+
+fn buffer_read() : CoreFn ! {Fresh} =
+  let ty = TData("Buf", [])
+  let b = local("b", ty)
+  let op = runtime("BufGet", [ty, TInt], TInt)
+  define("read", [b], int(BuiltinCall(op, [use_local(b), IntVal(5)])))
+
+test fn a_buffer_read_past_the_end_traps() =
   expect_equal(
       Err(Trapped("index 5 is outside a length of 2")),
-      answer([past_the_end()], "past", [], 1000),
+      answer(
+          [run_fresh(buffer_read)],
+          "read",
+          [MBuf(buf_of_string("ab"))],
+          1000,
+        ),
     )
 
 fn read_number() =

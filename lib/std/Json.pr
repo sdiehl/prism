@@ -650,40 +650,9 @@ fn encode_float(f : Float) : String @ bounded_stack =
   else
     "null"
 
--- Merge sort object members by key, so the encoding is independent of insertion
--- order.
+-- Keep equal keys in source order so decoding and re-encoding is stable.
 fn sort_pairs(xs : List((String, Json))) : List((String, Json)) =
-  match xs of
-    [] => Nil
-    [_] => xs
-    _ =>
-      let (l, r) = split_alt(xs)
-      merge_pairs(sort_pairs(l), sort_pairs(r))
-
--- Split a list into two halves by alternating elements, so merge sort needs no
--- length or indexing.
-fn split_alt(xs : List((String, Json))) : (List((String, Json)), List((String, Json))) =
-  match xs of
-    [] => (Nil, Nil)
-    [a] => (Cons(a, Nil), Nil)
-    a :: b :: rest =>
-      let (l, r) = split_alt(rest)
-      (Cons(a, l), Cons(b, r))
-
-fn merge_pairs(
-  a : List((String, Json)),
-  b : List((String, Json))
-) : List((String, Json)) =
-  match (a, b) of
-    ([], _) => b
-    (_, []) => a
-    (x :: xs, y :: ys) =>
-      match (x, y) of
-        ((kx, _), (ky, _)) =>
-          if str_cmp(kx, ky) <= 0 then
-            Cons(x, merge_pairs(xs, b))
-          else
-            Cons(y, merge_pairs(a, ys))
+  sort_by(\(x, y) -> str_cmp(fst(x), fst(y)), xs)
 
 fn encode_member(kv : (String, Json)) : String =
   match kv of

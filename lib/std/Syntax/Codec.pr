@@ -13,7 +13,7 @@
 -- declaration order, node objects are alphabetical, and optional fields are
 -- omitted rather than null.
 
--- lint: allow-file(L0108)
+-- lint: allow-file(L0108, L0110)
 
 import Data.List (..)
 import Data.Maybe (..)

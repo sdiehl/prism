@@ -1,0 +1,16 @@
+let g = \(x : Int) -> x + 1
+
+let identity = \(x) -> x
+
+let get = \() -> g(g(1))
+
+let log_it = \(n : Int) -> println(n)
+
+fn call(f : (Int) -> Int) = f(1)
+
+fn main() =
+  println(g(1))
+  println(identity("hi"))
+  println(identity(1))
+  println(call(g))
+  log_it(get())

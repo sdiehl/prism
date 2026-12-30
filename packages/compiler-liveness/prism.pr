@@ -1,0 +1,18 @@
+import Project (..)
+
+fn config() : Project =
+  { project("compiler-liveness", "0.1.0")
+  | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , maintainers = ["stephen.m.diehl@gmail.com"]
+  , license = MIT
+  , description = Some("Live values and last uses across branches and loops.")
+  , homepage = Some("https://github.com/sdiehl/prism")
+  , issues = Some("https://github.com/sdiehl/prism/issues")
+  , online_doc = Some("https://sdiehl.github.io/prism/packages/compiler-liveness/index.html")
+  , repo = Some("git+https://github.com/sdiehl/prism.git")
+  , changes_files = ["../../CHANGELOG.md"]
+  , license_files = ["../../LICENSE"]
+  , readme_files = ["README.md"]
+  , entry = "src/Compiler/Liveness.pr"
+  , dependencies = [path_dependency("compiler-dataflow", "../compiler-dataflow")]
+  }

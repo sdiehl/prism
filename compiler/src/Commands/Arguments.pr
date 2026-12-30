@@ -1,4 +1,5 @@
 import Cli (Command, Plain, opt_str, switch, build2, build3, map_p)
+import Data.Foldable (elem)
 import Tool.TestControl (tag_arguments)
 import Driver.Policy (policy)
 import Data.String (ends_with, starts_with)
@@ -66,7 +67,25 @@ pub fn expand_levels(argv : List(String)) : List(String) =
       else
         Cons(flag, expand_levels(rest))
 
--- Retain the original positional store lookup.
+-- A bare store directory is the historical shorthand for store read.
+let store_verbs =
+  [
+      "attest",
+      "wire",
+      "lock",
+      "gc",
+      "query",
+      "namespace",
+      "refresh",
+      "produce",
+      "snapshot",
+      "show",
+      "dependencies",
+      "dependents",
+      "checkout",
+      "read",
+    ]
+
 -- | Normalize legacy command spellings before parsing.
 pub fn normalized(argv) =
   match argv of
@@ -79,7 +98,7 @@ pub fn normalized(argv) =
     cmd :: verb :: _ if cmd == "bootstrap" && (verb == "check" || verb == "build" || verb == "--help") =>
       argv
     cmd :: rest if cmd == "bootstrap" => Cons(cmd, Cons("build", rest))
-    cmd :: verb :: rest if cmd == "store" && verb /= "attest" && verb /= "wire" && verb /= "lock" && verb /= "gc" && verb /= "query" && verb /= "namespace" && verb /= "refresh" && verb /= "produce" && verb /= "read" && not(starts_with("-", verb)) =>
+    cmd :: verb :: rest if cmd == "store" && not(starts_with("-", verb)) && not(elem(verb, store_verbs)) =>
       Cons(cmd, Cons("read", Cons(verb, rest)))
     _ => argv
 

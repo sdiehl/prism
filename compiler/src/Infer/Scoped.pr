@@ -2,6 +2,11 @@
 -- | scoped value may use it and pass it to helpers of the same file, but
 -- | may not return it, wrap it in data or a closure, or leave it reachable
 -- | from a saved resumption.
+import Solve (
+  TcFail, fail_at, VUsage, VThunk, CFun, CRet, TailClosed, TailVar, v_has_name
+)
+import Data.Name (name_id, bound_name)
+import Infer.Environment (EnvEntry, lookup_scheme)
 import Control.Writer (Writer, run_writer, tell)
 import Data.Map (
   map_empty, map_lookup, map_insert, map_member, map_delete, map_to_list,
@@ -9,7 +14,9 @@ import Data.Map (
 )
 import Data.Foldable (length, any, elem)
 import Frontend.Desugar (bound)
-import Data.List (map, concat_map, append, drop, zip, foldl, is_nil, nth, range)
+import Data.List (
+  map, concat_map, append, drop, zip, foldl, foldr, is_nil, nth, range
+)
 import Syntax.Ast (..)
 import Syntax.Walk (expr_children, expr_universe)
 import Reports.Problem (Problem, problem, located)
@@ -735,56 +742,180 @@ fn item_ctors(i : Item) : List(String) =
 fn audit_decl(world : World, decl : Decl) : Callee ! {Writer(Problem)} =
   audit(world, bind_params(map_empty, decl.params), decl.body)
 
--- Count uses along a path, not across mutually exclusive alternatives.
-fn uses(name : String, e : Sp(Expr)) : Int =
+-- The suffix of a call can run again under a multishot handler. Before
+-- inference we cannot assume an indirect call is pure or single-shot.
+type OnceParam = OnceParam { key: String, env: List(EnvEntry) }
+
+type Usage = Usage { count: Int, resumes: Bool }
+
+let unused = Usage { count = 0, resumes = false }
+
+let repeated_use = 2
+
+let repeated = Usage { count = repeated_use, resumes = false }
+
+let called = Usage { count = 0, resumes = true }
+
+fn sequence(a : Usage, b : Usage) : Usage =
+  if a.resumes && b.count > 0 then
+    repeated
+  else
+    Usage { count = a.count + b.count, resumes = a.resumes || b.resumes }
+
+fn either_use(a : Usage, b : Usage) : Usage =
+  Usage { count = max(a.count, b.count), resumes = a.resumes || b.resumes }
+
+fn child_usage(param : OnceParam, part : (Sp(Expr), List(String))) =
+  let child = uses(param, fst(part))
+  if elem(param.key, snd(part)) then
+    { child | count = 0 }
+  else
+    child
+
+fn argument_use(param : OnceParam, ty, x : Sp(Expr)) : Usage =
+  match (ty, x.node) of
+    (VUsage(_, facts), EVar(n)) if n == param.key && elem("once", facts) =>
+      Usage { count = 1, resumes = false }
+    _ => uses(param, x)
+
+-- A saturated call can transfer a callback to another checked once
+-- parameter. Partial application would leave it in a reusable closure.
+fn call_inputs(
+  param : OnceParam,
+  callee : Sp(Expr),
+  operands : List(Sp(Expr))
+) : Usage =
+  let domains =
+    match callee.node of
+      EVar(n) =>
+        match lookup_scheme(n, param.env) of
+          Some(scheme) =>
+            match scheme.body of
+              VThunk(CFun(ps, _)) if length(ps) == length(operands) => ps
+              _ => []
+          _ => []
+      _ => []
+  let parts =
+    if is_nil(domains) then
+      map(\(x) -> uses(param, x), operands)
+    else
+      map(\((ty, x)) -> argument_use(param, ty, x), zip(domains, operands))
+  foldl(sequence, unused, parts)
+
+fn uses(param : OnceParam, e : Sp(Expr)) : Usage =
   match e.node of
     EVar(n) =>
-      if name == n then
-        1
+      if param.key == n then
+        repeated
       else
-        0
-    EIf(c, a, b) => uses(name, c) + max(uses(name, a), uses(name, b))
+        unused
+    ECall(callee, operands) =>
+      let inputs = call_inputs(param, callee, operands)
+      application(param, callee, inputs, length(operands))
+    EPipe(operand, callee) =>
+      application(param, callee, call_inputs(param, callee, [operand]), 1)
+    ELam(_, _) =>
+      if free_in(param.key, e) then
+        repeated
+      else
+        unused
+    EWhile(_, _) | ELoop(_) | EFor(_, _, _, _) | EComp(_, _, _, _) =>
+      if free_in(param.key, e) then
+        repeated
+      else
+        called
+    EIf(c, a, b) =>
+      sequence(uses(param, c), either_use(uses(param, a), uses(param, b)))
     EMatch(value, arms) =>
-      let branches = map(\(a) -> arm_uses(name, a), arms)
-      uses(name, value) + foldl(\(n, m) -> max(n, m), 0, branches)
+      let branches = foldr(\(a, rest) -> arm_uses(param, a, rest), unused, arms)
+      sequence(uses(param, value), branches)
     _ =>
-      let children = zip(expr_children(e), bound(e))
-      foldl(
-          \(n, p) -> if elem(name, snd(p)) then n else n + uses(name, fst(p)),
-          0,
-          children,
+      let parts = zip(expr_children(e), bound(e))
+      let summary =
+        foldl(\(acc, p) -> sequence(acc, child_usage(param, p)), unused, parts)
+      match e.node of
+        EHandle(_, _, _) | ENamedHandle(_, _, _) =>
+          -- Operation clauses themselves can run repeatedly.
+          if (any(
+                \(p) -> not(elem(param.key, snd(p))) && free_in(param.key, fst(p)),
+                drop(1, parts),
+              )) then
+            repeated
+          else
+            summary
+        _ => summary
+
+-- A generalized tail absent from the parameters and result is ambient
+-- weakening. A callback that supplies the tail could actually suspend.
+fn pure_call(scheme : Solve.Scheme, arity : Int) =
+  match scheme.body of
+    VThunk(CFun(ps, CRet(result, row))) if arity == length(ps) && is_nil(row.labels) =>
+      match row.tail of
+        TailClosed => true
+        TailVar(v) =>
+          let id = name_id(v)
+          any(\(b) -> name_id(bound_name(b)) == id, scheme.rowvars)
+            && not(any(\(t) -> v_has_name(t, id), Cons(result, ps)))
+        _ => false
+    _ => false
+
+fn application(
+  param : OnceParam,
+  callee : Sp(Expr),
+  inputs : Usage,
+  arity : Int
+) : Usage =
+  match callee.node of
+    EVar(n) if n == param.key =>
+      sequence(inputs, Usage { count = 1, resumes = true })
+    EVar(n) =>
+      match lookup_scheme(n, param.env) of
+        Some(scheme) if pure_call(scheme, arity) => inputs
+        _ => sequence(inputs, called)
+    EAnn(inner, _) | EInst(inner, _) => application(param, inner, inputs, arity)
+    _ => sequence(uses(param, callee), sequence(inputs, called))
+
+-- A failed pattern skips the guard. A failed guard has already used the
+-- callback when evaluation continues with the next arm.
+fn arm_uses(param : OnceParam, a : Arm, rest : Usage) : Usage =
+  let hidden = elem(param.key, pattern_binders(a.pat))
+  let body =
+    if hidden then
+      unused
+    else
+      uses(param, a.body)
+  match a.guard of
+    None => either_use(body, rest)
+    Some(g) =>
+      let condition = uses(param, g)
+      sequence(
+          if hidden then { condition | count = 0 } else condition,
+          either_use(body, rest),
         )
 
-fn arm_uses(name : String, a : Arm) : Int =
-  if elem(name, pattern_binders(a.pat)) then
-    0
-  else
-    let count =
-      match a.guard of
-        None => 0
-        Some(g) => uses(name, g)
-    count + uses(name, a.body)
-
-fn once_faults(decl : Decl, p : Param) =
-  match p.ty of
-    Some(TyUsage(_, facts)) if elem("once", facts) && uses(p.name, decl.body) > 1 =>
-      [
-          located(
+-- | Enforce the same contract at every function boundary, including lambdas.
+pub fn check_once(
+  params : List(Param),
+  body : Sp(Expr),
+  env : List(EnvEntry)
+) : Unit ! {TcFail} =
+  match params of
+    [] => ()
+    p :: rest =>
+      match p.ty of
+        Some(TyUsage(_, facts)) if elem("once", facts) && uses(OnceParam { key = p.name, env = env }, body).count > 1 =>
+          fail_at(
               "E6059",
-              "parameter `{p.name}` may be used more than once in `{decl.name}`",
-              "",
-              decl.body.span,
-            ),
-        ]
-    _ => []
+              body.span,
+              "an @ once parameter may be used more than once",
+            )
+        _ => check_once(rest, body, env)
 
 -- | Every scoped callback of a file that lets its value outlive the call.
 -- | Helpers and constructors of `library` are followed like the file's own,
 -- | and a name the file declares again is the file's.
 pub fn scoped_faults(items : List(Item), library : List(Item)) : List(Problem) =
   let decls = concat_map(item_decl, items)
-  let linear =
-    concat_map(\(d) -> concat_map(\(p) -> once_faults(d, p), d.params), decls)
   let visible = append(concat_map(item_decl, library), decls)
   if any(\(d : Decl) -> any(scoped_param, d.params), visible) then
     let world = World {
@@ -792,9 +923,6 @@ pub fn scoped_faults(items : List(Item), library : List(Item)) : List(Problem) =
       ctors = concat_map(item_ctors, append(library, items)),
       known = map_empty
     }
-    append(
-        linear,
-        snd(run_writer(\() -> map(\(d) -> audit_decl(world, d), decls))),
-      )
+    snd(run_writer(\() -> map(\(d) -> audit_decl(world, d), decls)))
   else
-    linear
+    []

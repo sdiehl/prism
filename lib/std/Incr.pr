@@ -24,6 +24,8 @@
 -- at the boundary where the type is known. A node handle `Incr(a)` is a
 -- phantom-typed key, so `get` on it round-trips back to `a`.
 
+-- lint: allow-file(L0110)
+
 import Data.Map (..)
 import Data.List (..)
 import Data.Foldable (..)
@@ -92,6 +94,8 @@ type Warm = Warm(List((String, String)), Bytes)
 type St(e : Row) = St {
   tbl: Map(String, Node(e), Canonical),
   stack: List(String),
+  verified: Map(String, Unit, Canonical),
+  revision: Int,
   next: Int,
   warm: Map(String, Warm, Canonical),
   prefix_open: Bool,
@@ -144,6 +148,13 @@ fn record_edge(s : St(e), dep : String, dephash : String) : St(e) =
 
 -- Demand a node, returning (state', valueBytes). The heart of the engine.
 fn demand(s : St(e), key : String) : (St(e), Bytes) =
+  let (next, bytes) = resolve_node(s, key)
+  if (s.revision == next.revision && not(map_member(key, next.verified))) then
+    (St { ..next, verified = map_insert(key, (), next.verified) }, bytes)
+  else
+    (next, bytes)
+
+fn resolve_node(s : St(e), key : String) : (St(e), Bytes) =
   match map_lookup(key, s.tbl) of
     None => (s, wire_empty)
     Some(InputN(bytes, _h)) => (s, bytes)
@@ -152,7 +163,11 @@ fn demand(s : St(e), key : String) : (St(e), Bytes) =
         None => recompute(s, key, th)
         Some((rbytes, _rhash)) =>
           -- Edges are prepended. Check the guard before the branch it chose.
-          let vr = verify(s, reverse(deps))
+          let vr =
+            if map_member(key, s.verified) then
+              (s, true)
+            else
+              verify(s, reverse(deps))
           match vr of
             (s2, true) => (s2, rbytes)
             (s2, false) => recompute(s2, key, th)
@@ -223,7 +238,11 @@ fn do_set(s : St(e), key : String, bytes : Bytes) : St(e) =
       if str_eq(vhash(bytes), oh) then
         s
       else
-        st_put(s, key, InputN(bytes, vhash(bytes)))
+        st_put(
+            St { ..s, verified = map_empty, revision = s.revision + 1 },
+            key,
+            InputN(bytes, vhash(bytes)),
+          )
     _ => s
 
 fn do_get(s : St(e), key : String) : (St(e), Bytes) =
@@ -269,6 +288,8 @@ pub fn run_incr(action : () -> a ! {IncrRaw | e}) : a =
       St {
         tbl = map_empty,
         stack = Nil,
+        verified = map_empty,
+        revision = 0,
         next = 0,
         warm = map_empty,
         prefix_open = false,
@@ -551,6 +572,8 @@ pub fn run_incr_durable(
       St {
         tbl = map_empty,
         stack = Nil,
+        verified = map_empty,
+        revision = 0,
         next = 0,
         warm = warm,
         prefix_open = true,
@@ -588,6 +611,8 @@ pub fn run_incr_store(
       St {
         tbl = map_empty,
         stack = Nil,
+        verified = map_empty,
+        revision = 0,
         next = 0,
         warm = warm,
         prefix_open = true,
@@ -692,6 +717,8 @@ type TWarm = TWarm(List((String, String)), Bytes, TraceLog)
 type TSt(e : Row) = TSt {
   tbl: Map(String, TNode(e), Canonical),
   stack: List(String),
+  verified: Map(String, Unit, Canonical),
+  revision: Int,
   next: Int,
   warm: Map(String, TWarm, Canonical),
   prefix_open: Bool,
@@ -775,6 +802,13 @@ fn t_mark_emitted(s : TSt(e), key : String) : TSt(e) =
 -- `verify` demands its deps with `loud` false, so a hash re-check never emits and
 -- a dep that recomputes captures onto its own trace without producing output.
 fn t_demand(s : TSt(e), key : String, loud : Bool) : (TSt(e), Bytes) =
+  let (next, bytes) = t_resolve_node(s, key, loud)
+  if (s.revision == next.revision && not(map_member(key, next.verified))) then
+    (TSt { ..next, verified = map_insert(key, (), next.verified) }, bytes)
+  else
+    (next, bytes)
+
+fn t_resolve_node(s : TSt(e), key : String, loud : Bool) : (TSt(e), Bytes) =
   match map_lookup(key, s.tbl) of
     None => (s, wire_empty)
     Some(TInput(bytes, _h)) => (s, bytes)
@@ -787,7 +821,11 @@ fn t_demand(s : TSt(e), key : String, loud : Bool) : (TSt(e), Bytes) =
           else
             (s1, rbytes)
         Some((rbytes, _rhash)) =>
-          let vr = t_verify(s, reverse(deps))
+          let vr =
+            if map_member(key, s.verified) then
+              (s, true)
+            else
+              t_verify(s, reverse(deps))
           match vr of
             (s2, false) =>
               let (s3, rb2) = t_recompute(s2, key, th)
@@ -891,7 +929,11 @@ fn t_do_set(s : TSt(e), key : String, bytes : Bytes) : TSt(e) =
       if str_eq(vhash(bytes), oh) then
         s
       else
-        t_put(s, key, TInput(bytes, vhash(bytes)))
+        t_put(
+            TSt { ..s, verified = map_empty, revision = s.revision + 1 },
+            key,
+            TInput(bytes, vhash(bytes)),
+          )
     _ => s
 
 fn t_do_get(s : TSt(e), key : String) : (TSt(e), Bytes) =
@@ -1088,6 +1130,8 @@ pub fn run_incr_durable_replay(
       TSt {
         tbl = map_empty,
         stack = Nil,
+        verified = map_empty,
+        revision = 0,
         next = 0,
         warm = warm,
         prefix_open = true,
@@ -1120,6 +1164,8 @@ pub fn run_incr_store_replay(
       TSt {
         tbl = map_empty,
         stack = Nil,
+        verified = map_empty,
+        revision = 0,
         next = 0,
         warm = warm,
         prefix_open = true,

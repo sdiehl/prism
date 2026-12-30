@@ -450,18 +450,25 @@ pub fn solve_goal(
               "Tuple([{str_join(", ", ds)}])"
             _ => solve_instance(items, assumptions, goal, seen)
 
+-- | The unique dispatch choices after applying canonical declarations.
+pub fn chosen_instances(
+  items : ClassScope,
+  goal : Goal
+) : List((String, List(Goal))) ! {Fresh} =
+  let group = class_items(items, goal.cls)
+  select_instance(group, goal, candidates(group, goal))
+
 fn solve_instance(
   items : ClassScope,
   assumptions : List(Goal),
   goal : Goal,
   seen : List(Goal)
 ) : String ! {Fresh, TcFail} =
-  let group = class_items(items, goal.cls)
   instance_evidence(
       items,
       assumptions,
       (goal, seen),
-      select_instance(group, goal, candidates(group, goal)),
+      chosen_instances(items, goal),
     )
 
 fn instance_evidence(

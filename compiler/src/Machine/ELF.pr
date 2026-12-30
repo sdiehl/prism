@@ -1,11 +1,13 @@
 -- | Little-endian AArch64 and x86-64 ELF64 relocatable objects.
 -- lint: allow-file(L0108)
+import Machine.Unwind (frames)
+import Machine.Debug (Debug)
 import Machine.Object (
   Object, Reloc, Fixup, CallSite, JumpSite, AddressSite, PageOffset12,
   LoadOffset64, put32, put64, pad, zeros, copy, align, number, undefined, count
 )
 import Data.List (map, foldl, append, reverse)
-import Data.Map (map_from_list, map_lookup, map_to_list)
+import Data.Map (map_from_list, map_lookup_default, map_lookup, map_to_list)
 import Data.Set (set_empty, set_to_list)
 
 -- | Select e_machine and the corresponding relocation ABI.
@@ -26,7 +28,7 @@ let symbols_index = 4
 
 let strings_index = 5
 
-let sections = 7
+let base_sections = 7
 
 -- R_AARCH64_CALL26 and JUMP26 have different linker semantics even
 -- though both instructions carry the same signed displacement.
@@ -94,7 +96,7 @@ fn section(
 fn named(strings : Buf, name : String) : Buf =
   buf_push(buf_append_str(strings, name), 0)
 
-fn header(isa : ISA, offset : Int) : Buf =
+fn header(isa : ISA, offset : Int, sections) : Buf =
   -- ELF identification, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, System V.
   let ident = foldl(buf_push, buf_empty(), [127, 69, 76, 70, 2, 1, 1])
   -- ET_REL, target machine, version, entry point, program and section tables.
@@ -104,11 +106,104 @@ fn header(isa : ISA, offset : Int) : Buf =
   let sizes = put32(put32(tables, 0), header_size)
   put32(put32(sizes, header_size * 65536), sections + strings_index * 65536)
 
+-- Text references in the unwind table are PC-relative. Debug addresses
+-- are absolute, and offsets into other debug sections use 32-bit fields.
+fn references(numbers : Map(String, Int), kind, out, refs) =
+  match refs of
+    [] => out
+    (pos, name) :: rest =>
+      let symbol = map_lookup_default(name, 0, numbers)
+      let row = put32(put32(put64(out, pos), kind), symbol)
+      references(numbers, kind, put64(row, 0), rest)
+
+type Extra = Extra { name: String, data: Buf, target: Int }
+
+fn extras(isa, o, numbers, source : Option(Debug)) =
+  let x86 = isa == X86_64
+  let unwind = frames(o, x86, false)
+  let relative =
+    if x86 then
+      2
+    else
+      261
+  let refs = references(numbers, relative, buf_empty(), unwind.refs)
+  let more =
+    match source of
+      None => []
+      Some(d) =>
+        let absolute =
+          if x86 then
+            1
+          else
+            257
+        let offset =
+          if x86 then
+            10
+          else
+            258
+        let local = references(numbers, offset, buf_empty(), [
+            (6, ".debug_abbrev"),
+            (12, ".debug_line"),
+          ])
+        [
+            Extra { name = ".debug_abbrev", data = d.abbrev, target = 0 },
+            Extra { name = ".debug_line", data = d.lines.bytes, target = 0 },
+            Extra { name = ".debug_info", data = d.info.bytes, target = 0 },
+            Extra {
+              name = ".rela.debug_line",
+              data = references(numbers, absolute, buf_empty(), d.lines.refs),
+              target = 10
+            },
+            Extra {
+              name = ".rela.debug_info",
+              data = references(numbers, absolute, local, d.info.refs),
+              target = 11
+            },
+          ]
+  Extra { name = ".eh_frame", data = unwind.bytes, target = 0 } :: Extra { name = ".rela.eh_frame", data = refs, target = 7 } :: more
+
+fn place(rows : List(Extra), start, names, body, headers) =
+  match rows of
+    [] => (names, body, headers)
+    r :: rest =>
+      let address = start + buf_len(body)
+      let span = (address, buf_len(r.data))
+      let index = buf_len(names)
+      let next =
+        if r.target /= 0 then
+          section(headers, index, (4, 64), span, (
+              symbols_index,
+              r.target,
+              word,
+              entry_size,
+            ))
+        elif r.name == ".eh_frame" then
+          section(headers, index, (1, 2), span, (0, 0, word, 0))
+        else
+          section(headers, index, (1, 0), span, (0, 0, 1, 0))
+      place(
+          rest,
+          start,
+          named(names, r.name),
+          pad(copy(body, r.data, 0), word),
+          next,
+        )
+
+-- | Emit unwind information even for stripped builds.
+pub fn object_file(isa : ISA, o : Object) : Buf = with_debug(isa, o, None)
+
 -- | Place locals before globals and reserve symbol and section zero.
-pub fn object_file(isa : ISA, o : Object) : Buf =
-  let locals = map(
-      \(p) -> (fst(p), 1, data_index, snd(p)),
-      map_to_list(map_from_list(o.data)),
+pub fn with_debug(isa : ISA, o : Object, source : Option(Debug)) : Buf =
+  let sections =
+    match source of
+      None => []
+      Some(_) => [(".debug_abbrev", 0, 9, 0), (".debug_line", 0, 10, 0)]
+  let locals = append(
+      sections,
+      map(
+          \(p) -> (fst(p), 1, data_index, snd(p)),
+          map_to_list(map_from_list(o.data)),
+        ),
     )
   let globals = map(
       \(p) -> (fst(p), 18, text_index, snd(p)),
@@ -128,16 +223,21 @@ pub fn object_file(isa : ISA, o : Object) : Buf =
   let c = named(b, ".rela.text")
   let d = named(c, ".symtab")
   let e = named(d, ".strtab")
-  let strings = named(e, ".note.GNU-stack")
+  let pool_names = named(e, ".note.GNU-stack")
   let data = align(header_size + buf_len(o.text), word)
   let rela = align(data + buf_len(o.constants), word)
   let syms = rela + count(o.relocs, 0) * entry_size
-  let strs = syms + buf_len(table)
+  let start = syms + buf_len(table)
+  let more = extras(isa, o, numbers, source)
+  let (strings, extra, headers) =
+    place(more, start, pool_names, buf_empty(), buf_empty())
+  let strs = start + buf_len(extra)
   let offset = align(strs + buf_len(strings), word)
-  let text = pad(copy(header(isa, offset), o.text, 0), word)
+  let text =
+    pad(copy(header(isa, offset, count(more, base_sections)), o.text, 0), word)
   let content = pad(copy(text, o.constants, 0), word)
   let linked = relocations(isa, numbers, content, reverse(o.relocs))
-  let body = pad(copy(copy(linked, table, 0), strings, 0), word)
+  let body = pad(copy(copy(copy(linked, table, 0), extra, 0), strings, 0), word)
   let null = zeros(body, header_size)
   let code = section(null, buf_len(names), (1, 6), (header_size, buf_len(o.text)), (
       0,
@@ -165,4 +265,5 @@ pub fn object_file(isa : ISA, o : Object) : Buf =
     ))
   let pool =
     section(entries, buf_len(d), (3, 0), (strs, buf_len(strings)), (0, 0, 1, 0))
-  section(pool, buf_len(e), (1, 0), (offset, 0), (0, 0, 1, 0))
+  let stack = section(pool, buf_len(e), (1, 0), (offset, 0), (0, 0, 1, 0))
+  copy(stack, headers, 0)

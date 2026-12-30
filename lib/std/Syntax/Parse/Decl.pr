@@ -6,6 +6,8 @@
 -- function declarations. Additional declaration families extend the dispatch
 -- without changing expression precedence or cursor mechanics.
 
+-- lint: allow-file(L0110)
+
 import Data.List (..)
 import Data.String (..)
 import Syntax.Source (..)

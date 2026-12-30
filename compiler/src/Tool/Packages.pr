@@ -1,7 +1,7 @@
 -- | Project creation and read-only explanations of locked dependencies.
 import Data.Char (is_alnum)
 import Data.Foldable (elem, find)
-import Data.List (map)
+import Data.List (foldl, map)
 import Data.Worklist (work_empty, work_extend, work_pop)
 import Data.Map (map_empty, map_lookup, map_member, map_insert)
 import Data.String (split, str_join, str_slice, trim)
@@ -24,6 +24,15 @@ let underscore = 95
 let hyphen = 45
 
 let brace = 123
+
+let dot = 46
+
+let space = 32
+
+fn underscored(text, byte) = str_join("_", split(byte, text))
+
+-- The `License` constructor for an SPDX identifier.
+fn constructor(license) = foldl(underscored, license, [hyphen, dot, space])
 
 fn valid_name(name : String, i : Int) =
   if i == byte_len(name) then
@@ -66,7 +75,7 @@ pub fn init_package() =
         "  \{ project({quoted(name)}, {quoted(version)})",
         "  | authors = [{quoted(author)}]",
         "  , maintainers = [{quoted(maintainer)}]",
-        "  , license = {quoted(license)}",
+        "  , license = {constructor(license)}",
         "  \}",
         "",
       ])

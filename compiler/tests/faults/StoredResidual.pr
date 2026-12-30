@@ -1,0 +1,17 @@
+effect Ask
+  ask() : Int
+
+type Saved = Saved((Int) -> Int ! {IO})
+
+fn body() =
+  let x = ask()
+  println(x)
+  x
+
+fn main() =
+  let n =
+    handle body() with
+      ask() resume k =>
+        let Saved(f) = Saved(k)
+        f(42)
+  println(n)

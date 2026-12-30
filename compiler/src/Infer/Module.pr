@@ -1,3 +1,5 @@
+-- lint: allow-file(L0110)
+
 import Json (encode, JArr, JStr, JInt)
 -- | Import and export interfaces, derive instances and check module bodies.
 import Reports.Problem (located)
@@ -461,7 +463,7 @@ pub fn instance_items(local : List((String, VTy)), item : Item) : List(Item) =
       head = TyCon(head, args),
       context = ctx,
       span = span,
-      ..
+      decls = methods,
     } =>
       [
           IInstance {
@@ -469,7 +471,7 @@ pub fn instance_items(local : List((String, VTy)), item : Item) : List(Item) =
             cls = nominal_name(cls, local),
             head = TyCon(nominal_name(head, local), args),
             context = resolved_context(local, ctx),
-            decls = [],
+            decls = filter(\(d) -> d.is_bounded_stack, methods),
             span = span
           },
         ]

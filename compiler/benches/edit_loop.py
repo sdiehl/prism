@@ -161,7 +161,7 @@ def trial(case, edit, driver, home, folder, cached, cc, *, backend="llvm", reuse
     flags = ["--reuse-core", imports] if reuse_core else []
     groups = home / "groups"
     if reuse_groups:
-        flags.extend(["--reuse-groups", groups])
+        flags.extend(["--reuse-groups", groups, "--compiler-stats"])
     commands = {
         "check": [driver, "check", "--stats", *([] if cached else ["--no-cache"]), case.entry],
         "build": [driver, "build", *build_flags(backend), *flags, case.entry, "-o", binary],

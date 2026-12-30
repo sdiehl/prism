@@ -3,11 +3,14 @@
 -- lint: allow(L0106)
 -- lint: allow-file(L0108)
 import Machine.IR (..)
-import Machine.Object (Mark, Item)
+import Machine.Object (
+  Mark, Item, Unwind, Pushed, Anchored, Saved, Popped, ResumeFrame
+)
 import Machine.X86 as X
 import Machine.Scan (Hardware, Spill, Bank, home)
 import Machine.Select (
-  Asm, Frame, issue_item, collect, layout, float_registers, word_arguments
+  Asm, Frame, issue_item, collect, layout, saved_depth, float_registers,
+  word_arguments
 )
 import Common.Refusal (Refusal, reject)
 import Data.List (sort_by, split_at, map)
@@ -55,11 +58,14 @@ fn bind_word(frame : Frame, d : Int, src : Int) : Unit ! {Asm, Refusal} =
 fn saved(frame : Frame, i : Int, restore : Bool) : Unit ! {Asm, Refusal} =
   if i < frame.plan.saved then
     X.memory(restore, bank.first + i, rsp, slot(frame, frame.plan.spills + i))
+    if not(restore) then
+      issue_item(Unwind(Saved(bank.first + i, saved_depth(frame, i))))
     saved(frame, i + 1, restore)
 
 fn leave(frame : Frame) : Unit ! {Asm, Refusal} =
   saved(frame, 0, true)
   X.bytes([0xc9])
+  issue_item(Unwind(Popped))
 
 -- The integer and SSE banks fill independently. Neither bank overlaps
 -- virtual register homes. RAX stages each stack word and each SSE move.
@@ -180,6 +186,7 @@ fn stage(frame : Frame, xs : List(Value), i : Int) : Unit ! {Asm, Refusal} =
 fn finish(frame : Frame) : Unit ! {Asm, Refusal} =
   leave(frame)
   X.bytes([0xc3])
+  issue_item(Unwind(ResumeFrame))
 
 fn end_block(frame : Frame, b : Block) : Unit ! {Asm, Refusal} =
   match b.term of
@@ -205,6 +212,7 @@ fn end_block(frame : Frame, b : Block) : Unit ! {Asm, Refusal} =
         stage(frame, xs, 0)
         leave(frame)
         X.transfer(name, true)
+        issue_item(Unwind(ResumeFrame))
       elif mode == MustTail then
         reject("guaranteed tail call to {name} exceeds incoming area")
       else
@@ -235,7 +243,10 @@ fn parameters(frame : Frame, ps : List(Int), i : Int) : Unit ! {Asm, Refusal} =
 
 fn body(f : Function, scan : Bool) : Unit ! {Asm, Refusal} =
   let (frame, size) = layout(f, scan, gp_count, bank)
-  X.bytes([0x55, 0x48, 0x89, 0xe5])
+  X.bytes([0x55])
+  issue_item(Unwind(Pushed))
+  X.bytes([0x48, 0x89, 0xe5])
+  issue_item(Unwind(Anchored))
   X.reserve(size)
   saved(frame, 0, false)
   issue_item(Mark(""))

@@ -1,9 +1,11 @@
 -- | The house numbers: every lint threshold in one table.
 --
--- Each constant carries its one-line rationale. There is no config file and no
--- per-project knob; changing a house number is one diff in this module, and
--- the exemption lists below are data in the same spirit, never judgment
--- scattered through rule bodies.
+-- Each constant carries its one-line rationale. Changing a house number is one
+-- diff in this module, and the exemption lists below are data in the same
+-- spirit, never judgment scattered through rule bodies. The module length is
+-- the one number a package may set for itself, in its manifest.
+
+import Project (project_module_lines)
 
 -- | Match and if nesting deeper than this wants a rule split or an early
 -- refusal.
@@ -29,6 +31,10 @@ pub let lm_family_num : Int = 8
 
 -- | The denominator of the family-coverage ratio.
 pub let lm_family_den : Int = 10
+
+-- | A module with more lines than this wants splitting. The manifest schema
+-- owns the default, and `max_module_lines` in `prism.pr` overrides it.
+pub let lm_max_module_lines : Int = project_module_lines()
 
 -- | Integer literals that never count as magic: identity, unit steps, and
 -- their negations through the sign node.

@@ -1,6 +1,7 @@
 import Cli (
   arg_str, arg_str_default, opt_str, switch, build2, build3, build4, map_p
 )
+import Commands.Extract (extract_lean)
 import Tool.World (summary)
 import Reports.Problem (problem)
 import Reports.Render (render_problem)
@@ -21,6 +22,7 @@ import Commands.Watch (watchable)
 -- | Arguments for build commands.
 pub type BuildRequest
   = Build(String, String, Result(Policy, String), ((Bool, Bool, String), Cross), BuildCache)
+  | Extract(String, String, String, (Bool, Bool))
   | CleanBuild(String)
   | Dump(String, String, Result(Policy, String), Bool)
 
@@ -60,7 +62,7 @@ fn build_options(file, out, level, general) =
                 ),
             ),
           build3(
-              \(core) -> \(objects) -> \(groups) -> BuildCache { core = core, objects = objects, groups = groups },
+              \(core) -> \(objects) -> \(groups) -> BuildCache { core = core, objects = objects, groups = groups, report = false },
               opt_str(
                   "reuse-core",
                   "",
@@ -161,6 +163,7 @@ pub fn clean_command(lift) =
 -- | Run a parsed build command.
 pub fn execute_build(request : BuildRequest) =
   match request of
+    Extract(file, names, out, flags) => extract_lean(file, names, out, flags)
     CleanBuild(start) => clean_build(start)
     Dump(phase, source, selection, json) =>
       let opts = selection?

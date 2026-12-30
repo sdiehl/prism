@@ -1,4 +1,6 @@
-fn main() : Int =
+fn oracle_value() : Int =
   let x = 10
   let y = 20
   x * y
+
+fn main() = println(oracle_value())

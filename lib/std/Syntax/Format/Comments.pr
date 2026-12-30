@@ -1,0 +1,155 @@
+-- | Reconcile a printed fragment with its source. Only copy spacing across
+-- consecutive matching tokens. Keep layout-sensitive line boundaries, and
+-- let the enclosing delimiter own comments when there are no children.
+import Data.List (map, reverse, take_while, drop_while)
+import Data.Maybe (..)
+import Data.Result (..)
+import Data.String (..)
+import Syntax.Lex (..)
+import Syntax.Token (..)
+import Syntax.Trivia (Event, Blank, Note)
+import Syntax.Trivia.Attach (attach)
+import Syntax.Trivia.Render (resolve_slot, Trailing, Leading, Dangling)
+import Syntax.Pretty (LCat, LHard, LNest, render_at, unbounded_width)
+import Syntax.Format.Text (byte_lf, indent_unit, ind)
+
+fn event(src : String, t : Trivia) : Event(String) =
+  let b = trivia_span(t)
+  match t of
+    TBlank(_) => Blank(b.lo, b.hi)
+    _ => Note(b.lo, str_slice(src, b.lo, b.hi), b.hi)
+
+fn notes(s : String, ts : List(Trivia)) : List(String) =
+  match ts of
+    [] => []
+    t :: rest =>
+      match event(s, t) of
+        Note(_, text, _) => text :: notes(s, rest)
+        Blank(_, _) => notes(s, rest)
+
+fn opens(k : TokenKind) : Bool =
+  match k of
+    TFixed(s) => s == "(" || s == "[" || s == "\{"
+    _ => false
+
+fn closes(k : TokenKind) : Bool =
+  match k of
+    TFixed(s) => s == ")" || s == "]" || s == "\}"
+    _ => false
+
+fn line_start(s : String, i : Int) : Int =
+  if i <= 0 || byte_at(s, i - 1) == byte_lf then
+    i
+  else
+    line_start(s, i - 1)
+
+fn between_tokens(
+  src : String,
+  left : Token,
+  right : Token,
+  events : List(Trivia),
+  depth : Int
+) : String =
+  let a = left.span
+  let b = right.span
+  let indent =
+    if depth > 0 then
+      indent_unit * depth
+    else
+      b.lo - line_start(src, b.lo)
+  let spell = \(s) -> s
+  let items = map(\(t) -> event(src, t), events)
+  if opens(left.kind) && closes(right.kind) then
+    let pair = (a.lo, b.hi)
+    let inside = attach(src, [pair], items)
+    let doc = resolve_slot(Dangling, pair, inside, spell)
+    render_at(
+        LCat([LNest(indent_unit, doc), LHard]),
+        unbounded_width,
+        max(0, indent - indent_unit),
+      )
+  else
+    let x = (a.lo, a.hi)
+    let y = (b.lo, b.hi)
+    let sides = attach(src, [x, y], items)
+    let suffix = resolve_slot(Trailing, x, sides, spell)
+    let prefix = resolve_slot(Leading, y, sides, spell)
+    render_at(LCat([suffix, LHard, prefix]), unbounded_width, indent)
+
+type Flow = Flow {
+  src: String,
+  clean: String,
+  prev: Token,
+  end: Int,
+  depth: Int,
+  trivia: List(Trivia),
+  out: List(String)
+}
+
+fn same(x : Token, y : Token) : Bool = x.kind == y.kind && x.value == y.value
+
+-- Walk both streams together and stop at the first mismatch.
+-- lint: allow(L0105)
+fn align(st : Flow, xs : List(Token), ys : List(Token)) : Option(String) =
+  match (xs, ys) of
+    ([], []) =>
+      match st.trivia of
+        [] => Some(str_join("", reverse(st.out)))
+        _ => None
+    (x :: rest, y :: more) if same(x, y) =>
+      let before = \(t) -> trivia_span(t).lo < x.span.lo
+      let depth =
+        if opens(st.prev.kind) then
+          st.depth + 1
+        elif closes(st.prev.kind) then
+          max(0, st.depth - 1)
+        else
+          st.depth
+      let gap =
+        match take_while(before, st.trivia) of
+          [] =>
+            let old = str_slice(st.src, st.prev.span.hi, x.span.lo)
+            let fresh = str_slice(st.clean, st.end, y.span.lo)
+            if depth > 0 && closes(x.kind) && contains("\n", old) then
+              concat("\n", ind(depth - 1))
+            elif contains("\n", old) || contains("\n", fresh) then
+              old
+            else
+              fresh
+          es => between_tokens(st.src, st.prev, x, es, depth)
+      let word = str_slice(st.src, x.span.lo, x.span.hi)
+      let next = Flow(
+          st.src,
+          st.clean,
+          x,
+          y.span.hi,
+          depth,
+          drop_while(before, st.trivia),
+          word :: gap :: st.out,
+        )
+      align(next, rest, more)
+    _ => None
+
+-- | Use canonical spacing even with comments inside a call or declaration.
+-- If printing inserted or removed syntax we cannot infer an attachment.
+pub fn reflow(src : String, clean : String, indent : Int) : String =
+  let Ok(a) = lex_raw(src) else src
+  let Ok(b) = lex_raw(clean) else src
+  let x :: xs = a.tokens else src
+  let y :: ys = b.tokens else src
+  if not(same(x, y)) then
+    src
+  else
+    let st = Flow(src, clean, x, y.span.hi, indent, a.trivia, [
+        str_slice(src, 0, x.span.hi),
+      ])
+    unwrap_or(src, align(st, xs, ys))
+
+-- | Protect forms whose printer has no slots yet.
+pub fn preserve(src : String, printed : String, clean : () -> String) : String =
+  let Ok(a) = lex_raw(src) else src
+  let Ok(b) = lex_raw(printed) else src
+  if notes(src, a.trivia) == notes(printed, b.trivia) then
+    printed
+  else
+    reflow(src, clean(), 0)

@@ -1,0 +1,58 @@
+import Compiler.Specialize (
+  Expr, Budget, Plus, Times, Divide, Minus, Remainder, Num, Input, Slot, Binary,
+  IfLess, Bind
+)
+
+let node_limit = 256
+
+let source_limit = 4096
+
+let slot = 7
+
+let first = 2
+
+let second = 3
+
+-- | Fixed limits shared by every fixture.
+pub let standard = Budget { steps = node_limit, bytes = source_limit }
+
+-- | Guest syntax and its fixed inputs.
+pub fn fixture(name : String) : Option((Expr, List((Int, Int)))) =
+  let fault = Binary(Divide, Num(1), Num(0))
+  match name of
+    _ if name == "scale" =>
+      Some((
+          IfLess(
+              Input,
+              Num(0),
+              Num(0),
+              Binary(Times, Binary(Plus, Num(first), Num(second)), Input),
+            ),
+          [],
+        ))
+    _ if name == "dead" => Some((IfLess(Num(0), Num(1), Input, fault), []))
+    _ if name == "guard" => Some((IfLess(Input, Num(0), fault, Input), []))
+    _ if name == "repeat" =>
+      Some((
+          Bind(
+              slot,
+              Binary(Plus, Input, Slot(slot)),
+              Binary(Times, Slot(slot), Slot(slot)),
+            ),
+          [(slot, second)],
+        ))
+    _ if name == "signed" =>
+      let n = Num(-slot)
+      let q = Binary(Divide, n, Num(second))
+      let r = Binary(Remainder, n, Num(second))
+      Some((
+          Bind(slot, Binary(Minus, q, r), Binary(Plus, Input, Slot(slot))),
+          [],
+        ))
+    _ if name == "shadow" =>
+      let inside = Bind(slot, Binary(Plus, Slot(slot), Num(1)), Slot(slot))
+      Some((
+          Bind(slot, Input, Binary(Times, inside, Slot(slot))),
+          [(slot, second)],
+        ))
+    _ => None

@@ -1,0 +1,209 @@
+-- | Visit the owned word program in evaluation order. Values and builder
+-- effects belong to the client. No instruction or register vocabulary
+-- crosses this boundary.
+import Lowered (..)
+import Backend.Mangle (
+  native_symbol, literal_name, apply_symbol, lambda_symbol, arm_label
+)
+import Data.List (map, zip, append, range)
+import Data.Foldable (length)
+import Data.Map (map_lookup)
+
+-- | Returning branches must terminate independently to preserve tail calls.
+pub type Destination = ContinueHere | ReturnToCaller(String, Int)
+
+-- | One visit with its children already evaluated. These are synchronous
+-- callbacks, never a stored instruction stream. The builder alone decides
+-- how to represent a result, terminate a block or perform a call.
+pub type Visit(v)
+  = Invalid(String)
+  | BoxWord(Int)
+  | NewProduct(Int, List(v))
+  | NewClosure(Int, List(v))
+  | ReadField(v, Int)
+  | TagMatches(v, Int)
+  | NullableMatches(Bool, v)
+  | Truth(v)
+  | Finish(v)
+  | Unmatched
+  | DirectCall(String, List(v), Destination)
+  | ApplyCall(String, List(v))
+  | KnownCall(String, List(v), List(v))
+  | ReleaseWord(v)
+  | BinaryValue(String, v, v)
+  | BuiltinValue(String, List(v))
+  | PrimitiveValue(String, List(v))
+  | ArenaAddress(v)
+  | FillCell(v, Int, List(v))
+  | TakeCell(v)
+  | ReuseCell(v, Int, List(v))
+
+-- | Branches are delayed so field loads stay in the matching arm. A target
+-- opts into direct closure calls by advertising the arities it supports.
+pub type Emitter(v, e : Row) = Emitter {
+  word: (Int) -> v,
+  literal: (String) -> v,
+  visit: (Visit(v)) -> v ! {| e},
+  split: (Destination, v, () -> v ! {| e}, () -> v ! {| e}) -> v ! {| e},
+  shortcuts: Map(Int, Int)
+}
+
+fn lookup_word(c : Emitter(v, e), env, name : String) : v ! { | e} =
+  match assoc_get(env, name) of
+    Some(x) => x
+    None => (c.visit)(Invalid("unbound local {name}"))
+
+fn captures(c, env, names) = map(\(x) -> lookup_word(c, env, x), names)
+
+fn operand(c : Emitter(v, e), env : List((String, v)), a : Atom) : v ! { | e} =
+  match a of
+    NamedLocal(x) => lookup_word(c, env, x)
+    Immediate(n) => (c.word)(n)
+    BoxedWord(n) => (c.visit)(BoxWord(n))
+    TextLiteral(key) => (c.literal)(literal_name(key))
+    Product(tag, _, xs) => (c.visit)(NewProduct(tag, operands(c, env, xs)))
+    Closure(key, names) => (c.visit)(NewClosure(key, captures(c, env, names)))
+
+fn operands(
+  c : Emitter(v, e),
+  env : List((String, v)),
+  xs : List(Atom)
+) : List(v) ! { | e} =
+  map(\(a) -> operand(c, env, a), xs)
+
+fn release_operand(c : Emitter(v, e), input, value) =
+  match input of
+    Owned(_) =>
+      (c.visit)(ReleaseWord(value))
+      ()
+    Borrowed(_) => ()
+
+fn bind_slots(c : Emitter(v, e), env, x, slots, i) =
+  match slots of
+    [] => env
+    None :: rest => bind_slots(c, env, x, rest, i + 1)
+    Some(name) :: rest =>
+      let value = (c.visit)(ReadField(x, i))
+      bind_slots(c, (name, value) :: env, x, rest, i + 1)
+
+fn deliver(c : Emitter(v, e), dest, x) =
+  match dest of
+    ContinueHere => x
+    ReturnToCaller(_, _) => (c.visit)(Finish(x))
+
+fn inspect(
+  c : Emitter(v, e),
+  env : List((String, v)),
+  x : v,
+  arms : List((Pattern, Action)),
+  dest : Destination
+) : v ! { | e} =
+  match arms of
+    [] => deliver(c, dest, (c.visit)(Unmatched))
+    (DefaultArm, body) :: _ => emit_term(c, env, body, dest)
+    (VariableArm(name), body) :: _ => emit_term(c, (name, x) :: env, body, dest)
+    (Nullable(present, slot), body) :: rest =>
+      let inner =
+        match slot of
+          Some(name) => (name, x) :: env
+          None => env
+      let matches = (c.visit)(NullableMatches(present, x))
+      (c.split)(dest, matches, \() -> emit_term(c, inner, body, dest)) fn
+        inspect(c, env, x, rest, dest)
+    (Fields(None, slots), body) :: _ =>
+      emit_term(c, bind_slots(c, env, x, slots, 0), body, dest)
+    (Fields(Some(tag), slots), body) :: rest =>
+      let matches = (c.visit)(TagMatches(x, tag))
+      (c.split)(dest, matches, \() -> emit_term(c, bind_slots(c, env, x, slots, 0), body, dest)) fn
+        inspect(c, env, x, rest, dest)
+
+-- The native shortcut borrows the captures. Their credits take the place
+-- of the ordinary closure release and must survive the call.
+fn drop_captures(c : Emitter(v, e), xs : List(v)) : Unit ! { | e} =
+  match xs of
+    [] => ()
+    x :: rest =>
+      (c.visit)(ReleaseWord(x))
+      drop_captures(c, rest)
+
+fn apply_closure(
+  c : Emitter(v, e),
+  env : List((String, v)),
+  f : Action,
+  xs : List(Atom)
+) : v ! { | e} =
+  let n = length(xs)
+  match f of
+    Yield(Closure(key, names)) if map_lookup(key, c.shortcuts) == Some(n) =>
+      let saved = captures(c, env, names)
+      let actuals = operands(c, env, xs)
+      let result = (c.visit)(KnownCall(lambda_symbol(key), saved, actuals))
+      drop_captures(c, saved)
+      result
+    _ =>
+      let closure = emit_term(c, env, f, ContinueHere)
+      let actuals = operands(c, env, xs)
+      let result = (c.visit)(ApplyCall(apply_symbol(n), closure :: actuals))
+      (c.visit)(ReleaseWord(closure))
+      result
+
+fn emit_term(
+  c : Emitter(v, e),
+  env : List((String, v)),
+  body : Action,
+  dest : Destination
+) : v ! { | e} =
+  match body of
+    Yield(a) => deliver(c, dest, operand(c, env, a))
+    Bind(first, x, rest) =>
+      let value = emit_term(c, env, first, ContinueHere)
+      emit_term(c, (x, value) :: env, rest, dest)
+    Direct(name, xs) =>
+      let actuals = operands(c, env, xs)
+      (c.visit)(DirectCall(native_symbol(name), actuals, dest))
+    Apply(f, xs) => deliver(c, dest, apply_closure(c, env, f, xs))
+    Choose(a, y, n) =>
+      let cond = (c.visit)(Truth(operand(c, env, a)))
+      (c.split)(dest, cond, \() -> emit_term(c, env, y, dest)) fn
+        emit_term(c, env, n, dest)
+    Inspect(a, arms) => inspect(c, env, operand(c, env, a), arms, dest)
+    BinaryOp(op, a, b) =>
+      let x = operand(c, env, operand_atom(a))
+      let y = operand(c, env, operand_atom(b))
+      let result = (c.visit)(BinaryValue(op, x, y))
+      release_operand(c, a, x)
+      release_operand(c, b, y)
+      deliver(c, dest, result)
+    BuiltinCall(op, xs) =>
+      deliver(c, dest, (c.visit)(BuiltinValue(op, operands(c, env, xs))))
+    Primitive(op, xs) =>
+      deliver(c, dest, (c.visit)(PrimitiveValue(op, operands(c, env, xs))))
+    Initialize(cell, Product(tag, _, xs)) =>
+      let p = (c.visit)(ArenaAddress(operand(c, env, cell)))
+      deliver(c, dest, (c.visit)(FillCell(p, tag, operands(c, env, xs))))
+    Initialize(_, _) =>
+      (c.visit)(Invalid("expected a product for arena initialization"))
+    Recycle(x, a, rest) =>
+      let token = (c.visit)(TakeCell(operand(c, env, a)))
+      emit_term(c, (x, token) :: env, rest, dest)
+    Rebuild(x, Product(tag, _, xs)) =>
+      let token = lookup_word(c, env, x)
+      deliver(c, dest, (c.visit)(ReuseCell(token, tag, operands(c, env, xs))))
+    Rebuild(_, _) => (c.visit)(Invalid("expected a product for reuse"))
+
+-- | Each parameter starts with its incoming word and an explicit return site.
+pub fn emit_body(c : Emitter(v, e), name, params, values, body) : Unit ! { | e} =
+  emit_term(c, zip(params, values), body, ReturnToCaller(name, length(params)))
+  ()
+
+-- | A dispatcher passes borrowed captures before its explicit arguments.
+pub fn dispatch_arms(fs : List(Lifted), start, param, field, send) =
+  match fs of
+    [] => ()
+    f :: rest =>
+      start(arm_label(f))
+      let closure = param(0)
+      let saved = map(\(i) -> field(closure, i), range(0, length(f.captures)))
+      let actuals = map(\(i) -> param(i + 1), range(0, length(f.params)))
+      send(lambda_symbol(f.id), append(saved, actuals))
+      dispatch_arms(rest, start, param, field, send)

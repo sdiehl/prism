@@ -8,6 +8,7 @@ import argparse
 import difflib
 import hashlib
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
@@ -18,6 +19,7 @@ GOLDEN = Path("tests/effect_inventory.tsv")
 HEADER = "# program\tsha256\tstrategy\n"
 TIMEOUT_SECONDS = 180
 MAX_WORKERS = 8
+ENTRY = re.compile(r'\bentry = "([^"]+)"')
 
 # Negative cleanup fixtures pin front-end rejections separately from lowerings.
 REJECTIONS = {
@@ -42,8 +44,6 @@ def programs():
     }
     for pattern in (
         "examples/**/*.pr",
-        # The tc package entry selects Tc.pr, leaving this checker untested.
-        "packages/tc/src/Bootstrap.pr",
         "tests/fixtures/tier_cross/*.pr",
         "tests/fixtures/tier_equiv/*.pr",
         "tests/fixtures/language/finally/*.pr",
@@ -65,6 +65,10 @@ def programs():
             entry = tomllib.loads(manifest.read_text()).get("bin", {}).get("entry")
             if entry:
                 cases[manifest.parent / entry] = manifest.parent
+        for manifest in root.glob("*/prism.pr"):
+            entry = ENTRY.search(manifest.read_text())
+            if entry:
+                cases[manifest.parent / entry[1]] = manifest.parent
     return sorted(cases.items(), key=lambda item: item[0].as_posix())
 
 

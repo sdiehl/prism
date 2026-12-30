@@ -30,12 +30,18 @@ fn snapshot(root : String) =
 
 fn wait_for_save(
   root : String,
-  last : String
+  last : String,
+  quick : Int
 ) : Result(String, String) ! {IO, FileSystem, Env} =
-  let _pause = utility("/bin/sleep", ["1"])?
+  let delay =
+    if quick > 0 then
+      "0.05"
+    else
+      "1"
+  let _pause = utility("/bin/sleep", [delay])?
   let next = snapshot(root)?
   if last == next then
-    wait_for_save(root, last)
+    wait_for_save(root, last, if quick > 0 then quick - 1 else 0)
   else
     Ok(next)
 
@@ -54,5 +60,14 @@ pub fn initial_watch(path : String) =
 -- | Errors are reported once per change, even if a manifest is malformed.
 pub fn next_edit(state) =
   let (root, last) = state
-  let next = wait_for_save(root, last)?
+  let next = wait_for_save(root, last, 0)?
+  Ok((root, next))
+
+-- Poll promptly during an edit burst, then return to the idle cadence.
+let burst_polls = 3
+
+-- | Catch saves made while checking without a full second of latency.
+pub fn next_check_edit(state) =
+  let (root, last) = state
+  let next = wait_for_save(root, last, burst_polls)?
   Ok((root, next))

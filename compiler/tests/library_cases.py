@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import select
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -50,9 +51,46 @@ def contracts(tmp, driver, env):
         else:
             assert result.returncode == 1 and error in result.stderr, result
 
-    run("Contracts", b"true\n" * 10)
+    run("Contracts", b"true\n" * 14)
+    run("CancelRoot", b"cleanup\ncancelled\n")
+    run("Cache", b"50331648\n" * 3)
+    cache = tmp / "memo-store"
+    header, *bindings = (cache / "index/refs").read_text().splitlines()
+    assert header == "prism-store-refs\tv1"
+    refs = dict(line.split("\t") for line in bindings)
+    assert sorted(refs) == ["first", "second"]
+    for digest in refs.values():
+        obj = cache / "objects" / digest[:2] / digest[2:]
+        assert obj.stat().st_size > 0
+    original = obj.read_bytes()
+    for damaged in (False, True):
+        if damaged:
+            obj.write_bytes(b"damaged")
+        hit = subprocess.run([tmp / "Cache"], cwd=tmp, capture_output=True, timeout=20, check=True)
+        assert hit.stdout == b"50331648\n" * 3 and not hit.stderr, hit
+        assert obj.read_bytes() == original
+
+    run("Options", b"true\n" * 4)
+    run("Line", b"a\0\xce\xbb\n", stdin=b"a\0\xce\xbb\r\n")
+    for invalid in (b"\x80", b"\xc0\x80", b"\xe2\x82", b"a\0\xff"):
+        result = subprocess.run([tmp / "Line"], cwd=tmp, input=invalid + b"\n",
+                                capture_output=True, timeout=10)
+        assert result.returncode == 1 and not result.stdout and b"valid UTF-8" in result.stderr, result
     run("Branch", b"47\n47\n")
-    run("Handles", b"42\n", stdin=b"42\n")
+    run("Handles", b"> 42\n", stdin=b"42\n")
+    bad = subprocess.run([tmp / "Handles"], cwd=tmp, input=b"42\0x\n", capture_output=True, timeout=10)
+    assert bad.returncode == 1 and b"no integer" in bad.stderr, bad
+    # With a pipe, the prompt is buffered until explicitly flushed.
+    with subprocess.Popen([tmp / "Handles"], cwd=tmp, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            assert select.select([child.stdout], [], [], 5)[0], "prompt blocked behind read_int"
+            assert child.stdout.read(2) == b"> "
+            assert child.communicate(b"42\n", timeout=5) == (b"42\n", b"")
+            assert child.returncode == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
     locked = tmp / "locked"
     locked.mkdir()
     (locked / "child").touch()

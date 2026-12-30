@@ -1,0 +1,34 @@
+-- | Product cells, closures and reuse attempts share the same fixed
+-- header and word layout. Reuse sites also carry the number of hits. Successful reuse contributes no fresh bytes.
+import Compiler.Specialize (Budget, Plus, Minus, Times, Slot, Input, Binary)
+import Compiler.Specialize.Spine (Request, Function, Recur)
+
+let header = 3
+
+let width = 4
+
+let arity = 2
+
+let hits = 2
+
+let node_limit = 512
+
+let byte_limit = 4096
+
+-- | Bind the target ABI once, keeping site arguments and total dynamic.
+pub fn analysis(header_words : Int, word_bytes : Int) =
+  let fixed = Binary(Times, Slot(header), Slot(width))
+  let payload = Binary(Times, Slot(0), Slot(width))
+  let size = Binary(Plus, fixed, payload)
+  let ordinary = Binary(Times, size, Slot(1))
+  let fresh = Binary(Minus, Slot(1), Slot(hits))
+  let attempt = Binary(Times, size, fresh)
+  let visit = Recur(arity, Binary(Plus, Input, ordinary))
+  let reuse = Recur(arity + 1, Binary(Plus, Input, attempt))
+  Request {
+    program = Function(Input, [visit, visit, reuse]),
+    facts = [(header, header_words), (width, word_bytes)],
+    prefix = [],
+    unfold = 0,
+    budget = Budget(node_limit, byte_limit)
+  }

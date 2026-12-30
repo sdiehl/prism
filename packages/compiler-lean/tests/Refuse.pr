@@ -1,0 +1,44 @@
+fn again(n : Int) : Int = again(n)
+
+fn divide(x : Int, y : Int) = x / y
+
+fn safe_ratio(x : Int) = divide(1, x)
+
+fn even_test(n : Int) : Bool =
+  if n == 0 then
+    true
+  else
+    odd_test(n - 1)
+
+fn odd_test(n : Int) : Bool =
+  if n == 0 then
+    false
+  else
+    even_test(n - 1)
+
+fn apply_to(f, x) = f(x)
+
+fn main() = println(1)
+
+type LogEntry = Message(String) | Silent
+
+fn report(n : Int) =
+  if n == 0 then
+    Silent
+  else
+    Message("ok")
+
+fn identity_number(n : Int) = n
+
+fn wrong_branch(xs : List(Int)) : Int =
+  match xs of
+    [] => 0
+    _ :: rest =>
+      if wrong_branch(rest) == 0 then
+        1
+      else
+        wrong_branch(xs)
+
+type Nest(a) = Shallow(a) | Deep(Nest((a, a)))
+
+fn keep_nest(x : Nest(Int)) = x

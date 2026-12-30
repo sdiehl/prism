@@ -301,6 +301,8 @@ jobs:
           python3 tests/incremental.py target/release-image/image
           python3 tests/diagnostics.py target/release-image/image
           python3 tests/store.py target/release-image/image
+          python3 tests/project_roundtrip.py target/release-image/image --library target/llvm-o2/image/lib --pack target/project-graph.tar
+          zstd -q -19 --long=27 -f target/project-graph.tar
           python3 tests/differential/recovery.py target/release-image/image target/standalone
           python3 tests/commands.py target/release-image/image
 
@@ -311,6 +313,14 @@ jobs:
           python3 scripts/archive.py target/release-image/image target/release-image/dist
           cp target/release-image/image/build.json target/release-image/dist/
           python3 scripts/verify_archive.py target/release-image/dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          name: project-graph-${{ matrix.runner }}
+          path: prism-in-prism/target/project-graph.tar.zst
+          compression-level: 0
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

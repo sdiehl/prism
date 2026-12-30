@@ -3,13 +3,15 @@
 -- several paths, so a merge needs no special instruction. Doubles travel
 -- as bit patterns in ordinary registers.
 
+import Wire (Serialize)
+import Runtime.ABI (closure_symbol, take_symbol, reuse_symbol)
 import Data.List (append, concat_map, replicate)
 
 -- | An instruction input.
-pub type Value = Reg(Int) | Imm(Int) | Symbol(String) deriving (Eq, Show)
+pub type Value = Reg(Int) | Imm(Int) | Symbol(String) deriving (Eq, Show, Serialize)
 
 -- | How a word crosses a call boundary.
-pub type Class = Word | Double | Void deriving (Eq, Show)
+pub type Class = Word | Double | Void deriving (Eq, Show, Serialize)
 
 -- | Integer arithmetic on words.
 pub type BinOp
@@ -24,7 +26,7 @@ pub type BinOp
   | FloatSub
   | FloatMul
   | FloatDiv
-  deriving (Eq, Show)
+  deriving (Eq, Show, Serialize)
 
 -- | Operations on one double, and the conversions to and from integers.
 pub type UnOp
@@ -37,7 +39,7 @@ pub type UnOp
   | FloatTrunc
   | IntToFloat
   | FloatToInt
-  deriving (Eq, Show)
+  deriving (Eq, Show, Serialize)
 
 -- | Signed integer tests and ordered float tests. Only the float
 -- inequality holds for an unordered pair.
@@ -54,21 +56,21 @@ pub type Test
   | FloatLessEqual
   | FloatGreater
   | FloatGreaterEqual
-  deriving (Eq, Show)
+  deriving (Eq, Show, Serialize)
 
 -- | A caller lends a word for the dynamic extent of the call or transfers
 -- one ownership credit. Lifted functions borrow their captured prefix.
-pub type Passing = Loan | Transfer deriving (Eq, Show)
+pub type Passing = Loan | Transfer deriving (Eq, Show, Serialize)
 
 -- | Only a closed proof from the ownership graph warrants NoSuspend.
-pub type Suspension = UnknownEffects | NoSuspend deriving (Eq, Show)
+pub type Suspension = UnknownEffects | NoSuspend deriving (Eq, Show, Serialize)
 
 -- | Captures are present only on lifted bodies, including zero-capture ones.
 pub type Convention = Convention {
   passing: List(Passing),
   suspension: Suspension,
   captures: Option(Int)
-} deriving (Eq, Show)
+} deriving (Eq, Show, Serialize)
 
 -- | The conservative convention for generated functions.
 pub fn ordinary(arity : Int) : Convention =
@@ -88,15 +90,15 @@ pub type Callee
   | AllocateClosure(String)
   | TakeStorage
   | ReuseStorage
-  deriving (Eq, Show)
+  deriving (Eq, Show, Serialize)
 
 -- | Resolve a typed target only at an ABI boundary.
 pub fn callee_name(c : Callee) : String =
   match c of
     Internal(n) | External(n) | KnownClosure(n, _) => n
-    AllocateClosure(_) => "prism_alloc_closure"
-    TakeStorage => "prism_reuse_token"
-    ReuseStorage => "prism_reuse_alloc"
+    AllocateClosure(_) => closure_symbol
+    TakeStorage => take_symbol
+    ReuseStorage => reuse_symbol
 
 -- | Straight line code. A load or store addresses a base plus a constant
 -- byte offset. A comparison produces one or zero. A guard calls a runtime
@@ -111,12 +113,12 @@ pub type Inst
   | Store(Value, Value, Int)
   | Call(Option(Int), Callee, List((Class, Value)), Class)
   | Guard(String, Value)
-  deriving (Show)
+  deriving (Show, Serialize)
 
 -- | How firmly a tail call is promised. A guaranteed call reuses the
 -- caller's frame on every target, so a chain of them runs in constant
 -- stack. A permitted call may become a call followed by a return.
-pub type Tail = MayTail | MustTail deriving (Eq, Show)
+pub type Tail = MayTail | MustTail deriving (Eq, Show, Serialize)
 
 -- | The end of a block. A branch takes its first target on a nonzero word.
 -- A tail call passes one word per argument and returns the callee's result.
@@ -128,10 +130,14 @@ pub type Term
   | TailCall(Tail, String, List(Value))
   | Recur(List(Value))
   | Unreachable
-  deriving (Show)
+  deriving (Show, Serialize)
 
 -- | A labelled run of instructions with one exit.
-pub type Block = Block { label: String, body: List(Inst), term: Term }
+pub type Block = Block {
+  label: String,
+  body: List(Inst),
+  term: Term
+} deriving (Serialize)
 
 -- | Parameters are the registers that hold the incoming words. Control
 -- enters at the first block.
@@ -140,7 +146,7 @@ pub type Function = Function {
   params: List(Int),
   convention: Convention,
   blocks: List(Block)
-}
+} deriving (Serialize)
 
 -- | One piece of a constant. Text is followed by a zero byte.
 pub type Datum = WordDatum(Int) | TextDatum(String)

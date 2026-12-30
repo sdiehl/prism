@@ -1,0 +1,40 @@
+// An indented file of names and nested groups. Comments are never grammar symbols.
+use Refract.Example.Entry (..);
+
+grammar;
+
+extern {
+    type Location = Int;
+    type Error = String;
+    enum Token {
+        "name" => Name(<String>),
+        "note" => Comment(<String>),
+        "(" => Open,
+        ")" => Close,
+        "begin" => Begin,
+        "next" => Next,
+        "end" => End,
+    }
+    comment "note";
+    layout eager {
+        open = "begin";
+        separator = "next";
+        close = "end";
+        opening = "(";
+        closing = ")";
+    }
+}
+
+lexer {
+    skip r"\s+",
+    r"#[^\n]*" => Comment(<>),
+    r"[a-z]+" => Name(<>),
+    "(", ")",
+}
+
+pub File: List(Entry) = "begin" <x:Item> <xs:("next" <Item>)*> "end" => x :: xs;
+
+Item: Entry = {
+    <lo:@L> <s:"name"> <hi:@R> => Word(lo, s, hi),
+    <lo:@L> "(" <xs:Item*> ")" <hi:@R> => Group(lo, xs, hi),
+};

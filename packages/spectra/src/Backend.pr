@@ -17,8 +17,8 @@
 
 -- lint: allow-file(L0108)
 
-import Data.List (append)
-import Data.String (contains)
+import Data.List (append, map)
+import Data.String (contains, starts_with)
 import Typst as T
 import Layout (..)
 import Theme (Theme, prism_theme)
@@ -131,6 +131,49 @@ fn pict_docs(xs : List(Pict), stage : Int, theme : Theme) : List(T.Expr) =
     [] => Nil
     p :: rest => Cons(pict_doc(p, stage, theme), pict_docs(rest, stage, theme))
 
+fn image_doc(path, mode) =
+  T.call("image", [
+      -- A leading slash resolves against Typst's project root, even in target/spectra.
+      T.string(if starts_with("/", path) then path else "/{path}"),
+      T.named("width", T.percent(100)),
+      T.named("height", T.percent(100)),
+      T.named("fit", T.string(if mode == Cover then "cover" else "contain")),
+    ])
+
+-- The available box and natural size are known only during Typst layout.
+-- Align the scaled picture by its centre and clip overflow for cover.
+fn fit_doc(mode, child) =
+  let choose =
+    if mode == Contain then
+      "calc.min"
+    else
+      "calc.max"
+  let ratio = T.call(choose, [
+      T.sym("size.width / natural.width"),
+      T.sym("size.height / natural.height"),
+    ])
+  let scaled = T.call("scale", [
+      T.concat_exprs([ratio, T.sym(" * 100%")]),
+      T.sym("picture"),
+      T.named("reflow", T.boolean(true)),
+    ])
+  let centered = T.call("place", [
+      T.sum([T.alignment(T.ACenter), T.alignment(T.AHorizon)]),
+      scaled,
+    ])
+  let frame = T.call("block", [
+      T.named("width", T.sym("size.width")),
+      T.named("height", T.sym("size.height")),
+      T.named("clip", T.boolean(true)),
+      centered,
+    ])
+  let body = T.suite([
+      T.concat_exprs([T.sym("let picture = "), child]),
+      T.sym("let natural = measure(picture)"),
+      T.if_suite("natural.width > 0pt and natural.height > 0pt", [frame]),
+    ])
+  T.call("layout", [T.concat_exprs([T.sym("size => "), body])])
+
 fn pict_doc(p : Pict, stage : Int, theme : Theme) : T.Expr =
   match p of
     Empty => T.none_expr()
@@ -157,13 +200,7 @@ fn pict_doc(p : Pict, stage : Int, theme : Theme) : T.Expr =
           T.named("block", T.boolean(true)),
           T.named("lang", T.string(language)),
         ])))
-    Image(path) =>
-      T.call("image", [
-          T.string(path),
-          T.named("width", T.percent(100)),
-          T.named("height", T.percent(100)),
-          T.named("fit", T.string("contain")),
-        ])
+    Image(path) => image_doc(path, Contain)
     Rectangle(name, width, height) =>
       T.call("rect", [
           T.named("width", T.pt(width)),
@@ -199,7 +236,12 @@ fn pict_doc(p : Pict, stage : Int, theme : Theme) : T.Expr =
       T.content_call(
           "block",
           [T.named("width", T.percent(100)), T.named("height", T.percent(100))],
-          T.call("stack", pict_docs(children, stage, theme)),
+          T.sum(
+              map(
+                  \(child) -> T.call("place", [T.sum([T.alignment(T.ATop), T.alignment(T.ALeft)]), child]),
+                  pict_docs(children, stage, theme),
+                ),
+            ),
         )
     Inset(top, right, bottom, left, child) =>
       T.content_call(
@@ -214,12 +256,8 @@ fn pict_doc(p : Pict, stage : Int, theme : Theme) : T.Expr =
             ],
           pict_doc(child, stage, theme),
         )
-    Fit(_, child) =>
-      T.content_call(
-          "box",
-          [T.named("width", T.percent(100)), T.named("height", T.percent(100))],
-          pict_doc(child, stage, theme),
-        )
+    Fit(mode, Image(path)) => image_doc(path, mode)
+    Fit(mode, child) => fit_doc(mode, pict_doc(child, stage, theme))
     Fragment(at, child) =>
       if at <= stage then
         pict_doc(child, stage, theme)
@@ -297,6 +335,28 @@ pub fn typst_prelude(theme : Theme) : String =
 
 test fn prelude_disables_ambient_pdf_dates() =
   if (contains("#set document(date: none)", typst_prelude(prism_theme))) then
+    ()
+  else
+    fail()
+
+test fn overlay_places_children_at_one_origin() =
+  let layer = Rectangle("accent", 100, 50)
+  let source = render_pict(Overlay([layer, layer]), 0, prism_theme)
+  if (contains("place(top + left", source) && contains(" + place(", source)) then
+    ()
+  else
+    fail()
+
+test fn fitting_uses_the_limiting_axis() =
+  let picture = Rectangle("accent", 100, 50)
+  let inside = render_pict(Fit(Contain, picture), 0, prism_theme)
+  let outside = render_pict(Fit(Cover, picture), 0, prism_theme)
+  let image = render_pict(Fit(Cover, Image("logo.png")), 0, prism_theme)
+  if (contains("calc.min", inside)
+      && contains("calc.max", outside)
+      && contains("clip: true", outside)
+      && contains("image(\"/logo.png\"", image)
+      && contains("fit: \"cover\"", image)) then
     ()
   else
     fail()

@@ -1,0 +1,43 @@
+import Control.Writer (run_writer, tell)
+import Data.List (map, foldl)
+
+type Tree = Leaf(Int) | Branch(List(Tree))
+
+fn walk(
+  before : (Tree) -> Tree ! {| e},
+  scope : (s, Tree) -> s ! {| e},
+  visit : (s, Tree, List(b)) -> b ! {| e},
+  env : s,
+  tree : Tree
+) : b ! { | e} =
+  let node = before(tree)
+  match node of
+    Leaf(_) => visit(env, node, [])
+    Branch(kids) =>
+      let inner = scope(env, node)
+      let values = map(\(kid) -> walk(before, scope, visit, inner, kid), kids)
+      visit(env, node, values)
+
+fn record(node) =
+  match node of
+    Leaf(n) => tell(n)
+    Branch(_) => tell(0)
+  node
+
+fn sum_at(depth, node, results) =
+  match node of
+    Leaf(n) => n + depth
+    Branch(_) => foldl(\(n, m) -> n + m, 0, results)
+
+let middle = 2
+
+let last_leaf = 3
+
+fn main() =
+  let tree = Branch([Leaf(1), Branch([Leaf(middle), Leaf(last_leaf)])])
+  let same = \(x, _) -> x
+  let (total, log) = run_writer(\() -> walk(record, same, sum_at, 0, tree))
+  println(log)
+  println(total)
+  println(walk(\(x) -> x, same, sum_at, 0, tree))
+  println(walk(\(x) -> x, \(depth, _) -> depth + 1, sum_at, 0, tree))

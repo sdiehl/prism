@@ -6,16 +6,19 @@
 -- surface statement the parser lowered: `let`, `var`, `with`, `let ... else`
 -- and the postfix `?`.
 
+-- lint: allow-file(L0110)
+
 import Data.Foldable (any, length)
 import Data.List (append, filter, map, reverse)
 import Data.Maybe (is_some)
 import Data.String (..)
 import Syntax.Ast (..)
+import Syntax.Format.Comments (reflow)
 import Syntax.Format.Context (
-  Cx, Mode, Layout, Flat, is_layout, verbatim, has_comments, lead_comments,
-  trailing_comment, lit_text, is_bare, float_text, str_text
+  make_cx, Cx, Mode, Layout, Flat, is_layout, verbatim, has_comments,
+  lead_comments, trailing_comment, lit_text, is_bare, float_text, str_text
 )
-import Syntax.Format.Doc (
+import Syntax.Pretty (
   Doc, LNil, LLine, LSoft, LNest, LAlt, LGroup, LCat, ltext, punctuate, block,
   render_at
 )
@@ -1975,7 +1978,9 @@ pub fn fmt_expr_break(cx : Cx, e : Sp(Expr), indent : Int, mode : Mode) : String
         None => fmt_pipe_break(cx, x, f, indent, mode)
     ECall(f, args) =>
       if has_comments(cx, end_of(f), end_of(e)) then
-        verbatim(cx, start_of(e), end_of(e))
+        let raw = verbatim(cx, start_of(e), end_of(e))
+        let clean = fmt_call_flat(make_cx(cx.src, []), f, args, indent)
+        reflow(raw, clean, indent)
       else
         match rendered_or(cx, e, indent) of
           Some(s) => s
@@ -1999,7 +2004,14 @@ pub fn fmt_expr_break(cx : Cx, e : Sp(Expr), indent : Int, mode : Mode) : String
 fn rendered_or_inline(cx : Cx, e : Sp(Expr), indent : Int) : String =
   match rendered_or(cx, e, indent) of
     Some(s) => s
-    None => inline_or_verbatim(cx, e)
+    None =>
+      if has_comments(cx, start_of(e), end_of(e)) then
+        let raw = verbatim(cx, start_of(e), end_of(e))
+        match inline(make_cx(cx.src, []), e, Flat) of
+          Some(clean) => reflow(raw, clean, indent)
+          None => raw
+      else
+        inline_or_verbatim(cx, e)
 
 fn match_arm_lines(
   cx : Cx,

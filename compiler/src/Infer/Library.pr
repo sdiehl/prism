@@ -1,0 +1,322 @@
+-- | Plan reachable library bodies and preserve the fresh supply on replay.
+
+import Infer.Coverage (CheckCoverage)
+import Infer.CheckedGraph (Plan, topology)
+import Common.Refusal (Refusal)
+import Frontend.Resolve (ModuleSource)
+import Control.Fresh (Fresh)
+import Data.Map (map_from_list, map_lookup, map_empty, map_insert)
+import Data.Maybe (unwrap_or)
+import Data.Set (set_from_list, set_size, set_member, set_to_list)
+import Data.Graph (graph_from_edges, graph_reachable, graph_successors)
+import Data.Foldable (any, elem)
+import Data.List (..)
+import Data.String (split)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (index_ctors)
+import Infer.Annotation (item_decls)
+import Infer.Eligibility (variable_names)
+import Infer.Instance (project)
+import Infer.Declaration (SourceDecl)
+import Infer.Module (
+  Export, imports_of, MethodScope, ModuleIndex, indexed_imports,
+  canonical_import
+)
+import Infer.ProjectTypes (FilePlan, Project, SessionLibrary, inputs_of)
+import Infer.MethodPlan (constructor_classes, inherited_calls, lifted_method)
+import Infer.FileScope (checked_library, library_modules, plan_file)
+
+-- A library instance is linked when the program can reach one of its
+-- methods by name. The standard classes are reached by derived code.
+fn library_declaration(called : Map(String, Unit), i : Item) =
+  match i of
+    IEffect { .. } | IData { .. } | IClass { .. } => true
+    IInstance { cls = c, decls = ds, .. } =>
+      elem(c, ["Eq", "Ord", "Show"])
+        || any(\(d) -> set_member(d.name, called), ds)
+    _ => false
+
+-- | Unqualified component of a resolved name.
+pub fn final_segment(key : String) : String =
+  match last(split(ord('.'), key)) of
+    Some(name) => name
+    None => key
+
+-- A method names a function of its own module, or one the module imports.
+fn instance_edges(
+  root : String,
+  called : Map(String, Unit),
+  modules : List(Export),
+  m : ModuleSource
+) =
+  let methods = concat_map(
+      \(i) -> match i of { IInstance { decls = ds, .. } => ds, _ => [] },
+      filter(\(i) -> library_declaration(called, i), m.items),
+    )
+  let calls = concat_map(\(d) -> variable_names(d.body), methods)
+  if is_nil(calls) then
+    []
+  else
+    let imports =
+      map_from_list(map(canonical_import, imports_of(m.items, modules)))
+    map(
+        \(key) -> (root, unwrap_or("{m.path}.{key}", map_lookup(key, imports))),
+        calls,
+      )
+
+-- A prelude instance the program calls reaches the library functions
+-- its methods are written with.
+fn lifted_edges(
+  root : String,
+  called : Map(String, Unit),
+  prelude : List(Item),
+  modules : List(Export)
+) : List((String, String)) =
+  let classes = constructor_classes(prelude)
+  let calls = concat_map(
+      \(i) -> match i of { IInstance { decls = ds, .. } => concat_map(\(d : Decl) -> variable_names(d.body), ds), _ => [] },
+      filter(\(i) -> lifted_method(classes, called, i), prelude),
+    )
+  if is_nil(calls) then
+    []
+  else
+    let imports =
+      map_from_list(map(canonical_import, imports_of(prelude, modules)))
+    -- A name the prelude both declares and imports is reached either way.
+    append(
+        map(\(key) -> (root, key), calls),
+        map(\(key) -> (root, unwrap_or(key, map_lookup(key, imports))), calls),
+      )
+
+fn library_slice(
+  p : FilePlan,
+  used : Map(String, Unit),
+  called : Map(String, Unit)
+) : List(FilePlan) =
+  let members = filter(
+      \(pair) -> set_member("{p.source.path}.{fst(pair).name}", used),
+      p.members,
+    )
+  let declarations =
+    filter(\(i) -> library_declaration(called, i), p.source.items)
+  if is_nil(members) && is_nil(declarations) && is_nil(p.local) then
+    []
+  else
+    let source = { p.source | items = declarations }
+    [{ p | members = members, source = source }]
+
+-- An instance method of the project reaches library functions too, by
+-- the name its file or the prelude imports them under.
+-- | Names referenced by instance bodies.
+pub fn method_names(p : FilePlan) =
+  concat_map(
+      \(i) -> match i of { IInstance { decls = ds, .. } => concat_map(\(d : Decl) -> variable_names(d.body), ds), _ => [] },
+      p.source.items,
+    )
+
+fn instance_calls(implicit, index : ModuleIndex, p : FilePlan) =
+  let calls = method_names(p)
+  if is_nil(calls) then
+    []
+  else
+    let imports = map_from_list(
+        append(
+            implicit,
+            map(canonical_import, indexed_imports(p.source.items, index)),
+          ),
+      )
+    append(
+        calls,
+        concat_map(
+            \(key) -> match map_lookup(key, imports) of { Some(name) => [name], None => [] },
+            calls,
+          ),
+      )
+
+-- | Direct dependencies of a resolved declaration.
+pub fn body_edges(d : SourceDecl) =
+  map(\(key) -> (d.decl.name, key), variable_names(d.decl.body))
+
+-- One edge from each declaration to every name its body mentions.
+-- | Dependency edges for a group of declarations.
+pub fn declaration_edges(decls : List((Decl, Bool))) =
+  concat_map(
+      \(p) -> map(\(n) -> (fst(p).name, n), variable_names(fst(p).body)),
+      decls,
+    )
+
+-- Include implicit imports called by prelude helpers. In particular the
+-- hash map implementation calls list functions through the prelude.
+fn prelude_edges(items : List(Item), modules : List(Export)) =
+  let imports = map_from_list(map(canonical_import, imports_of(items, modules)))
+  let edges = declaration_edges(item_decls(items))
+  map(\(p) -> (fst(p), unwrap_or(snd(p), map_lookup(snd(p), imports))), edges)
+
+-- | Plan library modules in dependency order.
+pub fn library_plans(prelude, project) =
+  map(
+      \(m) -> plan_file(m, project, CheckCoverage),
+      library_modules(prelude, project),
+    )
+
+-- The edges that exist only once the given calls are known to be made.
+fn called_edges(
+  root : String,
+  called : Map(String, Unit),
+  prelude : List(Item),
+  project : Project,
+  library : List(FilePlan)
+) : List((String, String)) =
+  append(
+      concat_map(
+          \(p) -> instance_edges(root, called, project.exports, p.source),
+          library,
+        ),
+      lifted_edges(root, called, prelude, project.exports),
+    )
+
+-- | Collect dependencies of the library and its methods.
+pub fn library_graph(prelude, project : Project, library : List(FilePlan)) =
+  graph_from_edges(
+      append(
+          prelude_edges(prelude, project.exports),
+          concat_map(body_edges, concat_map(inputs_of, library)),
+        ),
+    )
+
+-- | Link user definitions with their reachable library slice.
+pub fn link_inputs(
+  prelude : List(Item),
+  project : Project,
+  sources : List(FilePlan),
+  caching : Bool
+) : (List(FilePlan), Option(Plan)) ! {Fresh, Refusal} =
+  let roots = concat_map(inputs_of, sources)
+  let implicit = map(canonical_import, indexed_imports(prelude, project.index))
+  let methods =
+    concat_map(\(p) -> instance_calls(implicit, project.index, p), sources)
+  let roots_by_name =
+    map(\(d : SourceDecl) -> (d.decl.name, variable_names(d.decl.body)), roots)
+  let key =
+    if caching then
+      topology(roots_by_name, methods)
+    else
+      ""
+  let previous =
+    match project.previous of
+      Some(saved) if caching && saved.key == key => Some(saved)
+      _ => None
+  let (library, schedule) =
+    match project.session of
+      Some(saved) => (saved.plans, map_empty)
+      None if caching => checked_library(prelude, project, previous)
+      None => (library_plans(prelude, project), map_empty)
+  let (called, used) =
+    match previous of
+      Some(saved) => (saved.called, saved.used)
+      None =>
+        reachable_library(prelude, project, library, roots_by_name, methods)
+  let selected = concat_map(\(p) -> library_slice(p, used, called), library)
+  let next =
+    match previous of
+      None if caching => Some(library_plan(key, selected, called, schedule))
+      _ => previous
+  (append(sources, selected), next)
+
+-- Keep only the membership tests that can succeed in library_slice. In
+-- particular, don't retain project-local names from the reachability walk.
+fn library_plan(key, selected : List(FilePlan), called, schedule) =
+  let members = concat_map(
+      \(p) -> map(\(pair) -> "{p.source.path}.{fst(pair).name}", p.members),
+      selected,
+    )
+  let methods = concat_map(
+      \(item) -> match item of { IInstance { decls = ds, .. } => map(\(d) -> d.name, ds), _ => [] },
+      concat_map(\(p) -> p.source.items, selected),
+    )
+  Plan {
+    key = key,
+    called = set_from_list(filter(\(n) -> set_member(n, called), methods)),
+    used = set_from_list(members),
+    library = schedule,
+    world = map_empty,
+    prelude = map_empty,
+    groups = [],
+    wrapped = false
+  }
+
+fn reachable_library(prelude, project : Project, library, roots, methods) =
+  let base =
+    match project.session of
+      Some(saved) => saved.graph
+      None => library_graph(prelude, project, library)
+  let root = "$project"
+  let start = map(\(n) -> (root, n), append(map(fst, roots), methods))
+  -- Only the synthetic root gains edges as methods become reachable.
+  -- Retain the other adjacency lists across all fixed-point rounds.
+  let edges =
+    append(start, concat_map(\(p) -> map(\(n) -> (fst(p), n), snd(p)), roots))
+  let graph = foldl(
+      \(g, p) -> map_insert(fst(p), Cons(snd(p), graph_successors(g, fst(p))), g),
+      base,
+      edges,
+    )
+  let initial = graph_successors(graph, root)
+  let reach = \(called) -> reached_from(graph, root, initial, called_edges(root, called, prelude, project, library))
+  settled_calls(prelude, reach, set_from_list([]))
+
+fn reached_from(graph, root, initial, extra : List((String, String))) =
+  let seeds = set_to_list(set_from_list(append(initial, map(snd, extra))))
+  graph_reachable(map_insert(root, seeds, graph), root)
+
+-- A called method links the instances that implement it, and their bodies
+-- call further methods, so the called names grow until nothing new is
+-- reached.
+fn settled_calls(
+  prelude : List(Item),
+  reach : (Map(String, Unit)) -> List(String),
+  called : Map(String, Unit)
+) : (Map(String, Unit), Map(String, Unit)) =
+  let reached = reach(called)
+  let next =
+    inherited_calls(prelude, set_from_list(map(final_segment, reached)))
+  if set_size(next) == set_size(called) then
+    (called, set_from_list(reached))
+  else
+    settled_calls(prelude, reach, next)
+
+-- | Select the reachable prelude declarations.
+pub fn prelude_inputs(
+  roots : List(SourceDecl),
+  plans : List(FilePlan),
+  prelude : List(Item),
+  scope : MethodScope,
+  cache : (Option(SessionLibrary), Option(Map(String, Unit)))
+) =
+  let (session, saved) = cache
+  let declarations = item_decls(prelude)
+  let keys =
+    match saved of
+      Some(keys) => keys
+      None =>
+        let root = "$prelude"
+        -- Instance bodies contribute references too. No scope or constructor
+        -- index is needed just to collect their names.
+        let start = append(
+            concat_map(\(d) -> variable_names(d.decl.body), roots),
+            concat_map(method_names, plans),
+          )
+        let graph =
+          match session of
+            Some(library) => library.prelude_graph
+            None => graph_from_edges(declaration_edges(declarations))
+        set_from_list(graph_reachable(map_insert(root, start, graph), root))
+  let index = index_ctors(scope.ctors)
+  map(
+      \(p) -> SourceDecl { decl = fst(p), constant = snd(p), scope = scope.env, ctors = index, display = None },
+      filter(
+          \(p) -> set_member(fst(p).name, keys) && not(elem(fst(p).name, ["not", "fst", "snd"])),
+          declarations,
+        ),
+    )

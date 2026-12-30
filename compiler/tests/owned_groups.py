@@ -30,7 +30,7 @@ def exercise(prism, root):
             assert actual == expected, (actual, expected)
             return {f.name: f.read_bytes() for f in files}, proc.stderr
 
-        artifacts, log = build()
+        artifacts, log = build("--compiler-stats")
         clean, diagnostics = build("--no-compiler-cache")
         assert b"function groups" not in diagnostics, diagnostics
         for name in clean:
@@ -46,6 +46,23 @@ def exercise(prism, root):
               "fn call(x : I64) = let n = 2i64 in choose(x)\n"
               "fn main() = println(call(1i64))\n")
     main.write_text(caller)
+    blocked = root / "blocked"
+    blocked.touch()
+    for backend in ("llvm", "native-scan"):
+        quiet = root / backend
+        for directory, flags in ((quiet, []), (quiet, []), (blocked, []),
+                                 (blocked, ["--explain-cache"])):
+            out = root / "quiet"
+            proc = subprocess.run([prism, "build", "--backend", backend, "--reuse-groups",
+                                   directory, *flags, "Main.pr", "-o", out], cwd=root,
+                                  env=env, capture_output=True, timeout=120, check=True)
+            if flags:
+                assert b"function groups bypass: cache unavailable" in proc.stderr, proc
+            else:
+                assert not proc.stderr, proc
+            assert any(quiet.glob("*.group"))
+            assert subprocess.check_output([out], cwd=root, env=env, timeout=10) == b"42\n"
+
     count, optimized, owned = compare(b"42\n")
     assert count > 1 and optimized == owned == 0
     snapshots = sorted(cache.glob("*.group"))
@@ -67,6 +84,17 @@ def exercise(prism, root):
         assert compare(b"42\n")[1:] == (count - 1, count - 1)
         assert record.read_bytes() == good
 
+    # Growing one body changes the old program-wide binder count. The
+    # following entries and their loans must still be reusable.
+    program = ("fn grow(x : Int) = x + 1\n"
+               "fn keep(y : Int) = y * 3\n"
+               "fn main() = println(keep(grow(3)))\n")
+    main.write_text(program)
+    total, _, _ = compare(b"12\n")
+    main.write_text(program.replace("x + 1", "(x + 1) * x"))
+    assert compare(b"36\n") == (total, total - 1, total - 1)
+    assert compare(b"36\n") == (total, total, total)
+
     # Keep optimized captures and an ADT match across edits, including
     # changes to global literal and closure tables.
     leaf.write_text("pub fn pick(x : Option(Int)) = match x of { Some(n) => n, None => 0 }\n")
@@ -81,6 +109,26 @@ def exercise(prism, root):
     for backend in ("native-scan", "native-stack"):
         assert compare(b"two\n43\n", "-O1", backend)[2] > 0
     compare(b"two\n43\n", "-O2", "llvm", "--general")
+
+    # The edit also precedes a pair of generated callback workers. Keep
+    # their symbols fixed even though the global Core supply has shifted.
+    callback = (Path(__file__).parent / "optimizer/cases/Callback.pr").read_text()
+    program = "fn grow(x : Int) = x + 1\n" + callback.replace("offset = 2", "offset = grow(1)")
+    main.write_text(program)
+    total, _, _ = compare(b"42\n", "-O1")
+    assert b"$callback." in (root / "app.core").read_bytes()
+    main.write_text(program.replace("fn grow(x : Int) = x + 1", "fn grow(x : Int) = (x + 1) * x"))
+    assert compare(b"42\n", "-O1") == (total, total - 1, total - 1)
+
+    # Force multiple storage batches. An insertion near the start should
+    # stop shifting groups at the next boundary selected by a symbol.
+    chain = "".join(f"fn f{i}() = f{i - 1}() + 1\n" for i in range(1, 193))
+    chain += "fn main() = println(f192())\n"
+    main.write_text("fn f0() = 0\n" + chain)
+    compare(b"192\n")
+    main.write_text("fn extra() = 1\nfn f0() = extra()\n" + chain)
+    total, optimized, owned = compare(b"193\n")
+    assert total > 2 and total > optimized >= owned > total // 2, (total, optimized, owned)
 
 
 if __name__ == "__main__":

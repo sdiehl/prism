@@ -13,8 +13,11 @@ pub type Entry = Entry { file: String, key: String }
 
 -- | Keep generated dispatch, closures, calls and references to local data
 -- together in the ordinary object. Calls *to* these leaves are relocations.
+-- Generated callback names include a global counter. Keep them with the
+-- main object so renumbering one callback cannot evict every leaf.
 pub fn independent(f : Function) =
   starts_with("prismfn_", f.name)
+    && not(starts_with("prismfn_Zs", f.name))
     && f.name /= "prismfn_main"
     && f.convention.captures == None
     && is_nil(mentions(f))

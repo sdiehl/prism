@@ -1,0 +1,38 @@
+-- | Resolve comment slots before measuring groups. The client supplies the
+-- spelling of a comment token, including its delimiters.
+import Data.List (map)
+import Syntax.Pretty (Doc, LHard, LCat, ltext)
+import Syntax.Trivia (Event, Blank, Note)
+import Syntax.Trivia.Attach (Attached, leading, trailing, dangling)
+
+-- | Where a document asks for the comments owned by a range.
+pub type Slot
+  = Leading
+  | Trailing
+  | Dangling
+  | Loose
+
+fn line(which : Slot, spell : (t) -> String, event : Event(t)) : Doc =
+  match event of
+    Blank(_, _) => LHard
+    Note(_, token, _) =>
+      match which of
+        Trailing => LCat([ltext(" "), ltext(spell(token))])
+        Dangling => LCat([LHard, ltext(spell(token))])
+        _ => LCat([ltext(spell(token)), LHard])
+
+-- | Leading and loose comments end their lines. Trailing comments share the
+-- preceding line. A dangling comment starts a line inside the delimiters.
+pub fn resolve_slot(
+  which : Slot,
+  key : (Int, Int),
+  a : Attached(t),
+  spell : (t) -> String
+) : Doc =
+  let events =
+    match which of
+      Leading => leading(key, a)
+      Trailing => trailing(key, a)
+      Dangling => dangling(key, a)
+      Loose => a.loose
+  LCat(map(\(e) -> line(which, spell, e), events))

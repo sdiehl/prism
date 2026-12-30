@@ -4,15 +4,10 @@ set_option autoImplicit true
 set_option relaxedAutoImplicit true
 
 /-
-Experimental Prism typechecker proof scaffold: syntax and declarative judgments.
-
-The files under `models/Tc/` state the objects and theorems an end-to-end
-soundness proof for Prism's Rust typechecker would need. The concrete layer
-(canonical rows, kinding, substitution) is fully proved; the algorithmic and
-Rust-boundary layers are stubs whose soundness theorems hold vacuously or by
-`.assumed` placeholder, each marked with a comment saying so. Implementing a
-stub or refining a placeholder breaks the corresponding proof and resurfaces
-the real obligation.
+Syntax and declarative judgments for the typechecker model. The executable
+fragment covers kind checking and first-order unification with closed rows.
+Expression inference, the subsystem assumptions and the historical Rust
+boundary are unfinished. See Tc/README.md for the scope of the theorems.
 -/
 namespace Prism
 namespace Tc

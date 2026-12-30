@@ -1,0 +1,232 @@
+-- Compare parsed trees without source offsets. Each expected string also
+-- pins the position, multiplicity and order of every comment.
+import Data.List (concat_map)
+import Syntax.Codec (SurfaceDoc, surface_schema)
+import Syntax.Format (format)
+import Syntax.Identity (surface_identity)
+import Syntax.Layout (layout)
+import Syntax.Parse (parse_source)
+import Syntax.Source (SourceFile)
+import Syntax.Token (..)
+import Test (expect_equal, expect_text)
+
+fn tree(s) =
+  let Ok(items) = parse_source(s) else fail()
+  let file = SourceFile("", s)
+  let Ok(id) = surface_identity(SurfaceDoc(surface_schema(), "", file, items))
+  else
+    fail()
+  id
+
+fn check_format(src, expected) =
+  let Ok(first) = format(src) else fail()
+  expect_text(expected, first)
+  expect_text(tree(src), tree(first))
+  let Ok(again) = format(first) else fail()
+  expect_text(first, again)
+
+test fn nested_comments_survive_spacing_changes() =
+  check_format(
+      "fn   f(x)= add( 1, -- first\n   mul(2,  3))",
+      "fn f(x) =\n  add(1, -- first\n    mul(2, 3))\n",
+    )
+  check_format(
+      "fn   g()= [ -- empty\n ] -- trailing\n\n-- eof",
+      "fn g() = [\n  -- empty\n] -- trailing\n\n-- eof\n",
+    )
+  check_format(
+      "pub type  Box(a)=Box \{ -- field\n   x:a\n \}",
+      "pub type Box(a) = Box \{ -- field\n  x: a\n\}\n",
+    )
+
+test fn comment_lines_never_open_or_close_blocks() =
+  check_format(
+      "fn g() =\n  let a = 3 -- stage\n-- next\n  a+1",
+      "fn g() =\n  let a = 3  -- stage\n  -- next\n  a + 1\n",
+    )
+  check_format(
+      "fn f()=\n  -- a\n\n  -- b\n  1+2\n-- done",
+      "fn f() =\n  -- a\n\n  -- b\n  1 + 2\n-- done\n",
+    )
+
+fn virtuals(s) =
+  let Ok(ts) = layout(s) else fail()
+  concat_map(
+      \(t) -> if t.span.lo == t.span.hi then [(t.kind, t.span.lo)] else [],
+      ts,
+    )
+
+test fn layout_anchors_and_suppression() =
+  expect_equal(
+      [(TVOpen, 0), (TVOpen, 10), (TVClose, 11), (TVSemi, 11), (TVClose, 13)],
+      virtuals("a =\n-- x\n\tb\nc"),
+    )
+  expect_equal(
+      [(TVOpen, 0), (TVOpen, 11), (TVClose, 12), (TVClose, 12)],
+      virtuals("class A\n   x"),
+    )
+  expect_equal(
+      [(TVOpen, 0), (TVOpen, 9), (TVClose, 10), (TVClose, 10)],
+      virtuals("fn(x)\n   y"),
+    )
+  expect_equal([(TVOpen, 0), (TVClose, 9)], virtuals("(a,\n\"λ\")"))
+
+fn unchanged_format(source) = check_format(source, source)
+
+test fn fmt_records_optics_optic_multi_clause_traversal() =
+  check_format(
+      "fn tick(world : World) : World =\n  \{ world | players.each.hp ~ heal, players.each.mana = full, log = [] \}\n",
+      "fn tick(world : World) : World =\n  \{ world\n  | players.each.hp ~ heal\n  , players.each.mana = full\n  , log = []\n  \}\n",
+    )
+
+test fn fmt_records_optics_optic_prism_and_index() =
+  check_format(
+      "fn f(g : Game) : Game =\n  \{ g | items[0].?Weapon.dmg ~ boost, players.each.slot[1] = empty \}\n",
+      "fn f(g : Game) : Game =\n  \{ g\n  | items[0].?Weapon.dmg ~ boost\n  , players.each.slot[1] = empty\n  \}\n",
+    )
+
+test fn fmt_records_optics_optic_read_path_inline() =
+  unchanged_format("fn f(r : R) : Int = r.[players.each.hp]\n")
+
+test fn fmt_records_optics_optic_single_clause_inline() =
+  unchanged_format("fn f(r : R) : R = \{ r | x = 1 \}\n")
+
+test fn fmt_records_optics_optic_value_is_record() =
+  check_format(
+      "fn f(g : Game) : Game =\n  \{ g | board.each.cell = Cell \{ a = 1, b = 2, c = 3, d = 4, e = 5 \}, v = 0 \}\n",
+      "fn f(g : Game) : Game =\n  \{ g\n  | board.each.cell = Cell \{\n      a = 1,\n      b = 2,\n      c = 3,\n      d = 4,\n      e = 5\n    \}\n  , v = 0\n  \}\n",
+    )
+
+test fn fmt_records_optics_optic_where_filter() =
+  check_format(
+      "fn hurt(army : Army) : Army =\n  \{ army | units.each.(hp where alive) ~ dec, turn = next \}\n",
+      "fn hurt(army : Army) : Army =\n  \{ army\n  | units.each.(hp where alive) ~ dec\n  , turn = next\n  \}\n",
+    )
+
+test fn fmt_records_optics_record_deeply_nested() =
+  check_format(
+      "fn mk() : A =\n  A \{ inner = B \{ inner = C \{ p = 1, q = 2 \}, y = 2 \}, z = 3 \}\n",
+      "fn mk() : A =\n  A \{\n    inner = B \{\n      inner = C \{ p = 1, q = 2 \},\n      y = 2\n    \},\n    z = 3\n  \}\n",
+    )
+
+test fn fmt_records_optics_record_field_is_update() =
+  check_format(
+      "fn f(v : Vec2) : Player = Player \{ name = q, pos = Vec2 \{ ..v, x = 9 \} \}\n",
+      "fn f(v : Vec2) : Player =\n  Player \{\n    name = q,\n    pos = Vec2 \{ ..v, x = 9 \}\n  \}\n",
+    )
+
+test fn fmt_records_optics_record_nested_child_breaks_parent() =
+  check_format(
+      "fn mk(n : String, h : Int) : Player =\n  Player \{ name = n, pos = Vec2 \{ x = 1, y = 2 \}, hp = h, bag = Nil \}\n",
+      "fn mk(n : String, h : Int) : Player =\n  Player \{\n    name = n,\n    pos = Vec2 \{ x = 1, y = 2 \},\n    hp = h,\n    bag = Nil\n  \}\n",
+    )
+
+test fn fmt_records_optics_record_over_four_fields() =
+  check_format(
+      "fn mk() : Config = Config \{ a = 1, b = 2, c = 3, d = 4, e = 5 \}\n",
+      "fn mk() : Config =\n  Config \{\n    a = 1,\n    b = 2,\n    c = 3,\n    d = 4,\n    e = 5\n  \}\n",
+    )
+
+test fn fmt_records_optics_record_small_stays_inline() =
+  unchanged_format("fn mk() : Vec2 = Vec2 \{ x = 1, y = 2 \}\n")
+
+test fn fmt_records_optics_record_update_nested() =
+  check_format(
+      "fn bump(p : Player) : Player =\n  Player \{ ..p, name = q, pos = Vec2 \{ x = 0, y = 0 \}, hp = 100, mp = 50 \}\n",
+      "fn bump(p : Player) : Player =\n  Player \{\n    ..p,\n    name = q,\n    pos = Vec2 \{ x = 0, y = 0 \},\n    hp = 100,\n    mp = 50\n  \}\n",
+    )
+
+test fn fmt_trivia_call_arg_comments() =
+  unchanged_format(
+      "fn main() : Int =\n  foo(\n    1,  -- keep me\n    2,\n  )\n",
+    )
+
+test fn fmt_trivia_fn_body_messy_input() =
+  check_format(
+      "fn  main ( ) =\n  -- leading\n  let   x  =  1\n  -- trailing\n  x\n",
+      "fn main() =\n  -- leading\n  let x = 1\n  -- trailing\n  x\n",
+    )
+
+test fn fmt_trivia_fn_body_statements() =
+  unchanged_format(
+      "fn main() =\n  -- bind the first\n  let x = 1\n  -- bind the second\n  let y = 2\n  -- combine them\n  x + y\n",
+    )
+
+test fn fmt_trivia_for_body_comments() =
+  unchanged_format(
+      "fn loop_it(xs : List(Int)) : Unit =\n  for x in xs do\n    -- visit each element\n    println(show(x))\n",
+    )
+
+test fn fmt_trivia_grouped_and_blank_separated() =
+  unchanged_format(
+      "fn doc() : Int =\n  -- first group line one\n  -- first group line two\n\n  -- second group after a blank divider\n  let x = 1\n  let y = 2\n  x + y\n",
+    )
+
+test fn fmt_trivia_handler_comments() =
+  unchanged_format(
+      "effect State\n  get() : Int\n  put(Int) : Unit\n\nfn run() : Int ! \{State\} =\n  -- install the handler\n  with handler\n    -- read the cell\n    get() resume k => k(42)\n    -- write the cell\n    put(v) resume k => k(())\n  -- after the handler is in scope\n  let a = get()\n  a\n",
+    )
+
+test fn fmt_trivia_if_elif_else_comments() =
+  unchanged_format(
+      "fn sign(n : Int) : Int =\n  if n == 0 then\n    -- exactly zero\n    0\n  elif n > 0 then\n    -- strictly positive\n    1\n  else\n    -- strictly negative\n    9\n",
+    )
+
+test fn fmt_trivia_import_block_spacing() =
+  check_format(
+      "import Data.List (append)\n\nimport Data.Map (map_empty)\n-- picks the ordered set\nimport Data.Set (set_from_list)\n\nfn main() = append([1], [2])\n",
+      "import Data.List (append)\nimport Data.Map (map_empty)\n-- picks the ordered set\nimport Data.Set (set_from_list)\n\nfn main() = append([1], [2])\n",
+    )
+
+test fn fmt_trivia_let_value_block_comments() =
+  unchanged_format(
+      "fn pick(b : Bool) : Int =\n  let r =\n    -- choose a branch\n    if b then\n      -- the yes side\n      1\n    else\n      -- the no side\n      2\n  r\n",
+    )
+
+test fn fmt_trivia_list_element_comments() =
+  unchanged_format(
+      "fn main() : List(Int) =\n  [\n    1,  -- one\n    2,  -- two\n  ]\n",
+    )
+
+test fn fmt_trivia_match_arm_comments() =
+  unchanged_format(
+      "fn classify(n : Int) : String =\n  -- dispatch on the value\n  match n of\n    -- the zero case\n    0 => \"zero\"\n    -- everything else\n    _ =>\n      -- build the label\n      let s = \"nonzero\"\n      s\n",
+    )
+
+test fn fmt_trivia_named_handler_comments() =
+  unchanged_format(
+      "effect State\n  get() : Int\n\nfn run() : Int ! \{State\} =\n  -- a named handler\n  with h <- handler\n    get() resume k => k(7)\n  -- use it\n  h.get()\n",
+    )
+
+test fn fmt_trivia_toplevel_comments() =
+  check_format(
+      "-- module header\nfn first() : Int = 1\n-- between declarations\nfn second() : Int = 2\n-- dangling tail comment\n",
+      "-- module header\nfn first() : Int = 1\n\n-- between declarations\nfn second() : Int = 2\n-- dangling tail comment\n",
+    )
+
+test fn fmt_trivia_trailing_lambda_comments() =
+  check_format(
+      "fn walk(xs : List(Int)) : Unit =\n  xs.foreach() fn(x)\n    -- handle one item\n    println(show(x))\n",
+      "fn walk(xs : List(Int)) : Unit =\n  xs.foreach fn(x)\n    -- handle one item\n    println(show(x))\n",
+    )
+
+test fn fmt_trivia_trailing_same_line_comments() =
+  check_format(
+      "fn test() =\n  let x = 1 -- trailing on x\n  let y = x + 2 -- and on y\n  y\n",
+      "fn test() =\n  let x = 1  -- trailing on x\n  let y = x + 2  -- and on y\n  y\n",
+    )
+
+test fn fmt_trivia_trycatch_comments() =
+  unchanged_format(
+      "error Boom\n\nfn guarded() : Int =\n  try\n    -- the risky part\n    throw Boom\n  catch\n    -- recover from Boom\n    Boom => 0\n",
+    )
+
+test fn fmt_trivia_tuple_element_comments() =
+  unchanged_format(
+      "fn main() =\n  (\n    1,  -- x coord\n    2,  -- y coord\n  )\n",
+    )
+
+test fn fmt_trivia_var_decl_comments() =
+  unchanged_format(
+      "fn counter() : Int =\n  -- start at zero\n  var n := 0\n  -- bump it\n  n := n + 1\n  n\n",
+    )

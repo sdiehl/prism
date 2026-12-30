@@ -1,0 +1,4 @@
+fn bad(k : (() -> Int) @ once) =
+  let g = \() -> k()
+  g() + g()
+fn main() = println(bad(\() -> 1))

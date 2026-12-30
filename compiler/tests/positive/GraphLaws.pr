@@ -6,6 +6,8 @@ import Optimize.Query (cache, demand, update_local)
 import Data.List (map, filter)
 import Data.Foldable (all, elem)
 import Incr as I
+import Store.Impact (invalidated_by)
+import Data.Map (map_from_list, map_member)
 
 fn equal(a : t, b : t) : Unit ! {Fail} given Eq(t) =
   if not(a == b) then
@@ -107,6 +109,13 @@ fn check_graph(bits : Int) : Unit ! {Fail} =
     equal(want, proven(g))
     let answers = I.run_incr(\() -> both(g))
     equal((elem("a", want), elem("b", want)), answers)
+    let links = map_from_list(map(\(p) -> (fst(p), snd(p).calls), rows))
+    let roots = map(fst, filter(\(p) -> not(snd(p).local), rows))
+    let affected = invalidated_by(links, roots, ["a", "b"])
+    equal(answers, (
+        not(map_member("a", affected)),
+        not(map_member("b", affected)),
+      ))
     check_graph(bits - 1)
 
 fn both(g) =

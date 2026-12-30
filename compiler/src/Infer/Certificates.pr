@@ -1,26 +1,32 @@
--- | Check resource declarations on the source tree, including library entries
--- that never reach executable Core. Unknown allocation costs fail closed.
+-- | Check resource declarations on resolved components after inference.
+-- The call graph and local identities are shared with the solver. Unknown allocation costs fail closed.
 import Syntax.Ast (..)
 import Solve (VString, VThunk, CFun, CRet)
 import Syntax.Walk (expr_children)
 import Infer.Scoped (pattern_binders)
-import Infer.Declaration (components, strict, stacked)
+import Infer.Declaration (SourceDecl, strict, stacked)
 import Infer.Instance (selected_binding)
+import Infer.Stack (is_method)
 import Runtime.Primitives (primitive_signatures)
 import Infer.IntegerRange (fits_immediate)
 import Data.Foldable (all, any, elem, length)
-import Frontend.Resolve (ModuleSource, Names)
-import Infer.Environment (CtorInfo, EnvEntry, BValue, BOperation, Global)
-import Reports.Problem (Problem, located)
+import Frontend.Resolve (ModuleSource)
+import Common.Refusal (Refusal, refuse)
+import Infer.Environment (EnvEntry, BValue, BOperation, Global, scope_classes)
+import Reports.Problem (owner_of, located)
 import Data.List (..)
 import Data.String (str_slice)
-import Data.Map (map_insert, map_empty, map_lookup, map_to_list)
+import Data.Map (
+  map_insert, map_empty, map_lookup, map_member, map_from_list,
+  map_lookup_default
+)
 import Data.Maybe (unwrap_or)
 
 -- | A caller need not declare any resources itself. It still owes the
 -- callback contracts on declarations imported from another module.
 pub type CertificateTable = CertificateTable {
   defs: Map(String, Decl),
+  erased: Map(String, List(String)),
   demands: Bool
 }
 
@@ -267,6 +273,9 @@ fn string_part(c : Claims, part : Sp(Expr)) =
 fn known_stack_call(c : Claims, n : String) =
   match selected_binding(n, c.env) of
     Some(BOperation(_, _, _)) => true
+    -- The solver checks the instantiated dictionary, including its prerequisites.
+    Some(BValue(_, _, Global(method), [g])) if is_method(scope_classes(c.env), g.cls, method) =>
+      true
     _ => elem(n, c.constructors) || elem(n, builtins) && builtin_binding(c, n)
 
 fn call_errors(
@@ -351,8 +360,6 @@ fn inspect(
         else
           concat_map(nested, args)
       append(call_errors(c, d, tail, n, args), children)
-    EPipe(value, callee) =>
-      inspect(c, d, tail, { e | node = ECall(callee, [value]) })
     ECall(Sp { node = EMarker(marker), .. }, parts) if marker == "interp" && stacked(d) =>
       if all(\(part) -> string_part(c, part), parts) then
         concat_map(nested, parts)
@@ -393,28 +400,24 @@ fn problems(world : Claims, d : Decl) =
   else
     inspect(c, d, true, d.body)
 
-fn faults(world : Claims, group : List((Decl, Bool))) =
-  let ds = map(fst, group)
-  let c = { world | group = map(\(d) -> d.name, ds) }
-  concat_map(
-      \(d) -> map(\(pair) -> located(fst(pair), "{d.name}: {snd(pair)}", "", d.span), problems(c, d)),
-      ds,
-    )
-
-fn constructors(i : Item, erased : Bool) =
-  match i of
-    IData { nt = nt, ctors = cs, .. } if nt == erased => map(\(x) -> x.name, cs)
-    _ => []
-
 -- | Add the current declarations in module order. The project shares the
 -- qualified table, while each file overlays its own aliases and locals.
 pub fn add_declarations(table : CertificateTable, m : ModuleSource) =
-  foldl(\(t, i) -> register(t, "{m.path}.", i), table, m.items)
+  let next = foldl(\(t, i) -> register(t, "{m.path}.", i), table, m.items)
+  let erased = concat_map(
+      \(i) -> match i of { IData { nt = true, ctors = cs, .. } => map(\(c) -> c.name, cs), _ => [] },
+      m.items,
+    )
+  if is_nil(erased) then
+    next
+  else
+    { next | erased = map_insert(m.path, erased, next.erased) }
 
 fn register(t : CertificateTable, prefix : String, i : Item) =
   match i of
     IDecl { decl = d, .. } =>
       CertificateTable {
+        ..t,
         defs = map_insert("{prefix}{d.name}", d, t.defs),
         demands = t.demands || any(callback, d.params)
       }
@@ -424,53 +427,81 @@ fn register(t : CertificateTable, prefix : String, i : Item) =
 pub fn declaration_table(modules : List(ModuleSource), prelude : List(Item)) =
   let implicit = foldl(
       \(t, i) -> register(t, "", i),
-      CertificateTable { defs = map_empty, demands = false },
+      CertificateTable {
+        defs = map_empty,
+        erased = map_empty,
+        demands = false
+      },
       prelude,
     )
   foldl(add_declarations, implicit, modules)
 
--- Resolve every alias against the original table, never another alias.
-fn opened_decl(table, defs, pair : (String, Option(String))) =
-  match snd(pair) of
-    Some(key) =>
-      match map_lookup(key, table) of
-        Some(d) => map_insert(fst(pair), d, defs)
-        None => defs
-    None => defs
+-- | Sources which owe a resource check, keyed by their resolved identity.
+pub type Resources = Resources {
+  table: CertificateTable,
+  subjects: Map(String, Unit),
+  immediates: List(String)
+}
 
--- | Check each recursive group with lexical shadowing at every binder.
-pub fn certificate_faults(
-  items : List(Item),
-  ds : List((Decl, Bool)),
-  ctors : List(CtorInfo),
-  bindings : (Names, List(EnvEntry)),
-  table : CertificateTable
-) : List(Problem) =
-  if not(table.demands || any(\(p) -> relevant(fst(p)), ds)) then
-    []
-  else
-    let (scope, env) = bindings
+-- | Keep imported contracts, but use resolved bodies for local summaries.
+pub fn resolved_claims(table : CertificateTable, inputs : List(SourceDecl)) =
+  let active = table.demands || any(\(d) -> relevant(d.decl), inputs)
+  let entries =
+    if active then
+      inputs
+    else
+      []
+  let subjects =
+    if table.demands then
+      entries
+    else
+      filter(\(d) -> relevant(d.decl), entries)
+  let defs = foldl(
+      \(acc, d) -> map_insert(d.decl.name, d.decl, acc),
+      table.defs,
+      entries,
+    )
+  Resources {
+    table = { table | defs = defs },
+    subjects = map_from_list(map(\(d) -> (d.decl.name, ()), subjects)),
+    immediates = concat_map(
+        \(d) -> if d.constant && immediate(d.decl.body) then [d.decl.name] else [],
+        entries,
+      )
+  }
+
+-- | Inspect the solver's actual recursive group, including restored bodies.
+pub fn check_claims(
+  resources : Resources,
+  inputs : List(SourceDecl)
+) : Unit ! {Refusal} =
+  if (any(\(d) -> map_member(d.decl.name, resources.subjects), inputs)) then
+    let names = map(\(d) -> d.decl.name, inputs)
+    let _checked =
+      map(\(input) -> check_member(resources, names, input), inputs)
+    ()
+
+fn check_member(
+  resources : Resources,
+  names,
+  input : SourceDecl
+) : Unit ! {Refusal} =
+  let d = input.decl
+  let table = resources.table
+  if (map_member(d.name, resources.subjects) && (table.demands || relevant(d))) then
     let world =
       Claims {
-        env = env,
-        defs = foldl(
-            \(defs, p) -> map_insert(fst(p).name, fst(p), defs),
-            foldl(
-                \(defs, p) -> opened_decl(table.defs, defs, p),
-                table.defs,
-                map_to_list(scope.opened),
-              ),
-            ds,
-          ),
-        immediates = concat_map(
-            \(p) -> if snd(p) && immediate(fst(p).body) then [fst(p).name] else [],
-            ds,
-          ),
-        erased = concat_map(\(i) -> constructors(i, true), items),
-        constructors = map(\(ctor) -> ctor.name, ctors),
-        group = [],
+        env = input.scope,
+        defs = table.defs,
+        immediates = resources.immediates,
+        erased = map_lookup_default(owner_of(d), [], table.erased),
+        constructors = map(\(ctor) -> ctor.name, input.ctors.ordered),
+        group = names,
         locals = [],
         primitive = [],
         callbacks = []
       }
-    concat_map(\(group) -> faults(world, group), components(ds))
+    match problems(world, d) of
+      [] => ()
+      (code, message) :: _ =>
+        refuse(located(code, "{d.name}: {message}", owner_of(d), d.span))

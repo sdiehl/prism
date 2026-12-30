@@ -1,0 +1,154 @@
+-- | Batch the campaign, then replay and reduce a failing input in isolation.
+import Data.Foldable (length, all, find)
+import Data.List (append, foldl, nth, range, map, zip)
+import Data.String (str_join, split, trim)
+import Proc (command, collect, Exited, run_proc, text)
+import Quickcheck (
+  gen_at, gen_pair, gen_int, gen_list, shrink_pair, shrink_int, shrink_list
+)
+import Test.Differential (Agree, Different, Inconclusive)
+import Test.Reduce (Strategy, reduce_case_by)
+
+let seed = 421905u64
+
+let generated = 256
+
+let depth = 12
+
+let budget = 128
+
+let timeout_ms = 15000
+
+let mismatch = 10
+
+let failed = 2
+
+let separator = 124
+
+let newline = 10
+
+let immediate_max = 4611686018427387903
+
+let fields =
+  [
+      "append",
+      "take",
+      "drop",
+      "recombine",
+      "size",
+      "first_leaf",
+      "classify",
+      "swap.fst",
+      "swap.snd",
+      "keep_left",
+      "increment",
+      "box_leaf",
+    ]
+
+fn inputs() =
+  let edges = [
+      (-depth, [1, 0, -1]),
+      (0, [-1, 1, 0]),
+      (1, []),
+      (1, [1]),
+      (immediate_max, [0, immediate_max]),
+      (0 - immediate_max - 1, [-1]),
+    ]
+  let cases = gen_pair(gen_int, gen_list(gen_int))
+  append(
+      edges,
+      map(\(i) -> gen_at(cases, seed + to_u64(i), depth), range(0, generated)),
+    )
+
+fn row(pair : (Int, List(Int))) =
+  str_join(" ", map(\(n) -> show(n), fst(pair) :: snd(pair)))
+
+fn magnitude(n : Int) =
+  if n < 0 then
+    0 - n
+  else
+    n
+
+fn measure(pair) =
+  foldl(\(n, x) -> n + 1 + magnitude(x), magnitude(fst(pair)), snd(pair))
+
+fn child(pair, i) =
+  let choices =
+    shrink_pair(shrink_int, \(xs) -> shrink_list(shrink_int, xs), pair)
+  nth(i, choices)
+
+fn valid(row_fields : List(String)) =
+  length(row_fields) == length(fields) && all(\(v) -> v /= "", row_fields)
+
+fn observe(program, samples) =
+  let spec = command(program, map(row, samples))
+  let result = collect({ spec | deadline_ms = Some(timeout_ms) })
+  if result.status /= Exited(0) then
+    Err("{program} failed: {result.status}")
+  else
+    let Some(s) = text(result.out) else Err("invalid output encoding")
+    let rows = map(\(line) -> split(separator, line), split(newline, trim(s)))
+    if length(rows) /= length(samples) || not(all(valid, rows)) then
+      Err("{program} returned incomplete observations")
+    else
+      Ok(rows)
+
+fn compare_batch(left, right, samples) =
+  let a = observe(left, samples)?
+  let b = observe(right, samples)?
+  let first = find(\(x) -> fst(snd(x)) /= snd(snd(x)), zip(samples, zip(a, b)))
+  match first of
+    None => Ok(None)
+    Some((sample, (xs, ys))) =>
+      let Some((field, (x, y))) =
+        find(\(x) -> fst(snd(x)) /= snd(snd(x)), zip(fields, zip(xs, ys)))
+      else
+        Err("malformed difference")
+      Ok(Some((sample, field, x, y)))
+
+fn trial(left, right, pair) =
+  match compare_batch(left, right, [pair]) of
+    Ok(None) => Agree
+    Ok(Some((_, name, _, _))) => Different(name)
+    Err(msg) => Inconclusive(msg)
+
+fn abort_run(msg) =
+  eprintln(msg)
+  exit(failed)
+
+fn compare_all(left, right) =
+  let samples = inputs()
+  match compare_batch(left, right, samples) of
+    Err(msg) => abort_run(msg)
+    Ok(None) =>
+      println(
+          "{length(samples)} inputs matched across {length(fields)} observations",
+        )
+    Ok(Some((sample, name, _, _))) =>
+      eprintln("Disagreement in {name} on input '{row(sample)}'")
+      if trial(left, right, sample) /= Different(name) then
+        abort_run("batch disagreement did not replay")
+      let strategy = Strategy { key = row, size = measure, child = child }
+      let reduced = reduce_case_by(
+          sample,
+          name,
+          budget,
+          strategy,
+          \(pair) -> trial(left, right, pair),
+        )
+      let Ok(Some((witness, key, a, b))) =
+        compare_batch(left, right, [reduced.value])
+      else
+        abort_run("reduced case did not replay")
+      if key /= name then
+        abort_run("disagreement changed during replay")
+      eprintln("Reduced {key} input '{row(witness)}' Prism={a} Lean={b}")
+      eprintln(
+          "attempts={reduced.attempts} inconclusive={reduced.unknown} exhausted={reduced.exhausted}",
+        )
+      exit(mismatch)
+
+fn main() =
+  match args() of
+    [left, right] => run_proc(\() -> compare_all(left, right))
+    _ => abort_run("usage: compare PRISM_RUNNER LEAN_RUNNER")

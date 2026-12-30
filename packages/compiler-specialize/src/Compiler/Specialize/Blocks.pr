@@ -1,0 +1,55 @@
+-- | Maximum direct allocation bytes in a single basic block, with one
+-- charge per syntactic site. Excludes callees and repeated visits.
+import Compiler.Specialize (
+  Budget, Binary, Plus, Times, Slot, Num, IfLess, Input
+)
+import Compiler.Specialize.Spine (Function, Recur, Request)
+
+-- | Set charge_reuse to false to model successful reuse at every attempt.
+pub type Layout = Layout {
+  header_words: Int,
+  word_bytes: Int,
+  charge_reuse: Bool
+} deriving (Eq, Show)
+
+let columns = 4
+
+let header = columns
+
+let width = header + 1
+
+let charge = width + 1
+
+let reuse_count = 2
+
+let reuse_words = 3
+
+let nodes = 512
+
+let bytes = 4096
+
+fn direct(count_slot, words_slot) =
+  let overhead = Binary(Times, Slot(header), Slot(width))
+  let headers = Binary(Times, Slot(count_slot), overhead)
+  Binary(Plus, headers, Binary(Times, Slot(words_slot), Slot(width)))
+
+-- | Each row contains fresh site count and total payload words, followed
+-- by the same two fields for possible reuse. The shape stays dynamic.
+pub fn blocks(layout : Layout) =
+  let ordinary = direct(0, 1)
+  let attempts = direct(reuse_count, reuse_words)
+  let policy = IfLess(Slot(charge), Num(1), Num(0), attempts)
+  let cost = Binary(Plus, ordinary, policy)
+  let peak = IfLess(Input, cost, cost, Input)
+  let flag =
+    if layout.charge_reuse then
+      1
+    else
+      0
+  Request {
+    program = Function(Input, [Recur(columns, peak)]),
+    facts = [(header, layout.header_words), (width, layout.word_bytes), (charge, flag)],
+    prefix = [],
+    unfold = 0,
+    budget = Budget(nodes, bytes)
+  }

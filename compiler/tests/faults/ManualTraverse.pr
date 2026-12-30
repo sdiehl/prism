@@ -1,0 +1,15 @@
+type Box = Box(Int)
+
+instance visitBox : Traverse(Box)
+  fn traverse_children(x, visit) = visit(x)
+
+fn advance(b) =
+  let Box(x) = b
+  println(x)
+  Box(x + 1)
+
+fn main() =
+  let Box(n) = traverse_children(Box(3), advance)
+  println(n)
+  let Box(y) = traverse_children(Box(5), \(Box(x)) -> Box(x + 1))
+  println(y)

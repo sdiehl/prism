@@ -3,7 +3,7 @@
 import Lowered (Program, Entry, Lifted)
 import Lowered.Verify (verify, verify_bodies)
 import Optimize.Late (simplify_program)
-import Ownership.Names (unique_from)
+import Ownership.Names (unique)
 import Ownership.Calls (summary)
 import Ownership.Borrow (Loans)
 import Ownership.Insert (Policy)
@@ -12,7 +12,7 @@ import Ownership.Pipeline (
 )
 import Common.Refusal (attempt, or_reject)
 import Data.List (
-  map, map_accum, append, concat_map, chunks_of, filter, zip, is_nil
+  map, append, concat_map, chunks_of, filter, zip, is_nil, reverse, foldl
 )
 import Data.Bytes (bytes_to_string)
 import Data.Foldable (length)
@@ -27,18 +27,12 @@ import Tool.Host (ensure_dir)
 type Bodies = Bodies(List(Entry), List(Lifted)) deriving (Serialize)
 
 type Snapshot = Snapshot {
-  next: (Int, Int),
   optimized: Bodies,
   loans: String,
   owned: Bodies
 } deriving (Serialize)
 
-type Group = Group {
-  key: String,
-  next: (Int, Int),
-  optimized: Bodies,
-  prior: Option(Snapshot)
-}
+type Group = Group { key: String, optimized: Bodies, prior: Option(Snapshot) }
 
 fn bodies(p : Program) = Bodies(p.entries, p.lambdas)
 
@@ -58,9 +52,36 @@ let batch_limit = 32
 fn batches(xs) =
   chunks_of(if length(xs) <= batch_limit then 1 else batch_limit, xs)
 
+-- Cutting every 32 entries makes an inserted join shift every later
+-- batch. End at a deterministic sample of symbols instead. A hard cap
+-- bounds the cost of a miss even for a run with no sampled names.
+let max_direct = 64
+
+fn batch_entry(state, name : String, f) =
+  let (count, pending, done) = state
+  let group = f :: pending
+  if (count + 1 >= max_direct || str_hash(name) % to_u64(batch_limit) == 0u64) then
+    (0, [], reverse(group) :: done)
+  else
+    (count + 1, group, done)
+
+-- | Preserve input order and realign the next batch after insertions.
+pub fn symbol_batches(symbol, xs) =
+  let (_, pending, done) =
+    foldl(\(state, f) -> batch_entry(state, symbol(f), f), (0, [], []), xs)
+  if is_nil(pending) then
+    reverse(done)
+  else
+    reverse(reverse(pending) :: done)
+
 fn batches_of_program(p : Program) =
+  let direct =
+    if length(p.entries) <= batch_limit then
+      batches(p.entries)
+    else
+      symbol_batches(\(f : Entry) -> f.name, p.entries)
   append(
-      map(\(es) -> Bodies(es, []), batches(p.entries)),
+      map(\(es) -> Bodies(es, []), direct),
       map(\(ls) -> Bodies([], ls), batches(p.lambdas)),
     )
 
@@ -93,48 +114,26 @@ fn load(dir : String, key : String) =
         None
 
 fn save(dir : String, g : Group, loans, owned) =
-  let saved = Snapshot {
-    next = g.next,
-    optimized = g.optimized,
-    loans = loans,
-    owned = owned
-  }
+  let saved = Snapshot { optimized = g.optimized, loans = loans, owned = owned }
   let payload = bytes_buf(encode(saved))
   let data = buf_cat(buf_of_string(seal(g.key, payload)), payload)
   publish_bytes("{dir}/{g.key}.group", data)
 
--- Both renaming passes normally traverse all direct entries and then all
--- closures. Carry their independent counters in precisely that order.
-fn optimize(raw, late, start, xs) =
-  let (scoped, first) = unique_from(replace_bodies(raw, xs), fst(start))
-  if late then
-    let (optimized, second) = unique_from(simplify_program(scoped), snd(start))
-    (bodies(optimized), (first, second))
-  else
-    (bodies(scoped), (first, 0))
-
-fn prepare_group(
-  raw,
-  late,
-  cache : (String, String),
-  start : (Int, Int),
-  xs : Bodies
-) =
+-- Normalize lexical names before hashing. Keep the actual closure IDs,
+-- literal indices and direct targets since the cached code uses them.
+fn prepare_group(raw, late, cache : (String, String), xs : Bodies) =
   let (dir, identity) = cache
-  let key = buf_hash(bytes_buf(encode((identity, start, xs))))
-  let group =
-    match load(dir, key) of
-      Some(s) =>
-        Group {
-          key = key,
-          next = s.next,
-          optimized = s.optimized,
-          prior = Some(s)
-        }
-      None =>
-        let (result, next) = optimize(raw, late, start, xs)
-        Group { key = key, next = next, optimized = result, prior = None }
-  (group.next, group)
+  let scoped = unique(replace_bodies(raw, xs))
+  let key = buf_hash(bytes_buf(encode((identity, bodies(scoped)))))
+  match load(dir, key) of
+    Some(s) => Group { key = key, optimized = s.optimized, prior = Some(s) }
+    None =>
+      let optimized =
+        if late then
+          unique(simplify_program(scoped))
+        else
+          scoped
+      Group { key = key, optimized = bodies(optimized), prior = None }
 
 -- Insertion consults its own parameter loans and the loan bits of each
 -- direct target. Apply consumes arguments and captures are always lent.
@@ -183,13 +182,10 @@ fn restored(step : Step) =
     Some(_) => true
     None => false
 
-fn transform(raw : Program, late, cache) =
+fn transform(raw : Program, late, cache, report) =
   or_reject(verify(raw))
-  let (_, rows) = map_accum(
-      \(start, xs) -> prepare_group(raw, late, cache, start, xs),
-      (0, 0),
-      batches_of_program(raw),
-    )
+  let rows =
+    map(\(xs) -> prepare_group(raw, late, cache, xs), batches_of_program(raw))
   let optimized = combine(raw, map(\(g) -> g.optimized, rows))
   or_reject(verify(optimized))
   let facts = conventions(optimized, "reuse", None)
@@ -206,32 +202,37 @@ fn transform(raw : Program, late, cache) =
   or_reject(verify(result))
   let checked = verify_program(snd(facts), result)
   let writes = map(\(pair) -> publish(fst(cache), pair), zip(steps, final))
-  let failed = length(filter(\(ok) -> not(ok), writes))
-  let early = length(filter(restored, steps))
-  let owned = length(filter(\(s) -> s.hit, steps))
-  eprintln(
-      "function groups {length(steps)} optimized hits {early} ownership hits {owned} write failures {failed}",
-    )
+  if report then
+    let failed = length(filter(\(ok) -> not(ok), writes))
+    let early = length(filter(restored, steps))
+    let owned = length(filter(\(s) -> s.hit, steps))
+    eprintln(
+        "function groups {length(steps)} optimized hits {early} ownership hits {owned} write failures {failed}",
+      )
   (checked, facts)
 
 -- | A missing installation identity or a failed replay takes the ordinary path.
-pub fn cached_program(dir : String, raw, late : Bool) =
+pub fn cached_program(dir : String, raw, late : Bool, report) =
   let compiler = "{getenv("PRISM_HOME")}/bin/compiler"
   if not(file_exists(compiler)) then
+    if report then
+      eprintln("function groups bypass: compiler identity unavailable")
     with_conventions("reuse", raw, late)
   else
     let binary = read_file_bytes(compiler)
-    let identity = "prism.owned/1:{buf_hash(binary)}:{show(late)}"
+    let identity = "prism.owned/2:{buf_hash(binary)}:{show(late)}"
     let ready =
       match ensure_dir(dir) of
         Ok(_) => true
         Err(_) => false
     if buf_len(binary) == 0 || not(ready) then
-      eprintln("function groups bypass: cache unavailable")
+      if report then
+        eprintln("function groups bypass: cache unavailable")
       with_conventions("reuse", raw, late)
     else
-      match attempt(\() -> transform(raw, late, (dir, identity))) of
+      match (attempt(\() -> transform(raw, late, (dir, identity), report))) of
         Ok(result) => Ok(result)
         Err(_) =>
-          eprintln("function groups bypass: retrying whole program")
+          if report then
+            eprintln("function groups bypass: retrying whole program")
           with_conventions("reuse", raw, late)

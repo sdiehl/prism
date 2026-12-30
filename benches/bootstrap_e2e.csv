@@ -1,0 +1,96 @@
+experiment,workload,store,metric,build,value,unit,statistic,cpu,os,rust,clang,notes
+bootstrap,Library,cold,wall,v0.32.0,75.07,s,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Library,cold,wall,candidate,35.61,s,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Library,cold,speedup,baseline/candidate,2.11,ratio,ratio_of_medians,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Library,cold,peak_rss,v0.32.0,2168,MiB,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Library,cold,peak_rss,candidate,1332,MiB,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Library,warm,wall,v0.32.0,19.07,s,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Library,warm,wall,candidate,13.12,s,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Library,warm,speedup,baseline/candidate,1.45,ratio,ratio_of_medians,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Library,warm,peak_rss,v0.32.0,2386,MiB,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Library,warm,peak_rss,candidate,1333,MiB,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,cold,wall,v0.32.0,42.15,s,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,cold,wall,candidate,16.56,s,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,cold,speedup,baseline/candidate,2.54,ratio,ratio_of_medians,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,cold,peak_rss,v0.32.0,1005,MiB,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,cold,peak_rss,candidate,918,MiB,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,warm,wall,v0.32.0,3.56,s,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,warm,wall,candidate,2.85,s,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,warm,speedup,baseline/candidate,1.25,ratio,ratio_of_medians,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,warm,peak_rss,v0.32.0,788,MiB,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+bootstrap,Checker,warm,peak_rss,candidate,772,MiB,median_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Release build. Baseline 0e25f9a0. 95 library and 3 checker reports matched. Concurrent builds during some samples.
+profile,Library,,Rust source load,candidate,7.8,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust source load,candidate,0.8,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust parse,candidate,294.3,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust parse,candidate,28.2,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust resolve,candidate,517.0,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust resolve,candidate,56.6,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust desugar,candidate,227.4,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust desugar,candidate,33.2,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust typecheck,candidate,2089.7,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust typecheck,candidate,249.3,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust reference evidence,candidate,1013.4,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust reference evidence,candidate,213.3,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust surface packet,candidate,152.1,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust surface packet,candidate,50.0,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust support packet encoding,candidate,368.7,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust support packet encoding,candidate,70.1,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust declaration and resolved syntax encoding,candidate,148.9,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust declaration and resolved syntax encoding,candidate,36.2,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust dependency selection,candidate,1171.1,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust dependency selection,candidate,167.2,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Other Rust target work (residual),candidate,2313.9,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Other Rust target work (residual),candidate,239.3,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Native worker build or cache lookup,candidate,14443.6,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Native worker build or cache lookup,candidate,227.7,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust packet write,candidate,108.7,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust packet write,candidate,22.8,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust comparison,candidate,29.2,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust comparison,candidate,8.2,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Rust render,candidate,8.3,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Rust render,candidate,2.1,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Prism decode,candidate,2413.4,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Prism decode,candidate,691.8,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Prism dependencies,candidate,1323.6,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Prism dependencies,candidate,482.0,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Prism inference,candidate,505.7,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Prism inference,candidate,261.6,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Prism evidence,candidate,232.9,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Prism evidence,candidate,32.3,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Prism protocol,candidate,210.1,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Prism protocol,candidate,81.9,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Prism launch and exit,candidate,226.2,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Prism launch and exit,candidate,27.5,ms,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Library,,Packet bytes,candidate,99143289,bytes,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+profile,Checker,,Packet bytes,candidate,19994266,bytes,single_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate instrumented run. Checker reused the library worker. Packet size counts UTF-8 payloads.
+compact_packets,Library,,packet_size,before,103094582,bytes,total,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Library,,packet_size,after,29876508,bytes,total,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Library,,decode,before,2434.2,ms,sum_of_medians_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Library,,decode,after,1926.5,ms,sum_of_medians_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Library,,instructions,before,82.48,billion_instructions,sum_of_medians_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Library,,instructions,after,72.83,billion_instructions,sum_of_medians_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Checker,,packet_size,before,20941398,bytes,total,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Checker,,packet_size,after,5709698,bytes,total,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Checker,,decode,before,537.3,ms,sum_of_medians_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Checker,,decode,after,423.0,ms,sum_of_medians_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Checker,,instructions,before,19.22,billion_instructions,sum_of_medians_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_packets,Checker,,instructions,after,17.18,billion_instructions,sum_of_medians_5,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Alternating packets. Decode includes reads. 100 library and 3 checker outputs matched.
+compact_end_to_end,Library,cold,wall,before,27.02,s,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Library,cold,wall,after,23.01,s,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Library,cold,peak_rss,before,1415,MiB,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Library,cold,peak_rss,after,1326,MiB,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Library,warm,wall,before,16.63,s,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Library,warm,wall,after,9.45,s,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Library,warm,peak_rss,before,1414,MiB,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Library,warm,peak_rss,after,1326,MiB,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Checker,cold,wall,before,19.98,s,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Checker,cold,wall,after,16.60,s,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Checker,cold,peak_rss,before,997,MiB,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Checker,cold,peak_rss,after,961,MiB,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Checker,warm,wall,before,2.77,s,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Checker,warm,wall,after,1.71,s,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Checker,warm,peak_rss,before,905,MiB,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_end_to_end,Checker,warm,peak_rss,after,771,MiB,five_runs,Apple M5,macOS 26.3.1,1.100.0,22.1.8,103 reports matched. Some baseline runs overlapped Rust compilation.
+compact_packets,Combined,,leaked_cells,after,0,cells,counter_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate counter runs over 103 inputs.
+compact_packets,Combined,,allocation_count_change,after,0,allocations,counter_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate counter runs over 103 inputs.
+compact_packets,Combined,,allocated_cell_bytes_saved,after,177,MB,counter_run,Apple M5,macOS 26.3.1,1.100.0,22.1.8,Separate counter runs over 103 inputs.

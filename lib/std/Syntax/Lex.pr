@@ -18,7 +18,7 @@
 -- early. Bracket tracking and the offside layout virtuals are later layers; no
 -- layout virtual is synthesized here.
 
--- lint: allow-file(L0108)
+-- lint: allow-file(L0108, L0110)
 
 import Data.List (..)
 import Data.Maybe (..)

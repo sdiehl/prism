@@ -5,7 +5,7 @@
 -- from `TokenKind`; it does not allocate an operator table or pass parsing
 -- callbacks through the generic `Syntax.Cursor.Pratt` API.
 
--- lint: allow-file(L0108)
+-- lint: allow-file(L0108, L0110)
 
 import Data.Foldable (length)
 import Data.List (append, map, reverse)

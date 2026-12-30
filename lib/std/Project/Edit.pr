@@ -370,7 +370,7 @@ fn failure(text : String, f : ParseFailure) : String =
 -- import Project.Edit (..)
 --
 -- fn main() =
---   let text = "import Project (..)\n\nfn config() =\n  \{ project(\"demo\", \"0.1.0\")\n  | license = \"MIT\"\n  , dependencies = [\n      path_dependency(\"json\", \"../json\"),\n      path_dependency(\"text\", \"../text\")\n    ]\n  \}\n"
+--   let text = "import Project (..)\n\nfn config() =\n  \{ project(\"demo\", \"0.1.0\")\n  | license = MIT\n  , dependencies = [\n      path_dependency(\"json\", \"../json\"),\n      path_dependency(\"text\", \"../text\")\n    ]\n  \}\n"
 --   match set_dependency(text, pinned_dependency("json", "prism-core-hash-v2:aa11")) of
 --     Ok(pinned) =>
 --       match set_dependency(pinned, git_dependency("http", "https://example.com/http.git", "v3")) of
@@ -383,7 +383,7 @@ fn failure(text : String, f : ParseFailure) : String =
 --
 -- fn config() =
 --   { project("demo", "0.1.0")
---   | license = "MIT"
+--   | license = MIT
 --   , dependencies = [
 --       pinned_dependency("json", "prism-core-hash-v2:aa11"),
 --       path_dependency("text", "../text"),

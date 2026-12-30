@@ -1,0 +1,131 @@
+-- | DWARF call frame instructions for the two native calling conventions.
+-- PC offsets come from the final relaxed instruction stream.
+-- lint: allow-file(L0108)
+import Machine.Object (
+  Object, Rule, Pushed, Anchored, Saved, Popped, ResumeFrame, put32, put64, pad,
+  copy
+)
+import Data.List (foldl, reverse)
+
+-- | Each reference names a text symbol and the field that needs relocation.
+pub type Table = Table { bytes: Buf, refs: List((Int, String)) }
+
+-- | Half-open intervals in emission order, including frameless leaves.
+pub type Extent = Extent { name: String, start: Int, end: Int }
+
+fn intervals(fs, end, acc) =
+  match fs of
+    [] => acc
+    (name, start) :: rest =>
+      let row = Extent { name = name, start = start, end = end }
+      intervals(rest, start, row :: acc)
+
+-- | The assembler records function starts in reverse order.
+pub fn ranges(o : Object) = intervals(o.functions, buf_len(o.text), [])
+
+-- | DWARF unsigned variable-width integer.
+pub fn uleb(out : Buf, n : Int) : Buf =
+  if n < 128 then
+    buf_push(out, n)
+  else
+    uleb(buf_push(out, 128 + n % 128), n / 128)
+
+fn emit(out, bytes) = foldl(buf_push, out, bytes)
+
+-- Each entry length excludes the length field. Pad with DW_CFA_nop.
+fn record(out, data) = copy(put32(out, buf_len(data)), data, 0)
+
+fn common(x86, apple) =
+  -- zR, alignment factors 1 and -8, return register, PC-relative pointers.
+  -- Darwin uses pointer width. ELF uses a signed four byte displacement.
+  let head = emit(put32(buf_empty(), 0), [
+      1,
+      122,
+      82,
+      0,
+      1,
+      120,
+      if x86 then 16 else 30,
+      1,
+      if apple then 16 else 27,
+    ])
+  let rules =
+    if x86 then
+      emit(head, [12, 7, 8, 144, 1, 0, 0])
+    else
+      emit(head, [12, 31, 0])
+  record(buf_empty(), rules)
+
+fn advance(out, delta) =
+  if delta == 0 then
+    out
+  elif delta < 64 then
+    buf_push(out, 64 + delta)
+  elif delta < 256 then
+    emit(out, [2, delta])
+  else
+    put32(buf_push(out, 4), delta)
+
+fn restore(out, first, n) =
+  if n == 0 then
+    out
+  else
+    restore(buf_push(out, 192 + first), first + 1, n - 1)
+
+fn change(out, rule, x86, saved) =
+  match rule of
+    Pushed =>
+      if x86 then
+        emit(out, [14, 16, 134, 2])
+      else
+        emit(out, [14, 16, 157, 2, 158, 1])
+    Anchored => emit(out, [13, if x86 then 6 else 29])
+    Saved(reg, depth) => uleb(buf_push(out, 128 + reg), depth)
+    Popped =>
+      -- Remember the body state. A different block can follow a return.
+      if x86 then
+        restore(emit(out, [10, 12, 7, 8, 198]), 12, saved)
+      else
+        restore(emit(out, [10, 12, 31, 0, 221, 222]), 19, saved)
+    ResumeFrame => buf_push(out, 11)
+
+fn instructions(rows : List((Int, Rule)), pc, end, state, out) =
+  match rows of
+    (at, rule) :: rest if at <= end =>
+      let (x86, saved) = state
+      let code = change(advance(out, at - pc), rule, x86, saved)
+      let n =
+        match rule of
+          Saved(_, _) => saved + 1
+          _ => saved
+      instructions(rest, at, end, (x86, n), code)
+    _ => (rows, out)
+
+fn entries(target, fs : List(Extent), rules, out, refs) =
+  match fs of
+    [] => (out, refs)
+    f :: rest =>
+      let (x86, apple) = target
+      let offset = buf_len(out) + 8
+      let cie = put32(buf_empty(), offset - 4)
+      let size = f.end - f.start
+      let span =
+        if apple then
+          put64(put64(cie, 18446744073709551616 - offset), size)
+        else
+          put32(put32(cie, 0), size)
+      let (remaining, data) =
+        instructions(rules, f.start, f.end, (x86, 0), buf_push(span, 0))
+      entries(
+          target,
+          rest,
+          remaining,
+          record(out, pad(data, 4)),
+          (offset, f.name) :: refs,
+        )
+
+-- | One common information entry and one frame description per function.
+pub fn frames(o : Object, x86 : Bool, apple : Bool) =
+  let (bytes, refs) =
+    entries((x86, apple), ranges(o), o.rules, common(x86, apple), [])
+  Table { bytes = bytes, refs = reverse(refs) }

@@ -79,14 +79,14 @@ fn files(table : Toml, key : String) : Result(List(String), String) =
         None => Err(reason)
     Some(_) => Err(reason)
 
-fn license(table : Toml) : Result(String, String) =
+fn license(table : Toml) : Result(License, String) =
   match required(table, "license") of
     Err(reason) => Err(reason)
     Ok(id) =>
-      if elem(id, project_licenses()) then
-        Ok(id)
-      else
-        Err("[package] license: unsupported SPDX license identifier `{id}`")
+      match license_of(id) of
+        Some(found) => Ok(found)
+        None =>
+          Err("[package] license: unsupported SPDX license identifier `{id}`")
 
 -- A string value that may be any text, as the lenient keys are read.
 fn loose(table : Option(Toml), key : String) : Option(String) =
@@ -188,6 +188,12 @@ fn lint_of(rule : String, value : Toml) : Result(Lint, String) =
     Ok(level) => Ok(Lint { rule = rule, level = level })
     Err(reason) => Err(reason)
 
+fn module_lines(doc : Toml) : Result(Int, String) =
+  match toml_at(doc, ["lints", "max-module-lines"]) of
+    None => Ok(project_module_lines())
+    Some(TomlInt(n)) if n > 0 => Ok(n)
+    Some(_) => Err("[lints] max-module-lines must be a positive integer")
+
 fn flag_of(name : String, value : Toml) : Result(Flag, String) =
   match setting_of(name, value) of
     Ok(setting) => Ok(Flag { flag = name, setting = setting })
@@ -265,6 +271,7 @@ fn steps(doc : Toml, pkg : Toml) : List(Step) =
             ),
           \(p, v) -> { p | lints = v },
         ),
+      field(module_lines(doc), \(p, v) -> { p | max_module_lines = v }),
       field(
           table_at(doc, ["flags"], "[flags] must be a table", flag_of),
           \(p, v) -> { p | flags = v },

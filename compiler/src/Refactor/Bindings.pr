@@ -1,0 +1,133 @@
+-- | A binding lives across changes of spelling, module and implementation.
+-- New bindings are born at declaration positions in an immutable revision.
+-- Only the binding table, never a Core address, follows a structural edit.
+import Common.Content (digest)
+import Common.Refusal (reject)
+import Data.List (map, filter, concat_map, map_accum)
+import Data.Map (map_from_list, map_to_list, map_lookup, map_size)
+import Data.Set (set_from_list, set_size)
+import Data.String (split, str_join)
+import Data.Foldable (length)
+import Semantic.Project (Member)
+import Syntax.Ast (Item, IData, IDecl, IClass, IInstance, ISynonym, Ctor)
+import Syntax.Source (Span)
+import Json (JStr, JObj, JArr, JNull, encode)
+
+let tab = 9
+
+let newline = 10
+
+-- | Opaque identity, independent of either form of address in the Core index.
+pub type DefId = DefId(String) deriving (Eq)
+
+-- | A constructor has a binding of its own and travels with its data type.
+pub type Binding = Binding {
+  id: DefId,
+  owner: String,
+  kind: String,
+  name: String,
+  parent: String,
+  span: Span,
+  exported: Bool
+}
+
+-- | A name in one of the source namespaces.
+pub fn key(b : Binding) =
+  if b.owner == "" then
+    "{b.kind} {b.name}"
+  else
+    "{b.kind} {b.owner}.{b.name}"
+
+-- | The identity token accepted by edit plans.
+pub fn token(b : Binding) =
+  let DefId(uid) = b.id
+  uid
+
+-- | Resolve a Core subject where the declaration has one.
+pub fn subject(b : Binding) =
+  if b.owner == "" || b.exported then
+    key(b)
+  else
+    "{b.kind} {b.owner}@{b.name}"
+
+fn declared(owner, item : Item) =
+  let declare_binding = \(kind, name, parent, span, visible) -> Binding { id = DefId(""), owner = owner, kind = kind, name = name, parent = parent, span = span, exported = visible }
+  match item of
+    IDecl { decl = d, vis = v, .. } if not(d.is_test) =>
+      [declare_binding("def", d.name, "", d.span, v /= None)]
+    IData { name = n, span = s, ctors = cs, vis = v, .. } =>
+      Cons(
+          declare_binding("data", n, "", s, v /= None),
+          map(
+              \(c : Ctor) -> declare_binding("ctor", c.name, n, c.span, v /= None),
+              cs,
+            ),
+        )
+    ISynonym { name = n, span = s, vis = v, .. } =>
+      [declare_binding("alias", n, "", s, v /= None)]
+    IClass { name = n, span = s, vis = v, .. } =>
+      [declare_binding("class", n, "", s, v /= None)]
+    IInstance { name = n, span = s, .. } =>
+      [declare_binding("instance", n, "", s, false)]
+    _ => []
+
+-- | Bindings in source order, before assigning identities.
+pub fn declarations(u : Member) =
+  concat_map(\(item) -> declared(u.name, item), u.items)
+
+fn birth(seed : String, known, pair) =
+  let (index, b) = pair
+  let uid =
+    match map_lookup(key(b), known) of
+      Some(existing) => existing
+      None => digest("prism.binding/1\n{seed}\n{index}")
+  (index + 1, { b | id = DefId(uid) })
+
+-- | Carry existing identities by namespace, allocating only new entries.
+pub fn bind_all(units, known, seed) =
+  let (_, entries) = map_accum(
+      \(i, b) -> birth(seed, known, (i, b)),
+      0,
+      concat_map(declarations, units),
+    )
+  entries
+
+-- | Repeated keys or identities would make a later edit ambiguous.
+pub fn table(bindings) =
+  let identities = map_from_list(map(\(b) -> (key(b), token(b)), bindings))
+  if (map_size(identities) /= length(bindings)
+      || set_size(set_from_list(map(token, bindings))) /= length(bindings)) then
+    reject("duplicate namespace binding or definition identity")
+  identities
+
+-- | Canonical order makes the transaction receipt deterministic.
+pub fn serialize(bindings) =
+  str_join(
+      "\n",
+      map(\((name, uid)) -> "{uid}\t{name}", map_to_list(table(bindings))),
+    )
+
+fn entry(line) =
+  let [uid, name] = split(tab, line) else reject("invalid binding record")
+  (name, uid)
+
+-- | Rehydrate a sealed namespace from the generation receipt.
+pub fn deserialize(text) =
+  map_from_list(map(entry, filter(\(line) -> line /= "", split(newline, text))))
+
+-- | The linker qualifies private names with @ when needed to disambiguate.
+pub fn address_of(subjects, b) =
+  match map_lookup(subject(b), subjects) of
+    None => map_lookup(key(b), subjects)
+    other => other
+
+fn describe(subjects, b) =
+  let addr =
+    match address_of(subjects, b) of
+      Some((h, _)) => JStr(h)
+      None => JNull
+  JObj([("id", JStr(token(b))), ("key", JStr(key(b))), ("address", addr)])
+
+-- | Expose logical identities separately from name and linked content.
+pub fn describe_all(subjects, bindings) =
+  encode(JArr(map(\(b) -> describe(subjects, b), bindings)))

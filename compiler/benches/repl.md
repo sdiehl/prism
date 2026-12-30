@@ -14,38 +14,6 @@ The probe builds a private LLVM O2 compiler from the current prepared sources. T
 
 Counters cover exclusive intervals in one scripted session. Checking starts at entry dispatch and includes cache lookup. Elaboration includes preparation of the executable Core. Execution ends on the first return from the expression to the generated session main. Showing the value also runs on the CEK machine. Display handles the final text and effects. Input, startup and shutdown are accounted separately. The probe checks every answer and effect, expected cache hits, cell and byte totals, and zero leaks. Its instruction counts include instrumentation. Use the unmodified binaries for wall time.
 
-## Snowdrop baseline
+[Historical measurements](repl.csv) were taken on an Apple M5 running macOS arm64. Each latency is the median of five sessions. The pause precedes the first submission and is excluded from the timer. Blank pause values identify the separate instrumented session.
 
-Apple M5, macOS arm64. Median milliseconds over five sessions per configuration. The two right columns include a one-second pause before the first submission, excluded from the timer.
-
-| Operation           | Rust 0.39 | Prism 0.40 | Rust paused | Prism paused |
-| ------------------- | --------: | ---------: | ----------: | -----------: |
-| Key echo            |    118.58 |       8.15 |      132.99 |         8.05 |
-| First range, 1,000  |      2.48 |     335.70 |       13.29 |       100.51 |
-| Repeat range, 1,000 |      2.26 |      32.23 |        8.04 |        32.00 |
-| Range, 100          |      1.35 |      28.38 |        3.92 |        28.50 |
-| Repeat range, 100   |      1.29 |       3.43 |        3.27 |         3.41 |
-| Changed arithmetic  |      1.19 |      23.63 |        2.80 |        23.85 |
-| Repeat arithmetic   |      1.15 |       0.11 |        2.76 |         0.10 |
-| Changed println     |      1.21 |      24.10 |        2.76 |        24.00 |
-| Repeat println      |      1.19 |       0.14 |        2.49 |         0.14 |
-
-The probe attributed 22.73 million cells to startup. On changed arithmetic, checking used 348 million instructions and elaboration used 295 million. Execution and showing the result together used about 200 thousand. Repeating the 1,000-element range removed elaboration, leaving 366 million instructions for evaluation and 545 million to show the value. Focus on frontend reuse for edits and the value renderer for long lists.
-
-## Reusing indexes and local bindings
-
-Five sessions per configuration on the same Apple M5. Both development builds used Snowdrop and LLVM O2. The parent is `25eae39f`. Times are median milliseconds. The paused row excludes one second of typing time.
-
-| Operation           | Snowdrop | Parent | Candidate |
-| ------------------- | -------: | -----: | --------: |
-| Key echo            |     8.10 |   8.31 |      8.32 |
-| First range, 1,000  |   338.20 | 343.59 |    326.70 |
-| First range, paused |    99.97 | 101.65 |     66.72 |
-| Repeat range, 1,000 |    32.21 |  32.92 |     14.43 |
-| Changed arithmetic  |    23.65 |  23.74 |     11.42 |
-| Repeat arithmetic   |     0.11 |   0.10 |      0.10 |
-| Changed println     |    23.95 |  24.21 |     11.57 |
-
-The session keeps the name, global and constructor indexes until declarations or imports change. Checking changed arithmetic dropped from 348 million to 56 million instructions. Elaboration now dominates at 222 million. The extra setup raised startup instructions by 2%.
-
-The evaluator keeps recent bindings in a short persistent chain. Rendering the repeated range dropped from 546 million to 224 million instructions while still executing the selected Show implementation. Across the entire scripted session the probe counted 32.15 million cells, down from 41.29 million, with zero leaks on both builds.
+The first experiment compared Rust 0.39 with Snowdrop. The second compared Snowdrop, parent `25eae39f` and a candidate that reused indexes and kept recent bindings in a persistent chain. Both development builds used Snowdrop and LLVM O2.

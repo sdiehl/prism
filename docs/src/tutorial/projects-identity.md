@@ -29,7 +29,7 @@ fn config() : Project =
   { project("rainbow", "0.1.0")
   | authors = ["Your Name <you@example.com>"]
   , maintainers = ["you@example.com"]
-  , license = "MIT"
+  , license = MIT
   }
 ```
 
@@ -194,7 +194,33 @@ git commit -m "Start rainbow"
 prism diff
 ```
 
-Bare `prism diff` compares Git `HEAD` with the whole working tree, including staged changes. It reports definitions whose Core identity changed, shows a compact source patch, and names the dependent definitions affected by the change. A comment-only or formatting-only edit has no semantic changes to report. To compare two explicit revisions instead, pass two files, project directories, or manifests: `prism diff OLD NEW`.
+Bare `prism diff` compares the enclosing project at Git `HEAD` with the working tree, including staged changes. It shows a compact patch for the definitions you changed and lists the callers they affect. Formatting alone leaves the Core hashes unchanged. To compare two files, project directories or manifests, run `prism diff OLD NEW`.
+
+You can also keep both versions around without committing anything to Git. Take a snapshot and save the directory printed on the `generation` line.
+
+```shell
+snapshot() {
+    prism store snapshot target/history src/main.pr | awk '$1 == "generation" { print $2 }'
+}
+before=$(snapshot)
+prism store show "$before" Colour.band
+prism store dependencies "$before" Colour.band
+prism store dependents "$before" Colour.band
+
+# Change the boundary in src/Colour.pr and take another snapshot.
+after=$(snapshot)
+prism diff "$before" "$after"
+```
+
+The two queries follow direct edges. The diff follows the change through callers all the way back to `main`. Try editing just a comment and taking another snapshot. The source projection changes, but the project root stays put.
+
+These commands read the stored graph even if you have since edited the files again. Pass `--json` to `store show` to see the normalized Core body and its ordered references. The body hash covers the local computation. The linked address also includes the identities of its dependencies.
+
+In `prism diff --json`, look for `changed` on a definition you edited and `cone` on a caller whose own body and references stayed the same. Both live and stored comparisons use the typed Core address. The older `prism index --diff` command compares saved viewer indexes in their own hash scheme.
+
+A snapshot uses the nearest directory containing `prism.pr` or `prism.toml` as the project root. If both exist there, `prism.pr` wins. This keeps a path like `src/Colour.pr` intact even when the project sits several directories below the Git root.
+
+`prism store checkout "$before" restored` writes the reached modules, the selected manifest and any `prism.lock`. Supply the pinned dependencies separately. Put external files such as C sources and PNGs in place first. Prism checks their bytes against the snapshot, verifies the seal and reads every referenced object before writing. It refuses existing output files and symlinks.
 
 The hash commits to more than the expression tree. It also includes elaboration facts an importer relies on, including the generalized type, principal effect row, allocation mode, and borrow mask. Changing a public contract therefore changes identity even if a similar-looking body remains.
 
@@ -215,6 +241,111 @@ main         no       -           -       {IO}
 ```
 
 The final column is each function's checked effect row: `band` and `name` are pure, while `main` performs `IO`. The other columns expose the allocation certificate, `fip`/`fbip` discipline, and parameter borrow mask that also feed semantic identity. Use `usage-summary-md` for a Markdown table or `usage-summary-json` for tooling.
+
+### Edit a snapshot
+
+Suppose you want to try another boundary without changing your checkout. With the project back at its committed version, run `before=$(snapshot)` again. Copy the function from `prism store show "$before" Colour.band` into `band.pr` outside `src`. Start with `fn band` and leave off `pub`. The original file keeps its visibility, comments and surrounding layout. Change 495 to 490 in your copy.
+
+```shell
+prism patch propose "$before" Colour.band band.pr > edits.jsonl
+candidate=$(prism patch stage "$before" edits.jsonl | awk '$1 == "generation" { print $2 }')
+prism diff "$before" "$candidate"
+prism patch git-diff "$before" "$candidate"
+```
+
+Each proposal names a definition, its linked address and the exact snapshot you started from. Append another proposal from the same snapshot with `>> edits.jsonl` to change a function and its callers together. Prism checks the combined program in a private directory. Run these commands from the project root so it can find the external files and pinned dependencies.
+
+Happy with both diffs? Publish the reviewed generation and, if you want a Git commit, give it a fresh local branch.
+
+```shell
+prism patch publish "$before" edits.jsonl "$candidate"
+prism patch git-commit "$before" "$candidate" --branch try-band -m "Adjust the blue boundary"
+```
+
+The first publication records the transition in the store's `HEAD`. Later edits must start from the current generation. Publication checks the edits again and refuses a different result. Git export checks the committed base and refuses conflicting changes to tracked project files. It leaves your current branch, working files and staging area alone. Nothing gets pushed.
+
+Look at `git log -1 try-band`. The commit message ends with the two generation IDs, the new semantic root and the source projection digest. Before creating the branch, Prism reads the blobs from the parent and the new commit, checks both programs again and compares both pairs of roots.
+
+You can repeat that check later, even after the store has moved on. Run it from the same project directory with both generations available.
+
+```shell
+prism patch git-verify "$before" "$candidate" try-band
+```
+
+The command prints the verified commit ID. Try it with the parent commit instead. A commit without the matching record fails, and copying the record onto a different program fails too.
+
+### Rename a binding
+
+Try a rename on a fresh snapshot. Run `prism patch bindings "$before"` to see each definition's ID, current name and linked Core address where it has one. Save this as `plan.json`.
+
+```json
+[
+  { "op": "rename", "target": "def Colour.band", "name": "colour_band" }
+]
+```
+
+```shell
+prism patch refactor "$before" plan.json > edits.jsonl
+candidate=$(prism patch stage "$before" edits.jsonl | awk '$1 == "generation" { print $2 }')
+prism patch git-diff "$before" "$candidate"
+prism patch bindings "$candidate"
+```
+
+Look up `def Colour.colour_band`. The ID follows the definition and the Core address stays put. The Git diff shows the new spelling at the definition and its uses. A rename that would capture a local name fails. For a batch of function renames and moves, Prism checks every linked function address before it writes the candidate.
+
+You can use the ID anywhere you see `target`. All targets refer to the starting snapshot, so you can rename a function and then move it using the same ID. Edits run in order. Put a replacement that removes a dependency before the delete that needs it gone.
+
+| Operation | Fields                                                     |
+| --------- | ---------------------------------------------------------- |
+| `add`     | Existing `module` and one complete declaration in `source` |
+| `replace` | `target` and a complete `source` including visibility      |
+| `delete`  | `target`                                                   |
+| `rename`  | `target` and a local `name`                                |
+| `move`    | `target` and an existing destination `module`              |
+
+Use `""` for the entry module. The keys start with `def`, `data`, `ctor`, `alias`, `class` or `instance`. To add a constructor, include the parent name in `type` and write just the alternative in `source`, for example `"Blue(Int)"`. Constructors move with their type. The resulting imports and dependencies must still form a valid project.
+
+```shell
+prism patch publish "$before" edits.jsonl "$candidate"
+prism patch rollback "$candidate" "$before"
+```
+
+Publication changes the store head once for the whole batch. Rollback checks the current head and its immediate predecessor. Both leave the checkout alone. Keep the generation to retain the IDs. A fresh snapshot of exported source has no record of earlier renames.
+
+### Build an edit before publishing it
+
+If you're trying several changes to the same program, build the starting point once. Then give Prism the edits you'd normally pass to `patch stage`.
+
+```shell
+prism patch prime "$before" "$PWD/baseline"
+prism patch build "$before" edits.jsonl "$PWD/candidate"
+./candidate
+cat candidate.rebuild.json
+```
+
+Both commands leave the store's `HEAD` alone. The second prints the generation you can review and publish. Try changing the body of a helper. Find it in `source_changes`, then follow the `via` fields in `invalidated` from a caller back to the helper. Each row gives you the old and new linked addresses. A caller can keep its checked Core even when its linked address changes. Look under `checked` to see which declarations did.
+
+Prism builds native code at `-O1`. It keeps checked imports, function groups and a native object under `~/.cache/prism/graph`, separately for each store. Set `PRISM_GRAPH_CACHE` to put them elsewhere. A changed signature, instance or data layout can rule out reuse across the project. Prism still verifies the whole machine program and links a fresh executable.
+
+If you're just fixing a comment, use `patch stage`. When the layout tokens and parsed declarations agree, Prism can write a new source projection against the verified graph without running inference.
+
+### Bring in a Git diff
+
+If you prefer editing files, start from a snapshot of the committed project and make your changes as usual. From the project directory, save a diff of the modules you edited.
+
+```shell
+git diff HEAD -- src/Colour.pr > colour.patch
+prism patch git-import "$before" colour.patch > edits.jsonl
+candidate=$(prism patch stage "$before" edits.jsonl | awk '$1 == "generation" { print $2 }')
+prism diff "$before" "$candidate"
+prism patch git-diff "$before" "$candidate"
+```
+
+Git checks the patch in a private repository populated from the snapshot. Keep the `index` lines in the diff. They let Prism check the entire original file, even the parts outside a hunk. Import preserves comments and layout and seals the files together. Staging checks the resulting program.
+
+Use the same `patch publish` and `patch git-commit` commands as above. Each touched file can still contain the base version or the exact edited version. If you made a third edit, resolve the conflict and regenerate the diff. Leave the project files unstaged for Git export. Unrelated staged files stay put.
+
+This works for edits to existing modules in the snapshot. File additions, deletions, renames, mode changes and changes to external assets need a new snapshot.
 
 ## Definitions form a Merkle graph
 

@@ -1,0 +1,208 @@
+-- | Follow calls from explicitly selected roots. Layouts and definitions
+-- both have to precede their users in the generated module.
+import Compiler.Lean.Model (
+  Ty, Param, Named, Product, Comparator, Layout, Whole, Split, Unpack, Expr,
+  Ref, Pack, Construct, Invoke, Compare, Binary, Negative, Bind, Choose,
+  Inspect, Definition, Refusal, reject, within
+)
+import Compiler.Lean.Read (Document, read_function)
+import Data.Foldable (elem, find, all, length)
+import Data.List (
+  append, concat_map, filter, foldl, map, range, reverse, sort_by, zip
+)
+
+-- | Dependency-first declarations for a set of roots.
+pub type Plan = Plan {
+  data: List(Layout),
+  functions: List(Definition)
+} deriving (Eq, Show)
+
+fn names(t : Ty) : List(String) =
+  match t of
+    Named(key, ts) => key :: concat_map(names, ts)
+    Comparator(input, result) => append(names(input), names(result))
+    Product(ts) => concat_map(names, ts)
+    _ => []
+
+fn children(e : Expr) =
+  match e of
+    Bind(_, a, b) | Binary(_, a, b) => [a, b]
+    Choose(c, a, b) | Compare(c, a, b) => [c, a, b]
+    Inspect(_, x, arms) => x :: map(snd, arms)
+    Pack(xs) | Construct(_, _, _, _, xs) | Invoke(_, _, xs) => xs
+    Negative(x) => [x]
+    _ => []
+
+-- | Count occurrences of a unique Core slot.
+pub fn uses(body : Expr, key : String) : Int =
+  match body of
+    Ref(k) =>
+      if k == key then
+        1
+      else
+        0
+    _ => foldl(\(n, x) -> n + uses(x, key), 0, children(body))
+
+-- Inline only single-use ANF expressions. Keep branches and shared work
+-- explicit so that nested lets cannot blow up the size of the output.
+-- | Identify expressions that can be printed inline.
+pub fn simple(e : Expr) : Bool =
+  match e of
+    Inspect(_, _, _) | Choose(_, _, _) => false
+    Bind(x, a, b) => uses(b, x.key) == 1 && simple(a) && simple(b)
+    _ => true
+
+fn types(e : Expr) : List(String) =
+  let direct =
+    match e of
+      Construct(owner, _, _, ts, _) => owner :: concat_map(names, ts)
+      Invoke(_, ts, _) => concat_map(names, ts)
+      Bind(x, _, _) => names(x.ty)
+      _ => []
+  append(direct, concat_map(types, children(e)))
+
+fn references(f : Definition) =
+  append(
+      names(f.result),
+      append(concat_map(\(x) -> names(x.ty), f.params), types(f.body)),
+    )
+
+fn calls(e : Expr) : List(String) =
+  let rest = concat_map(calls, children(e))
+  match e of
+    Invoke(k, _, _) => k :: rest
+    _ => rest
+
+fn sorted(keys : List(String)) = sort_by(\(a, b) -> cmp(a, b), keys)
+
+fn visit(
+  doc : Document,
+  path : List(String),
+  done : List(Definition),
+  key : String
+) : List(Definition) ! {Refusal} =
+  if elem(key, path) then
+    reject("mutually recursive call to {key}")
+  if elem(key, map(\(f) -> f.name, done)) then
+    done
+  else
+    within(key) fn
+      let f = read_function(doc, key)
+      let deps = filter(\(k) -> k /= key, calls(f.body))
+      f :: foldl(\(acc, k) -> visit(doc, key :: path, acc, k), done, sorted(deps))
+
+-- | Look up the declaration that owns a constructor.
+pub fn layout(ds : List(Layout), key : String) : Layout ! {Refusal} =
+  let Some(d) = find(\(x) -> x.name == key, ds)
+  else
+    reject("missing datatype {key}")
+  d
+
+-- Lean inductive parameters must stay uniform in every recursive occurrence.
+fn uniform(d : Layout, t : Ty) : Bool =
+  match t of
+    Named(key, ts) =>
+      if key == d.name then
+        ts == map(Param, d.variables)
+      else
+        all(\(arg) -> uniform(d, arg), ts)
+    Product(ts) => all(\(arg) -> uniform(d, arg), ts)
+    Comparator(input, result) => uniform(d, input) && uniform(d, result)
+    _ => true
+
+fn visit_type(
+  doc : Document,
+  path : List(String),
+  done : List(Layout),
+  key : String
+) : List(Layout) ! {Refusal} =
+  if elem(key, path) then
+    reject("mutually recursive datatype {key}")
+  if elem(key, map(\(d) -> d.name, done)) then
+    done
+  else
+    let d = layout(doc.layouts, key)
+    let fields = concat_map(snd, d.variants)
+    if not(all(\(t) -> uniform(d, t), fields)) then
+      reject("non-uniform recursive datatype {key}")
+    let deps = filter(\(k) -> k /= key, concat_map(names, fields))
+    d :: foldl(\(acc, k) -> visit_type(doc, key :: path, acc, k), done, sorted(deps))
+
+-- | Collect reachable definitions and their transitive datatype dependencies.
+pub fn plan(doc : Document, roots : List(String)) : Plan ! {Refusal} =
+  if roots == [] then
+    reject("select at least one Core definition")
+  let fs =
+    reverse(foldl(\(acc, k) -> visit(doc, [], acc, k), [], sorted(roots)))
+  let ds = reverse(
+      foldl(
+          \(acc, k) -> visit_type(doc, [], acc, k),
+          [],
+          sorted(concat_map(references, fs)),
+        ),
+    )
+  Plan { data = ds, functions = fs }
+
+-- Only destructuring a known argument produces a strict subterm.
+-- An alias preserves its origin. Results of arbitrary calls never do.
+fn origin(x, roots) =
+  match x of
+    Ref(k) => assoc_get(roots, k)
+    _ => None
+
+fn inherit(key, source, roots) =
+  match origin(source, roots) of
+    Some(strict) => (key, strict) :: roots
+    None => roots
+
+fn fields_of(p) =
+  match p of
+    Split(xs) | Unpack(_, xs) => xs
+    _ => []
+
+fn descendants(roots, test, p) =
+  match p of
+    Whole(x) => inherit(x.key, test, roots)
+    _ =>
+      match origin(test, roots) of
+        None => roots
+        Some(_) =>
+          foldl(
+              \(acc, field) -> match field of { None => acc, Some(x) => (x.key, true) :: acc },
+              roots,
+              fields_of(p),
+            )
+
+fn decreasing(
+  name : String,
+  index : Int,
+  roots : List((String, Bool)),
+  e : Expr
+) : Bool =
+  let recurs = \(scope, body) -> decreasing(name, index, scope, body)
+  match e of
+    Invoke(k, _, xs) if k == name =>
+      elem(
+          (index, Some(true)),
+          zip(range(0, length(xs)), map(\(x) -> origin(x, roots), xs)),
+        )
+    Bind(x, a, b) => recurs(roots, a) && recurs(inherit(x.key, a, roots), b)
+    Inspect(_, x, arms) =>
+      all(\(arm) -> recurs(descendants(roots, x, fst(arm)), snd(arm)), arms)
+    _ => all(\(child) -> recurs(roots, child), children(e))
+
+-- | Select one decreasing parameter for every direct recursive call.
+pub fn structural(f : Definition) : Option(Int) ! {Refusal} =
+  if not(elem(f.name, calls(f.body))) then
+    None
+  else
+    let ps = zip(range(0, length(f.params)), f.params)
+    let Some((i, _)) = find(
+        \(pair) -> decreasing(f.name, fst(pair), [(snd(pair).key, false)], f.body),
+        ps,
+      )
+    else
+      reject(
+          "recursive calls must all descend through the same structural argument",
+        )
+    Some(i)

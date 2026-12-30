@@ -509,17 +509,19 @@ def exercise(driver, root):
     compare("miss Middle.value", b"9\n")
     compare("hit Middle.value (body)", b"9\n")
 
-    # A local spelling can trigger the world wrapper without changing
-    # the resolved call graph. Exercise both directions on the same cache.
+    # A local named args shadows the prelude function. Only a free
+    # reference can change the world wrapper. Exercise both directions.
     cache = root / "world"
     leaf.write_text("pub fn seed() = 41\n")
-    for name, status in (("n", "miss"), ("n", "hit"), ("args", "miss"),
-                         ("args", "hit"), ("n", "miss")):
-        main.write_text("import Leaf (seed)\n"
-                        f"fn main() = let {name} = seed() in let _ = {name} + 1 in ()\n")
+    plain = "let n = seed() in let _ = n + 1 in ()"
+    shadow = "let args = seed() in let _ = args + 1 in ()"
+    wrapped = "let _ = args() in " + plain
+    for body, status in ((plain, "miss"), (plain, "hit"), (shadow, "hit"),
+                         (wrapped, "miss"), (wrapped, "hit"), (shadow, "miss")):
+        main.write_text(f"import Leaf (seed)\nfn main() = {body}\n")
         decision = "hit" if cache.exists() else "miss"
         compare(f"{decision} Leaf.seed", b"")
-        assert graph_status() == status
+        assert graph_status() == status, (body, status, graph_status())
 
     # Qualified aliases must see the provider's current allocation contract.
     cache = root / "certificates"

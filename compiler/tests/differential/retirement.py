@@ -58,13 +58,15 @@ WITNESSES = (
     ("dump", "core", ("dump", "core", "Main.pr"), "fn main() = println(42)\n"),
     ("dump", "unknown-phase", ("dump", "unknown", "Main.pr"), "fn main() = ()\n"),
 )
-MANIFEST = """import Project (..)
+# The reference compiler reads this too, and its license is a string.
+MANIFEST = """import Json (FromJson, JStr)
+import Project (..)
 
 fn config() : Project =
   { project("sample", "0.1.0")
   | authors = ["Prism"]
   , maintainers = ["Prism"]
-  , license = "MIT"
+  , license = from_json(JStr("MIT")) ?? project("", "").license
   , entry = "src/Main.pr"
   }
 """

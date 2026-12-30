@@ -111,6 +111,10 @@ Regexes have classes, groups, `|`, `*`, `+`, `?`, `{n,m}`, `.`, `\d`, `\w`, `\s`
 | `comment "doc" "line";`       | terminals the parser skips, which `trivia` returns with blank lines |
 | `layout { open = "v{"; ... }` | insert block tokens by indentation before parsing                   |
 
+[Outline.lr](src/Refract/Example/Outline.lr) puts both rules to work. It reads names and nested groups, one item per line at the top level. Keep the raw tokens for `trivia` before parsing. The parser skips comments before it inserts layout tokens.
+
+The [outline formatter](tests/Outline.pr) passes each item's byte range to `Syntax.Trivia.Attach`. Inline comments stay with the item on their left. A comment inside an empty pair of parentheses belongs to the pair. `Syntax.Trivia.Render` turns these slots into `Syntax.Pretty` documents.
+
 ## Check
 
 ```sh

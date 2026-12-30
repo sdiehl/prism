@@ -1,0 +1,2 @@
+pub fn ordinary() =
+  min(1, 2) + max(1, 2) + const(1, 2) + flip(const, 1, 2) + abs(-1)

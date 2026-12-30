@@ -40,6 +40,18 @@ def stamp(path, *, independent=False):
     return version
 
 
+# Recovery releases remain usable after the development version changes.
+# The current compiler must also be able to rebuild itself.
+RECOVERY_VERSIONS = ("0.38.0", "0.39.0", "0.40.0", "0.41.0")
+
+
+def predecessor_version(stamp, current):
+    for version in (*RECOVERY_VERSIONS, current):
+        if stamp == f"prism {version}\n".encode():
+            return version
+    raise ValueError(f"unsupported predecessor {stamp!r}")
+
+
 def predecessor_driver(previous):
     """Accept a copied executable or an installation, including split stages."""
     driver = previous if previous.is_file() else previous / "bin/prism"
@@ -114,10 +126,7 @@ def assemble(previous, prefix, *, source=None, single=False, split=False):
         # Accept the frozen recovery image and the next self-hosted seed.
         # Pin the actual version and tree digest in the build receipt.
         stamp_bytes = subprocess.check_output([driver, "--version"], cwd=project, env=env)
-        if stamp_bytes not in (b"prism 0.38.0\n", b"prism 0.39.0\n", b"prism 0.40.0\n",
-                               f"prism {version}\n".encode()):
-            raise ValueError(f"unsupported predecessor {stamp_bytes!r}")
-        predecessor = stamp_bytes.decode().split()[1]
+        predecessor = predecessor_version(stamp_bytes, version)
         if source is None:
             for name in ("prism.pr", "prism.lock"):
                 shutil.copyfile(ROOT / name, project / name)
@@ -143,8 +152,10 @@ def assemble(previous, prefix, *, source=None, single=False, split=False):
         else:
             shutil.copy2(ROOT / "scripts/prism", tools / "prism")
             shutil.copyfile(project / "src/Stage0.pr", image / "lib/packages/Stage0.pr")
-            # Compile against the library we ship, even with an older predecessor.
-            build_env = dict(env, PRISM_LIB=str(image / "lib"))
+            # The evaluator runs primitives in its own process. Link it and the
+            # driver against the same runtime they will use for user programs.
+            build_env = dict(env, PRISM_LIB=str(image / "lib"),
+                             PRISM_RUNTIME=str(image / "runtime"))
             for unit, name in (("Main", "frontend"), ("Compiler", "compiler")):
                 subprocess.run([driver, "build", f"src/{unit}.pr", "--opt", "2",
                                 "--backend-opt", "0", "-o", tools / name],

@@ -5,15 +5,20 @@ defaultTargets = [
   "ModelSimp",
   "Prism",
   "CEK",
+  "Observations",
+  "FoldProof",
   "Dynamics",
   "Meta",
   "Replay",
   "Certificates",
+  "Specialize",
+  "Spine",
   "Tc",
   "oracle",
 ]
 
 [leanOptions]
+warningAsError = true
 autoImplicit = false
 pp.unicode.fun = true
 relaxedAutoImplicit = false
@@ -30,6 +35,15 @@ name = "Prism"
 name = "CEK"
 
 [[lean_lib]]
+name = "Observations"
+
+[[lean_lib]]
+name = "ExtractedFold"
+
+[[lean_lib]]
+name = "FoldProof"
+
+[[lean_lib]]
 name = "Dynamics"
 
 [[lean_lib]]
@@ -38,18 +52,22 @@ name = "Meta"
 [[lean_lib]]
 name = "Replay"
 
-# Kernel-checked differential certificates (model output == live `prism run` output).
+# Kernel-checked examples of model reductions. Live comparisons run separately.
 [[lean_lib]]
 name = "Certificates"
 
-# Typechecker soundness scaffold. The concrete layer (rows, kinding,
-# substitution) is proved; stub-backed theorems are vacuous or `.assumed` by
-# design and documented as such in place. Sorry-free, so it builds under
-# `--wfail` and sits in `defaultTargets`.
+[[lean_lib]]
+name = "Specialize"
+
+[[lean_lib]]
+name = "Spine"
+
+# The closed-row unifier is checked here. Expression inference and the
+# historical Rust boundary are still placeholders.
 [[lean_lib]]
 name = "Tc"
 
-# JSON core-IR decoder (consumer of `prism dump core-json`); exe-only support.
+# JSON core-IR decoder (consumer of `prism dump core --json --opt 0`); exe-only support.
 [[lean_lib]]
 name = "Json"
 

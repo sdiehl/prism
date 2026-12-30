@@ -7,6 +7,36 @@ pub let int_word_symbol = "prism_int_word"
 -- | Order two canonical Ints without promoting either operand.
 pub let int_compare_symbol = "prism_int_compare"
 
+-- | Allocate an ordinary cell.
+pub let alloc_symbol = "prism_alloc"
+
+-- | Allocate a closure cell.
+pub let closure_symbol = "prism_alloc_closure"
+
+-- | Take storage from a consumed word.
+pub let take_symbol = "prism_reuse_token"
+
+-- | Allocate with an optional storage token.
+pub let reuse_symbol = "prism_reuse_alloc"
+
+-- | Box the raw bits of a word.
+pub let box_symbol = "prism_box"
+
+-- | Read the raw bits of a boxed word.
+pub let unbox_symbol = "prism_unbox"
+
+-- | Retain a counted word.
+pub let retain_name = "prism_rc_inc"
+
+-- | Release a counted word.
+pub let release_name = "prism_rc_dec"
+
+-- | Report a missing match arm.
+pub let match_error_symbol = "prism_match_error"
+
+-- | Report an invalid closure application.
+pub let apply_error_symbol = "prism_apply_error"
+
 let nullary = 0
 
 let unary = 1
@@ -25,10 +55,10 @@ fn words(name, count) = (name, "Word", replicate(count, "Word"))
 
 fn declarations0() : List((String, String, List(String))) =
   [
-      ("prism_alloc", "Pointer", ["Word"]),
-      ("prism_alloc_closure", "Pointer", ["Word"]),
+      (alloc_symbol, "Pointer", ["Word"]),
+      (closure_symbol, "Pointer", ["Word"]),
       words("prism_append_file", binary),
-      ("prism_apply_error", "Void", []),
+      (apply_error_symbol, "Void", []),
       words("prism_arena_enter", nullary),
       words("prism_arena_exit", binary),
       words("prism_arena_exit_clean", binary),
@@ -47,7 +77,7 @@ fn declarations0() : List((String, String, List(String))) =
 
 fn declarations1() : List((String, String, List(String))) =
   [
-      words("prism_box", unary),
+      words(box_symbol, unary),
       words("prism_buf_append_str", binary),
       words("prism_buf_cat", binary),
       words("prism_buf_cmp", binary),
@@ -123,7 +153,7 @@ fn declarations4() : List((String, String, List(String))) =
       ("prism_m_sinh", "Double", ["Double"]),
       ("prism_m_tan", "Double", ["Double"]),
       ("prism_m_tanh", "Double", ["Double"]),
-      ("prism_match_error", "Void", []),
+      (match_error_symbol, "Void", []),
       ("prism_native_kont_arg", "Void", ["Word", "Word"]),
       ("prism_native_kont_enter", "Void", ["CString", "Word"]),
       ("prism_native_kont_leave", "Void", []),
@@ -174,14 +204,14 @@ fn declarations6() : List((String, String, List(String))) =
       ("prism_print_int", "Void", ["Word"]),
       ("prism_print_nl", "Void", []),
       words("prism_probe_enabled", unary),
-      ("prism_rc_dec", "Void", ["Word"]),
-      ("prism_rc_inc", "Void", ["Word"]),
+      (release_name, "Void", ["Word"]),
+      (retain_name, "Void", ["Word"]),
       words("prism_ref_get", unary),
       words("prism_ref_new", unary),
       ("prism_ref_set", "Void", ["Word", "Word"]),
       words("prism_remove_file", unary),
-      ("prism_reuse_alloc", "Pointer", ["Word", "Word"]),
-      words("prism_reuse_token", unary),
+      (reuse_symbol, "Pointer", ["Word", "Word"]),
+      words(take_symbol, unary),
     ]
 
 fn declarations7() : List((String, String, List(String))) =
@@ -236,6 +266,9 @@ fn declarations9() : List((String, String, List(String))) =
       words("prism_simd_ixor", binary),
       words("prism_simd_ixor4", binary),
       words("prism_sort_prim", binary),
+      words("prism_store_get", binary),
+      words("prism_store_has", binary),
+      words("prism_store_put", ternary),
       ("prism_srand", "Void", ["Word"]),
       words("prism_str_cmp", binary),
       words("prism_str_concat", binary),
@@ -285,7 +318,7 @@ fn declarations11() : List((String, String, List(String))) =
       words("prism_u64_shr", binary),
       words("prism_u64_sub", binary),
       words("prism_u64_xor", binary),
-      words("prism_unbox", unary),
+      words(unbox_symbol, unary),
       words("prism_write_file", binary),
     ]
 

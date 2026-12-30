@@ -1,7 +1,7 @@
 -- | Give binders independent identities before computing last uses.
 import Data.Maybe (option_to_list)
 import Lowered (..)
-import Control.Fresh (Fresh, gensym, run_fresh, run_fresh_from, fresh)
+import Control.Fresh (Fresh, gensym, run_fresh)
 import Common.Refusal (Refusal, reject)
 import Data.List (map, zip, append, concat_map)
 
@@ -88,7 +88,10 @@ fn scope(env : List((String, String)), b : Action) : Action ! {Fresh, Refusal} =
     _ => reject("unexpected reuse operation")
 
 fn entry_names(f : Entry) =
-  let (env, params) = extend([], f.params)
+  -- Only direct formals cross a body boundary in the loan solver. Give
+  -- them a disjoint namespace keyed by parameter position and symbol.
+  let params = map(\(_) -> "{gensym("p")}:{f.name}", f.params)
+  let env = zip(f.params, params)
   Entry { name = f.name, params = params, body = scope(env, f.body) }
 
 fn lifted_names(f : Lifted) =
@@ -101,18 +104,10 @@ fn lifted_names(f : Lifted) =
     body = scope(env, f.body)
   }
 
--- | The closure calling convention uses positions, independent of local spelling.
-pub fn unique(p : Program) = run_fresh(\() -> rename_program(p))
-
--- | Use the same supply as a whole-program traversal, including lifted
--- functions after the last direct entry. The final draw reads the next ID.
-pub fn unique_from(p : Program, start : Int) =
-  run_fresh_from(start) fn
-    let result = rename_program(p)
-    (result, fresh())
-
-fn rename_program(p : Program) =
+-- | A change in one body must not renumber locals in later bodies.
+-- Lifted captures and parameters are referenced by position at call sites.
+pub fn unique(p : Program) =
   { p
-  | entries = map(entry_names, p.entries)
-  , lambdas = map(lifted_names, p.lambdas)
+  | entries = map(\(f) -> run_fresh(\() -> entry_names(f)), p.entries)
+  , lambdas = map(\(f) -> run_fresh(\() -> lifted_names(f)), p.lambdas)
   }

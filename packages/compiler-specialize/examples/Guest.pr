@@ -1,0 +1,34 @@
+import Json (to_json_string)
+import Compiler.Specialize (specialize)
+import Fixtures (standard, fixture)
+import Compiler.Specialize.Check (verify)
+import Compiler.Specialize.Interpret (interpret)
+
+let usage_error = 2
+
+fn main() =
+  let name :: options = args() else exit(usage_error)
+  let Some((e, facts)) = fixture(name) else exit(usage_error)
+  match options of
+    [mode, raw] if mode == "run" =>
+      let Some(x) = parse_int(raw) else exit(usage_error)
+      let Ok(n) = interpret(e, facts, x) else exit(1)
+      println(show(n))
+    [mode] if mode == "measure" =>
+      let start = prim_mono_now()
+      let Ok(artifact) = specialize(e, facts, standard) else exit(1)
+      let middle = prim_mono_now()
+      let Ok(text) = verify(e, facts, standard, artifact) else exit(1)
+      let stop = prim_mono_now()
+      println("{middle - start} {stop - middle}")
+      print(text)
+    [mode] if mode == "certificate" =>
+      let Ok(artifact) = specialize(e, facts, standard) else exit(1)
+      let Ok(_) = verify(e, facts, standard, artifact) else exit(1)
+      println(to_json_string(((e, facts), artifact)))
+    [] =>
+      let Ok(artifact) = specialize(e, facts, standard) else exit(1)
+      let Ok(text) = verify(e, facts, standard, artifact) else exit(1)
+      print(text)
+      println("-- {show(artifact.trace)}")
+    _ => exit(usage_error)

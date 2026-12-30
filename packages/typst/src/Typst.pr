@@ -313,7 +313,9 @@ fn string_escape_of(c : Int) : Option(String) =
 -- case per character, not control flow.
 -- lint: allow(L0101)
 fn markup_escape_of(c : Int) : Option(String) =
-  if c == 35 then
+  if c == 47 then
+    Some("\\/")
+  elif c == 35 then
     Some("\\#")
   elif c == 42 then
     Some("\\*")
@@ -357,6 +359,9 @@ test fn strings_are_escaped() =
 
 test fn markup_text_is_escaped() =
   expect_equal("\\# not a heading", render(96, text_line("# not a heading")))
+
+test fn markup_cannot_open_comments() =
+  expect_equal("a\\/\\/b", render(96, text_line("a//b")))
 
 test fn calls_break_deterministically() =
   let doc = call("f", [named("left", sym("1")), named("right", sym("2"))])

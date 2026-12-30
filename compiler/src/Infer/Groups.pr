@@ -1,0 +1,441 @@
+-- | Check recursive components and publish checked interfaces.
+
+import Infer.Coverage (
+  Checked, ReportMode, CheckOnly, CheckJson, CheckCoverage, ShowSchemes,
+  SessionValue, DocCheck, CheckProofs, is_slice, elaborates
+)
+import Infer.CheckedEvidence as Evidence
+import Infer.CheckedImport (
+  Trial, StoredEvidence, InferredHit, CoverageHit, NotReusable, restore,
+  restore_info
+)
+import Infer.Validation (validate_body, needs_validation)
+import Common.Refusal (Refusal, reject, refuse)
+import Reports.Problem (Site, owner_of, located)
+import Syntax.Source (Span)
+import Control.Fresh (Fresh)
+import Data.Blake3 (digest_hex, hash_text)
+import Data.Map (map_member, map_lookup, map_insert)
+import Data.Maybe (unwrap_or)
+import Data.Foldable (length, all, any)
+import Data.List (..)
+import Data.String (str_join, contains)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (EnvEntry, BPublished, with_publications)
+import Syntax.Walk (expr_children)
+import Infer.Written (boundary_problem)
+import Infer.Instance (Inferred, published_entry)
+import Infer.Declaration (
+  stacked, interface_packet, infer_group_nodes, SourceDecl
+)
+import Infer.Module (diagnostic, goal_site, failure_status, scheme_line)
+import Infer.ProjectTypes (Component, Kept, Observed, Run)
+import Infer.Reporting (in_module)
+import Infer.Certificates (Resources, check_claims)
+
+fn related(
+  e : Sp(Expr),
+  range : Span,
+  index : Map(String, SourceDecl)
+) : List(Site) =
+  if e.span.hi <= range.lo || e.span.lo >= range.hi then
+    []
+  else
+    match e.node of
+      EVar(n) =>
+        match map_lookup(n, index) of
+          Some(input) =>
+            [Site { owner = owner_of(input.decl), range = input.decl.span }]
+          None => []
+      _ =>
+        concat_map(\(child) -> related(child, range, index), expr_children(e))
+
+fn report_problem(input : SourceDecl, range, index, code, message) =
+  let fault = located(code, message, owner_of(input.decl), range)
+  match related(input.decl.body, range, index) of
+    [site] => refuse({ fault | secondary = Some(site) })
+    _ => refuse(fault)
+
+fn boundary_failure(err : TcError) =
+  match err of
+    RowMismatch(_, _) | Mismatch(_, _) => true
+    FaultAt(code, _, _, _) => code == "E1998"
+    _ => false
+
+-- Share the growing index across groups. Only the method pass needs
+-- publication order, so avoid copying the full prefix into every body.
+fn publish_group(run : Run, pair : (String, Inferred)) =
+  let (name, info) = pair
+  let entry = published_entry(name, info)
+  { run
+  | solved = Cons(entry, run.solved)
+  , published = map_insert(name, entry, run.published)
+  }
+
+-- | Whether this request checks bodies before emission.
+pub fn validates_bodies(mode) =
+  elaborates(mode)
+    || mode == CheckProofs
+    || mode == DocCheck
+    || mode == CheckOnly
+    || mode == CheckJson
+    || is_slice(mode)
+
+fn retained_group(mode, group : List((Decl, Bool)), known) =
+  if mode == SessionValue then
+    filter_map(\(p) -> map_lookup(fst(p).name, known), group)
+  else
+    []
+
+fn infer_or_reuse(
+  group : List((Decl, Bool)),
+  retained : List(Inferred),
+  inputs,
+  validating
+) =
+  if not(is_nil(retained)) && length(retained) == length(group) then
+    Ok(zip(map(\(p) -> fst(p).name, group), retained))
+  else
+    run_tc(\() -> infer_group_nodes(inputs, validating))
+
+-- Preserve the direct Core path for simple imports. All other eligible
+-- bodies restore the expression witnesses consumed by ordinary elaboration.
+fn checked_import(
+  run : Run,
+  group,
+  d : SourceDecl,
+  context : GroupContext,
+  saved : Trial
+) =
+  let name = d.decl.name
+  let direct =
+    match saved.core of
+      Some(text) => restore(d, text, run.contracts)
+      _ => None
+  match direct of
+    Some(body) =>
+      let result = restore_info(d, body)
+      match result of
+        Ok(info) =>
+          (
+              Ok([(name, info)]),
+              map_insert(name, body, run.restored),
+              run.records,
+            )
+        Err(_) =>
+          (
+              infer_or_reuse(group, [], [d], context.validating),
+              run.restored,
+              run.records,
+            )
+    None =>
+      let key = Evidence.dependencies(d.decl, context.candidates, run.contracts)
+      let retained =
+        match (key, saved.evidence) of
+          (Some(k), Some(text)) if not(Evidence.coverage_only(text)) =>
+            Evidence.recover(d.decl, text, k)
+          _ => None
+      match (retained, key) of
+        (Some(info), _) =>
+          (
+              Ok([(name, info)]),
+              run.restored,
+              map_insert(name, Kept(saved.template), run.records),
+            )
+        (None, Some(k)) =>
+          let (result, start, size) = Evidence.measured(
+              \() -> infer_or_reuse(group, [], [d], context.validating),
+            )
+          let observed = Observed(start, size, k)
+          let decision =
+            match (saved.evidence, result) of
+              (Some(stamp), Ok(done)) if Evidence.coverage_only(stamp) && Evidence.coverage_stamp(k, done) == stamp =>
+                Component(CoverageHit)
+              _ => observed
+          (result, run.restored, map_insert(name, decision, run.records))
+        _ => recursive_import(run, group, [d], context, saved)
+
+-- A recursive component must fit in one atomic module snapshot. Never
+-- reassemble it from independently published files or partial member hits.
+fn recursive_import(
+  run : Run,
+  group,
+  inputs,
+  context : GroupContext,
+  saved : Trial
+) =
+  let ds = map(\(p) -> fst(p), group)
+  let key = Evidence.component_key(ds, context.candidates, run.contracts)
+  let previous = unwrap_or("", saved.evidence)
+  let restored =
+    match key of
+      Some(k) if previous /= "" && not(Evidence.coverage_only(previous)) =>
+        Evidence.recover_group(ds, previous, k)
+      _ => None
+  match (restored, key) of
+    (Some(done), _) =>
+      (Ok(done), run.restored, mark_component(run.records, ds, InferredHit))
+    (None, Some(k)) =>
+      let (result, first, draws) = Evidence.measured(
+          \() -> infer_or_reuse(group, [], inputs, context.validating),
+        )
+      let records =
+        match result of
+          Err(_) => run.records
+          Ok(done) =>
+            let outcome =
+              if Evidence.coverage_only(previous) then
+                let stamp = Evidence.coverage_stamp(k, done)
+                if stamp == previous then
+                  CoverageHit
+                else
+                  StoredEvidence(stamp)
+              else
+                match Evidence.save_group(ds, done, first, draws, k) of
+                  Some(text) => StoredEvidence(text)
+                  None if any(\(pair) -> needs_validation(snd(pair)), done) =>
+                    StoredEvidence(Evidence.coverage_stamp(k, done))
+                  _ =>
+                    NotReusable(
+                        "unsupported group evidence without coverage work",
+                      )
+            mark_component(run.records, ds, outcome)
+      (result, run.restored, records)
+    _ =>
+      (
+          infer_or_reuse(group, [], inputs, context.validating),
+          run.restored,
+          run.records,
+        )
+
+fn mark_component(records, ds : List(Decl), outcome) =
+  let leader :: rest = ds else records
+  let follower =
+    match outcome of
+      StoredEvidence(_) => StoredEvidence("")
+      _ => outcome
+  foldl(
+      \(acc, d) -> map_insert(d.name, Component(follower), acc),
+      map_insert(leader.name, Component(outcome), records),
+      rest,
+    )
+
+fn group_trial(inputs : List(SourceDecl), candidates) =
+  let first :: rest = inputs else None
+  let Some(saved) = map_lookup(first.decl.name, candidates) else None
+  if is_nil(rest) then
+    Some(saved)
+  else
+    let owner = owner_of(first.decl)
+    if (all(
+          \(d) -> owner_of(d.decl) == owner && map_member(d.decl.name, candidates),
+          rest,
+        )) then
+      Some(saved)
+    else
+      None
+
+-- | Shared inputs for checking recursive components.
+pub type GroupContext = GroupContext {
+  claims: Resources,
+  index: Map(String, SourceDecl),
+  mode: ReportMode,
+  known: Map(String, Inferred),
+  candidates: Map(String, Trial),
+  validating: Bool
+}
+
+fn group_failure(
+  run : Run,
+  inputs : List(SourceDecl),
+  context : GroupContext,
+  err
+) =
+  let index = context.index
+  let mode = context.mode
+  let names = str_join(", ", map(\(input) -> input.decl.name, inputs))
+  let message = "{names}: {diagnostic(err)}"
+  match inputs of
+    [input] if boundary_failure(err) =>
+      match boundary_problem(input.decl) of
+        Some(p) => refuse(in_module(p, owner_of(input.decl)))
+        None => ()
+    _ => ()
+  match (inputs, err) of
+    -- Only the generated renderer can request a display fallback.
+    -- A Show constraint in session_result is an ordinary user error.
+    ([input], GoalAt(_, _, cls)) if cls == "Show" && mode == SessionValue && input.display == Some("main") =>
+      { run | missing_show = true }
+    ([input], GoalAt(code, pos, cls)) =>
+      let site = goal_site(input.decl, pos)
+      report_problem(input, site, index, code, "no instance for {cls}")
+    ([input], FaultAt(code, lo, hi, _)) =>
+      report_problem(input, Span { lo = lo, hi = hi }, index, code, message)
+    ([input], MismatchAt(lo, hi, _, _)) =>
+      report_problem(input, Span { lo = lo, hi = hi }, index, "E1022", message)
+    ([input], MissingOperator(lo, hi, _, _)) =>
+      report_problem(input, Span { lo = lo, hi = hi }, index, "E3012", message)
+    ([input], RowMismatchAt(lo, hi, _, _)) =>
+      report_problem(input, Span { lo = lo, hi = hi }, index, "E1998", message)
+    ([input], RowMismatch(_, _)) =>
+      report_problem(input, input.decl.span, index, "E5004", message)
+    ([input], DimensionMismatch(a, b)) =>
+      report_problem(
+          input,
+          input.decl.body.span,
+          index,
+          "E1998",
+          "{names}: dimensions {a} and {b} do not match",
+        )
+    ([input], Mismatch(_, _)) =>
+      report_problem(input, input.decl.body.span, index, "E1022", message)
+    _ => reject(message)
+
+-- | Solve a component and publish its result to later components.
+pub fn check_group(
+  run : Run,
+  group : List((Decl, Bool)),
+  context : GroupContext
+) : Run ! {Fresh, Refusal} =
+  let mode = context.mode
+  let inputs =
+    map(\(p) -> source_input(fst(p).name, context.index, run.published), group)
+  -- Components arrive in dependency order. Compare against the actual
+  -- interfaces published on this run, even if a provider was itself a hit.
+  -- Never substitute an individual member of a recursive component.
+  -- A cached scheme cannot prove which dictionaries were used. Require
+  -- fresh inference for stack claims but still publish their interfaces:
+  -- later components need those contracts to validate their own hits.
+  let packet =
+    match group_trial(inputs, context.candidates) of
+      Some(saved) if any(\(input) -> stacked(input.decl), inputs) =>
+        Some({ saved | core = None, evidence = None, template = None })
+      other => other
+  let (result, reused, records) =
+    match (packet, inputs) of
+      (Some(saved), [d]) => checked_import(run, group, d, context, saved)
+      (Some(saved), _) => recursive_import(run, group, inputs, context, saved)
+      _ =>
+        (
+            infer_or_reuse(
+                group,
+                retained_group(mode, group, context.known),
+                inputs,
+                context.validating,
+              ),
+            run.restored,
+            run.records,
+          )
+  match result of
+    Err(err) if mode == CheckCoverage =>
+      let failures = map(
+          \(d) -> (d.decl.name, failure_status(err, d.ctors.ordered, [])),
+          inputs,
+        )
+      { run | statuses = append(failures, run.statuses) }
+    Err(err) => group_failure(run, inputs, context, err)
+    Ok(done) =>
+      check_claims(context.claims, inputs)
+      -- A saved inference result came from a successful build. Coverage
+      -- depends on the same body, node types and constructor layouts, all
+      -- pinned by this hit. Still verify the freshly elaborated linked Core.
+      let checked =
+        match packet of
+          Some(t) =>
+            match map_lookup(t.name, records) of
+              Some(Kept(_)) => true
+              Some(Component(InferredHit)) | Some(Component(CoverageHit)) =>
+                true
+              _ => false
+          _ => false
+      if context.validating && not(checked) then
+        let _validated = map(
+            \(pair) -> validate_body(fst(pair), snd(snd(pair)), owner_of(fst(pair).decl)),
+            zip(inputs, done),
+          )
+        ()
+      let contracts =
+        match packet of
+          Some(_) =>
+            foldl(
+                \(acc, pair) -> map_insert(fst(pair), snd(pair), acc),
+                run.contracts,
+                done,
+              )
+          _ => run.contracts
+      let next = foldl(
+          publish_group,
+          { run | restored = reused, contracts = contracts, records = records },
+          done,
+        )
+      record_group(next, mode, inputs, done)
+
+fn record_group(next : Run, mode, inputs, done) =
+  if elaborates(mode) || mode == DocCheck then
+    let lines =
+      if mode == SessionValue then
+        report_group(zip(inputs, done), next.lines)
+      else
+        next.lines
+    { next | checked = append(done, next.checked), lines = lines }
+  elif is_slice(mode) then
+    let lines = foldl(
+        \(acc, p) -> Cons(interface_line(fst(p), snd(p)), acc),
+        next.lines,
+        done,
+      )
+    { next | lines = lines }
+  elif mode == CheckOnly || mode == CheckJson then
+    next
+  elif mode == CheckCoverage then
+    let statuses = map(\(p) -> (fst(p), Checked), done)
+    { next | statuses = append(statuses, next.statuses) }
+  else
+    let output =
+      if mode == ShowSchemes then
+        foldl(
+            \(acc, p) -> Cons(scheme_line(fst(p), snd(p).scheme, snd(p).qualified), acc),
+            next.lines,
+            done,
+          )
+      else
+        report_group(zip(inputs, done), next.lines)
+    { next | lines = output }
+
+-- Include inferred predicates and latent effect rows. Fresh solver ids
+-- depend on the set of bodies checked, so number quantifiers locally.
+fn interface_line(name : String, info : Inferred) =
+  let packet = interface_packet(info)
+  if (contains("unsolved type", packet)
+      || contains("unsolved row", packet)
+      || contains("unsupported computation", packet)) then
+    "@incomplete"
+  else
+    "{name}\t{digest_hex(hash_text(packet))}"
+
+fn source_input(
+  name : String,
+  index : Map(String, SourceDecl),
+  published : Map(String, EnvEntry)
+) : SourceDecl ! {Refusal} =
+  match map_lookup(name, index) of
+    None => reject("missing declaration context")
+    Some(d) =>
+      { d | scope = with_publications([BPublished(published)], d.scope) }
+
+fn report_group(
+  pairs : List((SourceDecl, (String, Inferred))),
+  lines : List(String)
+) : List(String) =
+  match pairs of
+    [] => lines
+    (d, (_, info)) :: rest =>
+      match d.display of
+        Some(name) =>
+          let goals = map(\(g) -> (g.cls, g.arg), info.predicates)
+          report_group(
+              rest,
+              "{name} : {show_signature(info.scheme, goals)}" :: lines,
+            )
+        None => report_group(rest, lines)

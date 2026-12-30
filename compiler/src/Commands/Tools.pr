@@ -4,7 +4,7 @@ import Tool.Format (format_files)
 import Tool.Lint (lint_files)
 import Tool.Report (pipeline_report)
 import Tool.Docs (document, DocOptions)
-import Tool.Package (lint_levels, target)
+import Tool.Package (lint_policy, target)
 import Driver.Source (frontend)
 import Driver.Request (
   At, ReportRequest, MachineCode, TypesOutput, ObserveOutput
@@ -126,8 +126,8 @@ fn check_style(names, json, advisory, interpret) =
     match names of
       file :: _ => file
       [] => "."
-  let levels = package_action(\() -> lint_levels(start))?
-  lint_files(names, levels, json, advisory, interpret)
+  let policy = package_action(\() -> lint_policy(start))?
+  lint_files(names, policy, json, advisory, interpret)
 
 fn style_file(name, check, stdout) =
   if check && stdout then

@@ -1,0 +1,24 @@
+import Path (path)
+import Filesystem (run_filesystem, is_dir_at)
+import Data.String (starts_with)
+
+fn guarded(image, reference) =
+  match path(getenv("PWD")) of
+    Ok(here) if starts_with("/", image) && starts_with("/", reference) =>
+      println(is_dir_at(here))
+    _ => println(false)
+
+fn plain(image, reference) =
+  match path(getenv("PWD")) of
+    Ok(here) =>
+      if starts_with("/", image) && starts_with("/", reference) then
+        println(is_dir_at(here))
+      else
+        println(false)
+    _ => println(false)
+
+fn main() =
+  run_filesystem(\() -> guarded("/a", "/b"))
+  run_filesystem(\() -> plain("/a", "/b"))
+  run_filesystem(\() -> guarded("/a", "b"))
+  run_filesystem(\() -> plain("/a", "b"))

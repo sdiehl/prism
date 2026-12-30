@@ -264,7 +264,7 @@ entry = "src/Main.pr"
         deps = f'path_dependency("{dep}", "../{dep}")' if dep else ""
         (project / "prism.pr").write_text(f'''import Project (..)
 fn config() : Project =
-  {{ project("{name}", "0.1.0") | authors = ["Test"], maintainers = ["Test"], license = "MIT", dependencies = [{deps}] }}
+  {{ project("{name}", "0.1.0") | authors = ["Test"], maintainers = ["Test"], license = MIT, dependencies = [{deps}] }}
 ''')
     (root / "leaf/src/Leaf.pr").write_text('pub fn message() = "λ"\n')
     (root / "util/src/Util.pr").write_text("import Leaf (message)\npub fn answer() = message()\n")

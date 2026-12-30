@@ -1,0 +1,24 @@
+import Project (..)
+
+fn config() : Project =
+  { project("compiler-profile", "0.1.0")
+  | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , maintainers = ["stephen.m.diehl@gmail.com"]
+  , license = MIT
+  , description = Some(
+        "Read compiler phase costs and reduce measured performance regressions.",
+      )
+  , homepage = Some("https://github.com/sdiehl/prism")
+  , issues = Some("https://github.com/sdiehl/prism/issues")
+  , online_doc = Some("https://sdiehl.github.io/prism/packages/compiler-profile/index.html")
+  , repo = Some("git+https://github.com/sdiehl/prism.git")
+  , changes_files = ["../../CHANGELOG.md"]
+  , license_files = ["../../LICENSE"]
+  , readme_files = ["README.md"]
+  , entry = "src/Main.pr"
+  , dependencies = [
+        path_dependency("compiler-analysis", "../compiler-analysis"),
+        path_dependency("compiler-explain", "../compiler-explain"),
+        path_dependency("compiler-liveness", "../compiler-liveness"),
+      ]
+  }

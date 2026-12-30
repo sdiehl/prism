@@ -500,7 +500,21 @@ pub fn global_pair(entry : EnvEntry) : List((String, EnvEntry)) =
 
 -- | Index the closed global bindings for repeated lookup.
 pub fn indexed_globals(env : List(EnvEntry)) : List(EnvEntry) =
-  Cons(BGlobals(map_from_list(reverse(concat_map(global_pair, env)))), env)
+  let index = map_from_list(reverse(concat_map(global_pair, env)))
+  with_publications([BGlobals(index)], env)
+
+-- | Linking an earlier group refines imported schemes. It cannot shadow
+-- operations declared in the consuming module, even in an instance body.
+pub fn with_publications(
+  entries : List(EnvEntry),
+  env : List(EnvEntry)
+) : List(EnvEntry) =
+  match env of
+    BOperation(k, symbol, t) :: rest =>
+      Cons(BOperation(k, symbol, t), with_publications(entries, rest))
+    BDeferredHoles :: rest =>
+      Cons(BDeferredHoles, with_publications(entries, rest))
+    _ => append(entries, env)
 
 -- | Retrieve the type variables of the enclosing signature.
 pub fn type_scope(env : List(EnvEntry)) : List((String, VTy)) @ bounded_stack =

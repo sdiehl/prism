@@ -3,12 +3,13 @@
 -- lint: allow(L0106)
 import Machine.IR (..)
 import Machine.Object (
-  Item, Plain, Mark, Far, Near, TableEntry, Linked, CallSite, JumpSite,
-  AddressSite, PageOffset12, LoadOffset64
+  Item, Plain, Mark, Unwind, Pushed, Anchored, Saved, Popped, ResumeFrame, Far,
+  Near, TableEntry, Linked, CallSite, JumpSite, AddressSite, PageOffset12,
+  LoadOffset64
 )
 import Machine.Arm64 as A
 import Machine.Scan (Home, Hardware, Spill, Bank, home)
-import Machine.Select (Frame, layout, word_arguments)
+import Machine.Select (Frame, layout, word_arguments, saved_depth)
 import Common.Refusal (Refusal, reject, or_reject)
 import Data.List (sort_by, split_at, foldl, map, reverse, filter, range)
 import Data.Foldable (length)
@@ -104,7 +105,7 @@ fn preserved(out : Code, frame : Frame, i : Int, save : Bool) : Code =
     let index = frame.outgoing + frame.plan.spills + i
     let code =
       if save then
-        write_slot(out, first_saved + i, index)
+        Unwind(Saved(first_saved + i, saved_depth(frame, i))) :: write_slot(out, first_saved + i, index)
       else
         read_slot(out, first_saved + i, index)
     preserved(code, frame, i + 1, save)
@@ -469,7 +470,14 @@ fn leave(out : Code, frame : Frame) : Code =
   else
     let saved = preserved(out, frame, 0, false)
     let reset = word(saved, A.add_imm(A.sp, A.frame_pointer, 0))
-    word(reset, A.pop_frame)
+    Unwind(Popped) :: word(reset, A.pop_frame)
+
+fn exit_block(out : Code, frame : Frame, last : Item) : Code =
+  let code = last :: leave(out, frame)
+  if frame.frameless then
+    code
+  else
+    Unwind(ResumeFrame) :: code
 
 fn compare_key(out : Code, src, n) : Emission =
   if n >= 0 && n < offset_limit then
@@ -581,7 +589,7 @@ fn term(
   match t of
     Return(a) =>
       let code = value(out, frame, 0, a)?
-      Ok(word(leave(code, frame), A.ret))
+      Ok(exit_block(code, frame, Plain(A.ret)))
     Jump(l) => Ok(jump(out, l, next))
     Branch(a, yes, no) =>
       let (code, r) = operand(out, frame, a, scratch)?
@@ -603,7 +611,7 @@ fn term(
     TailCall(mode, name, xs) =>
       if length(xs) - register_arguments <= frame.incoming then
         let args = tail_arguments(out, frame, xs, map_empty, 0)?
-        Ok(Linked(A.b(0), JumpSite, name) :: leave(args, frame))
+        Ok(exit_block(args, frame, Linked(A.b(0), JumpSite, name)))
       elif mode == MustTail then
         Err(
             "a guaranteed tail call to {name} does not fit the incoming arguments",
@@ -611,7 +619,7 @@ fn term(
       else
         let args = arguments(out, frame, word_arguments(xs), (0, map_empty), 0, 0)?
         let call_code = Linked(A.bl(0), CallSite, name) :: args
-        Ok(word(leave(call_code, frame), A.ret))
+        Ok(exit_block(call_code, frame, Plain(A.ret)))
     Unreachable => Ok(word(out, A.brk(trap_code)))
 
 fn jump(out : Code, l, next) : Code =
@@ -792,7 +800,7 @@ fn prologue(frame : Frame, bytes : Int) : Code =
   if frame.frameless then
     []
   else
-    let setup = word([Plain(A.push_frame)], A.add_imm(A.frame_pointer, A.sp, 0))
+    let setup = Unwind(Anchored) :: word([Unwind(Pushed), Plain(A.push_frame)], A.add_imm(A.frame_pointer, A.sp, 0))
     let pages = probe_pages(setup, bytes / offset_limit)
     let reserved =
       if bytes % offset_limit > 0 then

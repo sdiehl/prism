@@ -1,0 +1,90 @@
+import Generated (Guest, Empty, C0, C1, C2, residual)
+import Compiler.Specialize.Spine (Spine, End, Cell, execute)
+import Compiler.Profile (product_bytes)
+import Allocation (analysis)
+import Data.String (split)
+import Data.List (foldl)
+
+let width = 8
+
+let header = 3
+
+let reuse = 2
+
+let layout = analysis(header, width)
+
+type Rows = Rows(Spine, Guest, Int)
+
+fn integer(s : String) =
+  let Some(n) = parse_int(s) else exit(1)
+  n
+
+fn add(rows, line) =
+  let Rows(xs, ys, total) = rows
+  let [a, b, c, d, e] = split(ord(' '), line) else exit(1)
+  let tag = integer(a)
+  let words = integer(b)
+  let calls = integer(c)
+  let hits = integer(d)
+  let expected = integer(e)
+  let fields =
+    if tag == reuse then
+      [words, calls, hits]
+    else
+      [words, calls]
+  let build = \(tail_) -> match tag of { 0 => C0(words, calls, tail_), 1 => C1(words, calls, tail_), _ => C2(words, calls, hits, tail_) }
+  let Ok(n) = execute(layout, Cell(tag, fields, End), 0) else exit(1)
+  if (n /= expected
+      || residual(build(Empty), 0) /= expected
+      || product_bytes(words, calls - hits) /= expected) then
+    exit(1)
+  Rows(Cell(tag, fields, xs), build(ys), total + expected)
+
+fn baseline(xs : Guest, total : Int) : Int =
+  match xs of
+    Empty => total
+    C0(w, n, rest) | C1(w, n, rest) =>
+      baseline(rest, total + product_bytes(w, n))
+    C2(w, n, h, rest) => baseline(rest, total + product_bytes(w, n - h))
+
+fn measured_guest(xs, i) =
+  let Ok(a) = execute(layout, xs, i) else exit(1)
+  a
+
+fn measure(rows, i : Int) =
+  let Rows(xs, ys, total) = rows
+  let start = prim_mono_now()
+  let forward = i % 2 == 0
+  let a =
+    if forward then
+      measured_guest(xs, i)
+    else
+      baseline(ys, i)
+  let middle = prim_mono_now()
+  let b = residual(ys, i)
+  let middle2 = prim_mono_now()
+  let c =
+    if forward then
+      baseline(ys, i)
+    else
+      measured_guest(xs, i)
+  let stop = prim_mono_now()
+  if a /= total + i || a /= b || b /= c then
+    exit(1)
+  let (original, hand) =
+    if forward then
+      (middle - start, stop - middle2)
+    else
+      (stop - middle2, middle - start)
+  println("{total} {original} {middle2 - middle} {hand}")
+
+fn rounds(rows, n : Int) =
+  if n > 0 then
+    measure(rows, n)
+    rounds(rows, n - 1)
+
+fn main() =
+  let [path, n] = args() else exit(1)
+  let lines = split(ord('\n'), read_file(path))
+  let rows = foldl(add, Rows(End, Empty, 0), lines)
+  rounds(rows, integer(n))

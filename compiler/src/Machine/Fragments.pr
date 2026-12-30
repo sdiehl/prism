@@ -1,0 +1,88 @@
+-- | Reuse selected code after whole-module machine verification. Selection
+-- reads only the functions, ISA and allocator. Local branches are resolved
+-- within a function. All cross-function references remain relocations.
+import Machine.IR (Function, Module)
+import Machine.Object (Object, Rule, Reloc, assemble, join_text)
+import Machine.ObjectCache (Entry, store, restore)
+import Data.Foldable (length)
+import Data.List (map, map_accum, concat_map, reverse, filter)
+import Wire (Serialize, bytes_of_buf, bytes_buf)
+import Common.Refusal (attempt)
+import Ownership.Groups (symbol_batches)
+
+type Notes = Notes {
+  functions: List((String, Int)),
+  rules: List((Int, Rule)),
+  relocs: List(Reloc)
+} deriving (Serialize)
+
+fn load_part(slot, fs : List(Function)) : Option(Object) =
+  let Some(data) = restore(slot) else None
+  handle decode(bytes_of_buf(data)) with
+    never fail() => None
+    return pair =>
+      let (notes, text) = pair
+      if (map(fst, (notes : Notes).functions) /= reverse(map(\(f) -> f.name, fs))) then
+        None
+      else
+        Some(
+            Object {
+              functions = notes.functions,
+              rules = notes.rules,
+              relocs = notes.relocs,
+              text = bytes_buf(text),
+              constants = buf_empty(),
+              data = []
+            },
+          )
+
+fn save_part(dir, slot, o : Object) =
+  let notes =
+    Notes { functions = o.functions, rules = o.rules, relocs = o.relocs }
+  store(dir, slot, buf_cat(bytes_buf(encode(notes)), o.text))
+
+fn piece(cache : (String, String), select_code, fs : List(Function)) =
+  let (dir, identity) = cache
+  let key = buf_hash(bytes_buf(encode((identity, fs))))
+  let slot = Entry { key = key, file = "{dir}/{key}.part" }
+  match load_part(slot, fs) of
+    Some(hit) => (hit, true)
+    None =>
+      let part = assemble(select_code(fs), [])
+      let _saved = save_part(dir, slot, part)
+      (part, false)
+
+fn shift(start : Int, pair : (Object, Bool)) =
+  let o = fst(pair)
+  let adjusted = { o | functions = map(\((name, off)) -> (name, start + off), o.functions), rules = map(\((off, rule)) -> (start + off, rule), o.rules), relocs = map(\(r) -> { r | offset = start + r.offset }, o.relocs) }
+  (start + buf_len(o.text), adjusted)
+
+-- The ordinary assembler emits symbols and relocations in reverse order,
+-- but unwind rules follow instruction order. Rebuild all data each time.
+fn combine(parts, constants) =
+  let (_, forward) = map_accum(shift, 0, parts)
+  let backward = reverse(forward)
+  let data = assemble([], constants)
+  { data
+  | text = join_text(buf_empty(), map(\(o) -> o.text, forward))
+  , functions = concat_map(\(o) -> o.functions, backward)
+  , rules = concat_map(\(o) -> o.rules, forward)
+  , relocs = concat_map(\(o) -> o.relocs, backward)
+  }
+
+-- | The cache is optional. Failure falls through to ordinary assembly.
+pub fn fragments(dir : String, settings : (String, Bool), m : Module, select_code) =
+  let (target, report) = settings
+  let compiler = "{getenv("PRISM_HOME")}/bin/compiler"
+  if not(file_exists(compiler)) then
+    Err("missing compiler identity")
+  else
+    let identity =
+      "prism.fragments/1:{buf_hash(read_file_bytes(compiler))}:{target}"
+    let batches = symbol_batches(\(f : Function) -> f.name, m.functions)
+    attempt() fn
+      let parts = map(\(fs) -> piece((dir, identity), select_code, fs), batches)
+      if report then
+        let hits = length(filter(snd, parts))
+        eprintln("native fragments {length(parts)} hits {hits}")
+      combine(parts, m.constants)

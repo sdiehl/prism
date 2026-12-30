@@ -588,8 +588,8 @@ long prism_fmod(long a, long b) { return prism_float_binop(a, b, prism_m_fmod); 
 long prism_show_float_prec(long f, long digits) {
     double d;
     memcpy(&d, &f, 8);
-    char out[PRISM_FLOAT_BUF];
     if (isnan(d) || isinf(d)) {
+        char out[PRISM_FLOAT_BUF];
         int o = prism_fmt_float(d, out);
         return prism_str_lit(out, o);
     }
@@ -631,20 +631,26 @@ long prism_show_float_prec(long f, long digits) {
     _Static_assert(sizeof dec >= PRISM_DTOA_MAX_DIGITS, "dec[] too small for the widest DtoaBig");
     int nd = dtoa_big_to_dec(&q, dec);
     int int_len = nd - scale;
-    int o = 0;
+    long prefix = neg + (int_len > 0 ? int_len : 1) + (requested > 0);
+    long length;
+    if (__builtin_add_overflow(prefix, requested, &length)) abort();
+    long *result = prism_str_alloc(length);
+    char *out = (char *)(result + PRISM_HDR_WORDS);
+    long o = 0;
     if (neg) out[o++] = '-';
     if (int_len > 0) {
-        for (int i = 0; i < int_len && o < PRISM_FLOAT_BUF - 1; i++) {
+        for (int i = 0; i < int_len; i++) {
             out[o++] = i < nd ? dec[i] : '0';
         }
-    } else if (o < PRISM_FLOAT_BUF - 1) {
+    } else {
         out[o++] = '0';
     }
-    if (requested > 0 && o < PRISM_FLOAT_BUF - 1) out[o++] = '.';
-    for (long i = 0; i < requested && o < PRISM_FLOAT_BUF - 1; i++) {
-        int pos = int_len + (int)i;
+    if (requested > 0) out[o++] = '.';
+    for (long i = 0; i < requested; i++) {
+        long pos = int_len + i;
         char c = (pos >= 0 && pos < nd) ? dec[pos] : '0';
         out[o++] = c;
     }
-    return prism_str_lit(out, o);
+    out[o] = 0;
+    return (long)result;
 }

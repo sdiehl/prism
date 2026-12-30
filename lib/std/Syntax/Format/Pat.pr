@@ -6,7 +6,7 @@ import Data.String (..)
 import Data.List (append, map)
 import Syntax.Ast (..)
 import Syntax.Format.Context (Cx, lit_text)
-import Syntax.Format.Doc (
+import Syntax.Pretty (
   Doc, LGroup, LCat, unbounded_width, ltext, block, braced, render_at
 )
 import Syntax.Format.Text (line_width, indent_col, fmt_char)

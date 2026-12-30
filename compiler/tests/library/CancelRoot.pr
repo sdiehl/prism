@@ -1,0 +1,16 @@
+import Concurrent (..)
+
+fn work() : Int ! {Async(Int), IO} =
+  let c = channel()
+  on_cancel(\() -> println("cleanup")) fn
+    let _stop = cancel_root()
+    recv(c)
+
+fn root() : Int ! {Async(Int), IO} =
+  let f = fork(work)
+  await(f)
+
+fn main() =
+  handle run_async(root) with
+    never fail() => println("cancelled")
+    return n => println(n)

@@ -1,0 +1,96 @@
+-- | Replay an untrusted proof against its source. This module shares the
+-- input limits and printer, but never calls the partial evaluator.
+import Compiler.Specialize (
+  Op, Expr, Budget, Trace, Artifact, prepare_fields, fits, field_identity,
+  emit_fields, Plus, Minus, Times, Divide, Remainder, Num, Input, Slot, Binary,
+  IfLess, Bind, Literal, Dynamic, Lookup, Reference, Fold, Keep, Select, Branch,
+  Substitute, Share
+)
+import Data.Map (map_lookup, map_insert)
+
+fn arithmetic(op : Op, x : Int, y : Int, value : Int) =
+  match op of
+    Plus => value == x + y
+    Minus => value == x - y
+    Times => value == x * y
+    Divide => y /= 0 && value == x / y
+    Remainder => y /= 0 && value == x % y
+
+fn replay(
+  e : Expr,
+  t : Trace,
+  env : Map(Int, Option(Int))
+) : Result(Expr, String) =
+  match (e, t) of
+    (Input, Dynamic) => Ok(Input)
+    (Num(n), Literal(m)) if n == m => Ok(e)
+    (Slot(k), Reference(j)) if k == j && map_lookup(k, env) == Some(None) =>
+      Ok(e)
+    (Slot(k), Lookup(j, v)) if k == j && map_lookup(k, env) == Some(Some(v)) =>
+      Ok(Num(v))
+    (Binary(op, a, b), Fold(o, l, r, n)) if op == o =>
+      let x = replay(a, l, env)?
+      let y = replay(b, r, env)?
+      match (x, y) of
+        (Num(i), Num(j)) if arithmetic(op, i, j, n) && fits(n) => Ok(Num(n))
+        _ => Err("invalid arithmetic premise")
+    (Binary(op, a, b), Keep(o, l, r)) if op == o =>
+      let x = replay(a, l, env)?
+      let y = replay(b, r, env)?
+      Ok(Binary(op, x, y))
+    (IfLess(a, b, yes, no), Branch(l, r, u, v)) =>
+      let x = replay(a, l, env)?
+      let y = replay(b, r, env)?
+      let first = replay(yes, u, env)?
+      let second = replay(no, v, env)?
+      Ok(IfLess(x, y, first, second))
+    (IfLess(a, b, yes, no), Select(l, r, selected, arm)) =>
+      let x = replay(a, l, env)?
+      let y = replay(b, r, env)?
+      match (x, y) of
+        (Num(i), Num(j)) if (i < j) == selected =>
+          replay(if selected then yes else no, arm, env)
+        _ => Err("invalid branch premise")
+    (Bind(k, a, b), Substitute(j, l, r)) if k == j =>
+      let rhs = replay(a, l, env)?
+      match rhs of
+        Num(n) => replay(b, r, map_insert(k, Some(n), env))
+        _ => Err("cannot substitute a computation")
+    (Bind(k, a, b), Share(j, l, r)) if k == j =>
+      let rhs = replay(a, l, env)?
+      let body = replay(b, r, map_insert(k, None, env))?
+      Ok(Bind(k, rhs, body))
+    _ => Err("trace does not match the source")
+
+-- | Return the reconstructed module only when every premise and output agrees.
+pub fn verify_fields(
+  e : Expr,
+  facts : List((Int, Int)),
+  budget : Budget,
+  artifact : Artifact,
+  arity : Int
+) : Result(String, String) =
+  match prepare_fields(e, facts, budget, arity) of
+    Err(_) => Err("source outside budget or ill scoped")
+    Ok((env, steps)) =>
+      if (artifact.steps /= steps
+          || artifact.original /= field_identity(e, facts, budget, arity)) then
+        Err("wrong specialization inputs")
+      else
+        let tree = replay(e, artifact.trace, env)?
+        if tree /= artifact.residual then
+          Err("residual mismatch")
+        else
+          match emit_fields(tree, arity) of
+            Ok(text) if byte_len(text) <= budget.bytes && text == artifact.source && blake3(text) == artifact.digest =>
+              Ok(text)
+            _ => Err("emitted module mismatch")
+
+-- | Check a guest with a single dynamic input.
+pub fn verify(
+  e : Expr,
+  facts : List((Int, Int)),
+  budget : Budget,
+  artifact : Artifact
+) =
+  verify_fields(e, facts, budget, artifact, 0)

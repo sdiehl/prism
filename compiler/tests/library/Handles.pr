@@ -1,3 +1,4 @@
 fn main() =
   prim_net_close(0)
+  print("> ")
   println(read_int())

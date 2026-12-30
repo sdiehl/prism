@@ -156,7 +156,7 @@ prism build --backend native -O1 --reuse-groups target/groups Main.pr -o app
 ./app
 ```
 
-Look for `optimized hits` and `ownership hits` on standard error. An optimized hit restores the renamed functions after local simplification. An ownership hit also restores explicit transfers, reference counts and storage reuse. The compiler recomputes borrowing across all current callers. Passing a temporary in a tail call can revoke a loan on an unchanged callee. That group keeps the optimized body and gets fresh ownership operations.
+Add `--compiler-stats` to see `optimized hits` and `ownership hits` on standard error. An optimized hit restores the renamed functions after local simplification. An ownership hit also restores explicit transfers, reference counts and storage reuse. The compiler recomputes borrowing across all current callers. Passing a temporary in a tail call can revoke a loan on an unchanged callee. That group keeps the optimized body and gets fresh ownership operations.
 
 Each `.group` file covers direct functions or lifted closures in program order. Up to 32 functions share a file. Small lists get one file per function. Keys include the compiler binary, late optimization setting, exact lowered bodies and both fresh name counters. Edits that shift those counters can invalidate later groups. Each file carries a checksum bound to its key. Missing or damaged files are rebuilt.
 

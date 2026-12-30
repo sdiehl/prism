@@ -1,0 +1,74 @@
+experiment,build,operation,pause_s,metric,value,unit,statistic
+snowdrop,rust_0.39,Key echo,0,latency,118.58,ms,median_5
+snowdrop,prism_0.40,Key echo,0,latency,8.15,ms,median_5
+snowdrop,rust_0.39,Key echo,1,latency,132.99,ms,median_5
+snowdrop,prism_0.40,Key echo,1,latency,8.05,ms,median_5
+snowdrop,rust_0.39,"First range, 1,000",0,latency,2.48,ms,median_5
+snowdrop,prism_0.40,"First range, 1,000",0,latency,335.70,ms,median_5
+snowdrop,rust_0.39,"First range, 1,000",1,latency,13.29,ms,median_5
+snowdrop,prism_0.40,"First range, 1,000",1,latency,100.51,ms,median_5
+snowdrop,rust_0.39,"Repeat range, 1,000",0,latency,2.26,ms,median_5
+snowdrop,prism_0.40,"Repeat range, 1,000",0,latency,32.23,ms,median_5
+snowdrop,rust_0.39,"Repeat range, 1,000",1,latency,8.04,ms,median_5
+snowdrop,prism_0.40,"Repeat range, 1,000",1,latency,32.00,ms,median_5
+snowdrop,rust_0.39,"Range, 100",0,latency,1.35,ms,median_5
+snowdrop,prism_0.40,"Range, 100",0,latency,28.38,ms,median_5
+snowdrop,rust_0.39,"Range, 100",1,latency,3.92,ms,median_5
+snowdrop,prism_0.40,"Range, 100",1,latency,28.50,ms,median_5
+snowdrop,rust_0.39,"Repeat range, 100",0,latency,1.29,ms,median_5
+snowdrop,prism_0.40,"Repeat range, 100",0,latency,3.43,ms,median_5
+snowdrop,rust_0.39,"Repeat range, 100",1,latency,3.27,ms,median_5
+snowdrop,prism_0.40,"Repeat range, 100",1,latency,3.41,ms,median_5
+snowdrop,rust_0.39,Changed arithmetic,0,latency,1.19,ms,median_5
+snowdrop,prism_0.40,Changed arithmetic,0,latency,23.63,ms,median_5
+snowdrop,rust_0.39,Changed arithmetic,1,latency,2.80,ms,median_5
+snowdrop,prism_0.40,Changed arithmetic,1,latency,23.85,ms,median_5
+snowdrop,rust_0.39,Repeat arithmetic,0,latency,1.15,ms,median_5
+snowdrop,prism_0.40,Repeat arithmetic,0,latency,0.11,ms,median_5
+snowdrop,rust_0.39,Repeat arithmetic,1,latency,2.76,ms,median_5
+snowdrop,prism_0.40,Repeat arithmetic,1,latency,0.10,ms,median_5
+snowdrop,rust_0.39,Changed println,0,latency,1.21,ms,median_5
+snowdrop,prism_0.40,Changed println,0,latency,24.10,ms,median_5
+snowdrop,rust_0.39,Changed println,1,latency,2.76,ms,median_5
+snowdrop,prism_0.40,Changed println,1,latency,24.00,ms,median_5
+snowdrop,rust_0.39,Repeat println,0,latency,1.19,ms,median_5
+snowdrop,prism_0.40,Repeat println,0,latency,0.14,ms,median_5
+snowdrop,rust_0.39,Repeat println,1,latency,2.49,ms,median_5
+snowdrop,prism_0.40,Repeat println,1,latency,0.14,ms,median_5
+index_reuse,prism_0.40,Key echo,0,latency,8.10,ms,median_5
+index_reuse,parent_25eae39f,Key echo,0,latency,8.31,ms,median_5
+index_reuse,candidate,Key echo,0,latency,8.32,ms,median_5
+index_reuse,prism_0.40,"First range, 1,000",0,latency,338.20,ms,median_5
+index_reuse,parent_25eae39f,"First range, 1,000",0,latency,343.59,ms,median_5
+index_reuse,candidate,"First range, 1,000",0,latency,326.70,ms,median_5
+index_reuse,prism_0.40,"First range, 1,000",1,latency,99.97,ms,median_5
+index_reuse,parent_25eae39f,"First range, 1,000",1,latency,101.65,ms,median_5
+index_reuse,candidate,"First range, 1,000",1,latency,66.72,ms,median_5
+index_reuse,prism_0.40,"Repeat range, 1,000",0,latency,32.21,ms,median_5
+index_reuse,parent_25eae39f,"Repeat range, 1,000",0,latency,32.92,ms,median_5
+index_reuse,candidate,"Repeat range, 1,000",0,latency,14.43,ms,median_5
+index_reuse,prism_0.40,Changed arithmetic,0,latency,23.65,ms,median_5
+index_reuse,parent_25eae39f,Changed arithmetic,0,latency,23.74,ms,median_5
+index_reuse,candidate,Changed arithmetic,0,latency,11.42,ms,median_5
+index_reuse,prism_0.40,Repeat arithmetic,0,latency,0.11,ms,median_5
+index_reuse,parent_25eae39f,Repeat arithmetic,0,latency,0.10,ms,median_5
+index_reuse,candidate,Repeat arithmetic,0,latency,0.10,ms,median_5
+index_reuse,prism_0.40,Changed println,0,latency,23.95,ms,median_5
+index_reuse,parent_25eae39f,Changed println,0,latency,24.21,ms,median_5
+index_reuse,candidate,Changed println,0,latency,11.57,ms,median_5
+snowdrop,prism_0.40,Startup,,allocated,22.73,million_cells,instrumented_session
+snowdrop,prism_0.40,Changed arithmetic,,checking,348,million_instructions,instrumented_session
+snowdrop,prism_0.40,Changed arithmetic,,elaboration,295,million_instructions,instrumented_session
+snowdrop,prism_0.40,Changed arithmetic,,execution_and_show_approx,200,thousand_instructions,instrumented_session
+snowdrop,prism_0.40,"Repeat range, 1,000",,execution,366,million_instructions,instrumented_session
+snowdrop,prism_0.40,"Repeat range, 1,000",,show,545,million_instructions,instrumented_session
+index_reuse,parent_25eae39f,Changed arithmetic,,checking,348,million_instructions,instrumented_session
+index_reuse,candidate,Changed arithmetic,,checking,56,million_instructions,instrumented_session
+index_reuse,candidate,Changed arithmetic,,elaboration,222,million_instructions,instrumented_session
+index_reuse,candidate,Startup,,instruction_increase,2,percent,instrumented_session
+index_reuse,parent_25eae39f,"Repeat range, 1,000",,show,546,million_instructions,instrumented_session
+index_reuse,candidate,"Repeat range, 1,000",,show,224,million_instructions,instrumented_session
+index_reuse,parent_25eae39f,Session,,allocated,41.29,million_cells,instrumented_session
+index_reuse,candidate,Session,,allocated,32.15,million_cells,instrumented_session
+index_reuse,parent_25eae39f,Session,,leaks,0,cells,instrumented_session
+index_reuse,candidate,Session,,leaks,0,cells,instrumented_session

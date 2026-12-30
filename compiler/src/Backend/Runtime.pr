@@ -8,7 +8,10 @@ import LLVM.Builder (..)
 import LLVM.Intrinsic (..)
 import LLVM.Vector (fcmp)
 import Backend.ABI (Context, word, words, invoke_name)
-import Runtime.ABI (int_word_symbol, int_compare_symbol)
+import Runtime.ABI (
+  box_symbol, unbox_symbol, retain_name, release_name, int_word_symbol,
+  int_compare_symbol
+)
 import Runtime.Primitive (
   select_primitive, CallWords, CallInt, CallDouble, RandomWord, CountWord,
   NegDouble, ToInteger, TowardZero, Downward, Upward, MathFunction, Unsupported
@@ -18,10 +21,6 @@ import Data.Map (map_lookup)
 import Common.Refusal (or_reject)
 import Data.Foldable (length)
 import Lowered (PassWord, Untag, Unbox, Builtin, text_comparison)
-
-let retain_name = "prism_rc_inc"
-
-let release_name = "prism_rc_dec"
 
 fn guarded(name : String) = "{name}.word"
 
@@ -118,10 +117,10 @@ fn predicate(op : String) =
     invalid_ir("unknown binary operation {op}")
 
 fn float_in(c, x) =
-  build(Convert(BitCast, invoke_name(c, "prism_unbox", [x]), F64))
+  build(Convert(BitCast, invoke_name(c, unbox_symbol, [x]), F64))
 
 fn float_out(c, x) =
-  invoke_name(c, "prism_box", [build(Convert(BitCast, x, i64))])
+  invoke_name(c, box_symbol, [build(Convert(BitCast, x, i64))])
 
 let float_ops = [("Addf", FAdd), ("Subf", FSub), ("Mulf", FMul), ("Divf", FDiv)]
 
@@ -200,7 +199,7 @@ pub fn primitive(c : Context, op : String, xs : List(Value)) : Value ! {Build} =
       CallWords(name, args) => invoke_name(c, name, args)
       CallInt(name, n) => invoke_name(c, name, [int_word(n)])
       CallDouble(name, n) =>
-        invoke_name(c, name, [invoke_name(c, "prism_unbox", [n])])
+        invoke_name(c, name, [invoke_name(c, unbox_symbol, [n])])
       RandomWord => retag(invoke_name(c, "prism_prim_rand", []))
       CountWord(name, n) => count_word(name, n)
       NegDouble(n) => float_out(c, build(NegFloat(float_in(c, n))))
@@ -230,7 +229,7 @@ fn adapt(c, mode, x) =
   match mode of
     PassWord => x
     Untag => int_word(x)
-    Unbox => invoke_name(c, "prism_unbox", [x])
+    Unbox => invoke_name(c, unbox_symbol, [x])
 
 fn invoke_builtin(c, spec : Builtin, xs, owned) =
   if not(length(xs) == length(spec.inputs)) then

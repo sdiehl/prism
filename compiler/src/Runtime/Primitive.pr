@@ -2,6 +2,7 @@
 -- instruction selection depends on the target.
 import Data.Foldable (elem)
 import Data.List (map)
+import Runtime.ABI (retain_name, release_name)
 import Runtime.Calls (float_calls)
 
 let unary_math = map(snd, float_calls())
@@ -39,8 +40,8 @@ fn output_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
       (CallWords("prism_print_int", xs), Some(x))
     [x] if op == "PrintF" => (CallDouble("prism_print_float", x), Some(x))
     [x] if op == "NegFloat" => (NegDouble(x), Some(x))
-    [x] if op == "Dup" => (CountWord("prism_rc_inc", x), None)
-    [x] if op == "Drop" => (CountWord("prism_rc_dec", x), None)
+    [x] if op == "Dup" => (CountWord(retain_name, x), None)
+    [x] if op == "Drop" => (CountWord(release_name, x), None)
     [_] if op == "RefNew" => (CallWords("prism_ref_new", xs), None)
     [x] if op == "RefGet" => (CallWords("prism_ref_get", xs), Some(x))
     [cell, _] if op == "RefSet" => (CallWords("prism_ref_set", xs), Some(cell))

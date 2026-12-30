@@ -50,6 +50,7 @@ pub type TestKind = SuiteOutput | MachineTests | BatchTests deriving (Eq)
 -- | MachineCode selects the general convention and saved artifacts independently.
 pub type Output
   = IndexOutput(Bool)
+  | GraphOutput
   | BundleOutput
   | ParseOutput
   | TypesOutput
@@ -58,6 +59,7 @@ pub type Output
   | InterfacesOutput
   | ReferenceOutput
   | ProofsOutput
+  | ContractsOutput
   | CoreOutput
   | ReadableCoreOutput
   | SessionOutput(Bool)
@@ -68,6 +70,7 @@ pub type Output
   | SitesOutput(Bool)
   | MachineCode(Bool, Bool)
   | NativeOutput(Bool)
+  | DebugOutput(Bool)
   | LoweredOutput(Bool)
   | BoundedOutput
   | CheckOutput
@@ -85,6 +88,7 @@ pub let usage : String =
 
 fn spelling(output : Output) =
   match output of
+    GraphOutput => "graph-native"
     IndexOutput(false) => "semantic-index"
     IndexOutput(true) => "semantic-objects"
     BundleOutput => "semantic-bundle"
@@ -95,6 +99,7 @@ fn spelling(output : Output) =
     InterfacesOutput => "interfaces"
     ReferenceOutput => "reference"
     ProofsOutput => "obligations"
+    ContractsOutput => "contract-core"
     CoreOutput => "core"
     ReadableCoreOutput => "readable-core"
     SessionOutput(false) => "session-core"
@@ -111,6 +116,8 @@ fn spelling(output : Output) =
     MachineCode(false, true) => "machine-save"
     MachineCode(true, true) => "machine-save-general"
     NativeOutput(false) => "native"
+    DebugOutput(false) => "debug-lines"
+    DebugOutput(true) => "debug-lines-general"
     LoweredOutput(false) => "lowered"
     BoundedOutput => "lowered-bounded"
     LoweredOutput(true) => "lowered-general"
@@ -131,6 +138,7 @@ fn spelling(output : Output) =
 
 let outputs : List(Output) =
   [
+      GraphOutput,
       IndexOutput(false),
       IndexOutput(true),
       BundleOutput,
@@ -141,6 +149,7 @@ let outputs : List(Output) =
       InterfacesOutput,
       ReferenceOutput,
       ProofsOutput,
+      ContractsOutput,
       CoreOutput,
       ReadableCoreOutput,
       SessionOutput(false),
@@ -157,6 +166,8 @@ let outputs : List(Output) =
       MachineCode(false, true),
       MachineCode(true, true),
       NativeOutput(false),
+      DebugOutput(false),
+      DebugOutput(true),
       LoweredOutput(false),
       BoundedOutput,
       LoweredOutput(true),
@@ -250,7 +261,7 @@ fn configured(out, level, lib, rest) =
         match out of
           TypesOutput | CheckOutput => defer
           MachineCode(_, _) | NativeOutput(_) => true
-          LoweredOutput(_) | BoundedOutput => true
+          DebugOutput(_) | LoweredOutput(_) | BoundedOutput => true
           SitesOutput(_) | SessionOutput(_) => true
           CoreOutput | ReadableCoreOutput | PlanOutput(_) => true
           _ => false
@@ -290,7 +301,14 @@ fn header(cmd, args0 : List(String)) : Option((Operation, List(String))) =
       let Some(out) = output_named(cmd) else None
       let Some(level) = parse_level(value) else None
       match out of
-        MachineCode(_, _) | NativeOutput(_) | LoweredOutput(_) | BoundedOutput =>
+        MachineCode(
+          _,
+          _
+        ) | NativeOutput(
+          _
+        ) | DebugOutput(
+          _
+        ) | LoweredOutput(_) | BoundedOutput | GraphOutput | IndexOutput(true) =>
           Some((CachedOutput(out, level, dir), more))
         _ => None
     flag :: value :: more if flag == "--opt" =>

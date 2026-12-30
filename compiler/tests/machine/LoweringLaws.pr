@@ -1,0 +1,84 @@
+-- Pin each output independently. A mistake in the common walk could otherwise
+-- make all three compiled routes agree on the wrong program.
+import Lowered (..)
+import Backend.Emit (emit_module)
+import Machine.Lower (lower_program)
+import Machine.Print (show_module)
+import Machine.Verify (verify)
+import LLVM.Print (render)
+import Optimize.Graph (graph, solve_graph)
+import Ownership.Borrow (Loans)
+import Data.Map (map_empty)
+import Data.String (contains)
+import Runtime.Layout (runtime_layout)
+import Test (expect, expect_equal, expect_text)
+
+fn program(body) =
+  let lifted = Lifted(8, ["cap"], ["arg"], Yield(NamedLocal("cap")))
+  let other = Lifted(42, [], [], Yield(Immediate(1)))
+  Program(
+      runtime_layout(),
+      [Entry("pick", ["a"], body)],
+      [lifted, other],
+      [1, 0, 1],
+      [],
+    )
+
+fn machine(p) =
+  lower_program(p, (solve_graph(graph([])), Loans(map_empty, map_empty)))
+
+fn output(p) =
+  let Ok(m) = machine(p) else fail()
+  let Ok(l) = emit_module(p) else fail()
+  expect_equal([], verify(m))
+  (show_module(m), render(l))
+
+fn has(text, part) = expect(contains(part, text), part)
+
+test fn slots_count_unbound_fields_and_keep_tail_position() =
+  let x = NamedLocal("a")
+  let body = Inspect(x, [
+      (Fields(Some(9), [None, Some("b")]), Direct("pick", [NamedLocal("b")])),
+      (DefaultArm, Yield(x)),
+    ])
+  let (m, l) = output(program(body))
+  has(m, "then.1:\n  %3 = load [%0 + 32]\n  recur(%3)\nelse.2:\n  ret %0")
+  has(l, "getelementptr i8, ptr %v6, i64 32")
+  has(l, "musttail call i64 @prismfn_pick(i64 %v8)\n  ret i64 %v9")
+
+test fn closure_tags_follow_arity_and_captures_precede_arguments() =
+  let (m, l) = output(program(Yield(Immediate(1))))
+  has(m, "1 => label %closure.42")
+  has(m, "2 => label %closure.8")
+  has(m, "load [%0 + 24]\n  tail call word @prismlam_8(%3, %1)")
+  has(l, "i64 1, label %closure.42")
+  has(l, "i64 2, label %closure.8")
+  has(l, "call i64 @prismlam_8(i64 %v5, i64 %arg1)")
+
+test fn only_native_elides_a_known_closure_and_releases_its_captures() =
+  let (m, l) = output(program(Apply(Yield(Closure(8, ["a"])), [Immediate(5)])))
+  has(
+      m,
+      "non-escaping[1] call word @prismlam_8(word %0, word 5)\n  guard void @prism_rc_dec(%0)",
+    )
+  has(l, "call ptr @prism_alloc_closure(i64 1)")
+  has(
+      l,
+      "call i64 @prismap_1(i64 %v3, i64 5)\n  call void @prism_rc_dec.word(i64 %v3)",
+    )
+
+fn refused(p, msg) =
+  let Err(m) = machine(p) else fail()
+  let Err(l) = emit_module(p) else fail()
+  expect_text(msg, m)
+  expect_text(msg, l)
+
+test fn both_builders_refuse_invalid_inputs() =
+  refused(program(Yield(NamedLocal("missing"))), "unbound local missing")
+  refused(program(Rebuild("a", Immediate(1))), "expected a product for reuse")
+  let p = program(Yield(Immediate(1)))
+  let f :: _ = p.lambdas else fail()
+  refused({ p | lambdas = [f, f] }, "duplicate lifted function")
+  let abi = p.layout
+  let bad = { abi | runtime = [("broken", "Unknown", [])] }
+  refused({ p | layout = bad }, "unknown ABI type Unknown")

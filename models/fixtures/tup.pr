@@ -1,1 +1,3 @@
-fn main() : (Int, Int) = (1, 2)
+fn oracle_value() : (Int, Int) = (1, 2)
+
+fn main() = println(oracle_value())

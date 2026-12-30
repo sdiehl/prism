@@ -25,6 +25,7 @@ pub type CoreToken
   | Target(String)
   | Nominal(String)
   | OperationRef(String)
+  | EffectName(String)
 
 fn literal(j : Json) = tell(Scalar(j))
 
@@ -32,7 +33,8 @@ fn as_json(t : CoreToken) =
   match t of
     Scalar(j) => j
     Slot(prefix, id) => JStr("{prefix}{id}")
-    Target(name) | Nominal(name) | OperationRef(name) => JStr(name)
+    Target(name) | Nominal(name) | OperationRef(name) | EffectName(name) =>
+      JStr(name)
 
 fn wire(write : () -> Unit ! {Writer(CoreToken)}) =
   map(as_json, exec_writer(write))
@@ -148,7 +150,7 @@ fn write_row(row : List(CoreEffect)) : Unit ! {Writer(CoreToken)} =
       tell(Slot("r", id))
     NamedEffect(name, ts) :: rest =>
       tag("Extend")
-      tag(name)
+      tell(EffectName(name))
       vector(source_type, ts)
       write_row(rest)
 
@@ -251,7 +253,7 @@ fn write_request(r : Request) =
 
 fn write_forward(r : Request) : Unit ! {Writer(CoreToken)} =
   tell(OperationRef(r.op.name))
-  tag(r.op.owner)
+  tell(EffectName(r.op.owner))
   vector(source_type, take(r.op.arity, r.types))
 
 fn write_clause(arm : ClauseBody) : Unit ! {Writer(CoreToken)} =

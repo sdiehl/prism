@@ -1,0 +1,16 @@
+-- | Physical and virtual tokens of the outline grammar.
+pub type Token
+  = Name(String)
+  | Comment(String)
+  | Open
+  | Close
+  | Begin
+  | Next
+  | End
+  deriving (Eq, Show)
+
+-- | Each item retains its half-open byte range.
+pub type Entry
+  = Word(Int, String, Int)
+  | Group(Int, List(Entry), Int)
+  deriving (Eq, Show)

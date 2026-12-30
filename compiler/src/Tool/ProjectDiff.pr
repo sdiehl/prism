@@ -1,0 +1,114 @@
+-- | Adapt stored subjects to the same comparison used for live sources.
+-- The linked address follows every dependency. The body and ordered slot
+-- names tell a local edit from a change propagated through a callee.
+import Store.Tree (project_index, project_tree, ledger_of)
+import Store.Edit (subject_ids)
+import Store.Index (store_text)
+import Semantic.Project (project_snapshot, source_fragments)
+import Driver.Source (with_target)
+import Driver.Worker (artifact_within)
+import Driver.Request (IndexOutput)
+import Data.Map (map_lookup, map_empty, map_size, map_lookup_default)
+import Store.Native (core_subjects)
+import Semantic.Graph (Subject, schema)
+import Tool.IndexFiles (compare_documents)
+import Data.List (map, concat_map, append)
+import Data.String (str_slice, starts_with)
+import Common.Refusal (attempt)
+import Json (JStr, JObj, JArr)
+
+fn label(key : String) =
+  if starts_with("def ", key) then
+    str_slice(key, byte_len("def "), byte_len(key))
+  else
+    key
+
+fn identities(ids, s : Subject) =
+  if map_size(ids) == 0 then
+    []
+  else
+    let refs = map(\(k) -> JStr(map_lookup_default(k, k, ids)), s.links)
+    let links = [("binding_refs", JArr(refs))]
+    match map_lookup(s.key, ids) of
+      Some(uid) => ("binding", JStr(uid)) :: links
+      None => links
+
+fn definition(ids, sources, pair : (Subject, String)) =
+  let (s, address) = pair
+  let source =
+    match map_lookup(s.key, sources) of
+      Some(text) => [("source", JStr(text))]
+      None => []
+  JObj(append(append(source, identities(ids, s)), [
+      ("id", JStr(label(s.key))),
+      ("hash", JStr(address)),
+      ("body", JStr(s.body)),
+      ("refs", JArr(map(\(key) -> JStr(label(key)), s.links))),
+    ]))
+
+fn edges(pair : (Subject, String)) =
+  let (s, _) = pair
+  map(
+      \(key) -> JObj([("kind", JStr("references")), ("from", JStr(label(s.key))), ("to", JStr(label(key)))]),
+      s.links,
+    )
+
+fn document(ids, dir, roots, core, sources) =
+  let (root, projection) = roots
+  let subjects = core_subjects(core)
+  let envelope = JObj([
+      ("scheme", JStr(schema)),
+      ("title", JStr(dir)),
+      ("contract", JStr(root)),
+      ("projection", JStr(projection)),
+    ])
+  JObj([
+      ("envelope", envelope),
+      ("defs", JArr(map(\(s) -> definition(ids, sources, s), subjects))),
+      ("edges", JArr(concat_map(edges, subjects))),
+    ])
+
+fn saved(dir, managed) =
+  let (root, projection, core, _) = project_index(dir)
+  let ids =
+    if managed then
+      subject_ids(dir)
+    else
+      map_empty
+  document(ids, dir, (root, projection), core, map_empty)
+
+-- | Compare two project generations without consulting the working tree.
+pub fn project_diff(before, after, json) =
+  attempt() fn
+    let tracked =
+      \(dir : String) -> ledger_of(store_text("{dir}/index/canonical")) /= ""
+    let managed = tracked(before) || tracked(after)
+    compare_documents(saved(before, managed), saved(after, managed), json)
+
+-- Use the same typed identity domain for source and stored comparisons.
+-- The older namespace bundle accepts only a subset of declarations.
+fn live(file) =
+  with_target(file) fn(worker, lib, entry, roots)
+    let core = artifact_within(worker, IndexOutput(false), entry, lib, roots)?
+    let tree = project_tree(entry, read_file(entry), roots)?
+    attempt() fn
+      let s = project_snapshot(
+          core,
+          tree.lock,
+          tree.units,
+          tree.carried,
+          tree.external,
+        )
+      document(
+          map_empty,
+          file,
+          (s.root, s.projection),
+          core,
+          source_fragments(tree.units),
+        )
+
+-- | Source text is attached only for review. It never determines impact.
+pub fn source_impact(before, after, json) =
+  let a = live(before)?
+  let b = live(after)?
+  attempt(\() -> compare_documents(a, b, json))

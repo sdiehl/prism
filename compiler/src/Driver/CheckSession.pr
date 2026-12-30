@@ -1,0 +1,131 @@
+-- | A process-local checker for repeated edits of one entry module.
+-- The caller resolves package roots and supplies the current rules each time.
+import Data.List (append, concat_map, take)
+import Data.Foldable (find)
+import Data.Result (map_err)
+import Frontend.Parser (parse_source_items, parse_file_items)
+import Frontend.Resolve (
+  Search, Sources, read_sources, import_key, intercepts_output
+)
+import Runtime.Primitives (primitive_types, program_signatures)
+import Infer.Project (prepare_check)
+import Infer.Coverage (Report)
+import Syntax.Ast (Item)
+
+-- | Library closure and bounded successful checks for one resolved entry.
+pub type Session = Session {
+  search: Search,
+  rules: String,
+  wired: String,
+  raw: String,
+  deps: Sources,
+  imports: List(String),
+  check: (List(Item), String) -> Result(Report, String),
+  answers: List((String, String))
+}
+
+let answer_limit = 4
+
+fn stale(files : List((String, String, String))) : Option(String) ! {FileSystem} =
+  match files of
+    [] => None
+    (_, path, text) :: rest =>
+      if file_exists(path) && read_file(path) == text then
+        stale(rest)
+      else
+        Some(path)
+
+fn appeared(paths : List(String)) : Option(String) ! {FileSystem} =
+  match paths of
+    [] => None
+    path :: rest =>
+      if file_exists(path) then
+        Some(path)
+      else
+        appeared(rest)
+
+fn changed(s : Session, file, search, inputs, imports) =
+  let (rules, wired, raw) = inputs
+  if s.rules /= rules || s.wired /= wired then
+    Some("rules")
+  elif fst(s.deps.origin) /= file || s.search /= search then
+    Some("roots")
+  elif s.raw /= raw then
+    Some("prelude")
+  elif s.imports /= imports then
+    Some("imports")
+  else
+    dependency_change(s.deps)
+
+fn dependency_change(deps : Sources) =
+  match stale(deps.files) of
+    Some(path) => Some("dependency {path}")
+    None =>
+      match appeared(deps.absent) of
+        Some(path) => Some("shadow {path}")
+        None => None
+
+fn prepare(source, search : Search, items, inputs, imports) =
+  let (rules, wired, raw) = inputs
+  let base = map_err(
+      \(msg) -> "{search.library}/prelude.pr: {msg}",
+      parse_source_items("{raw}{wired}"),
+    )?
+  let deps = read_sources(source, search, items, base)?
+  let routed = intercepts_output(append(deps.library, deps.modules))
+  let types = primitive_types(program_signatures(routed))?
+  Ok(
+      Session {
+        search = search,
+        rules = rules,
+        wired = wired,
+        raw = raw,
+        deps = deps,
+        imports = imports,
+        check = prepare_check(deps, base, types),
+        answers = []
+      },
+    )
+
+-- | Return the next session only on success. Never retain an error or
+-- an incomplete report. Answer identity includes the exact entry text.
+pub fn check_edit(old : Option(Session), file, search : Search, rules, wired) =
+  if not(file_exists(file)) then
+    Err("{file}: file not found")
+  else
+    check_present(old, file, search, rules, wired)
+
+fn check_present(old, file, search : Search, rules, wired) =
+  let text = read_file(file)
+  let items = parse_file_items(file, text, false)?
+  let path = "{search.library}/prelude.pr"
+  if not(file_exists(path)) then
+    Err("missing {path}, specify --lib DIR")
+  else
+    let raw = read_file(path)
+    let imports = concat_map(import_key, items)
+    let reason =
+      match old of
+        None => Some("cold")
+        Some(prior) =>
+          changed(prior, file, search, (rules, wired, raw), imports)
+    let session =
+      match (old, reason) of
+        (Some(prior), None) => Ok(prior)
+        _ => prepare((file, text), search, items, (rules, wired, raw), imports)
+    let s = session?
+    match find(\(entry) -> fst(entry) == text, s.answers) of
+      Some((_, answer)) => Ok((s, "answer", answer))
+      None =>
+        let check = s.check
+        let report = check(items, text)?
+        let status =
+          match reason of
+            None => "specialized"
+            Some(why) => why
+        let answers =
+          if report.complete then
+            take(answer_limit, Cons((text, report.text), s.answers))
+          else
+            s.answers
+        Ok(({ s | answers = answers }, status, report.text))

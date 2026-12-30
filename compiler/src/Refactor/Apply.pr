@@ -1,0 +1,259 @@
+-- | Fold edits in memory. Only the final graph is submitted to the checker.
+import Refactor.Bindings (
+  Binding, address_of, bind_all, declarations, key, subject, token, table,
+  serialize, deserialize
+)
+import Refactor.Plan (
+  Edit, Add, Replace, Delete, Rename, Move, Definition, operations
+)
+import Refactor.Projection (
+  unit, rewrite, whole, rename_member, redirect, insert_moved
+)
+import Refactor.Sites (tokens, excerpt)
+import Semantic.Project (Member)
+import Store.Tree (parsed)
+import Common.Content (digest)
+import Json (encode, JArr)
+import Common.Refusal (reject)
+import Syntax.Token (Token, TFixed)
+import Syntax.Source (Span)
+import Syntax.Edit (ed_replace, ed_insert_at)
+import Data.List (filter, map, filter_map, foldl, last, take_while)
+import Data.Foldable (length)
+import Data.Map (map_from_list, map_lookup)
+import Data.String (trim)
+
+type State = State {
+  units: List(Member),
+  bindings: List(Binding),
+  seed: String,
+  step: Int,
+  pure_names: Bool
+}
+
+fn find_binding(bindings, uid) =
+  let [b] = filter(\(b : Binding) -> b.id == uid, bindings)
+  else
+    reject("definition no longer exists")
+  b
+
+fn by_name(bindings, owner, kind, name) =
+  let [b] = filter(
+      \(b : Binding) -> b.owner == owner && b.kind == kind && b.name == name,
+      bindings,
+    )
+  else
+    reject("expected one {kind} named {name}")
+  b
+
+fn change(units, updated : Member) =
+  map(\(u : Member) -> if u.name == updated.name then updated else u, units)
+
+fn advance(state : State, units, known, pure_names) =
+  let step = state.step + 1
+  let bindings = bind_all(units, table(known), "{state.seed}\n{step}")
+  let _unique = table(bindings)
+  State {
+    ..state,
+    units = units,
+    bindings = bindings,
+    step = step,
+    pure_names = state.pure_names && pure_names
+  }
+
+fn fragment(owner, text : String, parent : String) =
+  let raw =
+    if parent == "" then
+      text
+    else
+      "type {parent} = {text}"
+  let u = parsed(owner, "edit", raw)
+  if length(u.items) /= 1 then
+    reject("expected one declaration")
+  let [b] = filter(
+      \(a : Binding) -> (a.kind == "ctor") == (parent /= ""),
+      declarations(u),
+    )
+  else
+    reject("expected a single supported declaration")
+  b
+
+fn family(bindings, b : Binding) =
+  filter(
+      \(a : Binding) -> a.owner == b.owner && a.parent == b.name && a.kind == "ctor",
+      bindings,
+    )
+
+-- Constructor spans cover just the name. Include the argument shape up
+-- to the next alternative or deriving clause, leaving trivia untouched.
+fn shape(u : Member, b : Binding, parent : Binding) =
+  let ts = filter(
+      \(t : Token) -> t.span.lo >= b.span.lo && t.span.hi <= parent.span.hi,
+      tokens(u.raw),
+    )
+  let part = take_while(
+      \(t : Token) -> t.kind /= TFixed("|") && t.kind /= TFixed("deriving"),
+      ts,
+    )
+  let Some(end) = last(part) else reject("missing constructor")
+  Span { lo = b.span.lo, hi = end.span.hi }
+
+fn add(state : State, owner, d : Definition) =
+  let u = unit(state.units, owner)
+  let text = trim(d.source)
+  let _b = fragment(owner, text, d.parent)
+  let edit =
+    if d.parent == "" then
+      ed_insert_at(byte_len(u.raw), "\n{text}\n")
+    else
+      let parent = by_name(state.bindings, owner, "data", d.parent)
+      let Some(c) = last(family(state.bindings, parent))
+      else
+        reject("no constructor")
+      let s = shape(u, c, parent)
+      ed_insert_at(s.hi, " | {text}")
+  advance(state, change(state.units, rewrite(u, [edit])), state.bindings, false)
+
+fn replace_definition(state : State, b : Binding, d : Definition) =
+  let u = unit(state.units, b.owner)
+  let text = trim(d.source)
+  let next = fragment(b.owner, text, b.parent)
+  if key(next) /= key(b) then
+    reject("use rename to change a binding")
+  let s =
+    if b.kind == "ctor" then
+      shape(u, b, by_name(state.bindings, b.owner, "data", b.parent))
+    else
+      whole(u.raw, b.span)
+  advance(
+      state,
+      change(state.units, rewrite(u, [ed_replace(s, text)])),
+      state.bindings,
+      false,
+    )
+
+fn remove_ctor(state : State, b : Binding) =
+  let u = unit(state.units, b.owner)
+  let parent = by_name(state.bindings, b.owner, "data", b.parent)
+  let cs = family(state.bindings, parent)
+  let first :: second :: _ = cs
+  else
+    reject("cannot remove the last constructor")
+  let s = shape(u, b, parent)
+  let cut =
+    if first.id == b.id then
+      { s | hi = second.span.lo }
+    else
+      let Some(prev) = last(take_while(\(a : Binding) -> a.id /= b.id, cs))
+      else
+        reject("missing previous constructor")
+      let prior = shape(u, prev, parent)
+      { s | lo = prior.hi }
+  change(state.units, rewrite(u, [ed_replace(cut, "")]))
+
+-- Remove the parent tile before inspecting surviving constructor uses.
+-- A constructor's old span is no longer meaningful after this cut.
+fn transfer(state : State, b : Binding, destination) =
+  let units =
+    if b.kind == "ctor" then
+      remove_ctor(state, b)
+    else
+      state.units
+  let members =
+    if b.kind == "data" then
+      family(state.bindings, b)
+    else
+      []
+  let group = b :: filter(\(a : Binding) -> a.name /= b.name, members)
+  foldl(
+      \(files, target) -> map(\(u) -> redirect(u, target, destination), files),
+      units,
+      group,
+    )
+
+fn remove(state : State, b : Binding) =
+  advance(state, transfer(state, b, None), state.bindings, false)
+
+fn rename_binding(state : State, b : Binding, name) =
+  let aliases = filter(
+      \(a : Binding) -> a.owner == b.owner && a.name == b.name,
+      state.bindings,
+    )
+  if length(aliases) > 1 then
+    reject("ambiguous spelling {b.name} shared by multiple declarations")
+  if b.name == name then
+    reject("unchanged name")
+  let known = map(
+      \(a : Binding) -> if a.id == b.id then { a | name = name } else a,
+      state.bindings,
+    )
+  let next = map(\(u) -> rename_member(u, b, name), state.units)
+  let result = advance(state, next, known, b.kind == "def")
+  let _retained = find_binding(result.bindings, b.id)
+  result
+
+fn relocate(state : State, b : Binding, dest) =
+  if dest == b.owner then
+    reject("unchanged module")
+  if b.kind == "ctor" then
+    reject("move the containing data declaration")
+  let origin = unit(state.units, b.owner)
+  let text = excerpt(origin.raw, whole(origin.raw, b.span))
+  let known = map(
+      \(a : Binding) -> if a.id == b.id || b.kind == "data" && a.owner == b.owner && a.parent == b.name then { a | owner = dest } else a,
+      state.bindings,
+    )
+  let units = transfer(state, b, Some(dest))
+  let u = unit(units, dest)
+  let updated = insert_moved(origin, u, b, text)
+  advance(state, change(units, updated), known, b.kind == "def")
+
+fn perform(state : State, edit : Edit) =
+  let get = \(uid) -> find_binding(state.bindings, uid)
+  match edit of
+    Add(owner, d) => add(state, owner, d)
+    Replace(uid, d) => replace_definition(state, get(uid), d)
+    Delete(uid) => remove(state, get(uid))
+    Rename(uid, name) => rename_binding(state, get(uid), name)
+    Move(uid, dest) => relocate(state, get(uid), dest)
+
+fn retained(names, subjects, b : Binding) =
+  if b.kind /= "def" then
+    None
+  else
+    let Some(next) = map_lookup(token(b), names) else reject("lost {key(b)}")
+    let Some((h, _)) = address_of(subjects, b)
+    else
+      reject("missing Core for {subject(b)}")
+    Some((subject(next), key(next), h))
+
+fn invariant(before, after, subjects) =
+  let names = map_from_list(map(\(b) -> (token(b), b), after))
+  filter_map(\(b) -> retained(names, subjects, b), before)
+
+-- | Check the namespace is exactly the one sealed with these sources.
+pub fn load_bindings(units, ledger, seed) =
+  let bindings = bind_all(units, deserialize(ledger), seed)
+  let receipt = serialize(bindings)
+  if ledger /= "" && receipt /= ledger then
+    reject("inconsistent binding ledger")
+  bindings
+
+-- | Return the source projection, namespace receipt and linked-address checks.
+pub fn apply_plan(units, ledger, seed, subjects, rows) =
+  let before = load_bindings(units, ledger, seed)
+  let state =
+    State {
+      units = units,
+      bindings = before,
+      seed = digest(concat(seed, encode(JArr(rows)))),
+      step = 0,
+      pure_names = true
+    }
+  let result = foldl(perform, state, operations(before, rows))
+  let checks =
+    if result.pure_names then
+      invariant(before, result.bindings, subjects)
+    else
+      []
+  (result.units, serialize(result.bindings), checks)
