@@ -84,15 +84,6 @@ fn visit(c : Context, action : Visit(Value)) : Value ! {Build} =
     TakeCell(x) => invoke_name(c, take_symbol, [x])
     ReuseCell(token, tag, xs) => allocate(c, reuse_symbol, [token], tag, xs)
 
-fn emitter(c : Context) =
-  Emitter(
-      word,
-      \(name) -> PtrAsInt(name, i64),
-      \(op) -> visit(c, op),
-      split,
-      map_empty,
-    )
-
 fn emit_function(c, name, params, body) =
   let sig = words(length(params))
   or_reject(
@@ -101,7 +92,7 @@ fn emit_function(c, name, params, body) =
           External,
           sig,
           [],
-          \() -> emit_body(emitter(c), name, params, parameters(length(params)), body),
+          \() -> emit_body((word, \(key) -> PtrAsInt(key, i64)), \(op) -> visit(c, op), split, map_empty, (name, params, parameters(length(params)), body)),
         ),
     )
 

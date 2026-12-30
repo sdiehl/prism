@@ -40,7 +40,7 @@ pub type Visit(v)
 
 -- | Branches are delayed so field loads stay in the matching arm. A target
 -- opts into direct closure calls by advertising the arities it supports.
-pub type Emitter(v, e : Row) = Emitter {
+type Emitter(v, e : Row) = Emitter {
   word: (Int) -> v,
   literal: (String) -> v,
   visit: (Visit(v)) -> v ! {| e},
@@ -192,7 +192,16 @@ fn emit_term(
     Rebuild(_, _) => (c.visit)(Invalid("expected a product for reuse"))
 
 -- | Each parameter starts with its incoming word and an explicit return site.
-pub fn emit_body(c : Emitter(v, e), name, params, values, body) : Unit ! { | e} =
+pub fn emit_body(
+  literals : ((Int) -> v, (String) -> v),
+  visit : (Visit(v)) -> v ! {| e},
+  split : (Destination, v, () -> v ! {| e}, () -> v ! {| e}) -> v ! {| e},
+  shortcuts,
+  entry : (String, List(String), List(v), Action)
+) : Unit ! { | e} =
+  let (word, literal) = literals
+  let (name, params, values, body) = entry
+  let c = Emitter(word, literal, visit, split, shortcuts)
   emit_term(c, zip(params, values), body, ReturnToCaller(name, length(params)))
   ()
 

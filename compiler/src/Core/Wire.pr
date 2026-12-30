@@ -36,8 +36,22 @@ fn as_json(t : CoreToken) =
     Target(name) | Nominal(name) | OperationRef(name) | EffectName(name) =>
       JStr(name)
 
+-- Return to the driver before resuming the writer. Otherwise the
+-- bootstrap compiler can retain one host frame per emitted token.
+type Stream = EndTokens | NextToken(CoreToken, (Unit) -> Stream)
+
+fn collect_json(stream : Stream, acc : List(Json)) : List(Json) =
+  match stream of
+    EndTokens => acc
+    NextToken(t, resume_next) =>
+      collect_json(resume_next(()), as_json(t) :: acc)
+
 fn wire(write : () -> Unit ! {Writer(CoreToken)}) =
-  map(as_json, exec_writer(write))
+  let stream =
+    handle write() with
+      tell(t) resume k => NextToken(t, k)
+      return _ => EndTokens
+  reverse(collect_json(stream, []))
 
 fn tag(s : String) = literal(JStr(s))
 
@@ -547,13 +561,25 @@ fn scalar(j : Json) : String =
     JInt(n) => show_int(n)
     _ => encode(j)
 
+-- Stream the comma-separated scalars without recursive list maps.
+fn scalar_list(xs : List(Json), out : Buf) : String =
+  match xs of
+    [] => string_of_buf(out)
+    x :: rest =>
+      let next =
+        if buf_len(out) == 0 then
+          out
+        else
+          buf_push(out, ord(','))
+      scalar_list(rest, buf_append_str(next, scalar(x)))
+
 fn encode_document(version : Int, tokens : List(Json), records : List(String)) =
   let functions = "\"functions\":[{comma_list(reverse(records))}]"
   let schema = "\"schema\":\"prism.typed-core/{version}\""
   if version == functions_only then
     "\{{functions},{schema}\}"
   else
-    let declarations = comma_list(map(scalar, tokens))
+    let declarations = scalar_list(tokens, buf_empty())
     "\{\"declarations\":[{declarations}],{functions},{schema}\}"
 
 -- | Check the linked functions and encode a complete module as JSON.
@@ -623,7 +649,7 @@ fn record_function(
         let handled =
           foldl(\(acc, name) -> set_insert(name, acc), found, answered(f.body))
         foldl(\(acc, t) -> note_owner(names, acc, t), handled, tokens)
-  let body = comma_list(map(scalar, tokens))
+  let body = scalar_list(tokens, buf_empty())
   let text = "\{\"span\":[{span.lo},{span.hi}],\"tokens\":[{body}]\}"
   (next, Cons(text, records))
 

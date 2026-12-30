@@ -388,15 +388,6 @@ fn visit(c : Context, action : Visit(Value)) : Value ! {Code, Refusal} =
     TakeCell(x) => invoke(c, TakeStorage, [x])
     ReuseCell(token, tag, xs) => reuse(c, token, tag, xs)
 
-fn emitter(c : Context) =
-  Emitter(
-      \(n) -> Imm(n),
-      \(name) -> Symbol(name),
-      \(op) -> visit(c, op),
-      split,
-      c.arities,
-    )
-
 fn emit_function(
   c : Context,
   name : String,
@@ -405,7 +396,12 @@ fn emit_function(
 ) : Function ! {Refusal} =
   let n = length(params)
   function(name, n) fn
-    emit_body(emitter(c), name, params, map(param, range(0, n)), body)
+    emit_body((\(x) -> Imm(x), \(key) -> Symbol(key)), \(op) -> visit(c, op), split, c.arities, (
+        name,
+        params,
+        map(param, range(0, n)),
+        body,
+      ))
 
 fn directs(
   c : Context,
