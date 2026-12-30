@@ -126,12 +126,12 @@ Function composition lowers to a lambda, kept as sugar only so the operator surv
 
 ```text
 fn main() =
-  return 10 to v3984
-  return thunk (lambda (v3980) -> return v3980 to v3981
-    inc(v3981) to v3982
-    dbl(v3982)) to v3983
-  (force v3983)(v3984) to v3985
-  print(v3985) to v3986
+  return 10 to v3983
+  return thunk (lambda (v3979) -> return v3979 to v3980
+    inc(v3980) to v3981
+    dbl(v3981)) to v3982
+  (force v3982)(v3983) to v3984
+  print(v3984) to v3985
   newline
 ```
 
@@ -155,30 +155,30 @@ An arithmetic sequence lowers to a prelude enumeration call.
 
 ```text
 fn main() =
-  return 1 to v4040
-  return 5 to v4041
-  enum_from_to(v4040, v4041) to v4062
-  Data.Foldable.sum(thunk (lambda (v4042, v4043, v4044) -> return v4042 to v4045
+  return 1 to v4039
+  return 5 to v4040
+  enum_from_to(v4039, v4040) to v4061
+  Data.Foldable.sum(thunk (lambda (v4041, v4042, v4043) -> return v4041 to v4044
+    return v4042 to v4045
     return v4043 to v4046
-    return v4044 to v4047
-    $prelude.$instance.foldableList.fold_r(v4045, v4046, v4047)), thunk (lambda (v4048, v4049, v4050) -> return v4048 to v4051
+    $prelude.$instance.foldableList.fold_r(v4044, v4045, v4046)), thunk (lambda (v4047, v4048, v4049) -> return v4047 to v4050
+    return v4048 to v4051
     return v4049 to v4052
-    return v4050 to v4053
-    $prelude.$instance.foldableList.fold_l(v4051, v4052, v4053)), thunk (lambda (v4054, v4055) -> $prelude.$instance.numInt.plus(v4054, v4055)), thunk (lambda (v4056, v4057) -> $prelude.$instance.numInt.minus(v4056, v4057)), thunk (lambda (v4058, v4059) -> $prelude.$instance.numInt.times(v4058, v4059)), thunk (lambda (v4060) -> $prelude.$instance.numInt.negated(v4060)), thunk (lambda (v4061) -> $prelude.$instance.numInt.from_int(v4061)), v4062) to v4063
-  print(v4063) to v4064
-  newline to v4065
-  return 1 to v4066
-  return 3 to v4067
-  return 9 to v4068
-  enum_from_then_to(v4066, v4067, v4068) to v4089
-  Data.Foldable.sum(thunk (lambda (v4069, v4070, v4071) -> return v4069 to v4072
+    $prelude.$instance.foldableList.fold_l(v4050, v4051, v4052)), thunk (lambda (v4053, v4054) -> $prelude.$instance.numInt.plus(v4053, v4054)), thunk (lambda (v4055, v4056) -> $prelude.$instance.numInt.minus(v4055, v4056)), thunk (lambda (v4057, v4058) -> $prelude.$instance.numInt.times(v4057, v4058)), thunk (lambda (v4059) -> $prelude.$instance.numInt.negated(v4059)), thunk (lambda (v4060) -> $prelude.$instance.numInt.from_int(v4060)), v4061) to v4062
+  print(v4062) to v4063
+  newline to v4064
+  return 1 to v4065
+  return 3 to v4066
+  return 9 to v4067
+  enum_from_then_to(v4065, v4066, v4067) to v4088
+  Data.Foldable.sum(thunk (lambda (v4068, v4069, v4070) -> return v4068 to v4071
+    return v4069 to v4072
     return v4070 to v4073
-    return v4071 to v4074
-    $prelude.$instance.foldableList.fold_r(v4072, v4073, v4074)), thunk (lambda (v4075, v4076, v4077) -> return v4075 to v4078
+    $prelude.$instance.foldableList.fold_r(v4071, v4072, v4073)), thunk (lambda (v4074, v4075, v4076) -> return v4074 to v4077
+    return v4075 to v4078
     return v4076 to v4079
-    return v4077 to v4080
-    $prelude.$instance.foldableList.fold_l(v4078, v4079, v4080)), thunk (lambda (v4081, v4082) -> $prelude.$instance.numInt.plus(v4081, v4082)), thunk (lambda (v4083, v4084) -> $prelude.$instance.numInt.minus(v4083, v4084)), thunk (lambda (v4085, v4086) -> $prelude.$instance.numInt.times(v4085, v4086)), thunk (lambda (v4087) -> $prelude.$instance.numInt.negated(v4087)), thunk (lambda (v4088) -> $prelude.$instance.numInt.from_int(v4088)), v4089) to v4090
-  print(v4090) to v4091
+    $prelude.$instance.foldableList.fold_l(v4077, v4078, v4079)), thunk (lambda (v4080, v4081) -> $prelude.$instance.numInt.plus(v4080, v4081)), thunk (lambda (v4082, v4083) -> $prelude.$instance.numInt.minus(v4082, v4083)), thunk (lambda (v4084, v4085) -> $prelude.$instance.numInt.times(v4084, v4085)), thunk (lambda (v4086) -> $prelude.$instance.numInt.negated(v4086)), thunk (lambda (v4087) -> $prelude.$instance.numInt.from_int(v4087)), v4088) to v4089
+  print(v4089) to v4090
   newline
 ```
 
@@ -202,22 +202,22 @@ The comprehension below emits each element that survives the guard. The interest
 
 ```text
 fn main() =
-  return 1 to v4076
-  return 6 to v4077
-  srange(v4076, v4077) to v4081
-  return thunk (lambda (v4078) -> return v4078 to v4079
-    return v4078 to v4080
-    v4079 * v4080) to v4082
-  smap(v4081, v4082) to v4083
-  scollect(v4083) to v4104
-  Data.Foldable.sum(thunk (lambda (v4084, v4085, v4086) -> return v4084 to v4087
+  return 1 to v4075
+  return 6 to v4076
+  srange(v4075, v4076) to v4080
+  return thunk (lambda (v4077) -> return v4077 to v4078
+    return v4077 to v4079
+    v4078 * v4079) to v4081
+  smap(v4080, v4081) to v4082
+  scollect(v4082) to v4103
+  Data.Foldable.sum(thunk (lambda (v4083, v4084, v4085) -> return v4083 to v4086
+    return v4084 to v4087
     return v4085 to v4088
-    return v4086 to v4089
-    $prelude.$instance.foldableList.fold_r(v4087, v4088, v4089)), thunk (lambda (v4090, v4091, v4092) -> return v4090 to v4093
+    $prelude.$instance.foldableList.fold_r(v4086, v4087, v4088)), thunk (lambda (v4089, v4090, v4091) -> return v4089 to v4092
+    return v4090 to v4093
     return v4091 to v4094
-    return v4092 to v4095
-    $prelude.$instance.foldableList.fold_l(v4093, v4094, v4095)), thunk (lambda (v4096, v4097) -> $prelude.$instance.numInt.plus(v4096, v4097)), thunk (lambda (v4098, v4099) -> $prelude.$instance.numInt.minus(v4098, v4099)), thunk (lambda (v4100, v4101) -> $prelude.$instance.numInt.times(v4100, v4101)), thunk (lambda (v4102) -> $prelude.$instance.numInt.negated(v4102)), thunk (lambda (v4103) -> $prelude.$instance.numInt.from_int(v4103)), v4104) to v4105
-  print(v4105) to v4106
+    $prelude.$instance.foldableList.fold_l(v4092, v4093, v4094)), thunk (lambda (v4095, v4096) -> $prelude.$instance.numInt.plus(v4095, v4096)), thunk (lambda (v4097, v4098) -> $prelude.$instance.numInt.minus(v4097, v4098)), thunk (lambda (v4099, v4100) -> $prelude.$instance.numInt.times(v4099, v4100)), thunk (lambda (v4101) -> $prelude.$instance.numInt.negated(v4101)), thunk (lambda (v4102) -> $prelude.$instance.numInt.from_int(v4102)), v4103) to v4104
+  print(v4104) to v4105
   newline
 ```
 
@@ -241,22 +241,22 @@ A record update rebuilds the constructor along the named fields. On a uniquely o
 
 ```text
 fn main() =
-  return 1 to v3972
-  return 2 to v3973
-  return Vec2(v3972, v3973) to v3974
-  return v3974 to v3975
-  case v3975 of
-    Vec2(v3976, v3977) => return 7 to v3978
-    return Vec2(v3978, v3977) to v3979
-  return v3979 to v3980
-  case v3980 of
-    Vec2(v3981, _) => return v3981 to v3982
-  print(v3982) to v3983
-  newline to v3984
-  return v3979 to v3985
-  case v3985 of
-    Vec2(_, v3986) => return v3986 to v3987
-  print(v3987) to v3988
+  return 1 to v3971
+  return 2 to v3972
+  return Vec2(v3971, v3972) to v3973
+  return v3973 to v3974
+  case v3974 of
+    Vec2(v3975, v3976) => return 7 to v3977
+    return Vec2(v3977, v3976) to v3978
+  return v3978 to v3979
+  case v3979 of
+    Vec2(v3980, _) => return v3980 to v3981
+  print(v3981) to v3982
+  newline to v3983
+  return v3978 to v3984
+  case v3984 of
+    Vec2(_, v3985) => return v3985 to v3986
+  print(v3986) to v3987
   newline
 ```
 
@@ -279,27 +279,27 @@ fn main() =
 {{#tab name="Core" }}
 
 ```text
-fn x_of(v3994) =
-  return v3994 to v3995
-  case v3995 of
-    Vec2(v3996, _) => return v3996
+fn x_of(v3993) =
+  return v3993 to v3994
+  case v3994 of
+    Vec2(v3995, _) => return v3995
 
-fn with_x(v3997, v3998) =
-  return v3997 to v3999
-  case v3999 of
-    Vec2(v4000, v4001) => return v3998 to v4002
-    return Vec2(v4002, v4001)
+fn with_x(v3996, v3997) =
+  return v3996 to v3998
+  case v3998 of
+    Vec2(v3999, v4000) => return v3997 to v4001
+    return Vec2(v4001, v4000)
 
-fn y_of(v4003) =
-  return v4003 to v4004
-  case v4004 of
-    Vec2(_, v4005) => return v4005
+fn y_of(v4002) =
+  return v4002 to v4003
+  case v4003 of
+    Vec2(_, v4004) => return v4004
 
-fn with_y(v4006, v4007) =
-  return v4006 to v4008
-  case v4008 of
-    Vec2(v4009, v4010) => return v4007 to v4011
-    return Vec2(v4009, v4011)
+fn with_y(v4005, v4006) =
+  return v4005 to v4007
+  case v4007 of
+    Vec2(v4008, v4009) => return v4006 to v4010
+    return Vec2(v4008, v4010)
 ```
 
 {{#endtab }}
@@ -322,15 +322,15 @@ The failure fallback `a ?? b` runs `a` under a `Fail` handler that yields `b` if
 
 ```text
 fn main() =
-  handle return 10 to v3982
-    return 20 to v3983
-    return 30 to v3984
-    return Cons(v3982, Cons(v3983, Cons(v3984, Nil))) to v3985
-    return 5 to v3986
-    at_list(v3985, v3986) with
-    fail() resume v3988 => return 99
-    return v3987 => return v3987 to v3989
-  print(v3989) to v3990
+  handle return 10 to v3981
+    return 20 to v3982
+    return 30 to v3983
+    return Cons(v3981, Cons(v3982, Cons(v3983, Nil))) to v3984
+    return 5 to v3985
+    at_list(v3984, v3985) with
+    fail() resume v3987 => return 99
+    return v3986 => return v3986 to v3988
+  print(v3988) to v3989
   newline
 ```
 
@@ -355,22 +355,22 @@ A method call `e.m(args)` is uniform-function-call sugar for `m(e, args)`: the r
 {{#tab name="Core" }}
 
 ```text
-fn lookup(v3975) =
-  return v3975 to v3976
-  return "a" to v3977
-  StrEq(v3976, v3977) to v3978
-  if v3978 then
+fn lookup(v3974) =
+  return v3974 to v3975
+  return "a" to v3976
+  StrEq(v3975, v3976) to v3977
+  if v3977 then
     return 1
   else
-    return v3975 to v3979
-    perform throw@NotFound(v3979)
+    return v3974 to v3978
+    perform throw@NotFound(v3978)
 
 fn main() =
-  handle return "z" to v3980
-    lookup(v3980) with
-    throw@NotFound(v3982) resume v3983 => return 0
-    return v3981 => return v3981 to v3984
-  print(v3984) to v3985
+  handle return "z" to v3979
+    lookup(v3979) with
+    throw@NotFound(v3981) resume v3982 => return 0
+    return v3980 => return v3980 to v3983
+  print(v3983) to v3984
   newline
 ```
 
@@ -393,38 +393,38 @@ fn main() =
 {{#tab name="Core" }}
 
 ```text
-fn attempt(v3997) =
-  return 100 to v3998
-  handle return () to v3999
-    perform get@balance%2876@3507(v3999) to v4000
-    handle return () to v4001
-      perform get@balance%2876@3507(v4001) to v4002
-      return v3997 to v4003
-      v4002 - v4003 to v4004
-      perform set@balance%2876@3507(v4004) to v4005
-      return () to v4006
-      perform get@balance%2876@3507(v4006) to v4007
-      return 0 to v4008
-      v4007 >= v4008 to v4009
-      guard(v4009) to v4010
-      return () to v4011
-      perform get@balance%2876@3507(v4011) with
-      fail() resume v4013 => return v4000 to v4014
-      perform set@balance%2876@3507(v4014) to v4015
+fn attempt(v3996) =
+  return 100 to v3997
+  handle return () to v3998
+    perform get@balance%2875@3506(v3998) to v3999
+    handle return () to v4000
+      perform get@balance%2875@3506(v4000) to v4001
+      return v3996 to v4002
+      v4001 - v4002 to v4003
+      perform set@balance%2875@3506(v4003) to v4004
+      return () to v4005
+      perform get@balance%2875@3506(v4005) to v4006
+      return 0 to v4007
+      v4006 >= v4007 to v4008
+      guard(v4008) to v4009
+      return () to v4010
+      perform get@balance%2875@3506(v4010) with
+      fail() resume v4012 => return v3999 to v4013
+      perform set@balance%2875@3506(v4013) to v4014
       return -1
-      return v4012 => return v4012 with
-    get@balance%2876@3507(v4018) resume v4019 => return thunk (lambda (v4020) -> return v4020 to v4024
-    return v4020 to v4022
+      return v4011 => return v4011 with
+    get@balance%2875@3506(v4017) resume v4018 => return thunk (lambda (v4019) -> return v4019 to v4023
     return v4019 to v4021
-    (force v4021)(v4022) to v4023
-    (force v4023)(v4024))
-    set@balance%2876@3507(v4025) resume v4026 => return thunk (lambda (v4027) -> return v4025 to v4031
-    return () to v4029
-    return v4026 to v4028
-    (force v4028)(v4029) to v4030
-    (force v4030)(v4031))
-    return v4016 => return thunk (lambda (v4017) -> return v4016) to v4032
-  (force v4032)(v3998)
+    return v4018 to v4020
+    (force v4020)(v4021) to v4022
+    (force v4022)(v4023))
+    set@balance%2875@3506(v4024) resume v4025 => return thunk (lambda (v4026) -> return v4024 to v4030
+    return () to v4028
+    return v4025 to v4027
+    (force v4027)(v4028) to v4029
+    (force v4029)(v4030))
+    return v4015 => return thunk (lambda (v4016) -> return v4015) to v4031
+  (force v4031)(v3997)
 ```
 
 {{#endtab }}
@@ -446,16 +446,16 @@ Optional chaining `a?.b` is `force(a).b`, where `force` raises `fail()` on `None
 {{#tab name="Core" }}
 
 ```text
-fn zip_of(v3977) =
-  handle return v3977 to v3978
-    force(v3978) to v3979
-    case v3979 of
-      Addr(v3980) => return v3980 to v3981
-    force(v3981) to v3982
-    case v3982 of
-      City(v3983) => return v3983 with
-    fail() resume v3985 => return -1
-    return v3984 => return v3984
+fn zip_of(v3976) =
+  handle return v3976 to v3977
+    force(v3977) to v3978
+    case v3978 of
+      Addr(v3979) => return v3979 to v3980
+    force(v3980) to v3981
+    case v3981 of
+      City(v3982) => return v3982 with
+    fail() resume v3984 => return -1
+    return v3983 => return v3983
 ```
 
 {{#endtab }}
@@ -478,13 +478,13 @@ A `with f <- handler { .. }` block binds a first-class handler instance over a f
 
 ```text
 fn main() =
-  handle perform read@handler3499() to v3972
-    print(v3972) to v3973
+  handle perform read@handler3498() to v3971
+    print(v3971) to v3972
     newline with
-    read@handler3499() resume v3975 => return "conf.toml" to v3977
-    return v3975 to v3976
-    (force v3976)(v3977)
-    return v3974 => return v3974
+    read@handler3498() resume v3974 => return "conf.toml" to v3976
+    return v3974 to v3975
+    (force v3975)(v3976)
+    return v3973 => return v3973
 ```
 
 {{#endtab }}
@@ -508,33 +508,33 @@ A bidirectional pattern synonym desugars to a `view` call in match position and 
 {{#tab name="Core" }}
 
 ```text
-fn view@OnXAxis(v3981) =
-  return v3981 to v3982
-  case v3982 of
-    Vec2(_, v3983) => return v3983 to v3984
-  return 0 to v3985
-  v3984 == v3985 to v3986
-  if v3986 then
-    return v3981 to v3987
-    case v3987 of
-      Vec2(v3988, _) => return v3988 to v3989
-    return Some(v3989)
+fn view@OnXAxis(v3980) =
+  return v3980 to v3981
+  case v3981 of
+    Vec2(_, v3982) => return v3982 to v3983
+  return 0 to v3984
+  v3983 == v3984 to v3985
+  if v3985 then
+    return v3980 to v3986
+    case v3986 of
+      Vec2(v3987, _) => return v3987 to v3988
+    return Some(v3988)
   else
     return None
 
-fn make@OnXAxis(v3990) =
-  return v3990 to v3991
-  return 0 to v3992
-  return Vec2(v3991, v3992)
+fn make@OnXAxis(v3989) =
+  return v3989 to v3990
+  return 0 to v3991
+  return Vec2(v3990, v3991)
 
-fn describe(v3993) =
+fn describe(v3992) =
+  return v3992 to v3993
   return v3993 to v3994
-  return v3994 to v3995
-  view@OnXAxis(v3995) to v3996
-  case v3996 of
-    None() => return v3994 to v3999
+  view@OnXAxis(v3994) to v3995
+  case v3995 of
+    None() => return v3993 to v3998
     return -1
-    Some(v3998) => return v3998
+    Some(v3997) => return v3997
 ```
 
 {{#endtab }}
@@ -615,29 +615,29 @@ A nested path update rebuilds the single-constructor spine (the chain of nested 
 
 ```text
 fn main() =
+  return 0 to v3971
   return 0 to v3972
-  return 0 to v3973
-  return Vec2(v3972, v3973) to v3976
+  return Vec2(v3971, v3972) to v3975
+  return 1 to v3973
   return 1 to v3974
-  return 1 to v3975
-  return Vec2(v3974, v3975) to v3977
-  return Line(v3976, v3977) to v3978
-  return v3978 to v3979
-  return v3979 to v3986
-  case v3986 of
-    Line(v3987, v3988) => return v3979 to v3980
-    case v3980 of
-      Line(v3981, _) => return v3981 to v3982
-    case v3982 of
-      Vec2(v3983, v3984) => return 9 to v3985
-      return Vec2(v3985, v3984) to v3989
-    return Line(v3989, v3988) to v3990
-  return v3990 to v3991
-  case v3991 of
-    Line(v3992, _) => return v3992 to v3993
-  case v3993 of
-    Vec2(v3994, _) => return v3994 to v3995
-  print(v3995) to v3996
+  return Vec2(v3973, v3974) to v3976
+  return Line(v3975, v3976) to v3977
+  return v3977 to v3978
+  return v3978 to v3985
+  case v3985 of
+    Line(v3986, v3987) => return v3978 to v3979
+    case v3979 of
+      Line(v3980, _) => return v3980 to v3981
+    case v3981 of
+      Vec2(v3982, v3983) => return 9 to v3984
+      return Vec2(v3984, v3983) to v3988
+    return Line(v3988, v3987) to v3989
+  return v3989 to v3990
+  case v3990 of
+    Line(v3991, _) => return v3991 to v3992
+  case v3992 of
+    Vec2(v3993, _) => return v3993 to v3994
+  print(v3994) to v3995
   newline
 ```
 
@@ -661,18 +661,18 @@ fn main() =
 
 ```text
 fn main() =
-  return Green to v3971
-  $derive.Show.Color(v3971) to v3972
-  print(v3972) to v3973
-  newline to v3974
+  return Green to v3970
+  $derive.Show.Color(v3970) to v3971
+  print(v3971) to v3972
+  newline to v3973
+  return Red to v3974
   return Red to v3975
-  return Red to v3976
-  $derive.Eq.Color(v3975, v3976) to v3977
-  if v3977 then
+  $derive.Eq.Color(v3974, v3975) to v3976
+  if v3976 then
     return "true"
   else
-    return "false" to v3978
-  print(v3978) to v3979
+    return "false" to v3977
+  print(v3977) to v3978
   newline
 ```
 
@@ -989,35 +989,35 @@ Take `tick` below. It asks for the current state, adds one, stores the answer an
 
 ```text
 fn tick() =
-  perform get() to v3998
-  return v3998 to v3999
-  return 1 to v4000
-  v3999 + v4000 to v4001
-  perform put(v4001) to v4002
-  return v3998
+  perform get() to v3996
+  return v3996 to v3997
+  return 1 to v3998
+  v3997 + v3998 to v3999
+  perform put(v3999) to v4000
+  return v3996
 
 fn counter() =
+  tick() to v4001
+  tick() to v4002
   tick() to v4003
-  tick() to v4004
-  tick() to v4005
   perform get()
 
-fn run_counter(v4006) =
+fn run_counter(v4004) =
   handle counter() with
-    get() resume v4009 => return thunk (lambda (v4010) -> return v4010 to v4014
-    return v4010 to v4012
-    return v4009 to v4011
-    (force v4011)(v4012) to v4013
-    (force v4013)(v4014))
-    put(v4015) resume v4016 => return thunk (lambda (v4017) -> return v4015 to v4021
-    return () to v4019
-    return v4016 to v4018
-    (force v4018)(v4019) to v4020
-    (force v4020)(v4021))
-    return v4007 => return thunk (lambda (v4008) -> return v4007) to v4022
-  return v4006 to v4024
-  return v4022 to v4023
-  (force v4023)(v4024)
+    get() resume v4007 => return thunk (lambda (v4008) -> return v4008 to v4012
+    return v4008 to v4010
+    return v4007 to v4009
+    (force v4009)(v4010) to v4011
+    (force v4011)(v4012))
+    put(v4013) resume v4014 => return thunk (lambda (v4015) -> return v4013 to v4019
+    return () to v4017
+    return v4014 to v4016
+    (force v4016)(v4017) to v4018
+    (force v4018)(v4019))
+    return v4005 => return thunk (lambda (v4006) -> return v4005) to v4020
+  return v4004 to v4022
+  return v4020 to v4021
+  (force v4021)(v4022)
 ```
 
 {{#endtab }}
@@ -1093,47 +1093,47 @@ Why can we pass `fib_iter` to a function that insists on a pure argument? Look f
 {{#tab name="Core" }}
 
 ```text
-fn fib_iter(v4016) =
-  return 0 to v4017
-  handle return 1 to v4018
-    handle return v4016 to v4028
-      return thunk (lambda () -> return () to v4019
-    perform get@a%2877@3509(v4019) to v4021
-    return () to v4020
-    perform get@b%2878@3514(v4020) to v4022
-    v4021 + v4022 to v4023
-    return () to v4024
-    perform get@b%2878@3514(v4024) to v4025
-    perform set@a%2877@3509(v4025) to v4026
-    return v4023 to v4027
-    perform set@b%2878@3514(v4027)) to v4029
-      repeat(v4028, v4029) to v4030
-      return () to v4031
-      perform get@a%2877@3509(v4031) with
-      get@b%2878@3514(v4034) resume v4035 => return thunk (lambda (v4036) -> return v4036 to v4040
-    return v4036 to v4038
+fn fib_iter(v4015) =
+  return 0 to v4016
+  handle return 1 to v4017
+    handle return v4015 to v4027
+      return thunk (lambda () -> return () to v4018
+    perform get@a%2876@3508(v4018) to v4020
+    return () to v4019
+    perform get@b%2877@3513(v4019) to v4021
+    v4020 + v4021 to v4022
+    return () to v4023
+    perform get@b%2877@3513(v4023) to v4024
+    perform set@a%2876@3508(v4024) to v4025
+    return v4022 to v4026
+    perform set@b%2877@3513(v4026)) to v4028
+      repeat(v4027, v4028) to v4029
+      return () to v4030
+      perform get@a%2876@3508(v4030) with
+      get@b%2877@3513(v4033) resume v4034 => return thunk (lambda (v4035) -> return v4035 to v4039
     return v4035 to v4037
-    (force v4037)(v4038) to v4039
-    (force v4039)(v4040))
-      set@b%2878@3514(v4041) resume v4042 => return thunk (lambda (v4043) -> return v4041 to v4047
-    return () to v4045
-    return v4042 to v4044
-    (force v4044)(v4045) to v4046
-    (force v4046)(v4047))
-      return v4032 => return thunk (lambda (v4033) -> return v4032) to v4048
-    (force v4048)(v4018) with
-    get@a%2877@3509(v4051) resume v4052 => return thunk (lambda (v4053) -> return v4053 to v4057
-    return v4053 to v4055
+    return v4034 to v4036
+    (force v4036)(v4037) to v4038
+    (force v4038)(v4039))
+      set@b%2877@3513(v4040) resume v4041 => return thunk (lambda (v4042) -> return v4040 to v4046
+    return () to v4044
+    return v4041 to v4043
+    (force v4043)(v4044) to v4045
+    (force v4045)(v4046))
+      return v4031 => return thunk (lambda (v4032) -> return v4031) to v4047
+    (force v4047)(v4017) with
+    get@a%2876@3508(v4050) resume v4051 => return thunk (lambda (v4052) -> return v4052 to v4056
     return v4052 to v4054
-    (force v4054)(v4055) to v4056
-    (force v4056)(v4057))
-    set@a%2877@3509(v4058) resume v4059 => return thunk (lambda (v4060) -> return v4058 to v4064
-    return () to v4062
-    return v4059 to v4061
-    (force v4061)(v4062) to v4063
-    (force v4063)(v4064))
-    return v4049 => return thunk (lambda (v4050) -> return v4049) to v4065
-  (force v4065)(v4017)
+    return v4051 to v4053
+    (force v4053)(v4054) to v4055
+    (force v4055)(v4056))
+    set@a%2876@3508(v4057) resume v4058 => return thunk (lambda (v4059) -> return v4057 to v4063
+    return () to v4061
+    return v4058 to v4060
+    (force v4060)(v4061) to v4062
+    (force v4062)(v4063))
+    return v4048 => return thunk (lambda (v4049) -> return v4048) to v4064
+  (force v4064)(v4016)
 ```
 
 {{#endtab }}
@@ -1264,11 +1264,11 @@ The shortest interesting trip through the emitter is probably `unwrap`. Here are
 {{#tab name="Core" }}
 
 ```text
-fn unwrap(v3971) =
-  return v3971 to v3972
-  case v3972 of
+fn unwrap(v3970) =
+  return v3970 to v3971
+  case v3971 of
     Non() => return 0
-    Som(v3974) => return v3974
+    Som(v3973) => return v3973
 ```
 
 {{#endtab }}
@@ -1324,20 +1324,20 @@ Start at `entry`. The load at byte offset 8 reads the constructor tag. For `Non`
 {{#tab name="Core" }}
 
 ```text
-fn sumto(v3971, v3972) =
-  return v3971 to v3973
-  return 0 to v3974
-  v3973 == v3974 to v3975
-  if v3975 then
-    return v3972
+fn sumto(v3970, v3971) =
+  return v3970 to v3972
+  return 0 to v3973
+  v3972 == v3973 to v3974
+  if v3974 then
+    return v3971
   else
-    return v3971 to v3976
-    return 1 to v3977
-    v3976 - v3977 to v3980
-    return v3972 to v3978
-    return v3971 to v3979
-    v3978 + v3979 to v3981
-    sumto(v3980, v3981)
+    return v3970 to v3975
+    return 1 to v3976
+    v3975 - v3976 to v3979
+    return v3971 to v3977
+    return v3970 to v3978
+    v3977 + v3978 to v3980
+    sumto(v3979, v3980)
 ```
 
 {{#endtab }}
@@ -1359,10 +1359,10 @@ fn sumto(v3971, v3972) =
 {{#tab name="Core" }}
 
 ```text
-fn adder(v3971) =
-  return thunk (lambda (v3972) -> return v3971 to v3973
-    return v3972 to v3974
-    v3973 + v3974)
+fn adder(v3970) =
+  return thunk (lambda (v3971) -> return v3970 to v3972
+    return v3971 to v3973
+    v3972 + v3973)
 ```
 
 {{#endtab }}
@@ -1384,16 +1384,16 @@ fn adder(v3971) =
 {{#tab name="Core" }}
 
 ```text
-fn bump(v4033) =
-  return v4033 to v4034
-  case v4034 of
+fn bump(v4032) =
+  return v4032 to v4033
+  case v4033 of
     Nil() => return Nil
-    Cons(v4037, v4038) => return v4037 to v4039
-    return 1 to v4040
-    v4039 + v4040 to v4042
-    return v4038 to v4041
-    bump(v4041) to v4043
-    return Cons(v4042, v4043)
+    Cons(v4036, v4037) => return v4036 to v4038
+    return 1 to v4039
+    v4038 + v4039 to v4041
+    return v4037 to v4040
+    bump(v4040) to v4042
+    return Cons(v4041, v4042)
 ```
 
 {{#endtab }}

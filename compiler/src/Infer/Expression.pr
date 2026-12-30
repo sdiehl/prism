@@ -281,6 +281,13 @@ fn fixed_types(value : Sp(Expr), ty : VTy, env : List(EnvEntry)) : List(VTy) =
   else
     [ty]
 
+fn capture_value(
+  value : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : (VTy, List(Evidence)) ! {Infer} =
+  run_writer(\() -> synth_expr(value, ambient, scope))
+
 -- A local function stays monomorphic in a variable that a class goal still
 -- mentions. The goal is answered where a later use grounds the variable, or
 -- by the enclosing declaration's own assumptions.
@@ -291,7 +298,7 @@ fn bound_value(
 ) : (VTy, List(VTy)) ! {Infer} =
   match value.node of
     ELam(_, _) | ETuple(_) | EUnboxedTuple(_) | EList(_) | EAnn(_, _) =>
-      let (ty, log) = run_writer(\() -> synth_expr(value, ambient, scope))
+      let (ty, log) = capture_value(value, ambient, scope)
       tells(log)
       (ty, concat_map(goal_types, log))
     _ => (synth_expr(value, ambient, scope), [])

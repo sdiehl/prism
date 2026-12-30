@@ -115,7 +115,7 @@ fn dispatch_body(c, fs : List(Lifted)) =
   let tag = cell_tag(c, param(0))
   let cases = dispatch_cases(fs, \(key) -> word(closure_tag(c, key)))
   finish(Switch(tag, "invalid", cases))
-  dispatch_arms(fs, start_block, param, \(x, i) -> cell_field(c, x, i)) fn(name, xs)
+  dispatch_arms(fs, \(l) -> start_block(l), \(i) -> param(i), \(x, i) -> cell_field(c, x, i)) fn(name, xs)
     ret(helper(name, xs))
   start_block("invalid")
   invoke_name(c, apply_error_symbol, [])

@@ -465,7 +465,7 @@ fn dispatcher(c : Context, table : Dispatch, n : Int) : Function ! {Refusal} =
 fn dispatch_body(c, fs, n, cases) =
   function(apply_symbol(n), n + 1) fn
     close(Switch(cell_tag(c, param(0)), "invalid", cases))
-    dispatch_arms(fs, \(l) -> open(l), param, \(x, i) -> cell_field(c, x, i)) fn(name, xs)
+    dispatch_arms(fs, \(l) -> open(l), \(i) -> param(i), \(x, i) -> cell_field(c, x, i)) fn(name, xs)
       close(TailCall(MayTail, name, xs))
     open("invalid")
     runtime(c, apply_error_symbol, [])

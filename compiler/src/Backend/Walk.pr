@@ -197,7 +197,13 @@ pub fn emit_body(c : Emitter(v, e), name, params, values, body) : Unit ! { | e} 
   ()
 
 -- | A dispatcher passes borrowed captures before its explicit arguments.
-pub fn dispatch_arms(fs : List(Lifted), start, param, field, send) =
+pub fn dispatch_arms(
+  fs : List(Lifted),
+  start : (String) -> Unit ! {| e},
+  param : (Int) -> v ! {| e},
+  field : (v, Int) -> v ! {| e},
+  send : (String, List(v)) -> Unit ! {| e}
+) : Unit ! { | e} =
   match fs of
     [] => ()
     f :: rest =>
