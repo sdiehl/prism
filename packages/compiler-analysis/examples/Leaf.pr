@@ -1,0 +1,16 @@
+-- | Payload π loses its spare field when shrunk.
+pub type Shape = Large(Int, Int) | Small(Int) deriving (Eq, Show)
+
+-- | Reuse the input allocation when possible.
+pub fn shrink(x) =
+  println(1)
+  match x of
+    Large(a, _) => Small(a)
+    Small(a) => Small(a)
+
+let payload = 42
+
+let spare = 6
+
+-- | Supply the value shared by the test and main program.
+pub fn value() = shrink(Large(payload, spare))

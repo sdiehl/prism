@@ -1,12 +1,10 @@
 -- | Reuse the typed match matrix during checking, before an entry point or
 -- code generation is required. Only materialize layouts for inspected types.
 import Elaborate.Coverage (match_gap)
-import Elaborate.Types (layouts, core_type)
+import Elaborate.Types (coverage_layouts, coverage_roots, core_type)
 import Infer.HIR (checked_body, Term)
 import Syntax.Ast (..)
 import Data.List (map)
-import Data.Map (map_values, map_from_list)
-import Infer.Environment (CtorInfo)
 import Data.Foldable (any)
 import Reports.Problem (located)
 import Common.Refusal (Refusal, refuse)
@@ -50,16 +48,12 @@ fn relevant(expr : Sp(Expr)) =
     EMatch(_, _) | EMarker(_) => true
     _ => false
 
-fn distinct_ctors(cs : List(CtorInfo)) =
-  -- Aliases share a symbol. Local and prelude layouts may also share
-  -- a source spelling. Neither adds a variant to the pattern matrix.
-  let symbols =
-    map_values(map_from_list(map(\(c) -> ((c.parent, c.symbol), c), cs)))
-  map_values(map_from_list(map(\(c) -> ((c.parent, c.name), c), symbols)))
+-- | Only store a coverage receipt for a group with work to skip.
+pub fn needs_validation(info : Inferred) = any(\(n) -> relevant(fst(n)), info.nodes)
 
 -- | Validate the checked body using the same evidence as elaboration.
 pub fn validate_body(source : SourceDecl, info : Inferred, owner) =
-  if any(\(n) -> relevant(fst(n)), info.nodes) then
+  if needs_validation(info) then
     let body = checked_body(source, info)
-    let data = layouts([], distinct_ctors(source.ctors.ordered), [info])
+    let data = coverage_layouts(source.ctors, coverage_roots(info))
     inspect(body.body, data, owner)

@@ -26,12 +26,12 @@ def run(*cmd, **kw):
     return subprocess.run(cmd, check=True, timeout=600, stdout=subprocess.PIPE, **kw).stdout
 
 
-def build_tool(work):
+def build_tool(work, compiler=COMPILER):
     src = work / "src"
     stage(src)
     shutil.copyfile(HERE / "WhyAlloc.pr", src / "WhyAlloc.pr")
     exe = work / "observer"
-    run(COMPILER, src / "WhyAlloc.pr", "-o", exe)
+    run(compiler, "build", src / "WhyAlloc.pr", "-O0", "--backend-opt", "0", "-o", exe)
     return exe
 
 
@@ -90,12 +90,15 @@ def main():
     parser.add_argument("-o", "--out", required=True, type=Path)
     parser.add_argument("--backend", choices=("rust", "prism"), default="rust")
     parser.add_argument("--installed", type=Path, help="take lowered input from this installed Prism driver")
+    parser.add_argument("--ownership", type=Path, help="save the checked ownership body for external analysis")
     parser.add_argument("--store", type=Path, help="record a corresponding frozen definition from this store")
     parser.add_argument("--tool", type=Path, help="already built WhyAlloc client")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--arg", action="append", default=[])
     parser.add_argument("--opt", choices=("0", "2"), default="0")
     args = parser.parse_args()
+    if args.ownership and not args.installed:
+        parser.error("--ownership requires --installed")
     if args.store and not args.installed:
         parser.error("--store requires --installed")
     if args.installed and args.backend != "prism":
@@ -106,7 +109,7 @@ def main():
         libraries()
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
-        tool = args.tool or build_tool(work)
+        tool = args.tool or build_tool(work, args.installed or COMPILER)
         capture = work / "capture.json"
         if args.installed:
             installed = args.installed.absolute()
@@ -114,6 +117,8 @@ def main():
             capture.write_bytes(post)
             command = [tool, "installed", args.function, capture]
             compiler = installed.parent / "compiler"
+            if not compiler.is_file():
+                compiler = installed
         else:
             compiler = COMPILER
             post = run(COMPILER, "dump", "post-effect-json", args.source, "-O", "0")
@@ -134,7 +139,16 @@ def main():
             actual = json.loads(run(installed, "why-alloc", args.function, args.source, "-O", "0", "--json"))
             if actual["subject"] != result["subject"]:
                 raise RuntimeError("installed and instrumented ownership subjects differ")
-            result["frontend"] = digest((installed.parent / "frontend").read_bytes())
+            frontend = installed.parent / "frontend"
+            result["frontend"] = digest((frontend if frontend.is_file() else installed).read_bytes())
+            if args.ownership:
+                # Pin the producer identities as reported by the installed driver.
+                # The benchmark's own provenance uses a different digest format.
+                facts = (n["fact"] for n in actual["evidence"]["nodes"])
+                inputs = {f["kind"]: f["value"] for f in facts if isinstance(f, dict)}
+                result["build"] = {k: inputs[k] for k in
+                                   ("compiler", "frontend", "host", "flags", "source", "lowered")}
+                args.ownership.write_bytes(run(tool, "ownership", args.function, capture))
         if args.store:
             entry = json.loads(run(installed, "store", args.store, args.function, "--json"))
             result["definition"] = entry["address"]

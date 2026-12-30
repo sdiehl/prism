@@ -1,0 +1,13 @@
+class Grow(a)
+  grow : (a) -> Int
+
+instance growInt : Grow(Int)
+  fn grow(n) =
+    if n == 0 then
+      0
+    else
+      1 + grow(n - 1)
+
+fn f(x : Int) : Int @ bounded_stack = grow(x)
+
+fn main() = println(f(100000000))

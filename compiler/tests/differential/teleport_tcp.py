@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from backends import BUILD_SECONDS, HOST, ROOT, ROUTES
 
-FIXTURE = ROOT.parent / "prism/examples/fixtures/net/teleport_tcp.pr"
+FIXTURE = ROOT.parent / "examples/fixtures/net/teleport_tcp.pr"
 COMPOUND = ROOT / "tests/machine/cases/CompoundTeleport.pr"
 TIMEOUT = 15
 ENV = dict(os.environ, PRISM_CHECK_LEAKS="1")

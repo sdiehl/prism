@@ -1,0 +1,3 @@
+fn main() =
+  remove_file("missing")
+  remove_file("locked")

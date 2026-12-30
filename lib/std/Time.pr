@@ -465,7 +465,7 @@ fn char_is(s : String, i : Int, c : Int) : Bool @ bounded_stack =
 -- or truncating to nanosecond precision. Returns the nanoseconds and the index
 -- just past the fraction.
 fn parse_frac(s : String, i : Int) : (Int, Int) =
-  if char_is(s, i, 46) then
+  if (char_is(s, i, 46) && i + 1 < str_len(s) && is_digit(char_at(s, i + 1))) then
     frac_go(s, i + 1, 0, 0)
   else
     (0, i)
@@ -501,7 +501,7 @@ fn parse_zone(s : String, i : Int) : Option(Int) =
       && i + 6 == str_len(s)
       && char_is(s, i + 3, 58)) then
     match (digits(s, i + 1, 2), digits(s, i + 4, 2)) of
-      (Some(oh), Some(om)) =>
+      (Some(oh), Some(om)) if oh < 24 && om < 60 =>
         let mag = oh * secs_per_hour() + om * secs_per_min()
         if char_is(s, i, 43) then
           Some(mag)

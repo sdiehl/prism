@@ -80,7 +80,11 @@ pub fn name_report(flags : List(String), text) =
   let project = attempt(\() -> artifacts(text))?
   let library = filter_map(known, ambient())
   let names = map_from_list(library)
-  let hashes = map_from_list(map(\(p) -> (snd(p), fst(p)), library))
+  -- Names survive signature migration. Historical body hashes do not.
+  let hashes =
+    match project.library of
+      None => map_from_list(map(\(p) -> (snd(p), fst(p)), library))
+      Some(_) => map_empty
   let visit = \(state, a) -> visit_in(flags, names, hashes, state, a)
   let (_, findings) = foldl(visit, (map_empty, []), project.definitions)
   let _shown = map(\(p) -> eprintln("warning: {snd(p)}"), findings)

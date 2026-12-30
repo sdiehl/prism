@@ -189,7 +189,8 @@ fn fill_from(
 ) : FloatBuf @ bounded_stack =
   match xs of
     [] => b
-    x :: rest => fill_from(tbuf_set(b, i, x), i + 1, rest)
+    x :: rest if i < tbuf_len(b) => fill_from(tbuf_set(b, i, x), i + 1, rest)
+    _ => b
 
 -- | A row-major tensor of the given shape filled from a flat list of values.
 -- Extra list elements past the shape's size are ignored; missing ones stay 0.

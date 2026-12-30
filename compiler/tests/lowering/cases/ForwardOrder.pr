@@ -1,0 +1,28 @@
+import Data.Map (map_lookup_default, map_from_list)
+
+instance reversed : Ord(String)
+  fn cmp(a, b) = str_cmp(b, a)
+
+canonical Ord(String) = ordStr
+
+fn lookup_or(key : k, fallback : v, xs : Map(k, v)) : v given Ord(k) =
+  map_lookup_default(key, fallback, xs)
+
+fn first(key : String, xs : Map(String, Int)) = lookup_or(key, 0, xs)
+
+fn second(key : String, xs : Map(String, String)) = lookup_or(key, "miss", xs)
+
+fn descending(key : String, xs : Map(String, Int)) =
+  lookup_or(key, 0, xs, using reversed)
+
+fn from_pairs(xs : List((String, Int))) = map_from_list(xs)
+
+fn main() =
+  let middle = 2
+  let last_value = 3
+  let pairs = [("b", middle), ("a", 1), ("c", last_value)]
+  let xs = from_pairs(pairs)
+  println(first("a", xs))
+  println(first("d", xs))
+  println(second("c", map_from_list([("a", "left"), ("c", "right")])))
+  println(descending("c", map_from_list(pairs, using reversed)))

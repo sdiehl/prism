@@ -30,7 +30,8 @@ class Successor(unittest.TestCase):
             for file in ("prism.pr", "prism.lock", "prism-version", "compiler-version"):
                 shutil.copyfile(ROOT / file, root / file)
             with patch.object(seed, "ROOT", root), patch.object(successor, "ROOT", root):
-                for file in ("vendor/seed.tar.gz", "vendor/int_to_float.inc", "prism.lock", "prism-version", "compiler-version"):
+                for file in ("vendor/release/seed.tar.gz", "vendor/release/prism.lock",
+                             "vendor/seed.tar.gz", "vendor/int_to_float.inc", "prism.lock", "prism-version", "compiler-version"):
                     path = root / file
                     original = path.read_bytes()
                     path.write_bytes(b"changed")
@@ -38,6 +39,26 @@ class Successor(unittest.TestCase):
                         successor.stamp(root / "Stage0.pr")
                     self.assertFalse((root / "Stage0.pr").exists())
                     path.write_bytes(original)
+
+    def test_promoted_lock_survives_split_tool_install(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project, image = base / "project", base / "image"
+            (project / "src").mkdir(parents=True)
+            (image / "bin").mkdir(parents=True)
+            successor.stamp(project / "src/Stage0.pr")
+            shutil.copyfile(ROOT / "prism.lock", project / "prism.lock")
+            with patch.object(successor, "libraries"), patch.object(successor.subprocess, "run"):
+                receipt = successor.pinned_resources(image, project)
+                successor.install_tools(image, project / "src", {})
+            installed = (image / "lib/compiler.lock").read_bytes()
+            self.assertEqual(installed, seed.release_file("prism.lock").read())
+            self.assertNotEqual(installed, (project / "prism.lock").read_bytes())
+            self.assertEqual(receipt["abi"], seed.RELEASE_ROOT)
+            self.assertEqual(seed.sha256(installed).hexdigest(), receipt["lock"])
+            semantic_prelude.require_library(image / "lib", release=True)
+            with self.assertRaises(ValueError):
+                semantic_prelude.require_library(image / "lib")
 
     def test_library_identity_rejects_a_body_change(self):
         with TemporaryDirectory() as folder:

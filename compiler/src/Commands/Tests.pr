@@ -1,0 +1,135 @@
+import Cli (arg_str_default, opt_str, opt_int, switch, build2, build3, build4)
+import Tool.TestControl (Controls)
+import Tool.Tests (run_tests, TestOptions)
+import Driver.Policy (Policy)
+import Commands.Arguments (leaf, settings, tuple4)
+import Commands.Watch (watchable)
+
+-- | Arguments for tests commands.
+pub type TestsRequest = TestFiles(String, Int, Result(Policy, String), TestOptions)
+
+let default_timeout_ms = 10000
+
+let max_timeout_seconds = 86400
+
+let milliseconds_per_second = 1000
+
+let default_test_steps = 10000000
+
+fn test_settings(filters) =
+  \(reporting) -> \(controls) -> \(batching) -> test_options(filters, reporting, controls, batching)
+
+fn test_request(path) =
+  \(limit) -> \(opts) -> \(flags) -> TestFiles(path, limit, opts, flags)
+
+fn test_options(filters, reporting, controls, batching) =
+  let (size, files, reuse) = batching
+  let (f, e, l, n) = filters
+  let (fmt, v, j, r) = reporting
+  TestOptions {
+    needle = f,
+    exact = e,
+    listing = l,
+    compile_only = n,
+    output = fmt,
+    verbose = v,
+    junit = j,
+    require_tests = r,
+    control = controls,
+    batch_size = size,
+    files_from = files,
+    reuse = reuse
+  }
+
+-- | Parse test command.
+pub fn test_command(lift, extra, level, general) =
+  let root = arg_str_default(
+      "PATH",
+      "Test file or directory (default src and tests)",
+      "",
+    )
+  let limit = build2(
+      \(ms) -> \(secs) -> if secs == -1 then ms elif secs < 1 || secs > max_timeout_seconds then 0 else secs * milliseconds_per_second,
+      opt_int("timeout-ms", "", "MS", "Per-test deadline", default_timeout_ms),
+      opt_int("timeout", "", "SECONDS", "Per-test timeout in seconds", -1),
+    )
+  let filters = build4(
+      tuple4,
+      arg_str_default("FILTER", "Substring of a logical test ID", ""),
+      switch("exact", "", "Match a complete logical test ID"),
+      switch("list", "", "List selected tests without compiling"),
+      switch("no-run", "", "Compile without running"),
+    )
+  let reporting = build4(
+      tuple4,
+      opt_str("format", "", "FMT", "human or json", "human"),
+      switch("show-output", "", "Show output for successful tests"),
+      opt_str("junit", "", "PATH", "Write JUnit XML", ""),
+      switch("fail-if-no-tests", "", "Fail for an empty selection"),
+    )
+  let controls =
+    build2(\(tag) -> \(values) ->
+      let (seed, index, path, steps) = values in
+      Controls { tags = if tag == "" then extra else tag :: extra, seed = seed, index = index, path = path, steps = steps }, opt_str("tag", "", "TAG", "Select any matching tag (repeatable)", ""), build4(
+        tuple4,
+        opt_str("seed", "", "U64", "Property seed", ""),
+        opt_str("case", "", "INDEX", "Zero-based property case", ""),
+        opt_str(
+            "shrink-path",
+            "",
+            "PATH",
+            "Replay root or dotted child indices",
+            "",
+          ),
+        opt_int(
+            "max-steps",
+            "",
+            "N",
+            "Native function and branch budget per test",
+            default_test_steps,
+          ),
+      ))
+  let tests = build4(
+      test_request,
+      root,
+      limit,
+      settings(level, general, "0"),
+      build4(
+          test_settings,
+          filters,
+          reporting,
+          controls,
+          build3(
+              \(n) -> \(f) -> \(cache) -> (n, f, cache),
+              opt_int(
+                  "batch-size",
+                  "",
+                  "N",
+                  "Compile up to N test modules together",
+                  1,
+                ),
+              opt_str(
+                  "files-from",
+                  "",
+                  "FILE",
+                  "Read project test paths, one per line",
+                  "",
+                ),
+              opt_str(
+                  "reuse-tests",
+                  "",
+                  "DIR",
+                  "Reuse test executables in a private directory",
+                  "",
+                ),
+            ),
+        ),
+    )
+  leaf(lift, "test", "Run native tests", watchable(tests))
+
+-- | Run a parsed tests command.
+pub fn execute_tests(request : TestsRequest) =
+  match request of
+    TestFiles(path, limit, opts, flags) =>
+      let chosen = opts?
+      run_tests(path, limit, chosen, flags)

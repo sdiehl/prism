@@ -1,6 +1,0 @@
-fn main() =
-  return 5 to t@45
-  inc(t@45) to t@46
-  double(t@46) to t@47
-  print t@47 to t@48
-  print_nl

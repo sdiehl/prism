@@ -1,0 +1,151 @@
+import Cli (arg_str, opt_str, switch, build2, build3, build4)
+import Tool.Evidence (evidence, packet, field)
+import Tool.Explain (allocation, effect_report, slower)
+import Data.List (append)
+import Json (JStr, JObj, encode)
+import Driver.ReuseReport (reuse_report)
+import Tool.Check (explain_check)
+import Driver.Request (SitesOutput, RebuildReason)
+import Driver.Worker (artifact_at, effect_artifact)
+import Driver.Policy (Policy)
+import Commands.Arguments (leaf)
+import Commands.Context (diagnose)
+
+-- | Arguments for trace commands.
+pub type TraceRequest
+  = WhyEffect(String, String, String, Bool)
+  | WhyAlloc(String, String, Result(Policy, String), (String, Bool))
+  | WhySlower(String, (String, String), (String, String), Bool)
+  | WhyRebuild(String, Bool, String)
+
+fn effect_request(n) = \(e) -> \(f) -> \(j) -> WhyEffect(n, e, f, j)
+
+fn alloc_request(n) =
+  \(f) -> \(o) -> \(alloc_flags) -> WhyAlloc(n, f, o, alloc_flags)
+
+fn slow_request(n) = \(fs) -> \(roots) -> \(j) -> WhySlower(n, fs, roots, j)
+
+fn why_alloc(name, source, selection : Result(Policy, String), alloc_flags) =
+  let opts = selection?
+  diagnose(source) fn(worker, lib, entry, roots)
+    let mode = SitesOutput(opts.general)
+    let report = artifact_at(worker, mode, entry, (lib, roots), opts.level)?
+    allocation(name, entry, report, opts, alloc_flags)
+
+-- | Parse effect command.
+pub fn effect_command(lift, function, file, json) =
+  leaf(
+      lift,
+      "why-effect",
+      "Trace a checked effect through calls and handlers",
+      build4(
+          effect_request,
+          function,
+          arg_str("EFFECT", "Effect label"),
+          file,
+          json,
+        ),
+    )
+
+-- | Parse alloc command.
+pub fn alloc_command(lift, function, file, selection, json) =
+  leaf(
+      lift,
+      "why-alloc",
+      "Explain reuse in verified ownership output",
+      build4(
+          alloc_request,
+          function,
+          file,
+          selection,
+          build2(
+              \(p) -> \(j) -> (p, j),
+              opt_str("profile", "", "FILE", "Optional site measurements", ""),
+              json,
+            ),
+        ),
+    )
+
+-- | Parse slower command.
+pub fn slower_command(lift, function, json) =
+  leaf(
+      lift,
+      "why-slower",
+      "Compare profiles with matching runtime and output",
+      build4(
+          slow_request,
+          function,
+          build2(
+              \(b) -> \(a) -> (a, b),
+              arg_str("PROFILE", "Current profile"),
+              opt_str("against", "", "FILE", "Baseline profile", ""),
+            ),
+          build2(
+              \(a) -> \(b) -> (a, b),
+              opt_str(
+                  "baseline-store",
+                  "",
+                  "ROOT",
+                  "Frozen baseline store",
+                  "",
+                ),
+              opt_str("current-store", "", "ROOT", "Frozen current store", ""),
+            ),
+          json,
+        ),
+    )
+
+-- | Parse rebuild command.
+pub fn rebuild_command(lift, file) =
+  leaf(
+      lift,
+      "why-rebuild",
+      "Compare current sources with the last successful check",
+      build3(
+          \(s) -> \(j) -> \(dir) -> WhyRebuild(s, j, dir),
+          file,
+          switch("json", "", "Emit JSON"),
+          opt_str(
+              "reuse-core",
+              "",
+              "DIR",
+              "Include the last checked import decisions and snapshot sizes",
+              "",
+            ),
+        ),
+    )
+
+-- | Run a parsed trace command.
+pub fn execute_trace(request : TraceRequest) =
+  match request of
+    WhyEffect(name, label, source, json) =>
+      diagnose(source) fn(worker, lib, entry, roots)
+        let text = effect_artifact(worker, (name, label), entry, lib, roots)?
+        effect_report(entry, text, json)
+    WhyAlloc(name, source, selection, alloc_flags) =>
+      why_alloc(name, source, selection, alloc_flags)
+    WhySlower(name, files, roots, json) =>
+      let answer = slower(name, files, roots, json)?
+      println(answer)
+      Ok(())
+    WhyRebuild(source, json, dir) =>
+      let mode = RebuildReason(json)
+      diagnose(source) fn(worker, lib, entry, roots)
+        let answer = explain_check(worker, mode, entry, lib, roots)?
+        let extra =
+          if dir == "" then
+            []
+          else
+            [("checked_imports", reuse_report(dir, entry))]
+        if json then
+          let saved = packet(answer)?
+          let JObj(fields) = saved else Err("invalid check report")
+          let doc = JObj(append(extra, fields))
+          evidence(doc, entry, JStr("check"), [
+              ("previous", field(doc, "previous")),
+              ("current", field(doc, "current")),
+            ])
+        elif dir /= "" then
+          Ok("{answer}\n{encode(JObj(extra))}")
+        else
+          Ok(answer)

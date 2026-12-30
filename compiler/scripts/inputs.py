@@ -77,7 +77,14 @@ def regenerate(driver, source, out, *, independent=False):
         env = environment(work, link_tools(work))
         del env["PRISM_FRONTEND"]
         env["PRISM_CC"] = str(Path(shutil.which(CC)).absolute())
-        frontend = driver.with_name("frontend")
+        with driver.open("rb") as executable:
+            split = executable.read(2) == b"#!"
+        if split:
+            frontend = driver.with_name("frontend")
+        else:
+            frontend = work / "bin/frontend"
+            frontend.parent.mkdir()
+            frontend.symlink_to(driver.resolve())
         with (out / "library.schemes").open("wb") as stream:
             subprocess.run([frontend, "schemes", "--lib", tree / "lib", "Library.pr"],
                            stdout=stream, check=True, cwd=work, env=env)
@@ -127,12 +134,30 @@ def stage_native(out, project, image):
         raise ValueError("incomplete compiler dependencies")
     (project / "prism.pr").write_text(manifest)
     shutil.copyfile(out / "prism.lock", project / "prism.lock")
+    shutil.copyfile(out / "prism.lock", image / "lib/compiler.lock")
     for name in ("library.abi", "library.index", "library.migration"):
         shutil.copyfile(out / name, image / name)
     return dict(library=schema, abi=root, packages=hashes,
                 migration=sha256(expected.encode()).hexdigest(),
                 lock=sha256((out / "prism.lock").read_bytes()).hexdigest(),
                 seed=sha256((out / "seed.tar.gz").read_bytes()).hexdigest())
+
+
+def verify_release(out):
+    """Match the shipped source closure without depending on the gzip version."""
+    for name in seed.RELEASE:
+        pinned = seed.release_file(name).read()
+        generated = (out / name).read_bytes()
+        if name == "seed.tar.gz":
+            pinned, generated = gzip.decompress(pinned), gzip.decompress(generated)
+        if generated != pinned:
+            raise ValueError(f"release input differs: {name}")
+    pin = (seed.ROOT / "src/Semantic/Pin.pr").read_text()
+    if any(f'"{key}"' not in pin for key in (seed.RELEASE_ROOT, (out / "pin").read_text())):
+        raise ValueError("release pin differs")
+    rows = (out / "library.migration").read_text().splitlines()[1:]
+    if not rows or any(not row.endswith("\tsame-scheme") for row in rows):
+        raise ValueError("implicit signatures require migration")
 
 
 def verify(out):
@@ -156,9 +181,12 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
+    mode.add_argument("--check-release", action="store_true")
     mode.add_argument("--independent", action="store_true",
                       help="use the checked source closure instead of the historical v2 ABI")
     args = parser.parse_args()
-    regenerate(args.driver.resolve(), args.source.resolve(), args.output.resolve(), independent=args.independent)
+    regenerate(args.driver.resolve(), args.source.resolve(), args.output.resolve(), independent=args.independent or args.check_release)
+    if args.check_release:
+        verify_release(args.output)
     if args.check:
         verify(args.output)

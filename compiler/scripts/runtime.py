@@ -21,6 +21,14 @@ CROSS = {
 }
 
 
+def stage_units(root):
+    """Keep the integer projection in the same translation unit as the limb code."""
+    sources = ROOT / "src/Runtime"
+    (root / "prism_int.c").rename(root / "prism_int.inc")
+    shutil.copyfile(sources / "int_word.c", root / "prism_int.c")
+    shutil.copyfile(sources / "prism_mobile.c", root / "prism_mobile.c")
+
+
 def libraries(dest=RUNTIME, *, source=None, cc=(CC,), system=sys.platform):
     shim = None
     dest.mkdir(parents=True, exist_ok=True)
@@ -28,7 +36,7 @@ def libraries(dest=RUNTIME, *, source=None, cc=(CC,), system=sys.platform):
         work = Path(tmp)
         root = work / "runtime"
         if source is None:
-            seed.sources("runtime", root)
+            seed.sources("runtime", root, release=True)
         else:
             shutil.copytree(source, root)
             shim = seed.adapt_runtime(root)
@@ -48,7 +56,7 @@ def libraries(dest=RUNTIME, *, source=None, cc=(CC,), system=sys.platform):
             lib.replace(dest / name)
             return objects
 
-        shutil.copyfile(ROOT / "src/Runtime/prism_mobile.c", root / "prism_mobile.c")
+        stage_units(root)
         editor = seed.editor_sources()
         units = [*root.glob("prism_*.c"), ROOT / "src/Runtime/prism_terminal.c",
                  editor / "linenoise.c"]
@@ -87,8 +95,6 @@ def cross_libraries(runtime, triple):
 
 def install_tools(image, source, env):
     """Install the POSIX store adapter and build the REPL with the new compiler."""
-    lock = Path(source).parent / "prism.lock"
-    shutil.copyfile(lock if lock.exists() else ROOT / "prism.lock", image / "lib/compiler.lock")
     subprocess.run([CC, "-Os", ROOT / "src/Runtime/store_host.c",
                     "-o", image / "bin/store-host"], check=True)
     terminal = ROOT / "terminal"

@@ -22,7 +22,8 @@ pub fn packet(text) =
     Ok(JObj(fields)) => Ok(JObj(fields))
     _ => Err("expected an evidence object")
 
-fn digest_of(file) =
+-- | Read the exact binary identity, leaving unavailable inputs explicit.
+pub fn digest_of(file) =
   if file /= "" && file_exists(file) then
     JStr(bytes_hash(read_bytes(file)))
   else

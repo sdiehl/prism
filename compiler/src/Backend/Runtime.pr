@@ -7,9 +7,10 @@ import LLVM.IR (..)
 import LLVM.Builder (..)
 import LLVM.Intrinsic (..)
 import LLVM.Vector (fcmp)
-import Backend.ABI (Context, word, invoke_name)
+import Backend.ABI (Context, word, words, invoke_name)
+import Runtime.ABI (int_word_symbol, int_compare_symbol)
 import Runtime.Primitive (
-  select_primitive, CallWords, CallSmall, CallDouble, RandomWord, CountWord,
+  select_primitive, CallWords, CallInt, CallDouble, RandomWord, CountWord,
   NegDouble, ToInteger, TowardZero, Downward, Upward, MathFunction, Unsupported
 )
 import Data.List (map, zip_with)
@@ -52,7 +53,30 @@ fn word_guard(c, name) =
     )
 
 -- | Keep one inlinable guard per runtime operation in the module.
-pub fn rc_guards(c) = [word_guard(c, retain_name), word_guard(c, release_name)]
+pub fn runtime_guards(c) =
+  [word_guard(c, retain_name), word_guard(c, release_name), int_guard(c)]
+
+-- Keep immediate indexes as a shift. Only promoted integers need a call.
+fn int_guard(c) =
+  or_reject(
+      define_with(
+          guarded(int_word_symbol),
+          Internal,
+          words(1),
+          [AlwaysInline],
+          \() -> int_body(c),
+        ),
+    )
+
+fn int_body(c) =
+  let x = param(0)
+  branch(icmp(INe, build(Binary(And, x, word(1))), word(0)), "small", "big")
+  start_block("small")
+  ret(build(Binary(AShr, x, word(1))))
+  start_block("big")
+  ret(invoke_name(c, int_word_symbol, [x]))
+
+fn int_word(x) = call(words(1), Global(guarded(int_word_symbol)), [x])
 
 let tag_modulus = 2
 
@@ -144,7 +168,7 @@ fn int_op(c, op, x, y) =
   elif op == "Rem" then
     invoke_name(c, "prism_rt_int_rem", args)
   else
-    let order = invoke_name(c, "prism_rt_int_cmp", args)
+    let order = invoke_name(c, int_compare_symbol, args)
     let b = icmp(predicate(op), order, word(0))
     retag(build(Convert(ZExt, b, i64)))
 
@@ -174,8 +198,7 @@ pub fn primitive(c : Context, op : String, xs : List(Value)) : Value ! {Build} =
   let result =
     match step of
       CallWords(name, args) => invoke_name(c, name, args)
-      CallSmall(name, n) =>
-        invoke_name(c, name, [build(Binary(AShr, n, word(1)))])
+      CallInt(name, n) => invoke_name(c, name, [int_word(n)])
       CallDouble(name, n) =>
         invoke_name(c, name, [invoke_name(c, "prism_unbox", [n])])
       RandomWord => retag(invoke_name(c, "prism_prim_rand", []))
@@ -206,7 +229,7 @@ pub fn primitive(c : Context, op : String, xs : List(Value)) : Value ! {Build} =
 fn adapt(c, mode, x) =
   match mode of
     PassWord => x
-    Untag => build(Binary(AShr, x, word(1)))
+    Untag => int_word(x)
     Unbox => invoke_name(c, "prism_unbox", [x])
 
 fn invoke_builtin(c, spec : Builtin, xs, owned) =

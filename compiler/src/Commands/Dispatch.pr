@@ -1,0 +1,251 @@
+import Tool.BuildReport (explain_build)
+import Cli (Command, Tree, arg_str, arg_str_default, opt_str, switch, build2)
+import Tool.Global (Globals)
+import Tool.GlobalReport (pass_report, name_report, needs_names)
+import Json (JArr, decode)
+import Data.Foldable (all, elem)
+import Commands.Watch (repeat_command)
+import Driver.Source (frontend)
+import Driver.Request (At, PlanOutput, DiagnosticsRequest)
+import Driver.Policy (Policy, policy, Standard, uncached_build)
+import Commands.Arguments (settings)
+import Commands.Context (warning_diagnostic, bundle)
+import Commands.Build (
+  BuildRequest, Build, Dump, build_command, dump_command, clean_command,
+  execute_build
+)
+import Commands.Store (StoreRequest, store_commands, execute_store)
+import Commands.Patch (PatchRequest, patch_commands, execute_patch)
+import Commands.Packages (
+  PackagesRequest, config_commands, package_commands, execute_packages
+)
+import Commands.Check (
+  CheckRequest, Check, Holes, Licenses, verify_command, synthesis_command,
+  check_command, search_command, execute_check
+)
+import Commands.Tests (TestsRequest, TestFiles, test_command, execute_tests)
+import Commands.Bootstrap (
+  BootstrapRequest, bootstrap_command, execute_bootstrap
+)
+import Commands.Run (
+  RunRequest, RunProgram, run_command, exec_command, execute_run
+)
+import Commands.Tools (
+  ToolsRequest, explain_command, format_command, lint_command, docs_command,
+  report_command, repl_command, execute_tools
+)
+import Commands.Index (IndexRequest, diff_command, index_command, execute_index)
+import Commands.Lineage (
+  LineageRequest, lineage_commands, output_command, execute_lineage
+)
+import Commands.Trace (
+  TraceRequest, effect_command, alloc_command, slower_command, rebuild_command,
+  execute_trace
+)
+
+type Request
+  = Watched(Request)
+  | BuildAction(BuildRequest)
+  | StoreAction(StoreRequest)
+  | PatchAction(PatchRequest)
+  | PackagesAction(PackagesRequest)
+  | CheckAction(CheckRequest)
+  | TestsAction(TestsRequest)
+  | BootstrapAction(BootstrapRequest)
+  | RunAction(RunRequest)
+  | ToolsAction(ToolsRequest)
+  | IndexAction(IndexRequest)
+  | LineageAction(LineageRequest)
+  | TraceAction(TraceRequest)
+
+fn watching(lift) =
+  \(pair) ->
+    let (request, watch) = pair in
+    let action = lift(request) in
+    if watch then Watched(action) else action
+
+-- | Register command groups in public help order.
+pub fn options(extra) =
+  let file = arg_str_default(
+      "FILE",
+      "Prism entry file or package directory (default the package here, else src/Main.pr)",
+      "",
+    )
+  let level = opt_str(
+      "opt",
+      "O",
+      "LEVEL",
+      "Core optimization (0 raw, 1 simplify, 2 full)",
+      "1",
+    )
+  let function = arg_str("FUNCTION", "Function name")
+  let json = switch("json", "", "Emit JSON")
+  let general = switch("general", "", "Use the general effect convention")
+  let selection = build2(\(l) -> \(g) -> policy(l, g, "0"), level, general)
+  Command {
+    name = "prism",
+    about = "Compile Prism programs",
+    body = Tree([
+        config_commands(PackagesAction, json),
+        package_commands(PackagesAction),
+        lineage_commands(LineageAction, json),
+        output_command(LineageAction, json),
+        explain_command(ToolsAction),
+        format_command(ToolsAction, extra),
+        lint_command(ToolsAction, extra, json),
+        docs_command(ToolsAction, file),
+        report_command(ToolsAction, file),
+        repl_command(ToolsAction),
+        clean_command(BuildAction),
+        run_command(RunAction, file, settings(level, general, "0"), extra),
+        exec_command(RunAction, file, settings(level, general, "0")),
+        verify_command(CheckAction),
+        test_command(watching(TestsAction), extra, level, general),
+        bootstrap_command(BootstrapAction, level, general, json, extra),
+        index_command(IndexAction, extra),
+        diff_command(IndexAction, json),
+        build_command(watching(BuildAction), file, level, general),
+        store_commands(StoreAction),
+        effect_command(TraceAction, function, file, json),
+        alloc_command(TraceAction, function, file, selection, json),
+        slower_command(TraceAction, function, json),
+        patch_commands(PatchAction),
+        rebuild_command(TraceAction, file),
+        search_command(CheckAction, json),
+        synthesis_command(CheckAction, file, json),
+        check_command(watching(CheckAction), file),
+        dump_command(BuildAction, file, selection),
+      ])
+  }
+
+fn execute(request) =
+  match request of
+    BuildAction(cmd) => execute_build(cmd)
+    StoreAction(cmd) => execute_store(cmd)
+    PatchAction(cmd) => execute_patch(cmd)
+    PackagesAction(cmd) => execute_packages(cmd)
+    CheckAction(cmd) => execute_check(cmd)
+    TestsAction(cmd) => execute_tests(cmd)
+    BootstrapAction(cmd) => execute_bootstrap(cmd)
+    RunAction(cmd) => execute_run(cmd)
+    ToolsAction(cmd) => execute_tools(cmd)
+    IndexAction(cmd) => execute_index(cmd)
+    LineageAction(cmd) => execute_lineage(cmd)
+    TraceAction(cmd) => execute_trace(cmd)
+    Watched(inner) => execute(inner)
+
+fn dispatch_request(request) =
+  match request of
+    Watched(command) =>
+      let path =
+        match command of
+          BuildAction(Build(file, _, _, _, _)) => file
+          CheckAction(Check(file, _, _, _, _)) => file
+          TestsAction(TestFiles(file, _, _, _)) => file
+          CheckAction(Holes(file, _, _)) => file
+          CheckAction(Licenses(file)) => file
+          _ => ""
+      repeat_command(path, \() -> execute(command))
+    _ => execute(request)
+
+fn compilation(request) =
+  match request of
+    BuildAction(
+      Build(file, _, selection, _, _)
+    ) | BuildAction(
+      Dump(_, file, selection, _)
+    ) | RunAction(RunProgram(file, selection, _, _)) =>
+      Some((file, selection))
+    CheckAction(Check(file, _, _, _, _)) =>
+      Some((
+          file,
+          Ok(Policy { level = Standard, general = false, backend = "0" }),
+        ))
+    Watched(inner) => compilation(inner)
+    _ => None
+
+fn deny_shadow(source) =
+  let diagnostics = frontend(source, DiagnosticsRequest(true))?
+  match decode(diagnostics) of
+    Ok(JArr([])) => Ok(())
+    Ok(JArr(items)) if all(warning_diagnostic, items) =>
+      eprintln(diagnostics)
+      Err("warnings denied")
+    _ => Ok(())
+
+fn extra_names(source, flags) =
+  let text = bundle(source)?
+  name_report(flags, text)
+
+fn prepared(request, g : Globals) =
+  let Some((source, choice)) = compilation(request) else Ok(())
+  let opts = choice?
+  if elem("--verbose", g.flags) then
+    eprintln("compiling {source} with backend optimization {opts.backend}")
+  let deny = elem("--deny-warnings", g.flags)
+    && not(elem("--no-warn-shadowing", g.flags))
+  let checked =
+    if deny then
+      deny_shadow(source)
+    else
+      Ok(())
+  checked?
+  let names =
+    if needs_names(g.flags) then
+      extra_names(source, g.flags)
+    else
+      Ok(())
+  names?
+  report_passes(source, opts, g)
+
+fn report_passes(source, opts : Policy, g : Globals) =
+  let compare = elem("--verify-opt", g.flags)
+  if compare || g.sink /= "" || elem("--opt-stats", g.flags) then
+    let history = frontend(source, At(PlanOutput(compare), opts.level, false))?
+    pass_report(g, history)
+  else
+    Ok(())
+
+fn without_cache(request : Request) : Request =
+  match request of
+    BuildAction(Build(source, out, opts, flags, _)) =>
+      BuildAction(Build(source, out, opts, flags, uncached_build))
+    TestsAction(TestFiles(file, limit, policy, flags)) =>
+      TestsAction(TestFiles(file, limit, policy, { flags | reuse = "" }))
+    Watched(inner) => Watched(without_cache(inner))
+    _ => request
+
+-- | Apply global reporting options around one command.
+pub fn measured(parsed, g : Globals) =
+  let request =
+    if elem("--no-compiler-cache", g.flags) then
+      without_cache(parsed)
+    else
+      parsed
+  let time = elem("--time-compile", g.flags)
+  let before =
+    if time then
+      prim_mono_now()
+    else
+      0
+  prepared(request, g)?
+  match request of
+    BuildAction(Build(_, _, _, _, cache)) if cache.core /= "" || cache.objects /= "" || cache.groups /= "" =>
+      ()
+    BuildAction(
+      Build(_, _, _, _, _)
+    ) | RunAction(RunProgram(_, _, _, _)) | BuildAction(Dump(_, _, _, _)) =>
+      if (elem("--compiler-stats", g.flags) || elem("--explain-cache", g.flags)) then
+        eprintln("compile: uncached (fresh worker artifact)")
+    _ => ()
+  let result = dispatch_request(request)
+  match (request, result) of
+    (BuildAction(Build(source, _, Ok(opts), flags, cache)), Ok(_)) if elem("--explain-cache", g.flags) =>
+      let disabled = elem("--no-compiler-cache", g.flags)
+      match explain_build(source, opts, flags, disabled, cache) of
+        Ok(_) => ()
+        Err(reason) => eprintln("build explanation unavailable: {reason}")
+    _ => ()
+  if time then
+    eprintln("command elapsed {prim_mono_now() - before} ns")
+  result

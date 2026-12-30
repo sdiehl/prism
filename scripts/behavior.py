@@ -10,7 +10,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 ROUTES = ("evaluator", "llvm", "native", "native-scan")
-SMOKE = set("""default_lambda instance_capture shared_reuse adapter_open_result_row ShadowFacts ShadowCse nul_byte
+SMOKE = set("""WordPatterns SuffixMismatch WrongWidth UnsignedOverflow SignedUnderflow NegativeWord
+    default_lambda instance_capture shared_reuse adapter_open_result_row ShadowFacts ShadowCse nul_byte
     abort_after_resume masked_ask masked_resume multishot_thunk_param Console
     main_returns_int main_heap_result cleanup_outer_abort string_edges str_view read_bad_utf8 accum""".split())
 

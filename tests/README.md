@@ -12,6 +12,21 @@ Run `PRISM_HOST=/absolute/path/to/bin/prism python3 scripts/behavior.py` with an
 
 Add one row per source. Review expected outcomes independently of the compiler under test. The inventory rejects duplicate, missing and unclassified files.
 
+## CI
+
+Pull requests build the split test image offline from the [pinned release](../compiler/bootstrap.json) on macOS arm64 and Linux arm64 and x86-64. Each host runs the four routes at O0 and again at O2 with general effects forced. Linux x86-64 also runs the complete O2 corpus, frontend expectations and deterministic generation.
+
+To reproduce the bootstrap from `compiler/` with fresh paths, run
+
+```sh
+mkdir -p target
+python3 scripts/published_seed.py target/previous
+scripts/release-source.sh target/compiler.tar.gz
+scripts/offline-build.sh target/compiler.tar.gz target/previous target/standalone --split
+```
+
+Scheduled and manually dispatched runs add legacy comparisons, mutations and cold O0–O2 fixed points on all three hosts. Publishing requires a successful manual CI run on the exact main commit, including the stripped LLVM O2 release builds.
+
 ## Comparing a replacement runner
 
 Run `python3 scripts/reference_corpus.py "$PRISM" target/reference-corpus.json` to check every pinned example against the reference CLI. Its interpreter prints the return value after guest output. Compiler warnings must match a separate check of the same source. The invalid UTF-8 fixture pins the legacy fatal prefix separately from the native runtime prefix.

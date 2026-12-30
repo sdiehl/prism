@@ -2,10 +2,11 @@
 -- reference-compatible index lock across judgment and publication.
 import Path (Path, path, join, relative, path_str, parent)
 import Filesystem (
-  Fs, FsError, inspect, read_at, write_at, make_dir, remove_all, move_over,
-  fresh_dir, read_text, write_text, explain
+  Fs, FsError, inspect, read_at, make_dir, remove_all, move_over, fresh_dir,
+  read_text, explain
 )
 import Tool.Host (utility)
+import Tool.Atomic (write_whole)
 import Store.Object (valid_digest, scheme)
 import Common.Refusal (Refusal, reject, attempt, or_reject)
 import Data.Map (map_empty, map_insert, map_delete, map_lookup, map_to_list)
@@ -18,7 +19,8 @@ let tab = 9
 
 let shard_width = 2
 
-let stage_prefix = ".tmp.txn."
+-- | Only an uncommitted value can live under this private directory.
+pub let stage_prefix = ".tmp.txn."
 
 let refs_header = "prism-store-refs\tv1"
 
@@ -112,7 +114,7 @@ pub fn begin(root : String) =
 pub fn put(txn : Txn, h : String, bytes : Buf) =
   if not(valid_digest(h)) then
     reject("invalid object address")
-  sure(write_at(at(txn.stage, [h]), bytes))
+  sure(write_whole(at(txn.stage, [h]), bytes))
   Txn {
     root = txn.root,
     stage = txn.stage,
@@ -168,7 +170,7 @@ pub fn replace_durable(dest : Path, text : String) =
   let stage = sure(fresh_dir(dir, stage_prefix))
   let file = at(stage, ["value"])
   let result = attempt(
-      \() -> let _ = sure(write_text(file, text)) in host(["replace", path_str(file), path_str(dest)]),
+      \() -> let _ = sure(write_whole(file, buf_of_string(text))) in host(["replace", path_str(file), path_str(dest)]),
     )
   discard(stage)
   or_reject(result)
@@ -263,13 +265,16 @@ pub fn generation(
 fn write_snapshot(stage, dest, contents : Generation, objects) =
   let index = at(stage, ["index"])
   sure(make_dir(index))
-  sure(write_text(at(stage, ["VERSION"]), contents.version))
+  sure(write_whole(at(stage, ["VERSION"]), buf_of_string(contents.version)))
   let _writes = map(\((h, bytes)) -> write_shard(stage, h, bytes), objects)
-  sure(write_text(at(index, ["names"]), contents.names))
-  sure(write_text(at(index, ["deps"]), contents.deps))
-  sure(write_text(at(index, ["canonical"]), contents.seal))
+  sure(write_whole(at(index, ["names"]), buf_of_string(contents.names)))
+  sure(write_whole(at(index, ["deps"]), buf_of_string(contents.deps)))
+  sure(write_whole(at(index, ["canonical"]), buf_of_string(contents.seal)))
   match inspect(dest) of
-    None => sure(move_over(stage, dest))
+    None =>
+      flush_generation(path_str(stage))
+      sure(move_over(stage, dest))
+      host(["sync-parent", path_str(dest)])
     Some(_) =>
       let checks = map(\((h, _)) -> object_path_parts(h), objects)
       let files = [
@@ -292,4 +297,4 @@ fn write_shard(stage, h, bytes) =
   if not(valid_digest(h)) then
     reject("invalid object digest")
   sure(make_dir(object_dir(stage, h)))
-  sure(write_at(object_file(stage, h), bytes))
+  sure(write_whole(object_file(stage, h), bytes))

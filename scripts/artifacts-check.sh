@@ -49,7 +49,6 @@ compiler_dependencies() {
 }
 quiet() { "$@" >/dev/null; }
 gen_fixtures() { (cd models && ./gen_fixtures.sh); }
-gen_figures() { PRISM_BIN="$PRISM" bash docs/scripts/gen-core.sh; }
 # From scratch: neither the embedded table nor the store memo may answer.
 gen_prelude() {
     PRISM_PREPARED_PRELUDE=0 PRISM_COMPILER_CACHE=0 "$PRISM" dump prepared-prelude \
@@ -83,10 +82,6 @@ check "parser-compaction frozen corpus" "run 'just parser-corpus check'" \
 check "fixture manifest (models/fixtures/core-hashes.tsv)" \
     "regenerated in place, review the diff and commit" \
     regen_diff models/fixtures/core-hashes.tsv gen_fixtures
-
-check "book compiler figures (docs/examples)" \
-    "regenerated in place, review the diff and commit" \
-    regen_diff docs/examples gen_figures
 
 check "prepared prelude (src/driver/prepared_prelude.tsv)" \
     "regenerated in place, review the diff and commit" \

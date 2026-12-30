@@ -1,4 +1,5 @@
 -- | Isolate receipt publication from the checker's source reads.
+import Driver.Request (CachedCheck, CachedConfig, CheckOutput, ConfigOutput)
 import Data.Bytes (bytes_hash, read_bytes)
 import Data.Blake3 (hash_text, digest_hex)
 import Data.List (append, map, filter)
@@ -70,9 +71,9 @@ fn cache_file(cache, kind, file, roots) =
 -- are still resolved from disk for every check.
 pub fn config_document(cache, worker, file, lib) =
   match cache_file(cache, "config", file, []) of
-    None => artifact_within(worker, "config", file, lib, [])
+    None => artifact_within(worker, ConfigOutput, file, lib, [])
     Some(place) =>
-      let result = cached_artifact(worker, "config-cached", (file, lib, []), place)?
+      let result = cached_artifact(worker, CachedConfig, (file, lib, []), place)?
       match decode(result) of
         Ok(JArr([JStr(document)])) => Ok(document)
         Ok(JArr([JStr(document), JStr(receipt)])) =>
@@ -83,9 +84,9 @@ pub fn config_document(cache, worker, file, lib) =
 -- | Only a successful worker can replace the last good receipt.
 pub fn check_cached(cache, worker, source, lib, roots) =
   match cache_file(cache, "check", source, roots) of
-    None => artifact_within(worker, "check", source, lib, roots)
+    None => artifact_within(worker, CheckOutput, source, lib, roots)
     Some(place) =>
-      let response = cached_artifact(worker, "check-cached", (source, lib, roots), place)?
+      let response = cached_artifact(worker, CachedCheck, (source, lib, roots), place)?
       match split(newline_byte, response) of
         status :: _ if status == "hit" => Ok(response)
         reason :: checksum :: rest =>

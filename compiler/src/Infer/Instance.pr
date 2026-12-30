@@ -22,6 +22,7 @@ import Infer.Annotation (nominal_name, ty_of, binder_index, tyvars_of)
 -- | Facts recorded while checking an expression.
 pub type Evidence
   = Used(Use)
+  | OperatorUse(Use)
   | Applied(String)
   | Performed(Span, List(Label))
   | NodeType(Sp(Expr), VTy)
@@ -35,10 +36,13 @@ pub type Evidence
 -- | Record a value use for later elaboration.
 pub fn tell_use(u : Use) : Unit ! {Writer(Evidence)} = tell(Used(u))
 
+-- | Keep dictionary dispatch distinguishable from ordinary named calls.
+pub fn tell_operator(u : Use) : Unit ! {Writer(Evidence)} = tell(OperatorUse(u))
+
 -- | Extract use sites from an evidence item.
 pub fn evidence_use(ev : Evidence) : List(Use) =
   match ev of
-    Used(u) => [u]
+    Used(u) | OperatorUse(u) => [u]
     Applied(
       _
     ) | DefaultInt(
@@ -56,7 +60,9 @@ pub fn evidence_use(ev : Evidence) : List(Use) =
 pub fn evidence_rule(ev : Evidence) : List(String) =
   match ev of
     Applied(rule) => [rule]
-    Used(
+    OperatorUse(
+      _
+    ) | Used(
       _
     ) | DefaultInt(
       _
@@ -154,9 +160,9 @@ pub fn open_use(
 ) : VTy ! {Solve(Sol), TcFail, Writer(Evidence)} =
   open_selected(name, (at, []), env)
 
--- Stop at the first shadow, including pending declarations and instances.
+-- | Stop at the first shadow, including pending declarations and instances.
 -- The closed tail already has an index. Only local frames need a walk.
-fn selected_binding(name : String, env : List(EnvEntry)) : Option(EnvEntry) =
+pub fn selected_binding(name : String, env : List(EnvEntry)) : Option(EnvEntry) =
   match env of
     [] => None
     entry :: rest =>

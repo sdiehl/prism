@@ -15,6 +15,17 @@ CHECKER = {
     "GroupReverse": "E1022",
     "GrowingPlate": "E6070",
     "ImportedStack": "E6084",
+    "PipeStack": "E6080",
+    "PreludeStack": "E6084",
+    "IndirectStack": "E6084",
+    "AliasedCallback": "E6086",
+    "ImportedCallback": "E6086",
+    "QualifiedCallback": "E6086",
+    "MethodStack": "E6084",
+    "OperatorStack": "E6084",
+    "PromotedLiteral": "E6076",
+    "ShadowSeed": "E6076",
+    "AllocatingEq": "E6076",
     "InstanceMatch": "E4001",
     "NakedBreak": "E5004",
     "NakedContinue": "E5004",
@@ -39,12 +50,15 @@ ANSWERS = {
     "Promoted": b"true\n" * 4,
     "Rounding": b"-3\n-4\n-3\n",
     "ShadowOperation": b"45\n",
+    "StoredCallback": b"true\n",
+    "StateLoop": b"0\n7\n12\n9\n",
     "Shadow": b"42\n7\n",
 }
 
 
 def checker_probes(run, driver, root):
-    (root / "Slow.pr").write_bytes((CASES / "Slow.pr.in").read_bytes())
+    for name in ("Slow", "Demand", "Safe"):
+        (root / f"{name}.pr").write_bytes((CASES / f"{name}.pr.in").read_bytes())
     for name, code in CHECKER.items():
         source = root / f"{name}.pr"
         source.write_bytes((CASES / f"{name}.pr.in").read_bytes())
@@ -53,12 +67,24 @@ def checker_probes(run, driver, root):
             if (result.returncode != 1 or f"[{code}]".encode() not in result.stderr
                     or f"{source.name}:".encode() not in result.stderr):
                 raise RuntimeError((source.name, code, args, result.returncode, result.stderr[:500]))
+        # Only the resource promise is invalid. Keep the recursive instance
+        # well typed without it, without executing the deep recursion.
+        if name in ("MethodStack", "OperatorStack"):
+            source.write_text(source.read_text().replace(" @ bounded_stack", ""))
+            accepted = run(driver, "check", source)
+            if accepted.returncode:
+                raise RuntimeError((source.name, "ordinary dispatch", accepted.stderr[:500]))
+
+    valid = root / "SafeCallback.pr"
+    valid.write_bytes((CASES / "SafeCallback.pr.in").read_bytes())
+    result = run(driver, "check", valid)
+    if result.returncode:
+        raise RuntimeError(("certified callback alias", result))
 
     # Imported certificates, disjoint paths, partial patterns and loop-local
     # control effects remain valid when used together.
-    for name in ("Safe", "CheckerControl"):
-        (root / f"{name}.pr").write_bytes((CASES / f"{name}.pr.in").read_bytes())
     control = root / "CheckerControl.pr"
+    control.write_bytes((CASES / "CheckerControl.pr.in").read_bytes())
     checked = run(driver, "check", control)
     result = run(driver, "run", control)
     if checked.returncode or result.returncode or result.stdout != b"3\n":
@@ -80,18 +106,42 @@ def checker_probes(run, driver, root):
         raise RuntimeError(("lost recursive child", result))
 
 
-def check_answer(run, driver, file, expected, oracle):
+def worker(driver, root, mode, source):
     frontend = driver.with_name("frontend")
-    lib = driver.parent.parent / "lib"
+    if frontend.is_file():
+        return [frontend, mode, "--lib", driver.parent.parent / "lib", source]
+    frontend = root / "bin/frontend"
+    if not frontend.exists():
+        frontend.parent.mkdir(exist_ok=True)
+        frontend.symlink_to(driver)
+    return [frontend, mode, source]
+
+
+def certificate_campaign(run, driver, root):
+    source = root / "Certificates.pr"
+    source.write_bytes((CASES / source.name).read_bytes())
+    suite = root / "certificates"
+    build = run(driver, "build", source, "--backend", "native", "-o", suite)
+    if build.returncode:
+        raise RuntimeError(("certificate generator", build.stderr))
+    result = run(suite, driver, timeout=600)
+    if result.returncode:
+        raise RuntimeError(("certificate campaign", result.stderr))
+    print(result.stdout.decode().strip())
+
+
+def check_answer(run, driver, file, expected, oracle=False, *, status=0, native=False):
     tmp = file.parent
     if oracle:
-        report = run(frontend, "observe", "--lib", lib, file)
+        report = run(*worker(driver, tmp, "observe", file))
         lines = b", ".join(expected.splitlines())
         if report.returncode or report.stdout != b"output: [" + lines + b"]\nresult: ()\n":
             raise RuntimeError((file.name, report))
     for level in ("-O0", "-O2"):
         routes = [[], ["--general"]]
-        if (oracle or file.stem == "Rounding") and platform.system() == "Darwin" and platform.machine() == "arm64":
+        if native:
+            routes.extend([["--backend", "native-stack"], ["--backend", "native"]])
+        elif (oracle or file.stem == "Rounding") and platform.system() == "Darwin" and platform.machine() == "arm64":
             routes.append(["--backend", "native"])
         for flags in routes:
             binary = Path(tmp) / "program"
@@ -99,8 +149,39 @@ def check_answer(run, driver, file, expected, oracle):
             if built.returncode:
                 raise RuntimeError((file.name, level, flags, built))
             result = run(binary)
-            if result.returncode or result.stderr or result.stdout != expected:
+            if result.returncode != status or result.stderr or result.stdout != expected:
                 raise RuntimeError((file.name, level, flags, result))
+
+
+def integer_abi(run, driver, root):
+    # These need a trusted answer. Legacy native code also used address bits.
+    # SplitMix64 first draws for low words 0, 7, -7 and 2**63.
+    draws = (b"4073552104164651883\n1797772400223093621\n"
+             b"1947672806076484188\n1299200705590623478\n")
+    for name, expected, status in (("PromotedSeed", draws, 0), ("PromotedExit", b"", 37)):
+        file = root / f"{name}.pr"
+        file.write_bytes((CASES / "abi" / file.name).read_bytes())
+        check_answer(run, driver, file, expected, status=status, native=True)
+
+    source = root / "AllocationControl.pr"
+    source.write_bytes((CASES / "abi" / source.name).read_bytes())
+    binary = root / "count"
+    for backend in ("llvm", "native"):
+        built = run(driver, "build", source, "-O0", "--backend", backend, "-o", binary)
+        if built.returncode:
+            raise RuntimeError((source.name, backend, built))
+        # A recycled cell can hide an allocation from the cell count. Compare
+        # the complete report, including cumulative bytes, at two loop depths.
+        reports = []
+        for count in (b"1\n", b"100\n"):
+            result = run(binary, stdin=count, stats=True)
+            if (result.returncode or result.stdout != count
+                    or b"cell bytes allocated" not in result.stderr
+                    or b"prism: 0 cells leaked" not in result.stderr):
+                raise RuntimeError((source.name, backend, result))
+            reports.append(result.stderr)
+        if reports[0] != reports[1]:
+            raise RuntimeError((source.name, backend, reports))
 
 
 def exercise(image):
@@ -109,10 +190,14 @@ def exercise(image):
         env = {k: v for k, v in os.environ.items() if not k.startswith("PRISM_")}
         env.update(HOME=tmp, TMPDIR=tmp)
 
-        def run(*command):
-            return subprocess.run(command, cwd=tmp, capture_output=True, timeout=90, env=env)
+        def run(*command, stdin=None, stats=False, timeout=90):
+            child = dict(env, PRISM_ALLOC_STATS="1", PRISM_CHECK_LEAKS="1") if stats else env
+            return subprocess.run(command, cwd=tmp, capture_output=True, timeout=timeout,
+                                  env=child, input=stdin)
 
+        certificate_campaign(run, driver, Path(tmp))
         checker_probes(run, driver, Path(tmp))
+        integer_abi(run, driver, Path(tmp))
         for name, code in REJECTIONS.items():
             file = Path(tmp) / f"{name}.pr"
             file.write_bytes((CASES / f"{name}.pr.in").read_bytes())
@@ -121,9 +206,7 @@ def exercise(image):
                 raise RuntimeError((file.name, code, result))
         nested = Path(tmp) / "Nested.pr"
         nested.write_text("fn main() = if true then () else main()\n")
-        frontend = image.resolve() / "bin/frontend"
-        lib = image.resolve() / "lib"
-        problem = run(frontend, "core", "--lib", lib, nested)
+        problem = run(*worker(driver, Path(tmp), "core", nested))
         if problem.returncode != 1 or b"Nested.pr:1:34" not in problem.stderr:
             raise RuntimeError(problem)
         for name, expected in ANSWERS.items():

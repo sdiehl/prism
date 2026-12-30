@@ -1,0 +1,180 @@
+-- | Load and check source inputs for the worker and embedded frontend.
+import Semantic.Shape (source_facts)
+import Data.Sha256 (sha256_text)
+import Semantic.Pin (library_pin, historical_pin, library_root)
+import Common.Refusal (Refusal, attempt, or_reject, reject)
+import Data.Result (map_err)
+import Data.String (str_join)
+import Frontend.Parser (parse_surface, parse_source_items, parse_file_items)
+import Frontend.Resolve (Search, Sources, read_sources_for)
+import Infer (infer_sources)
+import Infer.Coverage (
+  Report, ReportMode, AllocationSites, CheckJson, ParseOnly, SemanticBundle,
+  ConfigRefusal, EmitMachine, EmitConfig, ConfigProfile, RunExample
+)
+import Driver.Configure (entry_declared, with_codec, profile_source, shape_rows)
+import Common.Content (framed)
+import Frontend.Parser (parse_written)
+import Desugar.Stable (clear_stable)
+import Data.List (map, filter, sort_by, filter_map)
+import Data.Foldable (length)
+import Data.Set (set_from_list, set_member)
+import Driver.Incremental (config_receipt, analysis_inputs)
+
+-- | Types provided without a library declaration.
+pub let wired_types : String = "\ntype OrNull(a) = Null | This(a)\n"
+
+-- | Check text under the original file identity and search roots.
+pub fn infer_source(file : String, lib : Search, text : String, mode : ReportMode) =
+  attempt(\() -> check_source(file, lib, text, mode))
+
+fn check_source(
+  file : String,
+  lib : Search,
+  text : String,
+  mode : ReportMode
+) : Report ! {FileSystem, Refusal} =
+  let items = or_reject(parse_file_items(file, text, false))
+  match mode of
+    EmitConfig => manifest(file, lib, text, items, false)
+    ConfigProfile(entry, format, _, _, _) =>
+      let wrapped = or_reject(profile_source(items, text, entry, format))
+      let encoding = or_reject(parse_source_items(wrapped))
+      match (attempt(\() -> check_items((file, text), lib, encoding, mode))) of
+        Ok(report) => report
+        Err(reason) =>
+          check_items(
+              (file, text),
+              lib,
+              items,
+              ConfigRefusal(entry, reason, []),
+            )
+    _ => check_items((file, text), lib, items, mode)
+
+-- | Check the project entry and generate its configuration codec.
+pub fn manifest(file, lib, text, items, save) =
+  or_reject(entry_declared(items))
+  let encoding = or_reject(parse_source_items(with_codec(text)))
+  check_inputs((file, text), lib, encoding, EmitConfig, save)
+
+-- | Check parsed declarations, including synthetic entries.
+pub fn check_items(file, lib : Search, items, mode) =
+  check_inputs(file, lib, items, mode, false)
+
+fn written_data(text) =
+  match parse_written(text) of
+    Ok(decls) => clear_stable(decls)
+    Err(_) => []
+
+-- | Cached and ordinary builds parse exactly the same prelude.
+pub fn load_prelude(lib : Search) =
+  let prelude = "{lib.library}/prelude.pr"
+  if not(file_exists(prelude)) then
+    reject("missing {prelude}, specify --lib DIR")
+  let raw = read_file(prelude)
+  let base = or_reject(
+      map_err(
+          \(msg) -> "{prelude}: {msg}",
+          parse_source_items("{raw}{wired_types}"),
+        ),
+    )
+  (raw, base)
+
+fn check_inputs(file, lib : Search, items, mode, save) =
+  let (raw, base) = load_prelude(lib)
+  match read_sources_for(file, lib, items, base, mode == CheckJson) of
+    Err(msg) if mode == CheckJson =>
+      Report { scheme = None, functions = [], text = msg, complete = false }
+    Err(msg) => reject(msg)
+    Ok(deps) =>
+      check_loaded((file, items), mode, save, (lib.library, raw, base), deps)
+
+fn config_modules(deps : Sources) =
+  let libs = set_from_list(map(\(m) -> m.path, deps.library))
+  filter(\((key, _, _)) -> not(set_member(key, libs)), deps.files)
+
+fn config_shapes(file, local) =
+  let rows = map(\((key, _, source)) -> (key, written_data(source)), local)
+  shape_rows(written_data(snd(file)), rows)
+
+-- | Run inference with the resolved dependency closure.
+pub fn check_loaded(source, mode, save, prelude_data, deps : Sources) =
+  let (file, items) = source
+  let (library, raw, base) = prelude_data
+  let checked_mode =
+    match mode of
+      AllocationSites(level, route, _) =>
+        AllocationSites(
+            level,
+            route,
+            Some(analysis_inputs(items, deps, prelude_data)),
+          )
+      ConfigRefusal(entry, reason, _) =>
+        ConfigRefusal(entry, reason, config_shapes(file, config_modules(deps)))
+      ConfigProfile(entry, format, budget, _, _) =>
+        let local = config_modules(deps)
+        let files = map(
+            \((key, _, source)) -> "{framed(key)}{framed(blake3(source))}",
+            local,
+          )
+        let inputs = str_join("", sort_by(\(a, b) -> cmp(a, b), files))
+        let recipe = blake3(
+            "prism-config-source-v1{library_pin}{framed(entry)}{framed(snd(file))}{inputs}",
+          )
+        ConfigProfile(entry, format, budget, recipe, config_shapes(file, local))
+      SemanticBundle(_, _) =>
+        let libs = set_from_list(map(\(m) -> m.path, deps.library))
+        let hashes = filter_map(
+            \((name, _, text)) -> if set_member(name, libs) then Some("{name}:{sha256_text(text)}") else None,
+            deps.files,
+          )
+        let ordered = sort_by(\(a, b) -> cmp(a, b), hashes)
+        let inputs = "{str_join("", ordered)}prelude:{sha256_text(raw)}"
+        let actual = sha256_text(inputs)
+        let (names, rows) = source_facts(items, deps.modules)
+        if actual == library_pin then
+          SemanticBundle(names, Cons("@library\t{library_root}", rows))
+        elif actual == historical_pin then
+          SemanticBundle(names, rows)
+        else
+          reject("unsupported semantic prelude")
+      _ => mode
+  if mode == ParseOnly then
+    let entry_and_prelude = 2
+    let total = entry_and_prelude + length(deps.modules) + length(deps.library)
+    Report {
+      scheme = None,
+      functions = [],
+      text = "{total} modules",
+      complete = true
+    }
+  else
+    let report = or_reject(infer_sources(items, deps, base, checked_mode))
+    if save && report.complete then
+      { report | text = config_receipt(deps, library, raw, report.text) }
+    else
+      report
+
+-- | Preserve worker output framing across both inference paths.
+pub fn render_output(mode, report : Report) =
+  let output =
+    match mode of
+      EmitMachine(_, _, _) | RunExample => report.text
+      _ => "{report.text}\n"
+  (output, report.complete)
+
+-- | Render a file report with the worker’s original newline conventions.
+pub fn process_file(path : String, lib : Option(Search), mode : ReportMode) =
+  if file_exists(path) then
+    let text = read_file(path)
+    match lib of
+      None =>
+        match parse_surface(text) of
+          Ok(doc) => ("{doc}\n", true)
+          Err(message) => reject("{path}: {message}")
+      Some(root) =>
+        match infer_source(path, root, text, mode) of
+          Err(message) => reject("{path}: {message}")
+          Ok(report) => render_output(mode, report)
+  else
+    reject("{path}: file not found")

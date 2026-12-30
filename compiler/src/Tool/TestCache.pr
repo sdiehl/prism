@@ -1,0 +1,162 @@
+-- | Optional local executable reuse. A private directory is trusted like
+-- the build tree. No verdicts, guest inputs or test output are cached.
+import Common.Refusal (attempt)
+import Data.Bytes (bytes_to_string, read_bytes)
+import Data.Foldable (all)
+import Data.List (map, append)
+import Driver.Batch (test_inputs)
+import Driver.Policy (Policy)
+import Driver.Request (Frontend, At, Inputs, TestOutput, encode_request)
+import Json (JArr, JStr, JNull, encode, decode)
+import Tool.Atomic (publish_bytes, publish_text)
+import Tool.Evidence (digest_of)
+import Tool.Host (ensure_dir, utility, setting, c_compiler)
+
+-- | Shared by all batches in a single test invocation.
+pub type Cache = Cache {
+  dir: String,
+  identity: String,
+  lib: String,
+  roots: List(String),
+  policy: Policy
+}
+
+-- | Only a miss carries the inputs needed for publication.
+pub type Lookup = Disabled | Hit | Miss(Entry)
+
+-- | A batch receipt before the freshly linked executable is available.
+pub type Entry = Entry { file: String, key: String, inputs: String }
+
+fn strings(xs) = JArr(map(JStr, xs))
+
+-- | Resolve the current toolchain even on a hit. The manifest is evaluated
+-- normally by the caller and contributes its ordered source roots.
+pub fn prepare_cache(
+  dir : String,
+  home : String,
+  search : (String, List(String)),
+  policy : Policy,
+  steps : Int
+) =
+  let (lib, roots) = search
+  let Ok(cc) = c_compiler() else None
+  let Ok(target) = utility(cc, ["-dumpmachine"]) else None
+  let Ok(cwd) = utility("/bin/pwd", ["-P"]) else None
+  let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+  let tools = [
+      "{home}/bin/compiler",
+      "{home}/bin/frontend",
+      cc,
+      "{runtime}/libprism_rt.a",
+      "{runtime}/libprism_libm.a",
+    ]
+  if (getenv("PRISM_FRONTEND") /= ""
+      || not(all(\(exists) -> exists, map(file_exists, tools)))) then
+    None
+  else
+    let env = map(getenv, [
+        "PATH",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "LIBRARY_PATH",
+        "COMPILER_PATH",
+        "DEVELOPER_DIR",
+      ])
+    let identity = blake3(encode(JArr([
+        strings([
+            "prism.test-executable/1",
+            cwd,
+            target,
+            policy.backend,
+            show(steps),
+          ]),
+        strings(env),
+        strings(tools),
+        JArr(map(digest_of, tools)),
+      ])))
+    Some(
+        Cache {
+          dir = dir,
+          identity = identity,
+          lib = lib,
+          roots = roots,
+          policy = policy
+        },
+      )
+
+fn valid_input(row) =
+  match row of
+    JArr([JStr(file), JStr(expected)]) =>
+      file_exists(file) && buf_hash(read_file_bytes(file)) == expected
+    JArr([JStr(file), JNull]) => not(file_exists(file))
+    _ => false
+
+fn valid(inputs) =
+  let Ok(JArr(rows)) = decode(inputs) else false
+  all(\(ok) -> ok, map(valid_input, rows))
+
+fn seal(entry : Entry, binary) =
+  blake3(encode(strings([entry.key, entry.inputs, buf_hash(binary)])))
+
+-- Copy the validated bytes into the ordinary ephemeral test location.
+-- The guest never runs from a cache path another writer can replace.
+fn install(dest : String, binary) =
+  let Ok(_) = publish_bytes(dest, binary) else false
+  let Ok(_) = utility("/bin/chmod", ["700", dest]) else false
+  true
+
+fn restore(file : String, key : String, dest : String) =
+  if not(file_exists(file)) then
+    false
+  else
+    let Some(raw) = bytes_to_string(read_bytes(file)) else false
+    let Ok(JArr([JStr(inputs), JStr(signature)])) = decode(raw) else false
+    let path = "{file}.bin"
+    if not(file_exists(path)) then
+      false
+    else
+      let binary = read_file_bytes(path)
+      let entry = Entry { file = file, key = key, inputs = inputs }
+      if signature /= seal(entry, binary) || not(valid(inputs)) then
+        false
+      else
+        install(dest, binary)
+
+-- | A miss records the resolved input set before the clean compilation.
+pub fn lookup_suite(cache : Option(Cache), mode, file, expected, dest) =
+  let Some(c) = cache else Disabled
+  let src = Inputs { entry = file, library = c.lib, roots = c.roots }
+  let request =
+    Frontend(At(TestOutput(mode, c.policy.general), c.policy.level, false), src)
+  let key = blake3(encode(JArr([
+      JStr(c.identity),
+      strings(encode_request(request)),
+      strings(expected),
+    ])))
+  let place = "{c.dir}/{key}.tests"
+  if restore(place, key, dest) then
+    eprintln("test executable hit {key}")
+    Hit
+  else
+    eprintln("test executable miss {key}")
+    let Ok(_) = ensure_dir(c.dir) else Disabled
+    let Ok((files, absent)) =
+      attempt(\() -> test_inputs(c.lib, c.roots, mode, file))
+    else
+      Disabled
+    let present = map(\((p, text)) -> strings([p, blake3(text)]), files)
+    let missing = map(\(p) -> JArr([JStr(p), JNull]), absent)
+    let inputs = encode(JArr(append(present, missing)))
+    Miss(Entry { file = place, key = key, inputs = inputs })
+
+-- | Publish the seal last. Torn pairs and crossed writers only cause misses.
+pub fn save_suite(pending, dest) =
+  let Miss(entry) = pending else ()
+  if valid(entry.inputs) then
+    let binary = read_file_bytes(dest)
+    let Ok(_) = publish_bytes("{entry.file}.bin", binary) else ()
+    let _saved = publish_text(entry.file, encode(strings([
+        entry.inputs,
+        seal(entry, binary),
+      ])))
+    ()

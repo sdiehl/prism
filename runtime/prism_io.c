@@ -294,17 +294,16 @@ long prism_probe_enabled(long name) {
 static long prism_slurp_string(long path) {
     FILE *f = prism_fopen_path(path, "rb");
     if (!f) prism_read_fatal("cannot open", path);
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END)) prism_read_fatal("cannot seek", path);
     long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (n < 0) prism_read_fatal("cannot size", path);
+    if (n < 0 || fseek(f, 0, SEEK_SET)) prism_read_fatal("cannot size", path);
     if (n > PRISM_READ_CAP) prism_read_fatal("exceeds 1GB cap", path);
     long *p = prism_str_alloc(n);
     char *o = (char *)(p + PRISM_HDR_WORDS);
     long got = (long)fread(o, 1, (size_t)n, f);
-    o[got] = 0;
-    p[PRISM_ARITY_W] = got;
-    fclose(f);
+    if (fclose(f) || got != n) prism_read_fatal("incomplete read", path);
+    o[n] = 0;
+    p[PRISM_ARITY_W] = n;
     return (long)p;
 }
 
@@ -332,14 +331,18 @@ static long prism_file_err(const char *msg) {
     return prism_ctor(1, 1, &s);
 }
 
+/* Buffered bytes can still fail to land when the stream is flushed, so the
+ * write has succeeded only once the close has. */
+static long prism_file_finish(FILE *f, const void *data, size_t want) {
+    size_t got = fwrite(data, 1, want, f);
+    if (fclose(f) != 0 || got < want) return prism_file_err("short write");
+    return prism_file_ok();
+}
+
 static long prism_file_write(long path, long contents, const char *mode) {
     FILE *f = prism_fopen_path(path, mode);
     if (!f) return prism_file_err("cannot open file for writing");
-    size_t want = (size_t)prism_str_len_bytes(contents);
-    size_t got = fwrite(prism_str_data(contents), 1, want, f);
-    fclose(f);
-    if (got < want) return prism_file_err("short write");
-    return prism_file_ok();
+    return prism_file_finish(f, prism_str_data(contents), (size_t)prism_str_len_bytes(contents));
 }
 
 long prism_write_file(long path, long contents) {
@@ -365,11 +368,7 @@ long prism_prim_read_bytes(long path) {
 long prism_prim_write_bytes(long path, long buf) {
     FILE *f = prism_fopen_path(path, "wb");
     if (!f) return prism_file_err("cannot open file for writing");
-    size_t want = (size_t)prism_buf_len(buf);
-    size_t got = fwrite(prism_buf_ptr(buf), 1, want, f);
-    fclose(f);
-    if (got < want) return prism_file_err("short write");
-    return prism_file_ok();
+    return prism_file_finish(f, prism_buf_ptr(buf), (size_t)prism_buf_len(buf));
 }
 
 long prism_append_file(long path, long contents) {
@@ -384,7 +383,11 @@ long prism_prim_file_exists(long path) {
 
 long prism_remove_file(long path) {
     char *name = prism_str_cstr(path);
-    remove(name);
+    if (remove(name) != 0 && errno != ENOENT) {
+        fprintf(stderr, "prism: remove_file: cannot remove %s (errno %d)\n", name, errno);
+        free(name);
+        exit(1);
+    }
     free(name);
     return 0;
 }

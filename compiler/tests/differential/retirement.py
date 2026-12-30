@@ -349,10 +349,12 @@ def compare(reference, installed):
     cases = []
     for path, label, argv, source in WITNESSES:
         a = execute(reference, label, argv, source)
-        b = execute(installed, label, argv, source)
+        installed_argv = (*argv, "--json") if label == "core" else argv
+        b = execute(installed, label, installed_argv, source)
         status = ("blocked" if not meaningful(label, a) else
                   "verified" if a == b and meaningful(label, b) else "different")
-        cases.append(dict(path=path, witness=label, argv=argv, source=source, status=status,
+        cases.append(dict(path=path, witness=label, argv=argv, installed_argv=installed_argv,
+                          source=source, status=status,
                           behavior=behavioral_verdict(label, a, b),
                           differences=[k for k in ("status", "stdout", "stderr")
                                        if a["command"][k] != b["command"][k]],

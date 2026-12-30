@@ -1,0 +1,18 @@
+import Compiler.Hotspots (investigate)
+
+fn main() =
+  let result =
+    match args() of
+      [report, body] => investigate(read_file(report), read_file(body), None)
+      [report, body, profile] =>
+        investigate(
+            read_file(report),
+            read_file(body),
+            Some(read_file(profile)),
+          )
+      _ => Err("expected WHY-ALLOC.json OWNERSHIP.json [PROFILE.json]")
+  match result of
+    Ok(line) => println(line)
+    Err(message) =>
+      eprintln(message)
+      exit(1)

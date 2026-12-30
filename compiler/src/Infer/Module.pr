@@ -13,7 +13,8 @@ import Frontend.Desugar (desugar_decl, lower_helpers)
 import Frontend.Resolve (ModuleSource, Names, resolve_one)
 import Control.Fresh (Fresh)
 import Control.Solve (Solve)
-import Data.Map (map_from_list, map_lookup)
+import Data.Index (group_by)
+import Data.Map (map_from_list, map_lookup, map_lookup_default)
 import Data.Set (set_from_list, set_size, set_member)
 import Data.Foldable (length, elem, any)
 import Data.List (..)
@@ -103,8 +104,11 @@ fn exported_types(
       concat_map(public_nominal, m.items),
     )
   let public = filter(is_reexport, m.items)
-  let rest = filter(\(other) -> not(other.path == m.path), modules)
-  append(local, concat_map(\(item) -> opened_types(item, rest, []), public))
+  if is_nil(public) then
+    local
+  else
+    let rest = filter(\(other) -> not(other.path == m.path), modules)
+    append(local, concat_map(\(item) -> opened_types(item, rest, []), public))
 
 fn is_reexport(item : Item) : Bool @ noalloc =
   match item of
@@ -220,13 +224,17 @@ pub fn imported_scope(
   items : List(Item),
   exports : List(Export)
 ) : (List(EnvEntry), List(CtorInfo)) =
-  let opened = imports_of(items, exports)
+  opened_scope(imports_of(items, exports), public_layouts(exports))
+
+fn public_layouts(exports : List(Export)) =
   -- A helper may return a record declared in another module. Keep its
   -- public layout under the canonical name without opening new bindings.
-  let layouts = concat_map(
+  concat_map(
       \(e) -> import_ctor(("{e.path}.{e.name}", e)),
       filter(\(e) -> not(index_private(e.path, e.name)), exports),
     )
+
+fn opened_scope(opened : List((String, Export)), layouts) =
   -- Resolved references use the declaring path even through a public import.
   let original_bindings = map(
       \(p) -> import_value((snd(canonical_import(p)), snd(p))),
@@ -1159,10 +1167,12 @@ fn library_finding(
 
 -- | The resolved imports and local declarations used to check a module.
 pub type ModuleContext = ModuleContext {
+  opened: List((String, Export)),
   synonyms: List(Item),
   scope: List(EnvEntry),
   ctors: List(CtorInfo),
   local: List(CtorInfo),
+  prefix: List(CtorInfo),
   names: List((String, VTy)),
   faults: List(String)
 }
@@ -1202,12 +1212,60 @@ fn exported_synonym(i : Item) : List(String) =
     _ => []
 
 -- | Assemble the inference context for a source module.
-pub fn prepare_module(
+pub type ModuleIndex = ModuleIndex {
+  shared: List(Item),
+  owners: Map(String, List(Export)),
+  layouts: List(CtorInfo),
+  methods: List(Export)
+}
+
+-- | All files in a project see the same dependency universe. Preserve
+-- export order within each owner, including aliases and reexports.
+pub fn module_index(
+  dependencies : List(ModuleSource),
+  base,
+  exports : List(Export)
+) =
+  let classes = set_from_list(
+      concat_map(
+          \(dep) -> map(\(name) -> (dep.path, name), concat_map(public_class, dep.items)),
+          dependencies,
+        ),
+    )
+  ModuleIndex {
+    shared = append(module_classes(dependencies), scope_items(base)),
+    owners = group_by(\(e : Export) -> e.via, exports),
+    layouts = public_layouts(exports),
+    methods = filter(
+        \(e : Export) -> match e.kind of { MethodExport(cls) => e.path == e.via && set_member((e.path, cls), classes), _ => false },
+        exports,
+      )
+  }
+
+-- | Preserve import order without scanning every export for each import.
+pub fn indexed_imports(items, index : ModuleIndex) =
+  concat_map(
+      \(i) -> match i of { IImport { path = parts, .. } => concat_map(\(e) -> open_export(i, e), map_lookup_default(str_join(".", parts), [], index.owners)), _ => [] },
+      items,
+    )
+
+-- | The library pass grows its dependency set at every step.
+fn prepare_module(m, dependencies, wired, base, exports) =
+  prepare_indexed(
+      m,
+      dependencies,
+      wired,
+      base,
+      module_index(dependencies, base, exports),
+    )
+
+-- | Only the module's own scope and fresh declarations are local.
+pub fn prepare_indexed(
   m : ModuleSource,
   dependencies : List(ModuleSource),
   wired : List(CtorInfo),
   base : List(EnvEntry),
-  exports : List(Export)
+  index : ModuleIndex
 ) : ModuleContext ! {Fresh} =
   let names =
     if m.path == "" then
@@ -1223,16 +1281,12 @@ pub fn prepare_module(
       },
       names,
     )
-  let (values, imported) = imported_scope(m.items, exports)
-  let public_classes = set_from_list(
-      concat_map(
-          \(dep) -> map(\(name) -> (dep.path, name), concat_map(public_class, dep.items)),
-          dependencies,
-        ),
-    )
+  let opened = indexed_imports(m.items, index)
+  let (values, imported) = opened_scope(opened, [])
+  let prefix = append(local, imported)
   let inherited = filter_map(
-      \(e) -> match e.kind of { MethodExport(cls) if e.path == e.via && e.path /= m.path && set_member((e.path, cls), public_classes) => Some(import_value((e.name, e))), _ => None },
-      exports,
+      \(e : Export) -> if e.path == m.path then None else Some(import_value((e.name, e))),
+      index.methods,
     )
   let outer =
     append(prelude_values(base), append(values, append(base, inherited)))
@@ -1247,16 +1301,18 @@ pub fn prepare_module(
                       \(i) -> resolved_header(names, i),
                       filter(scope_header, m.items),
                     ),
-                  append(module_classes(dependencies), scope_items(base)),
+                  index.shared,
                 ),
             ),
           methods,
         ),
     )
   ModuleContext {
+    opened = opened,
     synonyms = synonyms,
     scope = scope,
-    ctors = append(local, append(imported, wired)),
+    ctors = append(prefix, append(index.layouts, wired)),
+    prefix = prefix,
     local = local,
     names = names,
     faults = faults

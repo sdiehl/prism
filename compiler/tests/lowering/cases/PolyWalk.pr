@@ -1,0 +1,13 @@
+import Data.List (foldl, reverse, filter)
+import Data.Foldable (length)
+
+fn backwards(xs : List(a)) : List(a) = foldl(\(a, x) -> Cons(x, a), [], xs)
+
+fn retain(xs : List(a)) : List(a) = filter(\(_x) -> true, xs)
+
+fn count(xs : List(a)) : Int = foldl(\(a, _x) -> a + 1, 0, xs)
+
+fn main() =
+  println(count([true, false, true]))
+  println(length(reverse(["x", "z"])))
+  println(show(retain(backwards([0, 1, -1]))))

@@ -1,0 +1,50 @@
+-- | Classify deterministic counts at doubling input sizes. The tests fit
+-- samples, not an asymptotic proof. A constant setup cost is allowed.
+import Data.Foldable (all)
+
+-- | Unknown growth includes malformed series and changes of regime.
+pub type Growth
+  = Flat
+  | Linear
+  | Quadratic
+  | UnknownGrowth
+  deriving (Eq, Show)
+
+let doubling = 2
+
+let squared = doubling * doubling
+
+fn increments(points, acc) =
+  match points of
+    [(n, cost)] if n > 0 && cost >= 0 => Some(acc)
+    (n, cost) :: (m, next) :: rest if n > 0 && m == n + n && cost >= 0 && next >= cost =>
+      increments((m, next) :: rest, next - cost :: acc)
+    _ => None
+
+-- Differences arrive largest size first. For a*n*n + b*n + c the
+-- difference at 2n minus twice the difference at n scales by four.
+fn matches(ds, curvature : Int) =
+  match ds of
+    large :: small :: rest =>
+      large - doubling * small == curvature
+        && (rest == []
+          || curvature % squared == 0
+            && matches(small :: rest, curvature / squared))
+    _ => true
+
+-- | Require at least four points. Distinguish a quadratic component
+-- even when the linear term dominates on the measured interval.
+pub fn growth(points : List((Int, Int))) : Growth =
+  let Some(ds) = increments(points, []) else UnknownGrowth
+  match ds of
+    a :: b :: _ :: _ =>
+      let curvature = a - doubling * b
+      if all(\(d) -> d == 0, ds) then
+        Flat
+      elif curvature < 0 || not(matches(ds, curvature)) then
+        UnknownGrowth
+      elif curvature == 0 then
+        Linear
+      else
+        Quadratic
+    _ => UnknownGrowth

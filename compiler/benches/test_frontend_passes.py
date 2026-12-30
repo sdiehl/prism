@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from frontend_passes import DRIVER, FIELDS, instrument, labels, parse, summarize
+from frontend_passes import DRIVER, FIELDS, instrument, instrument_phases, labels, parse, summarize
 
 
 class FrontendPasses(unittest.TestCase):
@@ -24,6 +24,26 @@ class FrontendPasses(unittest.TestCase):
         src.write_text("")
         with self.assertRaises(ValueError):
             instrument(src, dest, driver=True)
+
+    def test_group_probe_requires_both_boundaries(self):
+        src, dest = self.root / "in.ll", self.root / "out.ll"
+        start = "define i64 @prismfn_InferZdProjectZdcheck_group(i64 %arg0, i64 %arg1, i64 %arg2)"
+        end = "define i64 @prismfn_InferZdProjectZdemit_project(i64 %arg0)"
+        body = " {\nentry:\n  ret i64 0\n}\n"
+        src.write_text(start + body + end + body)
+        instrument_phases(src, dest, [], [], [], groups=True)
+        self.assertIn("call void @frontend_group(i64 %arg1)", dest.read_text())
+        self.assertIn("call void @frontend_group(i64 0)", dest.read_text())
+        finish = "define i64 @prismfn_InferZdProjectZdfinish_project(i64 %arg0)"
+        src.write_text(start + body + finish + body + end + body)
+        instrument_phases(src, dest, ["audit"], [], [("audit", "Infer.Project.finish_project", ["audit"])],
+                          groups=True)
+        result = dest.read_text()
+        self.assertLess(result.index("call void @frontend_group(i64 0)"), result.index(end))
+        for broken in (start + body, start.replace("%arg1", "%other") + body + end + body):
+            src.write_text(broken)
+            with self.assertRaises(ValueError):
+                instrument_phases(src, dest, [], [], [], groups=True)
 
     def test_counter_drift(self):
         path = self.root / "worker"

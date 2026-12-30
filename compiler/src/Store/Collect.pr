@@ -4,6 +4,7 @@ import Data.Foldable (length)
 import Data.Set (set_from_list, set_member)
 import Data.String (split, starts_with)
 import Store.Index (retained, store_text)
+import Store.Transaction (stage_prefix)
 import Store.Object (valid_digest)
 import Common.Refusal (attempt, reject)
 import Tool.Host (utility)
@@ -46,6 +47,8 @@ fn row(root, line) =
 
 fn classify(root : String, name : String) =
   match split(slash, name) of
+    [k, dir, file] if k == "index" && starts_with(stage_prefix, dir) && file == "value" =>
+      ("staged", "")
     [k, f] if k == "index" =>
       if starts_with("pending-", f) then
         reject("pending patch recovery")

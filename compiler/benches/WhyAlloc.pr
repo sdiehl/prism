@@ -2,7 +2,7 @@
 -- to the production driver or to the runtime ABI.
 -- lint: allow(L0106)
 import LLVM.IR (..)
-import Json (JStr, JInt, JBool, JArr, encode)
+import Json (JObj, JStr, JInt, JBool, JArr, encode)
 import LLVM.Print (render)
 import Compiler.Explain (
   Report, Site, Attempt, SelfHosted, explain, query, report_json, with_profile,
@@ -140,6 +140,18 @@ fn census(m : Module) =
 
 fn process(argv) =
   match argv of
+    [cmd, name, input] if cmd == "ownership" =>
+      let text = read_file(input)
+      let p = or_reject(verified_program("reuse", text))
+      let Some(f) = find(\(e : Entry) -> e.name == name, p.entries)
+      else
+        reject("missing lowered entry {name}")
+      println(encode(JObj([
+          ("format", JStr("prism-ownership-body/1")),
+          ("function", JStr(name)),
+          ("unit", JStr(blake3(trim(text)))),
+          ("body", action_body(f.body)),
+        ])))
     [cmd, input, plain, measured] if cmd == "census" =>
       let (raw, pure) = or_reject(read_post_effect(read_file(input)))
       let p = or_reject(own("reuse", raw, pure))

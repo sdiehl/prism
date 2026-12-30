@@ -1,4 +1,5 @@
 -- | Derive documentation and changes from checked definition addresses.
+import Driver.Request (BundleOutput)
 import Semantic.Namespace (Project, Artifact, artifacts, namespace_root)
 import Store.Object (scheme)
 import Common.Refusal (attempt, reject)
@@ -197,7 +198,7 @@ fn collected(lib : Library, hide) =
         [],
       ))
   else
-    let text = imported(lib, "semantic-bundle")?
+    let text = imported(lib, BundleOutput)?
     let project = attempt(\() -> artifacts(text))?
     let defs = filter(\(a : Artifact) -> a.name /= "main", project.definitions)
     let rows = attempt(\() -> concat_map(\(u) -> members(u, hide, defs), lib.units))?

@@ -1,34 +1,25 @@
-# Bundles LLVM 22 + clang + lld so prism runs with no host toolchain.
-FROM rust:1-bookworm AS builder
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends wget gnupg ca-certificates; \
-    wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-      | tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null; \
-    echo "deb http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-22 main" \
-      > /etc/apt/sources.list.d/llvm.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends llvm-22-dev libpolly-22-dev clang-22; \
-    rm -rf /var/lib/apt/lists/*
-ENV LLVM_SYS_221_PREFIX=/usr/lib/llvm-22 \
-    PRISM_CC=/usr/lib/llvm-22/bin/clang
+# Build from the same published predecessor as the Nix package.
+FROM ubuntu:24.04 AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang llvm python3 ca-certificates curl
 WORKDIR /src
-COPY . .
-RUN cargo build --release
+COPY compiler/bootstrap.json .
+RUN set -eu; \
+    target="$(uname -m)-unknown-linux-gnu"; \
+    version=$(python3 -c 'import json; print(json.load(open("bootstrap.json"))["version"])'); \
+    digest=$(python3 -c 'import json,sys; print(json.load(open("bootstrap.json"))["sha256"][sys.argv[1]])' "$target"); \
+    pkg="prism-$version-$target"; \
+    curl -fsSL --retry 3 "https://github.com/sdiehl/prism/releases/download/v$version/$pkg.tar.gz" -o seed.tar.gz; \
+    echo "$digest  seed.tar.gz" | sha256sum -c -; \
+    mkdir -p previous/bin; \
+    tar -xzf seed.tar.gz --strip-components=1 -C previous/bin "$pkg/prism"
+COPY compiler/ ./
+RUN python3 scripts/successor.py build /src/previous /image
 
-FROM debian:bookworm-slim AS runtime
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends wget gnupg ca-certificates; \
-    wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-      | tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null; \
-    echo "deb http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-22 main" \
-      > /etc/apt/sources.list.d/llvm.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends llvm-22 clang-22 lld-22; \
-    apt-get purge -y wget gnupg; apt-get autoremove -y; \
-    rm -rf /var/lib/apt/lists/*
-COPY --from=builder /src/target/release/prism /usr/bin/prism
-ENV PRISM_CC=/usr/lib/llvm-22/bin/clang
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends clang libc6-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /image/bin/prism /usr/bin/prism
+RUN /usr/bin/prism --version
 ENTRYPOINT ["/usr/bin/prism"]
 CMD ["--help"]

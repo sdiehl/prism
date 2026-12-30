@@ -1,0 +1,8 @@
+{
+  "version": "0.40.0",
+  "sha256": {
+    "aarch64-apple-darwin": "43fca4afea95123a0dad7821a09343870c9a77e36652b1693ea1bde4a722e9d3",
+    "aarch64-unknown-linux-gnu": "bcb3cd8ef7fa62bac701470d812dc08dd49a8228e66da4e8243d0c0bda2b5935",
+    "x86_64-unknown-linux-gnu": "e18a46b745146dbdf4425c2cebc13faf7f55767a5586358aad7efac50ba0a228"
+  }
+}

@@ -1,0 +1,417 @@
+-- | A first-order import with explicit direct-call dependencies. The disk
+-- format admits only Int parameters, scalar results and no effects. No
+-- binder IDs cross compilation boundaries.
+import Core (..)
+import Core.Wire (check_fragment)
+import Infer.Instance (Inferred, Proof)
+import Infer.Declaration (
+  SourceDecl, interface_packet, scalar_boundary, witness_packet
+)
+import Infer.IntegerRange (fits_immediate)
+import Solve (VInt, VBool, VString, Scheme, VThunk, CFun, CRet)
+import Syntax.Ast (Decl, Sp, Expr, EInt, EBool, EStr, EBin, EVar, ECall)
+import Data.Name (bound_name, name_id)
+import Data.List (map, nth, is_nil, filter, filter_map, reverse, foldr, zip)
+import Data.Foldable (all, length)
+import Data.Map (map_lookup, map_size)
+import Control.Fresh (Fresh, run_fresh)
+import Json (JArr, JStr, JInt, encode, decode)
+import Common.Refusal (attempt)
+
+-- | A resolved import tier, including ambiguous spellings. Lexical locals,
+-- available globals and the module's own names are always rebuilt.
+pub type OpenedNames = OpenedNames { bindings: Map(String, Option(String)) }
+
+-- | The driver supplies an exact input identity and an optional previous packet.
+pub type Trial = Trial {
+  name: String,
+  core: Option(String),
+  evidence: Option(String),
+  template: Option(String)
+}
+
+-- | Only a successful compilation may publish a new entry.
+pub type Outcome
+  = Unlinked
+  | Bypass
+  | NotReusable(String)
+  | Stored(String)
+  | Restored
+  | InferredHit
+  | CoverageHit
+  | StoredEvidence(String)
+  | StoredBody(String, String)
+  | BodyHit
+
+type Operand = Literal(Int) | Parameter(Int) deriving (Eq)
+
+type Body
+  = Yield(Operand)
+  | Truth(Bool)
+  | Text(String)
+  | Binary(IntOp, Operand, Operand)
+  | Invoke(String, List(Operand))
+  deriving (Eq)
+
+-- | The source comes from this run's resolver, including its origins and names.
+pub type Replay = Replay {
+  decl: Decl,
+  callee: Option(Scheme),
+  body: Body,
+  rules: List(String),
+  proofs: List(Proof)
+}
+
+fn position(key, params : List(Local), i : Int) : Option(Int) =
+  match params of
+    [] => None
+    p :: rest =>
+      if name_id(bound_name(p.binder)) == key then
+        Some(i)
+      else
+        position(key, rest, i + 1)
+
+fn operand(v, params) =
+  match v of
+    IntVal(n) if fits_immediate(n) => Some(Literal(n))
+    Var(x, TInt, []) =>
+      let Some(i) = position(name_id(x), params, 0) else None
+      Some(Parameter(i))
+    _ => None
+
+-- Read the actual pre-optimization Core. In particular, never save a
+-- specialized or inlined version of the body from the final executable.
+fn capture(f : CoreFn) = peel(f.body, f.params, [], [])
+
+-- Only accept the straight-line argument binds emitted by operands.
+fn peel(
+  c : Comp,
+  params,
+  slots : List(Int),
+  values : List(Operand)
+) : Option(Body) =
+  match c.node of
+    Return(BoolVal(b)) if is_nil(slots) => Some(Truth(b))
+    Return(TextVal(t)) if is_nil(slots) => Some(Text(t))
+    Return(v) if is_nil(slots) =>
+      let Some(x) = operand(v, params) else None
+      Some(Yield(x))
+    Bind(a, x, rest) =>
+      let Return(v) = a.node else None
+      let Some(actual) = operand(v, params) else None
+      peel(
+          rest,
+          params,
+          Cons(name_id(bound_name(x.binder)), slots),
+          Cons(actual, values),
+        )
+    Direct(name, [], [], operands, []) =>
+      invocation(name, operands, slots, values)
+    IntPrim(op, Var(l, TInt, []), Var(r, TInt, [])) =>
+      let [y, x] = values else None
+      if slots /= [name_id(r), name_id(l)] then
+        None
+      else
+        Some(Binary(op, x, y))
+    _ => None
+
+fn invocation(name, operands, slots, values) =
+  let ids = filter_map(
+      \(actual) -> match actual of { Var(x, TInt, []) => Some(name_id(x)), _ => None },
+      operands,
+    )
+  if length(ids) == length(operands) && ids == reverse(slots) then
+    Some(Invoke(name, reverse(values)))
+  else
+    None
+
+fn encode_operand(x) =
+  match x of
+    Literal(n) => JArr([JStr("int"), JInt(n)])
+    Parameter(i) => JArr([JStr("param"), JInt(i)])
+
+fn code(body) =
+  match body of
+    Invoke(name, operands) =>
+      JArr([JStr("call"), JStr(name), JArr(map(encode_operand, operands))])
+    Yield(x) => JArr([JStr("return"), encode_operand(x)])
+    Truth(b) => JArr([JStr("bool"), JStr(show(b))])
+    Text(t) => JArr([JStr("text"), JStr(t)])
+    Binary(op, x, y) =>
+      JArr([JStr(op_tag(op)), encode_operand(x), encode_operand(y)])
+
+fn actual_operand(e : Sp(Expr), names) =
+  match e.node of
+    EInt(text, _) =>
+      let Some(n) = parse_int(text) else None
+      if fits_immediate(n) then
+        Some(Literal(n))
+      else
+        None
+    EVar(key) =>
+      let [(i, _)] = filter(\(p) -> snd(p) == key, names) else None
+      Some(Parameter(i))
+    _ => None
+
+fn numbered(xs : List(String), index : Int) : List((Int, String)) =
+  match xs of
+    [] => []
+    x :: rest => (index, x) :: numbered(rest, index + 1)
+
+fn source_body(d : Decl) =
+  let names = numbered(map(\(p) -> p.name, d.params), 0)
+  match d.body.node of
+    ECall(Sp { node = EVar(name), .. }, operands) if name /= d.name =>
+      let values = filter_map(\(a) -> actual_operand(a, names), operands)
+      if length(values) == length(operands) then
+        Some(Invoke(name, values))
+      else
+        None
+    EBool(b) => Some(Truth(b))
+    EStr(t) => Some(Text(t))
+    EBin(symbol, a, b) =>
+      let Some(op) = primitive_operator(symbol) else None
+      let Some(x) = actual_operand(a, names) else None
+      let Some(y) = actual_operand(b, names) else None
+      Some(Binary(op, x, y))
+    _ =>
+      let Some(x) = actual_operand(d.body, names) else None
+      Some(Yield(x))
+
+-- | Inference records expression types in postorder. Reattach the current
+-- resolver's spans and local names before checking the written signature.
+pub fn restore_info(source : SourceDecl, saved : Replay) =
+  let expr = source.decl.body
+  let operands =
+    match expr.node of
+      ECall(_, args) => args
+      EBin(_, a, b) => [a, b]
+      _ => []
+  let result =
+    match result_type(saved.body) of
+      TBool => VBool
+      TString => VString
+      _ => VInt
+  let info = scalar_boundary(source, operands, result, saved.callee)?
+  Ok({ info | rules = saved.rules, proofs = saved.proofs })
+
+fn value(x, locals) =
+  match x of
+    Literal(n) => IntVal(n)
+    Parameter(i) =>
+      let Some(slot) = nth(i, locals) else UnitVal
+      use_local(slot)
+
+fn result_type(body) =
+  match body of
+    Truth(_) => TBool
+    Text(_) => TString
+    Binary(op, _, _) => op_result(op)
+    _ => TInt
+
+fn integer(node) = Comp { result = TInt, node = node }
+
+fn computation(body, locals) =
+  match body of
+    Invoke(name, operands) =>
+      let slots = map(\(_) -> local("arg", TInt), operands)
+      let call = integer(Direct(name, [], [], map(use_local, slots), []))
+      foldr(
+          \(pair, rest) -> integer(Bind(integer(Return(value(fst(pair), locals))), snd(pair), rest)),
+          call,
+          zip(operands, slots),
+        )
+    Yield(x) => integer(Return(value(x, locals)))
+    Truth(b) => Comp { result = TBool, node = Return(BoolVal(b)) }
+    Text(t) => Comp { result = TString, node = Return(TextVal(t)) }
+    Binary(op, x, y) =>
+      let l = local("arg", TInt)
+      let r = local("arg", TInt)
+      let ty = op_result(op)
+      let final =
+        Comp { result = ty, node = IntPrim(op, use_local(l), use_local(r)) }
+      let rest = Comp {
+        result = ty,
+        node = Bind(integer(Return(value(y, locals))), r, final)
+      }
+      Comp {
+        result = ty,
+        node = Bind(integer(Return(value(x, locals))), l, rest)
+      }
+
+-- | Allocate locals in lowering order. References are relative to the
+-- parameter vector, so unrelated fresh names may shift between builds.
+pub fn restore_function(saved : Replay) : CoreFn ! {Fresh} =
+  let params = map(\(p) -> local(p.name, TInt), saved.decl.params)
+  CoreFn {
+    name = saved.decl.name,
+    params = params,
+    rows = [],
+    variables = [],
+    row = [],
+    body = computation(saved.body, params)
+  }
+
+fn packet(saved : Replay, signature, dependency) =
+  let d = saved.decl
+  encode(JArr([
+      JStr(d.name),
+      JInt(d.span.lo),
+      JInt(d.span.hi),
+      JInt(length(d.params)),
+      JStr(signature),
+      JStr(dependency),
+      code(saved.body),
+      JArr(map(JStr, saved.rules)),
+      JArr(map(\(p) -> JArr([JInt(p.at), JStr(p.target)]), saved.proofs)),
+    ]))
+
+-- Local uses refer to parameters in first-use order. No dictionary
+-- resolution or process-local identity may cross this boundary.
+fn read_proof(j) =
+  match j of
+    JArr([JInt(at), JStr(target)]) =>
+      Some(Proof { at = at, target = target, dictionaries = [] })
+    _ => None
+
+-- | Decode relative slots against the current declaration. Check the exact
+-- source boundary and verify the fragment on a private fresh supply before
+-- committing to a hit. A rejected packet cannot perturb later binder IDs.
+pub fn restore(source : SourceDecl, text, contracts) =
+  let d = source.decl
+  let Ok(JArr([JStr(name), JInt(lo), JInt(hi), JInt(arity), JStr(signature), JStr(dependency), raw, JArr(steps), JArr(uses)])) =
+    decode(text)
+  else
+    None
+  -- Decode through the current resolver. Only accept the exact canonical
+  -- body, so a packet cannot inject an operator or index a missing local.
+  let Some(body) = source_body(d) else None
+  if encode(code(body)) /= encode(raw) then
+    None
+  else
+    let Some((callee, current)) = boundary(body, contracts) else None
+    if current /= dependency then
+      None
+    else
+      let header = (name, lo, hi, arity, signature)
+      restore_packet(source, header, (body, callee), steps, uses)
+
+fn restore_packet(source : SourceDecl, header, invocation_data, steps, uses) =
+  let (body, callee) = invocation_data
+  let rules =
+    filter_map(\(j) -> match j of { JStr(x) => Some(x), _ => None }, steps)
+  let proofs = filter_map(read_proof, uses)
+  restore_checked(
+      source,
+      Replay {
+        callee = callee,
+        decl = source.decl,
+        body = body,
+        rules = rules,
+        proofs = proofs
+      },
+      header,
+      length(steps),
+      length(uses),
+    )
+
+fn restore_checked(source : SourceDecl, saved : Replay, header, steps, uses) =
+  let (name, lo, hi, arity, signature) = header
+  let d = source.decl
+  if (source.constant
+      || not(is_nil(d.reqs))
+      || not(is_nil(d.enss))
+      || not(is_nil(d.constraints))
+      || length(saved.rules) /= steps
+      || length(saved.proofs) /= uses
+      || d.name /= name
+      || d.span.lo /= lo
+      || d.span.hi /= hi
+      || length(d.params) /= arity) then
+    None
+  else
+    let Ok(info) = run_fresh(\() -> restore_info(source, saved)) else None
+    if signature /= interface_packet(info) then
+      None
+    else
+      verify_saved(saved)
+
+-- This is the entire dependency set of the accepted language. Calls with
+-- dictionaries, specialization arguments or effect labels are never reused.
+fn boundary(body, contracts : Map(String, Inferred)) =
+  match body of
+    Invoke(name, operands) =>
+      let Some(info) = map_lookup(name, contracts) else None
+      let s = info.scheme
+      let VThunk(CFun(params, CRet(VInt, row))) = s.body else None
+      if (not(is_nil(info.predicates))
+          || not(is_nil(info.qualified))
+          || not(is_nil(s.tyvars))
+          || not(is_nil(row.labels))
+          || length(params) /= length(operands)
+          || not(all(\(t) -> t == VInt, params))) then
+        None
+      else
+        Some((Some(s), interface_packet(info)))
+    _ => Some((None, ""))
+
+fn imports(saved : Replay) =
+  match saved.body of
+    Invoke(name, operands) =>
+      [
+          CoreSignature {
+            name = name,
+            rows = [],
+            variables = [],
+            params = map(\(_) -> local("param", TInt), operands),
+            row = [],
+            result = TInt
+          },
+        ]
+    _ => []
+
+fn verify_saved(saved) =
+  let f = run_fresh(\() -> restore_function(saved))
+  match (attempt(\() -> check_fragment([], run_fresh(\() -> imports(saved)), [f]))) of
+    Ok(_) => Some(saved)
+    Err(_) => None
+
+-- | A cold check must prove that the representation is lossless.
+pub fn freeze(source : SourceDecl, info : Inferred, f : CoreFn, contracts) =
+  let Some(body) = capture(f) else Bypass
+  let Some((callee, dependency)) = boundary(body, contracts) else Bypass
+  let saved =
+    Replay {
+      callee = callee,
+      decl = source.decl,
+      rules = info.rules,
+      proofs = info.proofs,
+      body = body
+    }
+  let Ok(template) = run_fresh(\() -> restore_info(source, saved)) else Bypass
+  let signature = interface_packet(info)
+  if (source.constant
+      || not(is_nil(source.decl.reqs))
+      || not(is_nil(source.decl.enss))
+      || not(is_nil(source.decl.constraints))
+      || f.name /= source.decl.name
+      || f.body.result /= result_type(body)
+      || not(all(\(p) -> p.ty == TInt, f.params))
+      || length(f.params) /= length(source.decl.params)
+      || not(is_nil(f.row))
+      || not(is_nil(f.rows))
+      || not(is_nil(f.variables))
+      || not(is_nil(info.predicates))
+      || not(is_nil(info.qualified))
+      || not(all(\(p) -> is_nil(p.dictionaries), info.proofs))
+      || not(is_nil(info.cells))
+      || not(is_nil(info.aliases))
+      || map_size(info.lets) /= 0
+      || signature /= interface_packet(template)
+      || witness_packet(info) /= witness_packet(template)
+      || source_body(source.decl) /= Some(body)) then
+    Bypass
+  else
+    match (attempt(\() -> check_fragment([], run_fresh(\() -> imports(saved)), [f]))) of
+      Err(_) => Bypass
+      Ok(_) => Stored(packet(saved, signature, dependency))

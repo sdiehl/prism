@@ -4,12 +4,17 @@
 import Syntax.Ast (..)
 import Data.Map (map_empty, map_insert, map_lookup, map_member)
 import Data.Foldable (elem)
+import Data.String (str_join)
 
 -- | A sorted SMT expression.
 pub type Term = Term { sort: String, code: String }
 
 -- | The earlier logic declarations and this expression's lexical bindings.
-pub type Scope = Scope { defs: Map(String, Decl), locals: Map(String, Term) }
+pub type Scope = Scope {
+  defs: Map(String, Decl),
+  locals: Map(String, Term),
+  depth: Int
+}
 
 -- | Reject polymorphic or inferred sorts at the solver boundary.
 pub fn sort_of(ty : Option(Ty)) =
@@ -86,7 +91,9 @@ pub fn term(e : Sp(Expr), scope : Scope) : Result(Term, String) =
       checked(inner, scope, wanted)
     ELet(name, rhs, body) =>
       let v = term(rhs, scope)?
-      term(body, bind_term(scope, name, v))
+      let (inner, binding) = share(scope, name, v)
+      let result = term(body, inner)?
+      Ok({ result | code = enclose([binding], result.code) })
     ECall(Sp { node = EVar(name), .. }, operands) =>
       let Some(d) = map_lookup(name, scope.defs)
       else
@@ -94,28 +101,45 @@ pub fn term(e : Sp(Expr), scope : Scope) : Result(Term, String) =
       if map_member(name, scope.locals) then
         Err("shadowed logic function {name}")
       else
-        let inner = actuals(d.params, operands, scope)?
+        let (inner, bindings) = actuals(d.params, operands, scope)?
         let result = sort_of(d.ret)?
-        checked(d.body, inner, result)
+        let value = checked(d.body, inner, result)?
+        Ok({ value | code = enclose(bindings, value.code) })
     _ => Err("unsupported contract expression at byte {e.span.lo}")
 
 -- | Introduce a lexical binder without changing the outer scope.
 pub fn bind_term(scope : Scope, name, value) =
   { scope | locals = map_insert(name, value, scope.locals) }
 
+-- | These names are disjoint from xN parameters. Nested scopes inherit
+-- the depth even when a logic call clears the source name environment.
+pub fn share(scope : Scope, name, value : Term) =
+  let symbol = "v{scope.depth}"
+  let inner = bind_term(scope, name, { value | code = symbol })
+  ({ inner | depth = scope.depth + 1 }, "({symbol} {value.code})")
+
+-- | SMT lets bind simultaneously. Keep each actual in the caller's scope.
+pub fn enclose(bindings : List(String), code : String) =
+  match bindings of
+    [] => code
+    _ =>
+      let pairs = str_join(" ", bindings)
+      "(let ({pairs}) {code})"
+
 -- | Instantiate a declaration's parameters simultaneously.
 pub fn actuals(
   ps : List(Param),
   operands : List(Sp(Expr)),
   scope : Scope
-) : Result(Scope, String) =
+) : Result((Scope, List(String)), String) =
   match (ps, operands) of
-    ([], []) => Ok(Scope { defs = scope.defs, locals = map_empty })
+    ([], []) => Ok(({ scope | locals = map_empty }, []))
     (p :: rest, a :: more) =>
       let domain = sort_of(p.ty)?
       let value = checked(a, scope, domain)?
-      let inner = actuals(rest, more, scope)?
-      Ok(bind_term(inner, p.name, value))
+      let (inner, bindings) = actuals(rest, more, scope)?
+      let (bound, binding) = share(inner, p.name, value)
+      Ok((bound, binding :: bindings))
     _ => Err("partial or overapplied contract call")
 
 fn introduce(ps : List(Param), scope : Scope, i : Int) =
@@ -133,7 +157,7 @@ fn introduce(ps : List(Param), scope : Scope, i : Int) =
 
 -- | Give parameters deterministic names independent of source spelling.
 pub fn parameters(ps, defs) =
-  introduce(ps, Scope { defs = defs, locals = map_empty }, 0)
+  introduce(ps, Scope { defs = defs, locals = map_empty, depth = 0 }, 0)
 
 fn validate(d : Decl, defs) =
   let [] = d.wheres else Err("unsupported local logic declarations")

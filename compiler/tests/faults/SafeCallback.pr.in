@@ -1,0 +1,10 @@
+import Demand (apply)
+import Safe
+
+fn down(x : Int) : Int @ bounded_stack = Safe.down(x) + 1
+
+fn empty_list(x : Int) : List(Int) @ noalloc = []
+
+fn main() =
+  let k = apply
+  println(k(empty_list, 1))

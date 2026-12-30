@@ -58,22 +58,34 @@ def predecessor_driver(previous):
 
 
 def pinned_resources(image, project):
-    seed.sources("lib", image / "lib")
-    seed.packages(image / "lib/packages")
-    semantic_prelude.require_library(image / "lib")
+    seed.sources("lib", image / "lib", release=True)
+    semantic_prelude.require_library(image / "lib", release=True)
+    lock = seed.release_file("prism.lock").read()
+    rows = lock.decode().splitlines()
+    if rows[1].split()[-1] != seed.RELEASE_ROOT:
+        raise ValueError("release library differs from package lock")
+    packages = {}
+    for row in rows[2:]:
+        name, _, pin, *_ = row.split()
+        bundle = pin + ".bundle"
+        seed.unpack(seed.release_file(bundle), image / "lib/packages")
+        packages[name] = seed.RELEASE[bundle]
+    if packages.keys() != seed.BUNDLES.keys():
+        raise ValueError("incomplete release packages")
     shim = libraries(image / "runtime")
     shutil.copyfile(project / "src/Stage0.pr", image / "lib/packages/Stage0.pr")
-    shutil.copyfile(project / "prism.lock", image / "lib/compiler.lock")
+    (image / "lib/compiler.lock").write_bytes(lock)
     shutil.copytree(ROOT / "terminal/System", image / "lib/packages/System", dirs_exist_ok=True)
-    return dict(library=seed.SEED_VERSION, seed=seed.SEED, lock=seed.LOCK,
-                packages=seed.BUNDLES, abi=seed.STANDARD, int_float=shim)
+    return dict(library="prism.checked-library/2", seed=seed.RELEASE["seed.tar.gz"],
+                migration=seed.RELEASE["library.migration"], lock=seed.RELEASE["prism.lock"],
+                packages=packages, abi=seed.RELEASE_ROOT, int_float=shim)
 
 
-def assemble(previous, prefix, *, source=None, single=False):
+def assemble(previous, prefix, *, source=None, single=False, split=False):
     if prefix.exists():
         raise ValueError(f"choose a new installation directory: {prefix}")
     driver, unified = predecessor_driver(previous)
-    single = single or (unified and source is None)
+    single = single or (unified and source is None and not split)
     if single and source is not None:
         raise ValueError("the single executable requires pinned runtime inputs")
     cc = shutil.which(CC)
@@ -102,7 +114,8 @@ def assemble(previous, prefix, *, source=None, single=False):
         # Accept the frozen recovery image and the next self-hosted seed.
         # Pin the actual version and tree digest in the build receipt.
         stamp_bytes = subprocess.check_output([driver, "--version"], cwd=project, env=env)
-        if stamp_bytes not in (b"prism 0.38.0\n", b"prism 0.39.0\n", f"prism {version}\n".encode()):
+        if stamp_bytes not in (b"prism 0.38.0\n", b"prism 0.39.0\n", b"prism 0.40.0\n",
+                               f"prism {version}\n".encode()):
             raise ValueError(f"unsupported predecessor {stamp_bytes!r}")
         predecessor = stamp_bytes.decode().split()[1]
         if source is None:
@@ -137,6 +150,8 @@ def assemble(previous, prefix, *, source=None, single=False):
                                 "--backend-opt", "0", "-o", tools / name],
                                cwd=project, env=build_env, check=True)
             install_tools(image, project / "src", env)
+        # Both layouts must carry the lock belonging to the installed packages.
+        seed.checked(resources / "lib/compiler.lock", provenance["lock"])
         check_version(tools / "prism", version)
         subprocess.run([tools / "prism", "check", "--no-cache", "src/Stage0.pr"],
                        cwd=project, env=env, check=True)
@@ -159,7 +174,10 @@ if __name__ == "__main__":
     build = sub.add_parser("build")
     build.add_argument("previous", type=Path)
     build.add_argument("prefix", type=Path)
-    build.add_argument("--single", action="store_true",
+    layout = build.add_mutually_exclusive_group()
+    layout.add_argument("--split", action="store_true",
+                        help="build separate tools even with a unified predecessor")
+    layout.add_argument("--single", action="store_true",
                        help="produce bin/prism alone from a split predecessor")
     build.add_argument("--source", type=Path,
                        help="derive a new native library root from an offline source distribution")
@@ -168,4 +186,4 @@ if __name__ == "__main__":
         stamp(options.path)
     else:
         assemble(options.previous.resolve(strict=True), options.prefix.resolve(),
-                 single=options.single, source=options.source.resolve(strict=True) if options.source else None)
+                 single=options.single, split=options.split, source=options.source.resolve(strict=True) if options.source else None)

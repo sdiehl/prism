@@ -3,15 +3,22 @@
 -- Reuse consumers only when their environment and checked interfaces agree.
 import Data.Bytes (read_bytes, bytes_to_string)
 import Data.Result (map_err)
-import Common.Content (digest)
-import Data.List (map, append, concat_map, filter, foldl, is_nil)
-import Data.Foldable (length)
-import Data.Map (map_lookup, map_from_list, map_insert, map_member, map_size)
+import Common.Content (digest, framed)
+import Data.List (
+  map, append, concat_map, filter, foldl, is_nil, reverse, drop, sort_by
+)
+import Data.Foldable (length, elem)
+import Data.Map (
+  map_lookup, map_from_list, map_insert, map_member, map_size, map_keys,
+  map_from_list_with
+)
+import Data.Maybe (unwrap_or)
 import Data.Set (set_member, set_from_list, set_to_list)
 import Data.Graph (
   graph_from_edges, graph_reachable, graph_bfs, graph_reverse, graph_successors
 )
 import Data.String (str_join, split, str_slice, starts_with, rtrim_idx)
+import Semantic.Analysis (SourceSnapshot)
 import Json (Json, JArr, JStr, JObj, JNull, encode, decode)
 import Syntax.Ast (Item, IDecl)
 import Frontend.Resolve (
@@ -27,6 +34,7 @@ type Input = Input {
   key: String,
   file: String,
   stamp: String,
+  header: String,
   needs: List(String)
 }
 
@@ -52,11 +60,17 @@ fn row(library : String, i : Input) =
       JArr([JStr(str_slice(i.file, byte_len(prefix), byte_len(i.file)))])
     else
       JStr(i.file)
-  JArr([JStr(i.key), path, JStr(i.stamp), JArr(map(JStr, i.needs))])
+  JArr([
+      JStr(i.key),
+      path,
+      JStr(i.stamp),
+      JArr(map(JStr, i.needs)),
+      JStr(i.header),
+    ])
 
 fn input(library : String, j : Json) =
   match j of
-    JArr([JStr(key), path, JStr(stamp), JArr(xs)]) =>
+    JArr([JStr(key), path, JStr(stamp), JArr(xs), JStr(header)]) =>
       let file =
         match path of
           JStr(name) => name
@@ -64,14 +78,26 @@ fn input(library : String, j : Json) =
           _ => ""
       let names = concat_map(\(x) -> match x of { JStr(n) => [n], _ => [] }, xs)
       if file /= "" && length(names) == length(xs) then
-        [Input { key = key, file = file, stamp = stamp, needs = names }]
+        [
+            Input {
+              key = key,
+              file = file,
+              stamp = stamp,
+              header = header,
+              needs = names
+            },
+          ]
       else
         []
     _ => []
 
-fn restore(text : String, library : String) =
+-- A receipt vouches only for the request it was written for. A copy filed
+-- under another name fails its checksum.
+fn seal(owner : String, body : String) = digest("{framed(owner)}{body}")
+
+fn restore(text : String, library : String, owner : String) =
   match split(newline_byte, text) of
-    checksum :: header :: lines if checksum == digest(str_join("\n", Cons(header, lines))) =>
+    checksum :: header :: lines if checksum == seal(owner, str_join("\n", Cons(header, lines))) =>
       match decode(header) of
         Ok(JArr([JStr(shape), JArr(xs)])) =>
           let files = concat_map(\(x) -> input(library, x), xs)
@@ -89,18 +115,18 @@ fn restore(text : String, library : String) =
         _ => None
     _ => None
 
-fn packet(snapshot : Snapshot) =
+fn packet(owner : String, snapshot : Snapshot) =
   let header = encode(JArr([
       JStr(snapshot.shape),
       JArr(map(\(i) -> row(snapshot.library, i), snapshot.files)),
     ]))
   let body = "{header}\n{snapshot.interfaces}"
-  "{digest(body)}\n{body}"
+  "{seal(owner, body)}\n{body}"
 
--- Keep declarations, imports, instances and signatures. Leading layout
+-- | Keep declarations, imports, instances and signatures. Leading layout
 -- belongs to the body, so changing an expression to a block still checks
 -- its module without invalidating every consumer.
-fn skeleton(text : String, items : List(Item)) =
+pub fn skeleton(text : String, items : List(Item)) =
   let (end, parts) =
     foldl(\(state, i) -> skip_body(text, state, i), (0, []), items)
   digest(
@@ -132,15 +158,13 @@ fn describe(m : ModuleSource, sources : Map(String, (String, String))) =
     None => []
     Some((file, text)) =>
       [
-          (
-              Input {
-                key = m.path,
-                file = file,
-                stamp = digest(text),
-                needs = concat_map(import_key, m.items)
-              },
-              skeleton(text, m.items),
-            ),
+          Input {
+            key = m.path,
+            file = file,
+            stamp = digest(text),
+            header = skeleton(text, m.items),
+            needs = concat_map(import_key, m.items)
+          },
         ]
 
 fn inputs(p : ProjectCheck, entry : (String, String), prelude, library) =
@@ -155,34 +179,34 @@ fn inputs(p : ProjectCheck, entry : (String, String), prelude, library) =
   let project = Cons(deps.entry, map(\(m) -> m.path, deps.modules))
   let names = set_from_list(project)
   let (file, text) = entry
-  let root = Input {
-    key = deps.entry,
-    file = file,
-    stamp = digest(text),
-    needs = concat_map(import_key, p.items)
-  }
-  let details = Cons(
-      (root, skeleton(text, p.items)),
-      concat_map(\(m) -> describe(m, by_name), deps.modules),
-    )
+  let root =
+    Input {
+      key = deps.entry,
+      file = file,
+      stamp = digest(text),
+      header = skeleton(text, p.items),
+      needs = concat_map(import_key, p.items)
+    }
+  let details =
+    Cons(root, concat_map(\(m) -> describe(m, by_name), deps.modules))
   let other = concat_map(
-      \(triple) -> match triple of { (key, path, contents) => if key /= deps.entry && set_member(key, names) then [] else [Input { key = key, file = path, stamp = digest(contents), needs = [] }] },
+      \(triple) -> match triple of { (key, path, contents) => if key /= deps.entry && set_member(key, names) then [] else [Input { key = key, file = path, stamp = digest(contents), header = "", needs = [] }] },
       deps.files,
     )
   let absent = map(
-      \(missing) -> Input { key = "", file = missing, stamp = "", needs = [] },
+      \(missing) -> Input { key = "", file = missing, stamp = "", header = "", needs = [] },
       deps.absent,
     )
   let support = Cons(prelude, other)
   let shape = digest(encode(JArr([
       JArr(map(\(i) -> row(library, i), support)),
       JArr(map(JStr, project)),
-      JArr(map(\(pair) -> JStr(snd(pair)), details)),
+      JArr(map(\(i) -> JStr(i.header), details)),
     ])))
   Snapshot {
     library = library,
     shape = shape,
-    files = append(append(support, absent), map(fst, details)),
+    files = append(append(support, absent), details),
     interfaces = ""
   }
 
@@ -206,13 +230,13 @@ type Decision
   = Reused
   | FullCheck(String)
   | Stopped(List(String))
-  | Propagated(List(String), List(String))
+  | Propagated(List(String), List(String), List(String))
 
 fn explain(decision) =
   match decision of
     Reused => "hit"
     FullCheck(why) => "full {why}"
-    Propagated(roots, boundary) =>
+    Propagated(roots, boundary, _) =>
       "interface changed {str_join(", ", roots)}, stopped at {str_join(", ", boundary)}"
     Stopped(roots) => "unchanged interfaces {str_join(", ", roots)}"
 
@@ -297,7 +321,7 @@ fn advance(
       Ok(report) =>
         let changed = differences(previous, report.text)
         if (is_nil(changed) && warnings(previous) == warnings(report.text)) then
-          Ok((previous, Propagated(plan.roots, next)))
+          Ok((previous, Propagated(plan.roots, next, map_keys(checked_keys))))
         else
           match merged(previous, changed) of
             Some(updated) if warnings(previous) == warnings(report.text) =>
@@ -364,6 +388,48 @@ fn compare(p : ProjectCheck, old : Snapshot, current : Snapshot) =
                     propagation_limit,
                   )
 
+fn project_snapshot(p : ProjectCheck, library, raw) =
+  let prelude =
+    Input {
+      key = "<prelude>",
+      file = "{library}/prelude.pr",
+      stamp = digest(raw),
+      header = "",
+      needs = []
+    }
+  inputs(p, p.deps.origin, prelude, library)
+
+fn declared(owner : String, entry : String, item) =
+  match item of
+    IDecl { decl = d, .. } =>
+      let name =
+        if owner == entry then
+          d.name
+        else
+          "{owner}.{d.name}"
+      [(name, owner, d.is_test)]
+    _ => []
+
+fn declarations(owner, entry, items) =
+  concat_map(\(item) -> declared(owner, entry, item), items)
+
+-- | Pin the exact input texts used for the allocation audit. Use the
+-- checker's environment identity, including library and prelude inputs.
+pub fn analysis_inputs(items, deps : Sources, prelude_data) =
+  let (library, raw, base) = prelude_data
+  let p = ProjectCheck { items = items, deps = deps, base = base }
+  let snap = project_snapshot(p, library, raw)
+  let units = filter(\(i) -> i.header /= "", snap.files)
+  let local = declarations(deps.entry, deps.entry, items)
+  let others =
+    concat_map(\(m) -> declarations(m.path, deps.entry, m.items), deps.modules)
+  SourceSnapshot {
+    entry = deps.entry,
+    environment = snap.shape,
+    sources = map(\(i) -> (i.key, i.file, i.stamp), units),
+    declarations = append(local, others)
+  }
+
 fn refresh(file, search : Search, wired : String, old : Option(Snapshot)) =
   let text = read_file(file)
   let items = parse_file_items(file, text, false)?
@@ -375,13 +441,7 @@ fn refresh(file, search : Search, wired : String, old : Option(Snapshot)) =
     let base = map_err(\(msg) -> "{prelude}: {msg}", parse_source_items("{raw}{wired}"))?
     let deps = read_sources((file, text), search, items, base)?
     let p = ProjectCheck { items = items, deps = deps, base = base }
-    let lib = Input {
-      key = "<prelude>",
-      file = prelude,
-      stamp = digest(raw),
-      needs = []
-    }
-    let current = inputs(p, (file, text), lib, search.library)
+    let current = project_snapshot(p, search.library, raw)
     let result =
       match old of
         None => whole(p, "cold")
@@ -389,10 +449,10 @@ fn refresh(file, search : Search, wired : String, old : Option(Snapshot)) =
     let (interfaces, reason) = result?
     Ok(({ current | interfaces = interfaces }, reason))
 
-fn saved(cache : String, library : String) =
+fn saved(cache : String, library : String, owner : String) =
   if file_exists(cache) then
     match bytes_to_string(read_bytes(cache)) of
-      Some(text) => restore(text, library)
+      Some(text) => restore(text, library, owner)
       None => None
   else
     None
@@ -406,14 +466,15 @@ pub fn config_receipt(deps : Sources, library, raw, document : String) =
       Cons(("<prelude>", "{library}/prelude.pr", raw), deps.files),
     )
   let present = map(
-      \(item) -> match item of { (key, path, body) => Input { key = key, file = path, stamp = digest(body), needs = [] } },
+      \(item) -> match item of { (key, path, body) => Input { key = key, file = path, stamp = digest(body), header = "", needs = [] } },
       sources,
     )
   let missing = map(
-      \(path) -> Input { key = "", file = path, stamp = "", needs = [] },
+      \(path) -> Input { key = "", file = path, stamp = "", header = "", needs = [] },
       deps.absent,
     )
   let receipt = packet(
+      file,
       Snapshot {
         library = library,
         shape = file,
@@ -426,7 +487,7 @@ pub fn config_receipt(deps : Sources, library, raw, document : String) =
 -- | A hit returns just the checked document. The driver never republishes
 -- an old receipt over a newer one.
 pub fn cached_config(file : String, place : String, library : String) =
-  match saved(place, library) of
+  match saved(place, library, file) of
     Some(s) if s.shape == file && all_current(s.files) =>
       Some(encode(JArr([JStr(s.interfaces)])))
     _ => None
@@ -434,13 +495,13 @@ pub fn cached_config(file : String, place : String, library : String) =
 -- | The driver resolves the package each time. A private cache belongs to
 -- one compiler pair, entry, working directory and ordered search path.
 pub fn incremental(file : String, search : Search, wired : String, cache : String) =
-  let old = saved(cache, search.library)
+  let old = saved(cache, search.library, cache)
   match old of
     Some(snapshot) if all_current(snapshot.files) =>
       Ok(str_join("\n", Cons("hit", warnings(snapshot.interfaces))))
     _ =>
       let (snapshot, reason) = refresh(file, search, wired, old)?
-      Ok("{explain(reason)}\n{packet(snapshot)}")
+      Ok("{explain(reason)}\n{packet(cache, snapshot)}")
 
 -- Traverse reverse imports breadth first. Each module retains its first
 -- predecessor so cycles cannot extend a path or replace a shorter route.
@@ -472,6 +533,91 @@ fn changes(old : List(Input), fresh : List(Input)) =
       fresh,
     )
 
+-- Group normalized scheme packets by qualified module, including predicates
+-- and latent effects. A declaration header covers types and instances too.
+fn owner_of(name) =
+  str_join(".", reverse(drop(1, reverse(split(ord('.'), name)))))
+
+fn unit_signature(groups, complete, i : Input) =
+  let entries = unwrap_or([], map_lookup(i.key, groups))
+  let ordered = sort_by(\(a, b) -> cmp(fst(a), fst(b)), entries)
+  let hashes = map(\(pair) -> JArr([JStr(fst(pair)), JStr(snd(pair))]), ordered)
+  let signature = digest(encode(JArr([JStr(i.header), JArr(hashes)])))
+  (i.key, if complete then JStr(signature) else JNull)
+
+fn type_facts(snapshot : Snapshot, units : List(Input)) =
+  let lines = split(newline_byte, snapshot.interfaces)
+  let groups = map_from_list_with(
+      \(xs, ys) -> append(ys, xs),
+      map(\(pair) -> (owner_of(fst(pair)), [pair]), replacements(lines)),
+    )
+  let complete = not(elem("@incomplete", lines))
+  map_from_list(map(\(i) -> unit_signature(groups, complete, i), units))
+
+-- Mirror the slices passed to inference. The final propagation frontier
+-- alone omits earlier rounds and their imports.
+fn checked_modules(units : List(Input), decision) =
+  let roots =
+    match decision of
+      Reused => []
+      FullCheck(_) => map(\(i) -> i.key, units)
+      Stopped(dirty) => dirty
+      Propagated(_, last_round, earlier) => append(last_round, earlier)
+  let graph = graph_from_edges(concat_map(edges, units))
+  set_from_list(graph_reachable(map_insert("", roots, graph), ""))
+
+fn import_fact(signatures, files, key) =
+  let body =
+    match map_lookup(key, files) of
+      Some(value) => JStr(value)
+      None => JNull
+  JObj([
+      ("module", JStr(key)),
+      ("interface", unwrap_or(JNull, map_lookup(key, signatures))),
+      ("body", body),
+    ])
+
+fn unit_fact(signatures, files, selected, decision, i : Input) =
+  let checked_here = set_member(i.key, selected)
+  let reason =
+    match decision of
+      Reused => "all input stamps match"
+      FullCheck(why) => why
+      Stopped(roots) | Propagated(roots, _, _) =>
+        if elem(i.key, roots) then
+          "source changed"
+        elif checked_here then
+          "required by check slice"
+        else
+          "outside check slice"
+  let imports = map(\(key) -> import_fact(signatures, files, key), i.needs)
+  (
+      i.key,
+      JObj([
+          ("file", JStr(i.file)),
+          ("source", JStr(i.stamp)),
+          ("interface", unwrap_or(JNull, map_lookup(i.key, signatures))),
+          ("imports", JArr(imports)),
+          ("action", JStr(if checked_here then "check" else "reuse-check")),
+          ("reason", JStr(reason)),
+        ]),
+    )
+
+fn dependencies(snapshot : Snapshot, decision) =
+  let units = filter(\(i) -> i.header /= "", snapshot.files)
+  let support = filter(\(i) -> i.header == "", snapshot.files)
+  let signatures = type_facts(snapshot, units)
+  let checked_set = checked_modules(units, decision)
+  let files = map_from_list(map(\(i) -> (i.key, i.stamp), snapshot.files))
+  let facts =
+    map(\(i) -> unit_fact(signatures, files, checked_set, decision, i), units)
+  JObj([
+      ("schema", JStr("prism.dependencies/1")),
+      ("environment", JStr(snapshot.shape)),
+      ("support", JArr(map(\(i) -> row(snapshot.library, i), support))),
+      ("units", JObj(facts)),
+    ])
+
 fn evidence(
   file,
   previous : Option(Snapshot),
@@ -484,7 +630,7 @@ fn evidence(
     match previous of
       None => (JNull, [])
       Some(old) =>
-        (JStr(digest(packet(old))), changes(old.files, current.files))
+        (JStr(digest(packet("", old))), changes(old.files, current.files))
   let (first, path, stop) =
     match changed of
       [] => ("", [], "")
@@ -496,7 +642,7 @@ fn evidence(
             [] => ""
         let stopped =
           match decision of
-            Propagated(_, [key]) => key
+            Propagated(_, [key], _) => key
             Stopped(_) => i.key
             _ => ""
         (i.file, route(current.files, i.key, target), stopped)
@@ -505,8 +651,9 @@ fn evidence(
         ("schema", JStr("prism.why-rebuild/1")),
         ("target", JStr(file)),
         ("previous", prior),
-        ("current", JStr(digest(packet(current)))),
+        ("current", JStr(digest(packet("", current)))),
         ("decision", JStr(reason)),
+        ("dependencies", dependencies(current, decision)),
         ("changed", JArr(map(\(i) -> JStr(i.file), changed))),
         ("path", JArr(map(JStr, path))),
         ("stopped_at", if stop == "" then JNull else JStr(stop)),
@@ -526,7 +673,7 @@ fn evidence(
 
 -- | A prospective check leaves the previous receipt intact.
 pub fn why_rebuild(file, search : Search, wired, cache, json) =
-  let old = saved(cache, search.library)
+  let old = saved(cache, search.library, cache)
   match old of
     Some(snapshot) if all_current(snapshot.files) =>
       Ok(evidence(file, old, snapshot, Reused, json))

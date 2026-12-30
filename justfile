@@ -8,6 +8,7 @@ build previous out="target/standalone":
 
 test image="target/standalone":
     python3 compiler/tests/faults.py "{{absolute_path(image)}}"
+    python3 compiler/tests/library_cases.py "{{absolute_path(image)}}" --source
     python3 compiler/tests/commands.py "{{absolute_path(image)}}"
     PRISM_HOST="{{absolute_path(image)}}/bin/prism" python3 scripts/behavior.py --group execution --opt 2
 

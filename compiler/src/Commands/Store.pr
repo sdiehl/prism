@@ -1,0 +1,183 @@
+import Cli (
+  Command, Tree, arg_str, opt_str, opt_int, switch, build2, build3, build4,
+  map_p
+)
+import Tool.StableLock (wire_goldens, stable_lock)
+import Tool.Qualification (attest)
+import Store.Collect (collect_store)
+import Store.Index (open_index, lookup_entry, describe, instance_address)
+import Tool.Execution (scratch)
+import Tool.Package (target)
+import Store.Native (produce, native_store, read_native)
+import Tool.Semantic (store_action)
+import Driver.Build (build)
+import Driver.Request (IndexOutput)
+import Driver.Policy (Policy, Standard)
+import Data.String (trim)
+import Commands.Arguments (leaf)
+import Commands.Context (package_action, bundle, bundle_for)
+
+-- | Arguments for store commands.
+pub type StoreRequest
+  = CollectStore(Int, Bool)
+  | LockStore(String, Bool)
+  | AttestStore(String)
+  | WireStore(String, Bool)
+  | Semantic(String, String, String, String)
+  | StoreRead(String, String, String, Bool)
+
+let retention_days = 30
+
+fn store_request(r) = \(n) -> \(c) -> \(j) -> StoreRead(r, n, c, j)
+
+-- | Parse store commands.
+pub fn store_commands(lift) =
+  let file = arg_str("FILE", "Source file")
+  let root = arg_str("ROOT", "Store directory")
+  let name = arg_str("NAME", "Definition or instance type")
+  Command {
+    name = "store",
+    about = "Maintain and query the semantic store",
+    body = Tree([
+        leaf(
+            lift,
+            "attest",
+            "Execute with LLVM and native and compare both streams",
+            map_p(AttestStore, file),
+          ),
+        leaf(
+            lift,
+            "wire",
+            "Reseat frozen rung shapes",
+            build2(
+                \(f) -> \(a) -> WireStore(f, a),
+                file,
+                switch("accept", "", "Rewrite frozen badges"),
+              ),
+          ),
+        leaf(
+            lift,
+            "gc",
+            "Collect unreferenced store entries",
+            build2(
+                \(d) -> \(dry) -> CollectStore(d, dry),
+                opt_int("days", "", "DAYS", "Minimum age", retention_days),
+                switch("dry-run", "", "Only report"),
+              ),
+          ),
+        leaf(
+            lift,
+            "lock",
+            "Verify stable migration behavior",
+            build2(
+                \(f) -> \(a) -> LockStore(f, a),
+                file,
+                switch("accept", "", "Write migration lock"),
+              ),
+          ),
+        leaf(
+            lift,
+            "read",
+            "Read a stored definition",
+            build4(
+                store_request,
+                root,
+                name,
+                opt_str("class", "", "CLASS", "Query a canonical instance", ""),
+                switch("json", "", "Emit JSON"),
+              ),
+          ),
+        leaf(
+            lift,
+            "query",
+            "Query the checked source",
+            build3(
+                \(k) -> \(n) -> \(f) -> Semantic("query", k, n, f),
+                arg_str("KIND", "Query kind"),
+                name,
+                file,
+              ),
+          ),
+        leaf(
+            lift,
+            "produce",
+            "Publish a verified typed Core generation",
+            build2(\(r) -> \(f) -> Semantic("produce", r, "", f), root, file),
+          ),
+        leaf(
+            lift,
+            "refresh",
+            "Publish a namespace",
+            build2(\(r) -> \(f) -> Semantic("refresh", r, "", f), root, file),
+          ),
+        leaf(
+            lift,
+            "namespace",
+            "Show the namespace root",
+            map_p(\(f) -> Semantic("namespace", "", "", f), file),
+          ),
+      ])
+  }
+
+fn read_store(root, name, cls, json) =
+  let index = open_index(root)?
+  if cls == "" then
+    let entry = lookup_entry(index, name)?
+    println(describe(entry, json))
+    Ok(())
+  else
+    let Some(h) = instance_address(index, cls, name)
+    else
+      Err("unknown canonical instance")
+    let output =
+      if json then
+        "\"{h}\""
+      else
+        h
+    println(output)
+    Ok(())
+
+fn store_lookup(root, name, cls, json) =
+  if not(native_store(root)) then
+    read_store(root, name, cls, json)
+  elif cls /= "" then
+    Err("typed Core has no canonical instance index")
+  else
+    let answer = read_native(root, name, json)?
+    println(answer)
+    Ok(())
+
+fn semantic_command(verb, operand, name, file) =
+  if verb == "produce" then
+    let objects = bundle_for(file, IndexOutput(true))?
+    let dir = produce(operand, objects)?
+    println(dir)
+    Ok(())
+  else
+    let text = bundle(file)?
+    let answer = store_action(text, verb, operand, name)?
+    print(answer)
+    Ok(())
+
+fn lock_source(file, accept) =
+  let aim = package_action(\() -> target(file))?
+  stable_lock(aim.entry, aim.roots, accept)
+
+fn attest_program(file) =
+  let text = bundle(file)?
+  let root = store_action(text, "namespace", "", "")?
+  let opts = Policy { level = Standard, general = false, backend = "0" }
+  scratch() fn(dir)
+    attest(dir, trim(root)) fn(out, backend)
+      build(file, out, opts, (false, false, backend))
+
+-- | Run a parsed store command.
+pub fn execute_store(request : StoreRequest) =
+  match request of
+    AttestStore(file) => attest_program(file)
+    WireStore(file, accept) => wire_goldens(file, accept)
+    CollectStore(days, dry) => collect_store(days, dry)
+    LockStore(file, accept) => lock_source(file, accept)
+    Semantic(verb, operand, name, file) =>
+      semantic_command(verb, operand, name, file)
+    StoreRead(root, name, cls, json) => store_lookup(root, name, cls, json)

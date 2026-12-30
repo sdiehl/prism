@@ -206,18 +206,18 @@ try_nix() {
 
 # Install through prismup, the toolchain manager, with the same verification
 # chain as the direct path (SHA256SUMS entry, then attestation when gh is
-# available). Returns nonzero to fall back when the release has no prismup
+# available). Returns to the caller to fall back when the release has no prismup
 # asset for this platform or prismup itself cannot complete the install; a
 # checksum or attestation failure still aborts outright, since a bad artifact
 # is never something to fall back around.
 try_prismup() {
-  [ -z "${PRISM_NO_PRISMUP:-}" ] || return 1
-  [ -z "${PRISM_INSTALL_DIR:-}" ] || return 1
+  [ -z "${PRISM_NO_PRISMUP:-}" ] || return 0
+  [ -z "${PRISM_INSTALL_DIR:-}" ] || return 0
   UPKG="prismup-$VERSION-$PRISMUP_TARGET"
   if ! curl --proto '=https' --tlsv1.2 -fsIL --retry 3 -o /dev/null \
       "$DOWNLOAD/$TAG/$UPKG.tar.gz" 2>/dev/null; then
     say "release $TAG has no prismup asset for $PRISMUP_TARGET; installing the tarball directly"
-    return 1
+    return 0
   fi
 
   say "installing prismup (the Prism toolchain manager) for $PRISMUP_TARGET"
@@ -230,9 +230,12 @@ try_prismup() {
 
   updir="$HOME/.prismup/bin"
   mkdir -p "$updir"
-  cp "$TMP/$UPKG/prismup" "$updir/prismup.tmp.$$"
-  chmod 755 "$updir/prismup.tmp.$$"
-  mv -f "$updir/prismup.tmp.$$" "$updir/prismup"
+  staged="$(mktemp "$updir/.prismup.XXXXXXXX")"
+  if ! cp "$TMP/$UPKG/prismup" "$staged" || ! chmod 755 "$staged" ||
+     ! mv -f "$staged" "$updir/prismup"; then
+    rm -f "$staged"
+    err "cannot install prismup"
+  fi
   say "installed $updir/prismup"
 
   # Use the same validated list for both decisions, even if the previous
@@ -245,7 +248,7 @@ try_prismup() {
     || err "cannot update release manifest"
   if ! "$updir/prismup" -s "$VERSION"; then
     say "prismup could not install prism $VERSION; falling back to the direct tarball"
-    return 1
+    return 0
   fi
 
   case ":$PATH:" in
@@ -283,7 +286,7 @@ main() {
   detect_target
   resolve_version
   if [ -z "${PRISM_INSTALL_DIR:-}" ]; then try_nix; fi
-  try_prismup || true
+  try_prismup
 
   PKG="prism-$VERSION-$TARGET"
   say "installing prism $TAG for $TARGET"

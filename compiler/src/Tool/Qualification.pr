@@ -1,4 +1,5 @@
 -- | Compare independent observations. No claim is published on a failed run.
+import Driver.Request (SchemesOutput)
 import Proc (run_proc, command, collect, check, Capture, max_capture)
 import Path (path, file_name)
 import Data.String (starts_with, ends_with, split, str_join, str_slice, chars)
@@ -48,8 +49,8 @@ fn compare(aim : Target, lib, current, previous : String) =
     else
       -- The human-readable report can hide a quantified ambient row.
       -- Compare the same structural scheme packets as the parity suite.
-      let left = artifact_within(current, "schemes", aim.entry, lib, aim.roots)?
-      let right = artifact_within(other, "schemes", aim.entry, lib, aim.roots)?
+      let left = artifact_within(current, SchemesOutput, aim.entry, lib, aim.roots)?
+      let right = artifact_within(other, SchemesOutput, aim.entry, lib, aim.roots)?
       if left /= "" && left == right then
         Ok(())
       else

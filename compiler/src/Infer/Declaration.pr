@@ -28,9 +28,9 @@ import Infer.Eligibility (
   param_ty_list, variable_names, without_params, can_check
 )
 import Infer.Instance (
-  Evidence, Performed, NodeType, CellOps, Aliased, LetScheme, evidence_use,
-  evidence_rule, default_int, Inferred, goal_of, constraint_key, publish,
-  insert_use, prove
+  Evidence, OperatorUse, Performed, NodeType, CellOps, Aliased, LetScheme,
+  evidence_use, evidence_rule, default_int, Inferred, goal_of, constraint_key,
+  publish, insert_use, prove
 )
 import Infer.Expression (remove_layer, in_context, infer_annot_params)
 
@@ -271,6 +271,32 @@ pub fn finish_body(
   let _defaults = map(default_int, evidence)
   finish_defaulted(seed, evidence, env, record, ctors)
 
+-- | A strict in-place claim also promises bounded stack use.
+pub fn strict(d : Decl) = starts_with("fip", unwrap_or("", d.fip_word))
+
+-- | Claims that require every call to have a stack bound.
+pub fn stacked(d : Decl) = strict(d) || d.is_bounded_stack
+
+-- Check after group defaulting so inferred scalars and field projections
+-- have the same status as explicitly annotated parameters.
+fn check_operator_stack(
+  d : Decl,
+  events : List(Evidence)
+) : Unit ! {Solve(Sol), TcFail} =
+  match events of
+    [] => ()
+    OperatorUse(u) :: rest =>
+      match u.goals of
+        [goal] =>
+          let t = zonk_head(goal.arg)
+          match t of
+            VInt | VFloat | VBool | VString | VUnit => ()
+            _ if t == char_vty || t == long_vty || t == word_vty => ()
+            _ => fail_at("E6084", d.span, "uncertified operator dispatch")
+        _ => fail_at("E6084", d.span, "unknown operator dispatch")
+      check_operator_stack(d, rest)
+    _ :: rest => check_operator_stack(d, rest)
+
 fn finish_defaulted(
   seed : Seed,
   evidence : List(Evidence),
@@ -286,6 +312,8 @@ fn finish_defaulted(
   let assumptions = seed.goals
   check_declared_row(decl, annotation.tys, annotation.rows, ambient, evidence)
   check_rigid_rows(decl, annotation.rows, [])
+  if stacked(decl) then
+    check_operator_stack(decl, evidence)
   if decl.is_replayable then
     let allowed = [
         "Console",
@@ -465,7 +493,8 @@ fn encode_scheme(s : Scheme, ids : Map(Int, Int)) : String =
       wire_type(ids, s.body),
     ]))
 
-fn wire_type(ids : Map(Int, Int), t : VTy) : Json =
+-- | Encode an inferred type using the enclosing scheme's binder numbering.
+pub fn wire_type(ids : Map(Int, Int), t : VTy) : Json =
   match t of
     VInt => JStr("Int")
     VNat(n) => JObj([("Nat", JInt(n))])
@@ -590,6 +619,41 @@ fn infer_component(
           group,
         ),
       record,
+    )
+
+-- | Recheck the boundary of a closed scalar body. Use the same parameter
+-- bindings and generalization as a full check so subsequent names agree.
+-- The caller has already validated the body and its node types.
+pub fn scalar_boundary(
+  input : SourceDecl,
+  operands : List(Sp(Expr)),
+  result : VTy,
+  callee : Option(Scheme)
+) =
+  run_tc() fn
+    let seed = seed_decl(input.decl, input.constant, input.scope)
+    let _params = map(\(ty) -> unify_v(ty, VInt), seed.params)
+    unify_v(seed.result, result)
+    let values = append(map(\(node) -> NodeType(node, VInt), operands), [
+        NodeType(input.decl.body, result),
+      ])
+    let evidence =
+      match (input.decl.body.node, callee) of
+        (ECall(callee_node, _), Some(scheme)) =>
+          let ty = instantiate(scheme)
+          let VThunk(CFun(_, CRet(_, effects))) = ty
+          else
+            fail_at("E1022", callee_node.span, "expected a function")
+          row_absorb(seed.ambient, effects)
+          Cons(NodeType(callee_node, ty), values)
+        _ => values
+    finish_defaulted(seed, evidence, input.scope, true, input.ctors.ordered)
+
+-- | Compare all expression witnesses modulo quantified names.
+pub fn witness_packet(info : Inferred) =
+  let s = info.scheme
+  interface_packet(
+      { info | scheme = { s | body = VTuple(map(snd, info.nodes)) } },
     )
 
 -- | Infer mutually recursive declarations together.

@@ -1,0 +1,318 @@
+-- | Read-only queries over two recorded reports. The caller supplies
+-- source texts explicitly. A report cannot direct this library to open files.
+import Data.Foldable (length, elem, find)
+import Data.List (map, reverse, filter, concat_map)
+import Data.Graph (
+  graph_from_edges, graph_reverse, graph_reachable, graph_successors
+)
+import Data.Map (map_from_list, map_lookup, map_size)
+import Data.String (str_slice)
+import Json (Json, JObj, JArr, JStr, JInt, JBool, JNull, encode, decode)
+
+-- | Byte offsets in one validated module revision.
+pub type Location = Location {
+  file: String,
+  start: Int,
+  end: Int,
+  excerpt: String
+} deriving (Eq, Show)
+
+-- | A linked Core signature. Parameter and result names are opaque Core types.
+pub type Definition = Definition {
+  name: String,
+  owner: String,
+  parameters: List(String),
+  result: String,
+  effects: List(String),
+  location: Location
+} deriving (Eq, Show)
+
+-- | Decision at the selected ownership site and the check that led to it.
+pub type Finding = Finding {
+  site: String,
+  origin: String,
+  fresh: Option(Int),
+  definition: Definition,
+  expression: Location,
+  callers: List(String),
+  tests: List(String),
+  outcome: String,
+  reason: String,
+  decision: String,
+  path: List(String),
+  stopped: Option(String)
+} deriving (Eq, Show)
+
+effect Invalid
+  never invalid(String) : a
+
+type Query = Query { doc: Json, inputs: Json }
+
+fn field(doc, k) =
+  match doc of
+    JObj(xs) =>
+      match assoc_get(xs, k) of
+        Some(v) => v
+        None => JNull
+    _ => JNull
+
+fn text(doc, k) : String ! {Invalid} =
+  match field(doc, k) of
+    JStr(s) if s /= "" => s
+    _ => invalid("missing {k}")
+
+fn duplicate(acc, k) =
+  match assoc_get(acc, k) of
+    Some(_) => true
+    None => false
+
+fn inputs(nodes, ids, acc) : List((String, Json)) ! {Invalid} =
+  match (nodes, ids) of
+    ([], []) => acc
+    (n :: ns, JInt(i) :: rest) =>
+      let JInt(node_id) = field(n, "id") else invalid("missing node id")
+      let JArr([]) = field(n, "premises") else invalid("expected input node")
+      let f = field(n, "fact")
+      let k = text(f, "kind")
+      if (node_id /= i || node_id /= length(acc) || duplicate(acc, k)) then
+        invalid("invalid premise {k}")
+      else
+        inputs(ns, rest, (k, field(f, "value")) :: acc)
+    _ => invalid("incomplete derivation")
+
+fn premises(trace) =
+  let JArr(nodes) = field(trace, "nodes") else invalid("missing nodes")
+  let r :: ns = reverse(nodes) else invalid("missing root")
+  let JInt(node_id) = field(r, "id") else invalid("missing root id")
+  let JArr(ids) = field(r, "premises") else invalid("missing premises")
+  if node_id /= length(ids) then
+    invalid("invalid root")
+  (r, JObj(reverse(inputs(ns, ids, []))), node_id)
+
+fn query(raw : String) : Query ! {Invalid} =
+  let Ok(JObj(fields)) = decode(raw) else invalid("missing evidence")
+  let trace = field(JObj(fields), "evidence")
+  let doc = JObj(filter(\(pair) -> fst(pair) /= "evidence", fields))
+  let schema = text(trace, "schema")
+  let JInt(root) = field(trace, "root") else invalid("missing root")
+  let (r, facts, node_id) = premises(trace)
+  let subject = text(r, "fact")
+  let digest = blake3(encode(JArr([JStr(blake3(encode(facts))), doc])))
+  if (schema /= "prism.evidence/1" || node_id /= root || subject /= digest) then
+    invalid("inconsistent query evidence")
+  else
+    Query { doc = doc, inputs = facts }
+
+fn producer(q : Query) =
+  let driver = text(q.inputs, "compiler")
+  let worker = text(q.inputs, "frontend")
+  let host = text(q.inputs, "host")
+  (driver, worker, host)
+
+fn object_fields(doc, key) =
+  let JObj(xs) = field(doc, key) else invalid("missing object {key}")
+  if map_size(map_from_list(xs)) /= length(xs) then
+    invalid("duplicate key in {key}")
+  xs
+
+fn array(doc, key) =
+  let JArr(xs) = field(doc, key) else invalid("missing array {key}")
+  xs
+
+fn name_of(value) =
+  let JStr(s) = value else invalid("invalid name")
+  s
+
+fn strings(doc, key) = map(name_of, array(doc, key))
+
+fn lookup(index, name : String) =
+  let Some(value) = map_lookup(name, index) else invalid("missing {name}")
+  value
+
+fn validate_sources(snapshot, deps, supplied) =
+  let units = object_fields(deps, "units")
+  let stamps = map_from_list(object_fields(snapshot, "sources"))
+  let sources = map_from_list(supplied)
+  if (length(units) /= map_size(stamps) || map_size(sources) /= length(supplied)) then
+    invalid("different module sets or ambiguous sources")
+  map(\(pair) -> validated_source(stamps, sources, pair), units)
+    |> map_from_list
+
+fn validated_source(stamps, sources, pair) =
+  let (key, unit) = pair
+  let file = text(unit, "file")
+  let stamp = text(unit, "source")
+  let raw = lookup(sources, file)
+  let pinned = lookup(stamps, key)
+  if (file /= text(pinned, "file")
+      || stamp /= text(pinned, "source")
+      || stamp /= blake3(raw)) then
+    invalid("stale source {file}")
+  (key, (file, raw))
+
+let continuation_start = 128
+
+let continuation_end = 192
+
+fn boundary(raw, offset) =
+  offset == byte_len(raw)
+    || byte_at(raw, offset) < continuation_start
+    || byte_at(raw, offset) >= continuation_end
+
+fn location(source, lo, hi) =
+  let (file, raw) = source
+  if (lo < 0
+      || hi <= lo
+      || hi > byte_len(raw)
+      || not(boundary(raw, lo))
+      || not(boundary(raw, hi))) then
+    invalid("invalid span in {file}")
+  Location {
+    file = file,
+    start = lo,
+    end = hi,
+    excerpt = str_slice(raw, lo, hi)
+  }
+
+fn site_row(doc, path) =
+  let matches =
+    filter(\(s) -> matches_text(s, "site", path), array(doc, "sites"))
+  let [site] = matches else invalid("missing or ambiguous site {path}")
+  site
+
+fn edges(pair) =
+  let (caller, facts) = pair
+  map(\(callee) -> (caller, callee), strings(facts, "calls"))
+
+fn check_path(units, route) : String ! {Invalid} =
+  match route of
+    [] => invalid("empty dependency path")
+    [key] => key
+    key :: next :: rest =>
+      let imports = array(field(units, next), "imports")
+      let Some(dep) =
+        find(\(item) -> matches_text(item, "module", key), imports)
+      else
+        invalid("invalid dependency edge {key} -> {next}")
+      if text(dep, "body") /= text(field(units, key), "source") then
+        invalid("stale dependency edge")
+      check_path(units, next :: rest)
+
+fn rebuild_path(report, entry) =
+  let units = field(field(report, "dependencies"), "units")
+  let route = strings(report, "path")
+  let changed = strings(report, "changed")
+  match route of
+    [] if changed == [] => []
+    first :: _ =>
+      if (not(elem(text(field(units, first), "file"), changed))
+          || check_path(units, route) /= entry) then
+        invalid("unrelated rebuild path")
+      route
+    _ => invalid("missing rebuild path")
+
+fn explain_site(a : Query, r : Query, path, supplied) =
+  if (text(a.doc, "format") /= "prism-why-alloc-v1"
+      || text(r.doc, "schema") /= "prism.why-rebuild/1") then
+    invalid("unsupported report")
+  if (producer(a) /= producer(r)
+      || text(a.inputs, "source") /= text(r.inputs, "source")) then
+    invalid("different producers or entry sources")
+  let analysis = field(a.inputs, "analysis")
+  let snapshot = field(analysis, "snapshot")
+  let deps = field(r.doc, "dependencies")
+  if (text(deps, "schema") /= "prism.dependencies/1"
+      || text(snapshot, "environment") /= text(deps, "environment")) then
+    invalid("different compilation environments")
+  let sources = validate_sources(snapshot, deps, supplied)
+  let entry = text(snapshot, "entry")
+  let (file, raw) = lookup(sources, entry)
+  if (text(r.doc, "target") /= file || text(a.inputs, "source") /= blake3(raw)) then
+    invalid("stale entry")
+  let row = site_row(a.doc, path)
+  let point = site_row(field(field(a.inputs, "ownership"), "reuse"), path)
+  let JArr([JStr(name), JInt(lo), JInt(hi)]) = field(point, "origin")
+  else
+    invalid("site has no source origin")
+  let declarations = JObj(object_fields(snapshot, "declarations"))
+  let owner = text(field(declarations, name), "module")
+  let source = lookup(sources, owner)
+  let linked = object_fields(analysis, "linked")
+  let facts = field(field(analysis, "linked"), name)
+  let JArr([JInt(start), JInt(end)]) = field(facts, "span")
+  else
+    invalid("missing declaration span")
+  if (lo < start || hi > end || text(point, "outcome") /= text(row, "outcome")) then
+    invalid("inconsistent ownership site")
+  let definition =
+    Definition {
+      name = name,
+      owner = owner,
+      parameters = strings(facts, "parameters"),
+      result = text(facts, "result"),
+      effects = strings(facts, "effects"),
+      location = location(source, start, end)
+    }
+  let callers = graph_reverse(graph_from_edges(concat_map(edges, linked)))
+  let is_test = \(key) -> match field(field(declarations, key), "test") of { JBool(true) => true, _ => false }
+  let fresh =
+    match field(row, "observed") of
+      JNull => None
+      counts =>
+        let JInt(n) = field(counts, "fresh") else invalid("missing fresh count")
+        if n < 0 then
+          invalid("negative fresh count")
+        else
+          Some(n)
+  Finding {
+    site = path,
+    origin = text(point, "origin_id"),
+    fresh = fresh,
+    definition = definition,
+    expression = location(source, lo, hi),
+    callers = graph_successors(callers, name),
+    tests = filter(is_test, graph_reachable(callers, name)),
+    outcome = text(row, "outcome"),
+    reason = text(row, "reason"),
+    decision = text(r.doc, "decision"),
+    path = rebuild_path(r.doc, entry),
+    stopped = match field(r.doc, "stopped_at") of {
+      JNull => None,
+      value => Some(name_of(value))
+    }
+  }
+
+-- | Join a recorded ownership path to source, static callers and dependent
+-- tests. Evidence digests check consistency, not producer authenticity.
+pub fn inspect_site(
+  allocation : String,
+  receipt : String,
+  path : String,
+  sources : List((String, String))
+) : Result(Finding, String) =
+  handle explain_site(query(allocation), query(receipt), path, sources) with
+    never invalid(msg) => Err(msg)
+    return result => Ok(result)
+
+fn matches_text(doc, key, expected) =
+  match field(doc, key) of
+    JStr(value) => value == expected
+    _ => false
+
+-- | Validate an allocation report and return its decision document and
+-- source coordinates in the same order. Generated sites keep null origins.
+pub fn allocation_evidence(raw : String) =
+  handle allocation_rows(query(raw)) with
+    never invalid(msg) => Err(msg)
+    return value => Ok(value)
+
+fn allocation_rows(q : Query) =
+  let reuse = field(field(q.inputs, "ownership"), "reuse")
+  let rows = array(q.doc, "sites")
+  let points = array(reuse, "sites")
+  if (text(q.doc, "format") /= "prism-why-alloc-v1"
+      || length(rows) /= length(points)) then
+    invalid("inconsistent allocation sites")
+  let keys = ["compiler", "frontend", "host", "flags", "source", "lowered"]
+  let build = JObj(map(\(k) -> (k, field(q.inputs, k)), keys))
+  (q.doc, points, build)

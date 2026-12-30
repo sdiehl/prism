@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.41.0 - Sugarplum
+
+- Prism now uses its own compiler analysis packages to optimize itself.
+- A full compiler rebuild allocates 60% fewer bytes, down from 711 GB to 282 GB.
+- In isolation, rebuilding the optimizer with itself cuts allocations by 4.6%.
+- Incremental builds reuse over 5,000 checked declarations when compiling Prism itself.
+- Rebuilding Prism after a private edit uses up to 72% fewer compiler instructions.
+- Clean builds use up to 27% fewer compiler instructions than Snowdrop.
+- `prism dump core` prints readable Core. `--json` emits the typed token stream.
+- Wide tuple matches now share tests to avoid exponential code growth.
+- A guarded six-column match now emits 80 KB of LLVM IR in 0.9 s, down from 9.8 MB in 12.7 s.
+
 ## 0.40.0 - Snowdrop
 
 - Prism now builds itself with a compiler written in Prism.

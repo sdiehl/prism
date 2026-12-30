@@ -1,0 +1,332 @@
+-- | Host and cross compilation share the same frontend inputs. The target,
+-- sysroot, runtime, backend optimization and output belong to the linker.
+import Driver.Source (frontend, with_target)
+import Driver.Request (
+  At, CachedOutput, MachineCode, NativeOutput, LoweredOutput, BoundedOutput
+)
+import Driver.Worker (request_within, artifact_at)
+import Driver.Policy (Policy, BuildCache, uncached_build)
+import Tool.Host (setting, c_compiler, utility)
+import Tool.Package (selected_manifest, Target, on_disk, target)
+import Tool.Atomic (publish_text)
+import Tool.Lineage (build_graph)
+import Backend.Capture (save_machine, unpack_report)
+import Backend.Pipeline (link_ir, group_ir)
+import Backend.Cross (Cross, cross_request, link_cross)
+import Machine.Pipeline (link_machine, write_wasm, Options)
+import Reports.Problem (problem)
+import Reports.Render (render_problem)
+import Data.String (str_slice, starts_with, ends_with, trim)
+
+fn save_native(report, runtime, out, cc, level : String) =
+  save_machine(report, out)?
+  link_ir(runtime, out, cc, "-O{level}", None)
+
+-- | Build the split workers using one package resolution.
+pub fn build_tools(selection : Result(Policy, String)) =
+  let opts = selection?
+  let mode = MachineCode(opts.general, true)
+  let home = getenv("PRISM_HOME")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+  let cc = c_compiler()?
+  let aim = on_disk(worker, lib, \() -> target("src/Main.pr"))?
+  let first = artifact_at(worker, mode, aim.entry, (lib, aim.roots), opts.level)?
+  save_native(first, runtime, "frontend", cc, opts.backend)?
+  let second = artifact_at(worker, mode, "src/Compiler.pr", (lib, aim.roots), opts.level)?
+  save_native(second, runtime, "compiler", cc, opts.backend)
+
+-- Settle the compiler only when a link is about to run, so earlier refusals
+-- keep their place.
+fn linked(link) =
+  match c_compiler() of
+    Ok(cc) => link(cc)
+    Err(msg) => Err(msg)
+
+fn link_result(result, json) =
+  match result of
+    Ok(_) => Ok(())
+    Err(msg) =>
+      let diagnostic = render_problem(problem("E7400", trim(msg)), [], json)
+      if json then
+        println(diagnostic)
+        exit(1)
+      Err(diagnostic)
+
+-- | Compile a file for the host runtime.
+pub fn build(source, out, opts : Policy, flags) =
+  build_at((source, None), out, opts, flags, runtime_path())
+
+-- Reject an unusable output before compiling anything.
+fn output_path(source, out) =
+  if (out == "" || out == source || ends_with(".pr", out) || starts_with("-", out)) then
+    Err("invalid executable path {out}")
+  else
+    Ok(())
+
+fn build_cross(
+  source,
+  out,
+  opts : Policy,
+  request : ((Bool, Bool, String), Cross),
+  cache : BuildCache
+) =
+  let (flags, cross) = request
+  let (save, json, backend) = flags
+  cross_request(cross, backend)?
+  output_path(source, out)?
+  let runtime = "{runtime_path()}/{cross.triple}"
+  if (not(
+        file_exists("{runtime}/libprism_rt.a")
+          && file_exists("{runtime}/libprism_libm.a"),
+      )) then
+    Err("missing {cross.triple} runtime archives in {runtime}")
+  else
+    link_cross_program(program((source, None), cache.core), out, opts, (save, json, cache.groups), (
+        cross,
+        runtime,
+      ))
+
+-- | One selection for compilation and for reporting the actual worker inputs.
+pub fn build_output(backend, general, save, groups : String) =
+  if backend == "llvm" && groups /= "" then
+    if save then
+      NativeOutput(general)
+    else
+      LoweredOutput(general)
+  elif backend == "llvm" then
+    MachineCode(general, save)
+  elif backend == "wasm" && not(general) then
+    BoundedOutput
+  else
+    LoweredOutput(general)
+
+-- LLVM is target-independent here. Only the subsequent link needs the triple.
+fn llvm_program(input, opts : Policy, save, groups : String) =
+  let output = build_output("llvm", opts.general, save, groups)
+  let text = emit_input(input, output, opts)?
+  if groups == "" then
+    Ok(text)
+  elif save then
+    let (core, lowered) = unpack_report(text)?
+    let ir = group_ir(groups, lowered)?
+    Ok("{core}\n{lowered}\n{ir}")
+  else
+    group_ir(groups, text)
+
+fn link_cross_program(spec, out, opts : Policy, flags, target_runtime) =
+  let (save, json, groups) = flags
+  let (cross, runtime) = target_runtime
+  let text = llvm_program(spec, opts, save, groups)?
+  let saved =
+    if save then
+      save_machine(text, out)
+    else
+      Ok(())
+  saved?
+  let ir =
+    if save then
+      None
+    else
+      Some(text)
+  link_result(
+      linked(\(cc) -> link_cross(cross, runtime, out, (cc, opts.backend), ir)),
+      json,
+    )
+
+-- A foreign program cannot run here, so only build accepts a target.
+-- | Reject a foreign target before attempting to run a program.
+pub fn foreign_run(flags : List(String)) =
+  match flags of
+    verb :: rest if verb == "run" || verb == "test" =>
+      match requested_target(rest) of
+        None => None
+        Some(triple) =>
+          Some(
+              "prism {verb} runs programs on this host ({host_triple()}), not {triple}, use prism build --target {triple}",
+            )
+    _ => None
+
+fn requested_target(flags : List(String)) : Option(String) =
+  match flags of
+    [] => None
+    flag :: _ if flag == "--" => None
+    flag :: value :: _ if flag == "--target" => Some(value)
+    flag :: _ if starts_with("--target=", flag) =>
+      Some(str_slice(flag, byte_len("--target="), byte_len(flag)))
+    _ :: rest => requested_target(rest)
+
+-- | Target selected by the host C driver.
+pub fn host_triple() =
+  match c_compiler() of
+    Err(_) => "unknown"
+    Ok(cc) =>
+      match utility(cc, ["-dumpmachine"]) of
+        Ok(triple) => trim(triple)
+        Err(_) => "unknown"
+
+fn compile_target(
+  source,
+  out,
+  opts,
+  request : ((Bool, Bool, String), Cross),
+  cache : BuildCache
+) =
+  let (flags, cross) = request
+  let (_, _, backend) = flags
+  if (cache.objects /= ""
+      && not(
+          backend == "native"
+            || backend == "native-scan"
+            || backend == "native-stack",
+        )) then
+    Err("--reuse-objects requires a native backend")
+  elif cache.groups /= "" && backend == "wasm" then
+    Err("--reuse-groups requires LLVM or a native backend")
+  elif cross.triple == "" && cross.sysroot == "" then
+    build_using(
+        (source, None),
+        out,
+        BuildSettings { policy = opts, cache = cache },
+        flags,
+        runtime_path(),
+      )
+  else
+    build_cross(source, out, opts, request, cache)
+
+-- | Build the selected target and publish package lineage on success.
+pub fn requested_build(
+  source,
+  out : String,
+  opts,
+  request : ((Bool, Bool, String), Cross),
+  cache : BuildCache
+) =
+  let (flags, cross) = request
+  let (_, json, backend) = flags
+  let build_one = \() -> compile_target(source, out, opts, request, cache)
+  let dir =
+    if source == "" then
+      "."
+    else
+      source
+  match selected_manifest(dir) of
+    None => build_one()
+    Some(manifest) =>
+      build_one()?
+      let graph = with_target(
+          source,
+          \(_worker, _lib, entry, roots) -> build_graph(manifest, (entry, roots), out, opts, (backend, cross.triple)),
+        )?
+      publish_text("{out}.prl", graph)?
+      report_build(out, json)
+
+fn report_build(out : String, json) =
+  if not(json) then
+    println("wrote {out}.prl")
+    println("wrote {out}")
+  Ok(())
+
+-- | Select the runtime for this installation.
+pub fn runtime_path() =
+  let home = getenv("PRISM_HOME")
+  setting("PRISM_RUNTIME", "{home}/runtime")
+
+-- | Request an artifact for an entry or a deferred-hole overlay.
+pub fn emit_program(input : (String, Option(Target)), phase, opts : Policy) =
+  let (source, overlay) = input
+  match overlay of
+    None => frontend(source, At(phase, opts.level, false))
+    Some(aim) =>
+      let home = getenv("PRISM_HOME")
+      let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+      let lib = setting("PRISM_LIB", "{home}/lib")
+      request_within(
+          worker,
+          At(phase, opts.level, true),
+          aim.entry,
+          lib,
+          aim.roots,
+        )
+
+type ProgramSource
+  = Ordinary((String, Option(Target)))
+  | Reusing(String, String)
+
+fn program(input, cache) =
+  match input of
+    (source, None) if cache /= "" => Reusing(source, cache)
+    _ => Ordinary(input)
+
+fn emit_input(spec, phase, opts : Policy) =
+  match spec of
+    Ordinary(input) => emit_program(input, phase, opts)
+    Reusing(source, dir) =>
+      frontend(source, CachedOutput(phase, opts.level, dir))
+
+-- | Link against an explicit runtime, including the replay runtime.
+pub fn build_at(input, out, opts : Policy, flags, runtime : String) =
+  build_using(
+      input,
+      out,
+      BuildSettings { policy = opts, cache = uncached_build },
+      flags,
+      runtime,
+    )
+
+type BuildSettings = BuildSettings { policy: Policy, cache: BuildCache }
+
+fn build_using(input, out, settings : BuildSettings, flags, runtime) =
+  let opts = settings.policy
+  let cache = settings.cache
+  let source = fst(input)
+  let spec = program(input, cache.core)
+  let (save, json, backend) = flags
+  output_path(source, out)?
+  if backend == "wasm" then
+    let phase = build_output(backend, opts.general, save, cache.groups)
+    let lowered = emit_input(spec, phase, opts)?
+    link_result(write_wasm(lowered, out), json)
+  elif (not(
+        file_exists("{runtime}/libprism_rt.a")
+          && file_exists("{runtime}/libprism_libm.a"),
+      )) then
+    Err("missing runtime archives in {runtime}")
+  elif (backend == "native" || backend == "native-scan" || backend == "native-stack") then
+    build_machine(spec, out, settings, runtime, flags)
+  elif backend /= "llvm" then
+    Err(
+        "expected llvm, native, native-scan, native-stack or wasm, not {backend}",
+      )
+  else
+    build_llvm(spec, out, opts, runtime, (save, json, cache.groups))
+
+fn build_machine(input, out, settings : BuildSettings, runtime, flags) =
+  let opts = settings.policy
+  let cache = settings.cache
+  let (save, json, backend) = flags
+  let lowered = emit_input(
+      input,
+      build_output(backend, opts.general, save, cache.groups),
+      opts,
+    )?
+  let native_options = Options {
+    keep = save,
+    scan = backend /= "native-stack",
+    objects = cache.objects,
+    groups = cache.groups
+  }
+  link_result(
+      linked(\(cc) -> link_machine(runtime, out, cc, native_options, lowered)),
+      json,
+    )
+
+fn build_llvm(input, out, opts : Policy, runtime, flags) =
+  let (save, json, groups) = flags
+  let level = opts.backend
+  let text = llvm_program(input, opts, save, groups)?
+  let result = linked(
+      \(cc) -> if save then save_native(text, runtime, out, cc, level) else link_ir(runtime, out, cc, "-O{level}", Some(text)),
+    )
+  link_result(result, json)

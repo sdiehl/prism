@@ -1,0 +1,3 @@
+fn main() =
+  prim_net_close(0)
+  println(read_int())

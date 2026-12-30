@@ -68,6 +68,7 @@ NATIVE = STABLE + (
     Check("relocate", installed("standalone"), ("standalone",)),
     Check("optimizer", just("optimizer-lab", "target/optimizer-lab"), ("standalone",)),
     Check("incremental", installed("incremental"), ("standalone",)),
+    Check("invalidation", installed("invalidation"), ("standalone",)),
     Check("diagnostics", installed("diagnostics"), ("standalone",)),
     Check("explanations", installed("explanations"), ("standalone",)),
     Check("store", installed("store"), ("standalone",)),
@@ -182,9 +183,17 @@ def stop(pid):
         pass
 
 
-def execute(check, cwd, env, log, deadline):
+def group_memory(group):
+    """RSS in bytes for the check and its children in the same process group."""
+    listing = subprocess.check_output(["/bin/ps", "-axo", "pgid=,rss="], text=True)
+    return sum(int(rss) * 1024 for pgid, rss in (line.split() for line in listing.splitlines())
+               if int(pgid) == group)
+
+
+def execute(check, cwd, env, log, deadline, *, memory_limit=None):
     started = time.monotonic()
     timed_out = False
+    group_peak = 0
     with open(log, "wb") as out:
         child = subprocess.Popen(check.argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                  stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
@@ -193,12 +202,14 @@ def execute(check, cwd, env, log, deadline):
                 pid, status, usage = os.wait4(child.pid, os.WNOHANG)
                 if pid:
                     break
-                if time.monotonic() - started > deadline:
-                    timed_out = True
+                if memory_limit is not None:
+                    group_peak = max(group_peak, group_memory(child.pid))
+                timed_out = time.monotonic() - started > deadline
+                if timed_out or memory_limit is not None and group_peak > memory_limit:
                     stop(child.pid)
                     _, status, usage = os.wait4(child.pid, 0)
                     break
-                time.sleep(POLL_SECONDS)
+                time.sleep(POLL_SECONDS if memory_limit is None else 0.04)
         except BaseException:
             stop(child.pid)
             os.wait4(child.pid, 0)
@@ -212,6 +223,12 @@ def execute(check, cwd, env, log, deadline):
               "status": "pass" if child.returncode == 0 else "fail",
               "seconds": round(time.monotonic() - started, 1),
               "peak_rss": usage.ru_maxrss * scale, "log": str(log)}
+    if memory_limit is not None:
+        timed_out = timed_out or time.monotonic() - started > deadline
+        result.update(seconds=time.monotonic() - started, cpu_seconds=usage.ru_utime + usage.ru_stime,
+                      group_peak=max(group_peak, result["peak_rss"]))
+        if result["group_peak"] > memory_limit or timed_out:
+            result.update(status="fail", limit="time" if timed_out else "memory")
     if timed_out:
         result["timeout"] = deadline
     if result["status"] == "fail":

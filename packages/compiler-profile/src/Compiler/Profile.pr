@@ -1,0 +1,109 @@
+-- | Named counters from an edit-loop phase report and a bounded native run.
+import Data.Foldable (length)
+import Data.List (sort_by, filter)
+import Data.String (split, starts_with, ends_with, str_slice)
+import Json (JObj, JInt, decode)
+import Proc (command, SetVar, Feed, Exited, text)
+import Test.Leak (observe_balance, Clean)
+
+-- | Counter values are absolute. Phase intervals exclude the external linker.
+pub type Cost = Cost { phase: String, amount: Int } deriving (Eq, Show)
+
+fn collect(rows) : Result(List(Cost), String) =
+  match rows of
+    [] => Ok([])
+    (name, JInt(n)) :: rest if n >= 0 =>
+      let tail = collect(rest)?
+      Ok(Cost { phase = name, amount = n } :: tail)
+    _ => Err("invalid phase counter")
+
+-- | Read a named counter map from edit_loop.phases or bootstrap_sites.
+pub fn rank(raw, metric : String) =
+  let Ok(JObj(fields)) = decode(raw) else Err("expected phase report")
+  let Some(JObj(rows)) = assoc_get(fields, metric) else Err("missing {metric}")
+  let costs = collect(rows)?
+  match costs of
+    [] => Err("empty phase report")
+    _ => Ok(sort_by(\(a, b) -> b.amount - a.amount, costs))
+
+-- | Process totals from the instrumented Prism runtime.
+pub type Counts = Counts {
+  cells: Int,
+  bytes: Int,
+  increments: Int,
+  decrements: Int
+} deriving (Eq, Show)
+
+let head_text = "prism: "
+
+fn counter(lines, suffix : String) =
+  let [line] =
+    filter(\(s) -> starts_with(head_text, s) && ends_with(suffix, s), lines)
+  else
+    Err("missing or repeated{suffix}")
+  let Some(value) = parse_int(
+      str_slice(line, byte_len(head_text), byte_len(line) - byte_len(suffix)),
+    )
+  else
+    Err("invalid{suffix}")
+  if value < 0 then
+    Err("negative{suffix}")
+  else
+    Ok(value)
+
+-- | Require the complete counter set. Missing measurements never mean zero.
+pub fn counts(raw : String) =
+  let lines = split(ord('\n'), raw)
+  let cells = counter(lines, " cells allocated")?
+  let bytes = counter(lines, " cell bytes allocated")?
+  let inc = counter(lines, " rc increments")?
+  let dec = counter(lines, " rc decrements")?
+  Ok(
+      Counts {
+        cells = cells,
+        bytes = bytes,
+        increments = inc,
+        decrements = dec
+      },
+    )
+
+let timeout_ms = 5000
+
+let cap = 65536
+
+let statistic_lines = 7
+
+-- | Run a trusted fixture with a pinned input and answer. Require a clean exit,
+-- expected stdout, no leaks and no stderr beyond the runtime statistics.
+pub fn measure_run(binary, input : String, expected : String) =
+  let cmd = command(binary, [])
+  let edits = [SetVar("PRISM_ALLOC_STATS", "1"), SetVar("PRISM_RC_STATS", "1")]
+  let measured = { cmd | env_edits = edits, input = Feed(buf_of_string(input)) }
+  let (result, balance) = observe_balance(measured, timeout_ms, cap)
+  let Exited(0) = result.status else Err("execution failed")
+  let Clean = balance else Err("missing or nonzero leak count")
+  let Some(out) = text(result.out) else Err("invalid stdout")
+  let Some(err) = text(result.err) else Err("invalid stderr")
+  if out /= expected then
+    Err("wrong answer")
+  else
+    checked_counts(err)
+
+fn checked_counts(err) =
+  let lines = split(ord('\n'), err)
+  let _inc = counter(lines, " rc increments on cells")?
+  let _dec = counter(lines, " rc decrements on cells")?
+  let _leak = counter(lines, " cells leaked")?
+  if length(filter(\(s) -> s /= "", lines)) /= statistic_lines then
+    Err("unexpected stderr")
+  else
+    counts(err)
+
+-- The native cell allocator charges RC, tag and arity plus the payload.
+let header_words = 3
+
+let word_bytes = 8
+
+-- | Charged bytes for fresh product cells on Prism's 64-bit runtime.
+pub fn product_bytes(words : Int, fresh : Int) =
+  (words + header_words) * word_bytes * fresh

@@ -1,0 +1,240 @@
+-- | Turn strict local state around a while into tail-call parameters.
+-- Never assume a buffer is unique. A retained alias is an ordinary live
+-- operand and the runtime copy-on-write check remains authoritative.
+import Core (..)
+import Control.Fresh (Fresh, fresh)
+import Data.Foldable (any, all, elem)
+import Data.List (map, append, filter, is_nil, foldl, zip_with)
+import Data.Map (map_member, map_lookup)
+import Data.Name (bound_name)
+import Lower.Resume (invokes)
+import Lower.StateHandler (Handler, key_of, state_handler)
+import Optimize.Facts (cheap, refers, inspect, uses)
+import Syntax.Source (Span)
+
+type Slot = Slot { rule: Handler, value: Value }
+
+type LoopBody = LoopBody {
+  condition: Comp,
+  iteration: Comp,
+  done: Local,
+  exit_body: Comp
+}
+
+type Segment = Segment {
+  bindings: List((Comp, Local)),
+  final: Comp,
+  slots: List(Slot)
+}
+
+fn bind(first, x, rest : Comp) =
+  Comp { result = rest.result, node = Bind(first, x, rest) }
+
+fn wrap(bindings, body) =
+  foldl(\(out, p) -> bind(fst(p), snd(p), out), body, bindings)
+
+fn pure(t, x) = Comp { result = t, node = Return(x) }
+
+-- Recognize the worker by its exact control flow, including specialized
+-- copies. Both callbacks are forced once and the back edge preserves order.
+fn driver(f : CoreFn) =
+  let [test, body] = f.params else false
+  let Bind(check, flag, branch) = f.body.node else false
+  let App(cond, []) = check.node else false
+  let IfThenElse(v, yes, no) = branch.node else false
+  let Return(UnitVal) = no.node else false
+  refers(v, flag)
+    && invokes(bound_name(test.binder), cond)
+    && back_edge(f.name, test, body, yes)
+
+fn back_edge(target, test, body : Local, yes : Comp) =
+  let Bind(run, _, again) = yes.node else false
+  let App(action, []) = run.node else false
+  let Direct(name, [], _, [a, b], _) = again.node else false
+  name == target
+    && refers(a, test)
+    && refers(b, body)
+    && invokes(bound_name(body.binder), action)
+
+fn split(c : Comp, slots : List(Slot)) : Option((List(Slot), Comp)) =
+  match c.node of
+    Bind(Comp { node = Handle(action, x, ret, None, arms, [], _), .. }, f, app) =>
+      let App(g, [initial]) = app.node else None
+      let Some(h) = state_handler(x, ret, arms) else None
+      if (h.pair
+          || not(cheap(initial))
+          || not(invokes(bound_name(f.binder), g))
+          || refers(initial, f)
+          || any(
+              \(s) -> s.rule.read == h.read || s.rule.write == h.write || Some(s.rule.read) == h.write || s.rule.write == Some(h.read),
+              slots,
+            )) then
+        None
+      else
+        split(action, Slot { rule = h, value = initial } :: slots)
+    _ =>
+      if is_nil(slots) then
+        None
+      else
+        Some((slots, c))
+
+-- Float literals reach the parser primitive as text. It remains at the
+-- same program point and is evaluated once per iteration.
+fn strict_operand(v : Value) =
+  match v of
+    TextVal(_) => true
+    _ => cheap(v)
+
+fn step(c : Comp, slots : List(Slot)) =
+  match c.node of
+    Perform(r, operands) =>
+      let key = key_of(r)
+      match operands of
+        [] | [UnitVal] if any(\(s) -> s.rule.read == key, slots) =>
+          let [one] = filter(\(s) -> s.rule.read == key, slots) else None
+          Some((pure(c.result, one.value), slots))
+        [v] if cheap(v) && any(\(s) -> s.rule.write == Some(key), slots) =>
+          let next = map(
+              \(s) -> if s.rule.write == Some(key) then { s | value = v } else s,
+              slots,
+            )
+          Some((pure(TUnit, UnitVal), next))
+        _ => None
+    Return(v) if cheap(v) => Some((c, slots))
+    IntPrim(_, _, _) | FloatPrim(_, _, _) | Negate(_) => Some((c, slots))
+    BuiltinCall(op, vs) if (op.convention == Call || op.convention == Unary) && all(strict_operand, vs) =>
+      Some((c, slots))
+    _ => None
+
+-- Only straight-line code is admitted. In particular, no closure can
+-- capture a slot, and no operation can suspend, resume or run cleanup.
+fn segment(
+  c : Comp,
+  slots : List(Slot),
+  pending : List((Local, Comp)),
+  acc
+) : Option(Segment) =
+  match c.node of
+    Bind(a, x, b) => segment(a, slots, (x, b) :: pending, acc)
+    _ =>
+      let Some((part, next)) = step(c, slots) else None
+      match pending of
+        [] => Some(Segment { bindings = acc, final = part, slots = next })
+        (x, rest) :: later => segment(rest, next, later, (part, x) :: acc)
+
+-- Keep strict, state-independent bindings at loop entry. Capture their
+-- results as invariant parameters. Never move a read or write outside its
+-- prompt, and never repeat a computation on the back edge.
+fn enter_loop(
+  index,
+  locals,
+  initial,
+  action : Comp
+) : Option((CoreFn, Comp)) ! {Fresh} =
+  let Bind(first, x, rest) = action.node else None
+  match first.node of
+    Direct(_, _, _, _, _) => build(index, locals, initial, action)
+    Perform(_, _) => None
+    _ =>
+      let Some(_) = step(first, []) else None
+      let Some((worker, call)) = enter_loop(index, x :: locals, initial, rest)
+      else
+        None
+      Some((worker, bind(first, x, call)))
+
+fn build(
+  index : (Map(String, (CoreFn, Span)), List(String)),
+  locals,
+  initial,
+  action : Comp
+) : Option((CoreFn, Comp)) ! {Fresh} =
+  let (functions, stepped) = index
+  let Bind(loop_body, done, exit_body) = action.node else None
+  let Some((condition, iteration)) = callbacks(functions, stepped, loop_body)
+  else
+    None
+  let facts = inspect(action)
+  let free =
+    filter(\(x : Local) -> uses(facts, bound_name(x.binder)) > 0, locals)
+  let target = "$loop.{fresh()}"
+  if map_member(target, functions) then
+    None
+  else
+    assemble(
+        target,
+        free,
+        action.result,
+        initial,
+        LoopBody {
+          condition = condition,
+          iteration = iteration,
+          done = done,
+          exit_body = exit_body
+        },
+      )
+
+fn callbacks(functions, stepped : List(String), loop_body : Comp) =
+  let Direct(name, [], _, [Thunk(test), Thunk(body)], _) = loop_body.node
+  else
+    None
+  let Lam([], [], condition) = test.node else None
+  let Lam([], [], iteration) = body.node else None
+  let Some((worker, _)) = map_lookup(name, functions) else None
+  if elem(name, stepped) || not(driver(worker)) then
+    None
+  else
+    Some((condition, iteration))
+
+fn assemble(
+  target,
+  free,
+  result,
+  initial : List(Slot),
+  loop_body : LoopBody
+) : Option((CoreFn, Comp)) ! {Fresh} =
+  let params = map(\(s) -> local("slot", s.rule.payload), initial)
+  let state = zip_with(\(s, x) -> { s | value = use_local(x) }, initial, params)
+  let Some(check) = segment(loop_body.condition, state, [], []) else None
+  let Some(run) = segment(loop_body.iteration, check.slots, [], []) else None
+  let Some(end) = segment(loop_body.exit_body, check.slots, [], []) else None
+  let call = \(slots : List(Slot)) -> Comp { result = result, node = Direct(target, [], [], append(map(use_local, free), map(\(s) -> s.value, slots)), []) }
+  let flag = local("again", TBool)
+  let unit = local("step", TUnit)
+  let yes = wrap(run.bindings, bind(run.final, unit, call(run.slots)))
+  let no =
+    bind(pure(TUnit, UnitVal), loop_body.done, wrap(end.bindings, end.final))
+  let branch =
+    Comp { result = result, node = IfThenElse(use_local(flag), yes, no) }
+  let out = wrap(check.bindings, bind(check.final, flag, branch))
+  let loop_fn =
+    CoreFn {
+      rows = [],
+      variables = [],
+      name = target,
+      params = append(free, params),
+      row = [],
+      body = out
+    }
+  Some((loop_fn, call(initial)))
+
+fn prefix(
+  functions,
+  stepped,
+  locals,
+  c : Comp,
+  acc
+) : Option((CoreFn, Comp)) ! {Fresh} =
+  match c.node of
+    Bind(Comp { node = Handle(_, _, _, _, _, _, _), .. }, _, _) =>
+      let Some((initial, action)) = split(c, []) else None
+      let Some((worker, body)) =
+        enter_loop((functions, stepped), locals, initial, action)
+      else
+        None
+      Some((worker, wrap(acc, body)))
+    Bind(a, x, b) => prefix(functions, stepped, x :: locals, b, (a, x) :: acc)
+    _ => None
+
+-- | Lift a tail-position state loop with its exit continuation.
+pub fn state_loop(functions, stepped, f : CoreFn) =
+  prefix(functions, stepped, f.params, f.body, [])

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from candidate import BUSY, FAILED, Check, accepted, evaluate
+from candidate import BUSY, FAILED, Check, accepted, evaluate, execute
 
 IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null",
             "-c", "commit.gpgsign=false")
@@ -108,6 +108,14 @@ class Evaluation(unittest.TestCase):
         self.assertEqual(self.receipt(self.first)["checks"][0]["timeout"], 0.3)
         subprocess.run(["sleep", "2.5"])
         self.assertFalse(marker.exists())
+
+    def test_sampled_group_limit_is_charged(self):
+        root = Path(self.folder.name)
+        check = Check("budget", ("sh", "-c", "sleep 30"))
+        result = execute(check, root, {"PATH": "/bin:/usr/bin"}, root / "log", 10, memory_limit=1)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["limit"], "memory")
+        self.assertGreater(result["group_peak"], 1)
 
     def test_second_evaluation_is_refused_while_one_runs(self):
         self.state.mkdir()

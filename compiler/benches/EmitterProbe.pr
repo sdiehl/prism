@@ -1,0 +1,16 @@
+import Backend.Emit (emit_module)
+import Lowered (Program)
+import Runtime.Layout (runtime_layout)
+import LLVM.Print (render)
+
+fn main() =
+  let p =
+    Program {
+      layout = runtime_layout(),
+      entries = [],
+      lambdas = [],
+      applications = [],
+      strings = [("abc", 0), ("xyz", 1)]
+    }
+  let Ok(m) = emit_module(p) else exit(1)
+  println(render(m))

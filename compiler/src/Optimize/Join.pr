@@ -1,0 +1,105 @@
+-- | Lift a local function whose every use is a complete call. The calls
+-- become direct, so sharing a body costs its callers neither a closure
+-- nor the stepped convention that an unknown callee requires.
+import Control.Fresh (Fresh, fresh)
+import Control.Layer (lay_plate_rebuild)
+import Control.State (State, get, put, run_state)
+import Core (..)
+import Data.List (..)
+import Data.Maybe (option_to_list)
+import Data.Name (bound_name)
+import Data.Set (set_from_list, set_member)
+import Data.Traversal (collect_map, transform)
+import Optimize.Facts (inspect, refers, uses)
+import Syntax.Source (Span)
+
+type Home = Home { owner: CoreFn, locals: List(Local) }
+
+fn binders(c : Comp) : List(Local) =
+  match c.node of
+    Bind(_, x, _) => [x]
+    Lam(_, xs, _) => xs
+    Handle(_, x, _, _, arms, _, _) =>
+      x :: concat_map(\(a : ClauseBody) -> a.resume :: a.params, arms)
+    Switch(_, arms) => concat_map(\(a) -> branch_binders(fst(a)), arms)
+    _ => []
+
+fn branch_binders(b : Branch) : List(Local) =
+  match b of
+    Otherwise => []
+    Whole(x) => [x]
+    Split(xs) => xs
+    Unpack(_, _, xs) => concat_map(option_to_list, xs)
+
+fn scoped(c : Comp) : List(Local) =
+  flatten(collect_map(\(x) -> Some(binders(x)), c))
+
+-- Identities are unique within a definition, so a local that the body
+-- uses and does not bind must come from the enclosing scope.
+fn captured(home : Home, params : List(Local), body : Comp) : List(Local) =
+  let facts = inspect(body)
+  let inner = set_from_list(
+      map(\(x : Local) -> bound_name(x.binder), append(params, scoped(body))),
+    )
+  let free = \(x : Local) -> let k = bound_name(x.binder) in uses(facts, k) > 0 && not(set_member(k, inner))
+  filter(free, home.locals)
+
+fn redirect(x : Local, target : (List(Value)) -> CompNode, c : Comp) : Comp =
+  match c.node of
+    App(Comp { node = Force(f), .. }, vs) if refers(f, x) =>
+      { c | node = target(vs) }
+    _ => c
+
+fn lifted(
+  home : Home,
+  x : Local,
+  lam : Comp,
+  rest : Comp
+) : Option((CoreFn, Comp)) ! {Fresh} =
+  let Lam([], params, body) = lam.node else None
+  let TFunction([], _, _, row) = lam.result else None
+  if uses(inspect(rest), bound_name(x.binder)) <= 1 then
+    None
+  else
+    let f = home.owner
+    let name = "$join.{fresh()}"
+    let free = captured(home, params, body)
+    let types = map(TParam, f.variables)
+    let rows = map(\(r) -> [OpenTail(r)], f.rows)
+    let target =
+      \(vs) -> Direct(name, types, rows, append(map(use_local, free), vs), row)
+    let out = transform(\(c) -> redirect(x, target, c), rest)
+    if uses(inspect(out), bound_name(x.binder)) > 0 then
+      None
+    else
+      let worker = { f | name = name, params = append(free, params), row = row, body = body }
+      Some((worker, out))
+
+fn visit(home : Home, c : Comp) : Comp ! {Fresh, State(List(CoreFn))} =
+  match c.node of
+    -- A quantified closure binds rows that a lifted body could not name.
+    Lam(_ :: _, _, _) => c
+    Bind(Comp { node = Return(Thunk(lam)), .. }, x, rest) =>
+      match lifted(home, x, lam, rest) of
+        Some((worker, out)) =>
+          let body = visit(home, worker.body)
+          put({ worker | body = body } :: get())
+          visit(home, out)
+        None => descend(home, c)
+    _ => descend(home, c)
+
+fn descend(home : Home, c : Comp) : Comp ! {Fresh, State(List(CoreFn))} =
+  match children(c) of
+    [] => c
+    kids => lay_plate_rebuild(c, map(\(k) -> visit(home, k), kids))
+
+fn definition(pair : (CoreFn, Span)) : List((CoreFn, Span)) ! {Fresh} =
+  let (f, span) = pair
+  let home = Home { owner = f, locals = append(f.params, scoped(f.body)) }
+  let (body, workers) = run_state([], \() -> visit(home, f.body))
+  map(\(g) -> (g, span), { f | body = body } :: reverse(workers))
+
+-- | Each worker inherits the variables of its definition and takes the
+-- locals it captures ahead of its own parameters.
+pub fn lift_joins(entries : List((CoreFn, Span))) : List((CoreFn, Span)) ! {Fresh} =
+  concat_map(definition, entries)

@@ -1,5 +1,4 @@
--- | Human-readable computations for the interactive inspector. The wire
--- format remains the interchange used by dump and the bootstrap comparison.
+-- | Human-readable computations for file dumps and the interactive inspector.
 import Core (..)
 import Data.List (map, append, filter_map, is_nil)
 import Data.Foldable (elem)
@@ -102,6 +101,13 @@ fn body(c : Comp, pad : String) : String =
           None => ""
       "handle {body(b, deeper)} with\n{str_join("\n", append(lines, rest))}\n{deeper}return {local_id(x)} => {body(ret, deeper)}{last}"
 
+fn definition(f : CoreFn) =
+  "fn {f.name}({params(f.params)}) =\n  {body(f.body, "  ")}"
+
+-- | Display the verified program in the same order as the typed token stream.
+pub fn file_core(functions : List(CoreFn)) =
+  str_join("\n\n", map(definition, functions))
+
 -- | Exclude imported helpers and the synthetic session entry point.
 pub fn session_core(
   functions : List(CoreFn),
@@ -109,7 +115,7 @@ pub fn session_core(
   expression : Bool
 ) =
   let selected = filter_map(
-      \(f : CoreFn) -> if expression then if f.name == "main" then Some(body(f.body, "")) else None elif f.name /= "main" && elem(f.name, names) then Some("fn {f.name}({params(f.params)}) =\n  {body(f.body, "  ")}") else None,
+      \(f : CoreFn) -> if expression then if f.name == "main" then Some(body(f.body, "")) else None elif f.name /= "main" && elem(f.name, names) then Some(definition(f)) else None,
       functions,
     )
   if is_nil(selected) then

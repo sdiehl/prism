@@ -1,0 +1,10 @@
+fn main() =
+  let n = 2 ^ 70
+  srand(n)
+  println(rand())
+  srand(n + 7)
+  println(rand())
+  srand(0 - n - 7)
+  println(rand())
+  srand(2 ^ 63)
+  println(rand())

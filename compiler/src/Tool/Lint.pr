@@ -1,4 +1,5 @@
 -- | Run the same syntax rules as the reference against parsed sources.
+import Driver.Request (DocsOutput)
 import Semantic.Namespace (ambient)
 import Syntax.Parse (parse_source)
 import Syntax.Source (SourceFile)
@@ -38,7 +39,7 @@ fn interpreted(raw, known) =
   scratch() fn(dir)
     let file = "{dir}/RulesCheck.pr"
     write_file(file, source)?
-    let result = artifact(worker, "doc-run", file, lib)?
+    let result = artifact(worker, DocsOutput(true), file, lib)?
     let doc = packet(result)?
     let JStr(output) = field(doc, "output")
     else

@@ -12,6 +12,11 @@ if [[ ! -x "$PRISM_DOC_IMAGE/bin/frontend" ]]; then
 fi
 export PRISM_DOC_REFERENCE="$root/target/reference"
 reference=(python3 "$PRISM_DOC_COMPILER/scripts/reference.py" --frontend "$PRISM_DOC_IMAGE/bin/frontend" --lib lib)
+if [[ ${1:-build} != index && ${1:-build} != web ]]; then
+    python3 compiler/tests/grammar.py "$PRISM_DOC_IMAGE/bin/frontend"
+    python3 docs/scripts/core-examples.py "$PRISM_DOC_IMAGE/bin/frontend"
+    python3 compiler/tests/book_cli.py "$PRISM_DOC_IMAGE/bin/prism"
+fi
 case ${1:-build} in
     index) exec "${reference[@]}" --index web/public/stdlib-index.json ;;
     check) "${reference[@]}" --out "$PRISM_DOC_REFERENCE/stdlib"

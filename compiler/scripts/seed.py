@@ -9,13 +9,26 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 # The v2 standard-library ABI root is a compatibility input, separate from the source checksum.
 STANDARD = "66386c40e7bccbe5838b68726b91afe2eb7416edb1d68ca76b3794b4c78e4a50"
-SEED_VERSION = "0.39.0"
+# The reference lock is retained for Rust comparisons. Installed successors
+# use a separate source closure and packages rebuilt against that closure.
+RELEASE_ROOT = "3c250d656409c628d59666418364a18d76af95d92a954c58c768996c442bca41"
+RELEASE = {
+    "1c95ede95cf180dbe7cbbd2926aa984cc2294b4d3bbd301223b85bbff3f31dca.bundle": "32d173645ca0afed8bc8880fceeaaec008d2b6944911848967884fa862d0d960",
+    "79b72a57589921fb4759c8ada1b28d8b0726f5ca7d4ef8267f9a943726c04f39.bundle": "c52f1a01fa029903e54a9526fd190a44d1f092d72086262968d7a857803f919a",
+    "9ec96b1908bfa1393712502ff3383d0c2cf826115c5d652bfb6b30c948099c21.bundle": "197f6481f8464fecbd8c99b51cf9b5ccc0dfb286660c64c9b2dbe4cbc097d5c0",
+    "c3a505bd24beac5cca97f3810670853ecb236e98e71acd284917d2b4ea4f3944.bundle": "cccb92c66587e05d3e3f9b67f9d23e3ee9bded464697520a52d5d77d582a7e4b",
+    "ff364c09b1bfe364495ee89de6d4975e583106c0368d9c8cf61677571a052c25.bundle": "94455236fd1d3004c322c16050e2907f02daf473328e17e8ec7fde5a1d51d53f",
+    "library.index": "5c3164f71f2c94ff7b576b192f9e1537d0699ae049ee9ba7bedf18f2086700ea",
+    "library.migration": "f08a9ccd7266916f087005f43a4b8b078f2924e8cb8a3ebe1c37f322830825c3",
+    "prism.lock": "4304bd347eb20a883284eb63009fa2e5cb6764a1b9225aca094a0858c907a244",
+    "seed.tar.gz": "4a35dbb17b0ee2f9e13b2884f7aa273596921b0414262ac3e44aa39e1538aead",
+}
 SEED = "ebae2cbb7340946060d4ef9eb36d632ed9f8df243ce7aed705dfde85f2792e07"
 PRE_PROMOTION_INT = "4881803774f6a261829944fe8596fa335c1417e77968a4bb75d348fe0c9a781c"
 INT_FLOAT = "59fbb2c8393845b701fcb12805e10c71af2854f234e4aa37d6b0f3774b643744"
 GROUPS = "2f9fb039001f4ca18ae00468658d818a1d1e0b92243310b4ae00ee0073e1ef29"
 WASM_RUNTIME = "prism_runtime.wasm"
-WASM = "9e12dafc1b9a12b7e57a92c18e0f583cab4a1155b2ebdbfd8354196bc3a09a27"
+WASM = "829674e6cfb6867f9c29710558807a85dadc8c2553a3c595d482ae6b3a2e30b1"
 LINENOISE = {
     "LICENSE": "efe1692aa5b869edaa0ac88f95eb0276c1125304ffc636a299db3ebbab47f62b",
     "UPSTREAM": "c608b805fe0f71ed1cf9d1b7328c8ced81e1d3349b1c6d2d34ac853eeb4aec53",
@@ -39,8 +52,13 @@ def checked(path, digest):
     return BytesIO(data)
 
 
-def sources(name, dest):
-    with tarfile.open(fileobj=checked(ROOT / "vendor/seed.tar.gz", SEED)) as archive:
+def release_file(name):
+    return checked(ROOT / "vendor/release" / name, RELEASE[name])
+
+
+def sources(name, dest, *, release=False):
+    data = release_file("seed.tar.gz") if release else checked(ROOT / "vendor/seed.tar.gz", SEED)
+    with tarfile.open(fileobj=data) as archive:
         for member in archive:
             if member.isfile() and member.name.startswith(name + "/"):
                 target = dest / member.name.split("/", 1)[1]
@@ -106,6 +124,8 @@ def validate():
         checked(ROOT / "vendor/prelude.groups", GROUPS)
     checked(ROOT / "vendor/int_to_float.inc", INT_FLOAT)
     checked(ROOT / "vendor/seed.tar.gz", SEED)
+    for name in RELEASE:
+        release_file(name)
     return packages()
 
 

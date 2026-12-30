@@ -2,8 +2,8 @@
 # Rehearse the release from just a predecessor and a source archive. The build
 # runs without network access. On hosted Linux only namespace setup needs sudo.
 set -euo pipefail
-if [[ $# != 3 || -e "$3" ]]; then
-    echo "usage: $0 ARCHIVE PREVIOUS NEW_DIRECTORY" >&2
+if [[ $# -lt 3 || $# -gt 4 || -e "$3" || ( $# == 4 && "${4:-}" != --split ) ]]; then
+    echo "usage: $0 ARCHIVE PREVIOUS NEW_DIRECTORY [--split]" >&2
     exit 2
 fi
 work=$(mktemp -d)
@@ -41,7 +41,7 @@ esac
     cd "$work/prism-in-prism"
     # Clang probes its diagnostic descriptor. Give it a pipe even if the
     # caller redirected output to a file under the excluded checkout.
-    "${isolate[@]}" "$python" -B scripts/successor.py build "$work/previous" "$work/image" 2>&1 | cat
+    "${isolate[@]}" "$python" -B scripts/successor.py build "$work/previous" "$work/image" "${@:4}" 2>&1 | cat
 )
 mkdir -p "$(dirname "$3")"
 mv "$work/image" "$3"

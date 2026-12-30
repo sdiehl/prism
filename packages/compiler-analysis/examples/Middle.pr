@@ -1,0 +1,4 @@
+import Leaf (value)
+
+-- | Forward the result across a second module boundary.
+pub fn wrap() = value()

@@ -1,0 +1,126 @@
+import Cli (Command, Plain, opt_str, switch, build2, build3, map_p)
+import Tool.TestControl (tag_arguments)
+import Driver.Policy (policy)
+import Data.String (ends_with, starts_with)
+
+-- | Lift a local parser into the installed command tree.
+pub fn leaf(lift, key, about, parser) =
+  Command { name = key, about = about, body = Plain(map_p(lift, parser)) }
+
+-- | Combine Core, effect and backend optimization settings.
+pub fn settings(level, general, default_opt) =
+  let backend = opt_str(
+      "backend-opt",
+      "",
+      "N",
+      "Clang optimization (0/1/2/3/s/z)",
+      default_opt,
+    )
+  build3(\(l) -> \(g) -> \(b) -> policy(l, g, b), level, general, backend)
+
+-- | Select the code generator independently of optimization.
+pub fn generator() =
+  opt_str(
+      "backend",
+      "",
+      "NAME",
+      "Code generator (llvm, native or native-scan for linear scan, native-stack for stack slots, wasm for a 64-bit WebAssembly module, partial)",
+      "llvm",
+    )
+
+-- | Collect four flags with the curried CLI builder.
+pub fn tuple4(a) = \(b) -> \(c) -> \(d) -> (a, b, c, d)
+
+-- | Accept either spelling of a boolean flag.
+pub fn either_flag(name, alternate, help) =
+  build2(
+      \(x) -> \(y) -> x || y,
+      switch(name, "", help),
+      switch(alternate, "", help),
+    )
+
+fn bare_level(rest) =
+  match rest of
+    [] => true
+    next :: _ => starts_with("-", next) || ends_with(".pr", next)
+
+-- Stop option expansion at the positional delimiter.
+-- | Expand compact optimization flags before the positional delimiter.
+pub fn expand_levels(argv : List(String)) : List(String) =
+  match argv of
+    [] => []
+    flag :: rest =>
+      if flag == "--" then
+        argv
+      elif (flag == "-O" || flag == "--opt") && bare_level(rest) then
+        Cons("-O", Cons("2", expand_levels(rest)))
+      elif flag == "-O0" || flag == "-O1" || flag == "-O2" then
+        let value =
+          if flag == "-O0" then
+            "0"
+          elif flag == "-O1" then
+            "1"
+          else
+            "2"
+        Cons("-O", Cons(value, expand_levels(rest)))
+      else
+        Cons(flag, expand_levels(rest))
+
+-- Retain the original positional store lookup.
+-- | Normalize legacy command spellings before parsing.
+pub fn normalized(argv) =
+  match argv of
+    [c, v, r, f] if c == "patch" && (v == "commit" || v == "discard") && r /= "--root" =>
+      [c, v, "--root", r, f]
+    [c, v, r, f, n] if c == "patch" && (v == "fetch" || v == "impact" || v == "apply") && r /= "--root" =>
+      [c, v, "--root", r, f, n]
+    [c, v, r, f, n, x] if c == "patch" && (v == "create" || v == "create-from") && r /= "--root" =>
+      [c, v, "--root", r, f, n, x]
+    cmd :: verb :: _ if cmd == "bootstrap" && (verb == "check" || verb == "build" || verb == "--help") =>
+      argv
+    cmd :: rest if cmd == "bootstrap" => Cons(cmd, Cons("build", rest))
+    cmd :: verb :: rest if cmd == "store" && verb /= "attest" && verb /= "wire" && verb /= "lock" && verb /= "gc" && verb /= "query" && verb /= "namespace" && verb /= "refresh" && verb /= "produce" && verb /= "read" && not(starts_with("-", verb)) =>
+      Cons(cmd, Cons("read", Cons(verb, rest)))
+    _ => argv
+
+-- Cli has fixed-arity arguments. Keep program arguments after -- opaque.
+fn operands(words : List(String), files : Bool) : (List(String), List(String)) =
+  match words of
+    [] => ([], [])
+    word :: rest if word == "--" => ([], rest)
+    word :: rest =>
+      let (flags, paths) = operands(rest, files)
+      if files && (word == "-" || not(starts_with("-", word))) then
+        (flags, Cons(word, paths))
+      else
+        (Cons(word, flags), paths)
+
+fn check_operands(words : List(String)) : (List(String), List(String)) =
+  match words of
+    [] => ([], [])
+    flag :: value :: rest if flag == "--against" || flag == "--library-root" || flag == "-o" || flag == "--out" || flag == "--title" =>
+      let (flags, files) = check_operands(rest)
+      (flag :: value :: flags, files)
+    flag :: rest =>
+      let (flags, files) = check_operands(rest)
+      if starts_with("-", flag) then
+        (flag :: flags, files)
+      else
+        (flags, flag :: files)
+
+-- | Separate forwarded arguments and variadic paths from fixed options.
+pub fn separated(argv) =
+  match argv of
+    cmd :: rest if cmd == "index" =>
+      let (flags, files) = check_operands(rest)
+      (cmd :: flags, files)
+    cmd :: verb :: rest if cmd == "bootstrap" && verb == "check" =>
+      let (flags, files) = check_operands(rest)
+      match files of
+        [] => (argv, [])
+        first :: more => (cmd :: verb :: first :: flags, more)
+    cmd :: _ if cmd == "test" => tag_arguments(argv)
+    cmd :: rest if cmd == "fmt" || cmd == "lint" || cmd == "run" =>
+      let (flags, paths) = operands(rest, cmd /= "run")
+      (Cons(cmd, flags), paths)
+    _ => (argv, [])

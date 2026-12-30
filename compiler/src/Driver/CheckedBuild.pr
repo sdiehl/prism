@@ -1,0 +1,376 @@
+-- | Opt-in import reuse. Resolution, validation of the importer and all
+-- whole-program passes still run. Never consult the diagnostic build history.
+import Common.Content (digest, framed)
+import Common.Refusal (attempt, or_reject, reject)
+import Driver.Frontend (load_prelude, render_output, wired_types)
+import Driver.Incremental (skeleton)
+import Frontend.Parser (parse_file_items)
+import Frontend.Resolve (Search, Sources, read_sources, ModuleSource)
+import Infer (infer_import)
+import Infer.CheckedGraph as Graph
+import Infer.CheckedImport (
+  Trial, StoredBody, BodyHit, OpenedNames, Unlinked, NotReusable, Restored,
+  Stored, InferredHit, StoredEvidence, CoverageHit, Outcome
+)
+import Data.Bytes (bytes_hash, read_bytes)
+import Data.List (
+  map, map_accum, concat_map, is_nil, zip, split_at, reverse, append
+)
+import Data.Foldable (any, length)
+import Data.Map (map_from_list, map_lookup, map_to_list, map_size)
+import Data.String (index_of, str_slice, split, str_join)
+import Data.Maybe (unwrap_or)
+import Json (Json, JObj, JArr, JStr, JNull, encode, decode)
+import Driver.ReuseReport (record_reuse, read_snapshot)
+import Syntax.Ast (IDecl)
+import Stage0 (compiler_version)
+import Tool.Atomic (publish_text)
+import Tool.Host (ensure_dir, utility)
+
+let schema = "prism.checked-module/3"
+
+fn strings(xs) = JArr(map(JStr, xs))
+
+fn identity(search : Search, deps : Sources, items, raw : String, modules) =
+  let worker = "{getenv("PRISM_HOME")}/bin/frontend"
+  if not(file_exists(worker)) || getenv("PRISM_FRONTEND") /= "" then
+    None
+  else
+    let Ok(cwd) = utility("/bin/pwd", ["-P"]) else None
+    let files = map(
+        \((key, path, text)) -> strings([key, path, match map_lookup(key, modules) of { Some(declarations) => skeleton(text, declarations), None => digest(text) }]),
+        deps.files,
+      )
+    -- Project bodies may vary. Pin declarations, search order, missing
+    -- probes, instances, layouts and every library file read by resolution.
+    Some(digest(encode(JArr([
+        JStr(schema),
+        JStr(compiler_version),
+        JStr(bytes_hash(read_bytes(worker))),
+        JStr(cwd),
+        JStr(search.library),
+        strings(search.packages),
+        JStr(fst(deps.origin)),
+        JStr(deps.entry),
+        JStr(skeleton(snd(deps.origin), items)),
+        JStr(digest("{raw}{wired_types}")),
+        JArr(files),
+        strings(deps.absent),
+      ]))))
+
+fn seal(key, packet : String) = digest("{framed(key)}{packet}")
+
+-- A module owns one atomic snapshot. Its key includes the entire source,
+-- so the declaration order also identifies the slots. A compact directory
+-- of byte lengths avoids parsing JSON for the outer container. Each slot
+-- can retain a direct body and general evidence across interface changes.
+type Snapshot = Snapshot {
+  dir: String,
+  key: String,
+  name: String,
+  state: String,
+  opened: Option(OpenedNames),
+  entries: List(Trial)
+}
+
+fn line(text : String) =
+  let end = index_of("\n", text)
+  if end < 0 then
+    None
+  else
+    Some((str_slice(text, 0, end), str_slice(text, end + 1, byte_len(text))))
+
+fn present(part) =
+  if part == "" then
+    None
+  else
+    Some(part)
+
+-- Consume three lengths per declaration and stop immediately on a bad offset.
+-- lint: allow(L0105)
+fn restore_slots(names, sizes, data, offset, acc) =
+  match (names, sizes) of
+    ([], []) if offset == byte_len(data) => Some(reverse(acc))
+    (name :: rest, a :: b :: c :: more) =>
+      let Some(n) = parse_int(a) else None
+      let Some(m) = parse_int(b) else None
+      let Some(k) = parse_int(c) else None
+      let left = byte_len(data) - offset
+      if (n < 0 || n > left || m < 0 || m > left - n || k < 0 || k > left - n - m) then
+        None
+      else
+        let mid = offset + n
+        let end = mid + m
+        let next = end + k
+        let entry = Trial {
+          name = name,
+          core = present(str_slice(data, offset, mid)),
+          evidence = present(str_slice(data, mid, end)),
+          template = present(str_slice(data, end, next))
+        }
+        restore_slots(rest, more, data, next, Cons(entry, acc))
+    _ => None
+
+fn validated(text, key) =
+  let Some((version, rest)) = line(text) else None
+  let Some((checksum, payload)) = line(rest) else None
+  if version /= schema || checksum /= seal(key, payload) then
+    None
+  else
+    Some(payload)
+
+fn unpack(text, key, names) =
+  let Some(payload) = validated(text, key) else None
+  let Some((header, rest)) = line(payload) else None
+  let Some((sizes, data)) = line(rest) else None
+  let Some(entries) = restore_slots(names, split(ord(','), sizes), data, 0, [])
+  else
+    None
+  let Some(opened) = decode_names(header) else None
+  Some((opened, entries))
+
+fn decode_names(header) =
+  let Ok(JObj(fields)) = decode(header) else None
+  let Ok(rows) = attempt(\() -> map(read_binding, fields)) else None
+  let bindings = map_from_list(rows)
+  if map_size(bindings) /= length(fields) then
+    None
+  else
+    Some(OpenedNames { bindings = bindings })
+
+fn read_binding(pair : (String, Json)) =
+  match snd(pair) of
+    JStr(symbol) => (fst(pair), Some(symbol))
+    JNull => (fst(pair), None)
+    _ => reject("invalid import binding")
+
+fn write_binding(pair : (String, Option(String))) =
+  (
+      fst(pair),
+      match snd(pair) of { Some(symbol) => JStr(symbol), None => JNull },
+    )
+
+fn pack(opened : OpenedNames, entries : List(Trial)) =
+  let header = encode(JObj(map(write_binding, map_to_list(opened.bindings))))
+  let parts = concat_map(
+      \(t) -> [unwrap_or("", t.core), unwrap_or("", t.evidence), unwrap_or("", t.template)],
+      entries,
+    )
+  let sizes = str_join(",", map(\(s) -> show(byte_len(s)), parts))
+  "{header}\n{sizes}\n{str_join("", parts)}"
+
+-- Every file owns its bodies. Consumers depend on the checked scheme of
+-- the reference they actually use, never on another file's body digest.
+fn candidates(dir : String, search, deps : Sources, items, raw) =
+  if is_nil(deps.modules) && is_nil(deps.library) then
+    ("", [])
+  else
+    let modules =
+      map_from_list(map(\(m : ModuleSource) -> (m.path, m.items), deps.modules))
+    let Some(env) = identity(search, deps, items, raw, modules) else ("", [])
+    let files =
+      map_from_list(map(\((key, _, text)) -> (key, digest(text)), deps.files))
+    -- Keep library contents fully pinned in identity, even for implicit
+    -- imports. A different entry body can reach a different subset of the
+    -- same library, so keep unused slots when publishing a partial slice.
+    (
+        env,
+        append(
+            concat_map(
+                \(m) -> module_entries(dir, env, files, m),
+                deps.modules,
+              ),
+            concat_map(
+                \(m) -> module_entries("{dir}/std", env, files, m),
+                deps.library,
+              ),
+          ),
+      )
+
+fn module_entries(dir : String, env, files, m : ModuleSource) =
+  let Some(stamp) = map_lookup(m.path, files) else []
+  let names = concat_map(
+      \(item) -> match item of { IDecl { decl = d, .. } => ["{m.path}.{d.name}"], _ => [] },
+      m.items,
+    )
+  if is_nil(names) then
+    []
+  else
+    let key = digest(encode(strings([env, stamp, m.path])))
+    let (state, restored) =
+      match read_snapshot("{dir}/{key}.core") of
+        None => ("absent or unreadable", None)
+        Some(text) =>
+          match unpack(text, key, names) of
+            None => ("invalid snapshot", None)
+            Some(rows) => ("validated", Some(rows))
+    let (opened, entries) =
+      match restored of
+        Some((names, saved)) => (Some(names), saved)
+        None =>
+          (
+              None,
+              map(
+                  \(name) -> Trial { name = name, core = None, evidence = None, template = None },
+                  names,
+                ),
+            )
+    [
+        Snapshot {
+          dir = dir,
+          key = key,
+          name = m.path,
+          state = state,
+          opened = opened,
+          entries = entries
+        },
+      ]
+
+fn publish(dir, file, key, payload : String) =
+  ensure_dir(dir)?
+  publish_text(file, "{schema}\n{seal(key, payload)}\n{payload}")
+
+fn read_graph(path, key) =
+  let Some(text) = read_snapshot(path) else None
+  let Some(payload) = validated(text, key) else None
+  Graph.unpack(payload)
+
+fn publish_graph(dir, path, key, decision) =
+  match decision of
+    None => "bypass"
+    Some((true, _)) => "hit"
+    Some((false, graph)) =>
+      match publish(dir, path, key, Graph.packet(graph)) of
+        Ok(_) => "miss"
+        Err(_) => "unavailable"
+
+fn compile_entry(file, search, mode, dir) =
+  let text = read_file(file)
+  let items = or_reject(parse_file_items(file, text, false))
+  let (raw, base) = load_prelude(search)
+  let deps = or_reject(read_sources((file, text), search, items, base))
+  let (env, snapshots) = candidates(dir, search, deps, items, raw)
+  let graph = "{dir}/{env}.graph"
+  let selected = concat_map(\(snap) -> snap.entries, snapshots)
+  let trial =
+    if is_nil(selected) then
+      None
+    else
+      let saved = concat_map(
+          \(snap : Snapshot) -> match snap.opened of { Some(names) => [(snap.name, names)], None => [] },
+          snapshots,
+        )
+      Some((selected, map_from_list(saved), read_graph(graph, env)))
+  let (answer, (outcomes, scopes, decision)) =
+    infer_import(items, deps, base, mode, trial)
+  let report = or_reject(answer)
+  if is_nil(selected) then
+    eprintln("checked import bypass")
+  else
+    let (_, rows) = map_accum(
+        \(acc, snap) -> publish_module(acc, snap, scopes),
+        outcomes,
+        snapshots,
+      )
+    let status = publish_graph(dir, graph, env, decision)
+    record_reuse(dir, file, text, rows, status)
+  render_output(mode, report)
+
+fn changed(result : Outcome) =
+  match result of
+    Stored(_) | StoredEvidence(_) | StoredBody(_, _) => true
+    _ => false
+
+fn update_slot(pair : (Trial, Outcome)) =
+  let (t, result) = pair
+  match result of
+    Stored(core) => { t | core = Some(core) }
+    -- Keep the scalar recipe independently. Only replay a template
+    -- alongside the exact inference evidence it was captured with.
+    StoredBody(data, body) =>
+      { t | template = Some(body), evidence = Some(data) }
+    StoredEvidence(data) => { t | template = None, evidence = Some(data) }
+    _ => t
+
+-- Report decisions per declaration but only rewrite a module on a miss.
+fn publish_module(
+  outcomes : List(Outcome),
+  snap : Snapshot,
+  scopes : Map(String, OpenedNames)
+) : (List(Outcome), Json) ! {IO} =
+  let (here, later) = split_at(length(snap.entries), outcomes)
+  let pairs = zip(snap.entries, here)
+  let dirty = any(changed, here)
+  let written =
+    if dirty then
+      let Some(opened) = map_lookup(snap.name, scopes)
+      else
+        Err("missing module scope")
+      publish(
+          snap.dir,
+          "{snap.dir}/{snap.key}.core",
+          snap.key,
+          pack(opened, map(update_slot, pairs)),
+        )
+    else
+      Ok(())
+  let _reported = map(\(p) -> announce(fst(p).name, snd(p), written), pairs)
+  let status =
+    match written of
+      Err(_) => "unavailable"
+      Ok(_) if dirty => "published"
+      _ => "unchanged"
+  let row = JObj([
+      ("module", JStr(snap.name)),
+      ("key", JStr(snap.key)),
+      ("snapshot", JStr(snap.state)),
+      (
+          "resolution",
+          JStr(match snap.opened of { Some(_) => "hit", None => "fresh" }),
+        ),
+      ("publication", JStr(status)),
+      ("decisions", JObj(concat_map(decision, pairs))),
+    ])
+  (later, row)
+
+fn decision(pair : (Trial, Outcome)) =
+  let (t, result) = pair
+  let label =
+    match result of
+      CoverageHit => "coverage hit"
+      InferredHit => "inference hit"
+      Restored => "core hit"
+      BodyHit => "body hit"
+      Stored(_) | StoredEvidence(_) | StoredBody(_, _) =>
+        match (t.core, t.evidence) of
+          (None, None) => "miss: empty slot"
+          _ => "miss: evidence did not match"
+      Unlinked => ""
+      NotReusable(reason) => "bypass: {reason}"
+      _ => "bypass"
+  if label == "" then
+    []
+  else
+    [(t.name, JStr(label))]
+
+fn announce(name : String, outcome, written : Result(Unit, String)) =
+  match outcome of
+    Unlinked => ()
+    CoverageHit => eprintln("checked import hit {name} (coverage)")
+    InferredHit => eprintln("checked import hit {name} (inference)")
+    BodyHit => eprintln("checked import hit {name} (body)")
+    Restored => eprintln("checked import hit {name}")
+    Stored(_) | StoredEvidence(_) | StoredBody(_, _) =>
+      match written of
+        Ok(_) => eprintln("checked import miss {name}")
+        Err(msg) => eprintln("checked import unavailable: {msg}")
+    _ => eprintln("checked import bypass {name}")
+
+-- | Keep the ordinary worker's diagnostic framing on failed checks.
+pub fn checked_build(file, search, mode, dir) =
+  if not(file_exists(file)) then
+    reject("{file}: file not found")
+  else
+    match attempt(\() -> compile_entry(file, search, mode, dir)) of
+      Err(msg) => reject("{file}: {msg}")
+      Ok(result) => result

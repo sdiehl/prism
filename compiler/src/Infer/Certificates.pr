@@ -1,33 +1,42 @@
 -- | Check resource declarations on the source tree, including library entries
 -- that never reach executable Core. Unknown allocation costs fail closed.
 import Syntax.Ast (..)
+import Solve (VString, VThunk, CFun, CRet)
 import Syntax.Walk (expr_children)
 import Infer.Scoped (pattern_binders)
-import Infer.Declaration (components)
-import Data.Foldable (any, elem, length)
+import Infer.Declaration (components, strict, stacked)
+import Infer.Instance (selected_binding)
+import Runtime.Primitives (primitive_signatures)
+import Infer.IntegerRange (fits_immediate)
+import Data.Foldable (all, any, elem, length)
 import Frontend.Resolve (ModuleSource, Names)
-import Infer.Environment (CtorInfo)
+import Infer.Environment (CtorInfo, EnvEntry, BValue, BOperation, Global)
 import Reports.Problem (Problem, located)
 import Data.List (..)
-import Data.String (starts_with, str_slice)
-import Data.Map (map_from_list, map_lookup, map_to_list)
+import Data.String (str_slice)
+import Data.Map (map_insert, map_empty, map_lookup, map_to_list)
 import Data.Maybe (unwrap_or)
+
+-- | A caller need not declare any resources itself. It still owes the
+-- callback contracts on declarations imported from another module.
+pub type CertificateTable = CertificateTable {
+  defs: Map(String, Decl),
+  demands: Bool
+}
 
 type Claims = Claims {
   defs: Map(String, Decl),
+  env: List(EnvEntry),
   immediates: List(String),
   erased: List(String),
   constructors: List(String),
   group: List(String),
   locals: List(String),
+  primitive: List(String),
   callbacks: List(String)
 }
 
 fn graded(d : Decl) = d.fip_word /= None
-
-fn strict(d : Decl) = starts_with("fip", unwrap_or("", d.fip_word))
-
-fn stacked(d : Decl) = strict(d) || d.is_bounded_stack
 
 fn linear(d : Decl) = strict(d) || d.is_linear
 
@@ -73,6 +82,7 @@ fn relevant(d : Decl) =
 fn hide(c : Claims, names : List(String)) =
   { c
   | locals = append(names, c.locals)
+  , primitive = filter(\(n) -> not(elem(n, names)), c.primitive)
   , callbacks = filter(\(n) -> not(elem(n, names)), c.callbacks)
   }
 
@@ -120,19 +130,44 @@ fn charge(c : Claims, n : String, limit : Int) =
     0
   elif elem(n, c.locals) then
     limit + 1
-  elif elem(n, c.erased) || n == "error" || n == "srand" then
+  elif elem(n, c.erased) then
     0
   elif elem(n, c.constructors) then
     1
   else
     match global_decl(c, n) of
       Some(d) if certified(d) => allowance(d)
+      None if (n == "error" || n == "srand") && builtin_binding(c, n) => 0
       _ => limit + 1
 
 fn immediate(e : Sp(Expr)) =
   match e.node of
-    EUnit | EBool(_) | EChar(_) | EInt(_, SufNone) => true
+    EUnit | EBool(_) | EChar(_) => true
+    EInt(text, SufNone) =>
+      match parse_int(text) of
+        Some(n) => fits_immediate(n)
+        None => false
     _ => false
+
+-- One concrete operand pins the comparison dictionary. Unknown and
+-- user-defined instances may run arbitrary code.
+fn primitive_param(p : Param) =
+  scalar(p)
+    || (match p.ty of { Some(TyFloat) | Some(TyStr) | Some(TyI64) | Some(TyU64) => true, _ => false })
+
+fn concrete(c : Claims, x : Sp(Expr)) =
+  match x.node of
+    EVar(n) => elem(n, c.primitive)
+    EFloat(_) | EStr(_) | EInt(_, _) => true
+    _ => immediate(x)
+
+fn parameters(c : Claims, ps : List(Param)) =
+  let names = \(xs : List(Param)) -> map(\(p) -> p.name, xs)
+  { c
+  | locals = names(ps)
+  , callbacks = names(filter(callback, ps))
+  , primitive = names(filter(primitive_param, ps))
+  }
 
 fn allocation(c : Claims, limit : Int, e : Sp(Expr)) : Int =
   let cost = \(x) -> allocation(c, limit, x)
@@ -147,7 +182,8 @@ fn allocation(c : Claims, limit : Int, e : Sp(Expr)) : Int =
     ECons(x, xs) => 1 + cost(x) + cost(xs)
     ERecord(n, _) =>
       charge(c, n, limit) + sum_costs(map(cost, expr_children(e)))
-    EBin(op, a, b) if elem(op, ["==", "/=", "<", ">", "<=", ">=", "&&", "||"]) =>
+    EBin(op, a, b) if op == "&&" || op == "||" => cost(a) + cost(b)
+    EBin(op, a, b) if elem(op, ["==", "/=", "<", ">", "<=", ">="]) && (concrete(c, a) || concrete(c, b)) =>
       cost(a) + cost(b)
     EVar(n) =>
       match global_decl(c, n) of
@@ -177,7 +213,7 @@ fn callable_slot(p : Param) =
     _ => false
 
 fn summary_zero(c : Claims, d : Decl) =
-  let frame = { c | locals = map(\(p) -> p.name, d.params), callbacks = [] }
+  let frame = parameters(c, d.params)
   not(any(callable_slot, d.params)) && allocation(frame, 0, d.body) == 0
 
 fn callback_error(
@@ -204,6 +240,34 @@ fn var_name(x : Sp(Expr)) : List(String) =
   match x.node of
     EVar(n) => [n]
     _ => []
+
+-- Operations transfer control to the handler. A method with the same
+-- spelling as a primitive still needs evidence for its implementation.
+let builtins = map(fst, primitive_signatures())
+
+fn builtin_binding(c : Claims, n : String) =
+  match selected_binding(n, c.env) of
+    Some(BValue(_, _, Global(key), [])) => key == n
+    _ => false
+
+-- A String hole needs no display dictionary. Leave other renderers
+-- unproven and check every call inside the hole in non-tail position.
+fn string_part(c : Claims, part : Sp(Expr)) =
+  match part.node of
+    EStr(_) => true
+    ECall(Sp { node = EVar(n), .. }, args) if not(elem(n, c.locals)) =>
+      match selected_binding(n, c.env) of
+        Some(BValue(_, scheme, Global(_), [])) =>
+          match scheme.body of
+            VThunk(CFun(ps, CRet(VString, _))) => length(ps) == length(args)
+            _ => false
+        _ => false
+    _ => false
+
+fn known_stack_call(c : Claims, n : String) =
+  match selected_binding(n, c.env) of
+    Some(BOperation(_, _, _)) => true
+    _ => elem(n, c.constructors) || elem(n, builtins) && builtin_binding(c, n)
 
 fn call_errors(
   c : Claims,
@@ -233,8 +297,8 @@ fn call_errors(
     None =>
       if elem(n, c.locals) && linear(d) then
         [("E6079", "indirect linear call")]
-      elif elem(n, c.locals) && stacked(d) then
-        [("E6084", "indirect stack call")]
+      elif (stacked(d) && (elem(n, c.locals) || not(known_stack_call(c, n)))) then
+        [("E6084", "uncertified stack callee {n}")]
       else
         []
 
@@ -246,8 +310,29 @@ fn inspect(
 ) : List((String, String)) =
   let nested = \(x) -> inspect(c, d, false, x)
   match e.node of
+    ELet(n, Sp { node = EVar(target), .. }, body) =>
+      match global_decl(c, target) of
+        Some(g) if any(callback, g.params) =>
+          -- Preserve the demand through an immutable local alias.
+          let inner = hide(c, [n])
+          -- Only an alias of a recursive binding is recursive. A qualified
+          -- import can have the same unqualified name as the caller.
+          let remaining = filter(\(x) -> x /= n, c.group)
+          let recursive =
+            if elem(target, c.group) then
+              n :: remaining
+            else
+              remaining
+          let aliased = { inner | locals = filter(\(x) -> x /= n, inner.locals), defs = map_insert(n, g, c.defs), group = recursive }
+          inspect(aliased, d, tail, body)
+        _ => inspect(hide(c, [n]), d, tail, body)
     ELet(n, v, body) | EVarDecl(n, v, body) =>
       append(nested(v), inspect(hide(c, [n]), d, tail, body))
+    EVar(n) =>
+      match global_decl(c, n) of
+        Some(g) if any(callback, g.params) =>
+          [("E6087", "callback contract escapes direct call")]
+        _ => []
     ELam(ps, body) => inspect(hide(c, map(\(p) -> p.name, ps)), d, false, body)
     EIf(test, yes, no) =>
       append(
@@ -266,6 +351,14 @@ fn inspect(
         else
           concat_map(nested, args)
       append(call_errors(c, d, tail, n, args), children)
+    EPipe(value, callee) =>
+      inspect(c, d, tail, { e | node = ECall(callee, [value]) })
+    ECall(Sp { node = EMarker(marker), .. }, parts) if marker == "interp" && stacked(d) =>
+      if all(\(part) -> string_part(c, part), parts) then
+        concat_map(nested, parts)
+      else
+        [("E6084", "uncertified interpolation renderer")]
+    ECall(_, _) if stacked(d) => [("E6084", "indirect stack call")]
     ECons(a, b) => append(nested(a), inspect(c, d, tail, b))
     _ => concat_map(nested, expr_children(e))
 
@@ -283,8 +376,7 @@ fn inspect_arm(c : Claims, d : Decl, tail : Bool, a : Arm) =
   append(guard, inspect(inner, d, tail, a.body))
 
 fn problems(world : Claims, d : Decl) =
-  let names = \(ps : List(Param)) -> map(\(p) -> p.name, ps)
-  let c = { world | locals = names(d.params), callbacks = names(filter(callback, d.params)) }
+  let c = parameters(world, d.params)
   let limit = allowance(d)
   if any(misplaced, d.params) then
     [("E6053", "misplaced resource annotation")]
@@ -314,44 +406,61 @@ fn constructors(i : Item, erased : Bool) =
     IData { nt = nt, ctors = cs, .. } if nt == erased => map(\(x) -> x.name, cs)
     _ => []
 
--- Use the same lexical names as the resolver. A qualified reference
--- and an explicitly opened reference must see the same certificate.
-fn imported_decls(scope : Names, modules : List(ModuleSource)) =
-  let pairs = concat_map(
-      \(m : ModuleSource) -> concat_map(\(i) -> match i of { IDecl { decl = d, .. } => [("{m.path}.{d.name}", d)], _ => [] }, m.items),
-      modules,
-    )
-  let table = map_from_list(pairs)
-  let opened =
-    concat_map(\(p) -> opened_decl(table, p), map_to_list(scope.opened))
-  append(pairs, opened)
+-- | Add the current declarations in module order. The project shares the
+-- qualified table, while each file overlays its own aliases and locals.
+pub fn add_declarations(table : CertificateTable, m : ModuleSource) =
+  foldl(\(t, i) -> register(t, "{m.path}.", i), table, m.items)
 
-fn opened_decl(table : Map(String, Decl), p : (String, Option(String))) =
-  match snd(p) of
+fn register(t : CertificateTable, prefix : String, i : Item) =
+  match i of
+    IDecl { decl = d, .. } =>
+      CertificateTable {
+        defs = map_insert("{prefix}{d.name}", d, t.defs),
+        demands = t.demands || any(callback, d.params)
+      }
+    _ => t
+
+-- | Seed unqualified prelude names before overlaying imports and locals.
+pub fn declaration_table(modules : List(ModuleSource), prelude : List(Item)) =
+  let implicit = foldl(
+      \(t, i) -> register(t, "", i),
+      CertificateTable { defs = map_empty, demands = false },
+      prelude,
+    )
+  foldl(add_declarations, implicit, modules)
+
+-- Resolve every alias against the original table, never another alias.
+fn opened_decl(table, defs, pair : (String, Option(String))) =
+  match snd(pair) of
     Some(key) =>
       match map_lookup(key, table) of
-        Some(d) => [(fst(p), d)]
-        None => []
-    None => []
+        Some(d) => map_insert(fst(pair), d, defs)
+        None => defs
+    None => defs
 
 -- | Check each recursive group with lexical shadowing at every binder.
 pub fn certificate_faults(
   items : List(Item),
   ds : List((Decl, Bool)),
   ctors : List(CtorInfo),
-  scope : Names,
-  modules : List(ModuleSource)
+  bindings : (Names, List(EnvEntry)),
+  table : CertificateTable
 ) : List(Problem) =
-  if not(any(\(p) -> relevant(fst(p)), ds)) then
+  if not(table.demands || any(\(p) -> relevant(fst(p)), ds)) then
     []
   else
+    let (scope, env) = bindings
     let world =
       Claims {
-        defs = map_from_list(
-            append(
-                imported_decls(scope, modules),
-                map(\(p) -> (fst(p).name, fst(p)), ds),
+        env = env,
+        defs = foldl(
+            \(defs, p) -> map_insert(fst(p).name, fst(p), defs),
+            foldl(
+                \(defs, p) -> opened_decl(table.defs, defs, p),
+                table.defs,
+                map_to_list(scope.opened),
               ),
+            ds,
           ),
         immediates = concat_map(
             \(p) -> if snd(p) && immediate(fst(p).body) then [fst(p).name] else [],
@@ -361,6 +470,7 @@ pub fn certificate_faults(
         constructors = map(\(ctor) -> ctor.name, ctors),
         group = [],
         locals = [],
+        primitive = [],
         callbacks = []
       }
     concat_map(\(group) -> faults(world, group), components(ds))

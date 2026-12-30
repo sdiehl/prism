@@ -4,6 +4,8 @@ python3 scripts/repl_bench.py "$(which prism)" target/single/prism
 """
 import argparse
 import errno
+import hashlib
+import json
 import os
 from pathlib import Path
 import pty
@@ -23,6 +25,7 @@ CASES = [
     ("repeat short", "[1..100]", b"99, 100]"),
     ("arithmetic", "20 + 22", b"42 : Int"),
     ("changed arithmetic", "20 + 23", b"43 : Int"),
+    ("repeat arithmetic", "20 + 23", b"43 : Int"),
     ("println", 'println("foo")', b"() : Unit ! {IO}"),
     ("changed println", 'println("Hello world")', b"() : Unit ! {IO}"),
     ("repeat println", 'println("Hello world")', b"() : Unit ! {IO}"),
@@ -100,16 +103,29 @@ def main():
     parser.add_argument("-n", type=int, default=5)
     parser.add_argument("--pause", type=float, default=0,
                         help="seconds between first key echo and first submission")
+    parser.add_argument("--output", type=Path, help="save raw samples and executable identities")
     args = parser.parse_args()
+    if args.n < 1 or args.pause < 0:
+        parser.error("expected positive repetitions and a nonnegative delay")
+    records = []
     for binary in args.binaries:
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, HOME=tmp, TMPDIR=tmp, TERM="xterm-256color")
+            env = dict(PATH=os.environ["PATH"], HOME=tmp, TMPDIR=tmp, TERM="xterm-256color")
+            identity = hashlib.sha256(binary.read_bytes()).hexdigest()
             sample(binary.resolve(), env, args.pause)  # warm filesystem caches
             rows = [sample(binary.resolve(), env, args.pause) for _ in range(args.n)]
             labels = ["key echo", *(name for name, _, _ in CASES)]
+            if hashlib.sha256(binary.read_bytes()).hexdigest() != identity:
+                raise RuntimeError("REPL executable changed during trial")
+            records.append(dict(binary=str(binary.resolve()), sha256=identity, pause=args.pause,
+                                samples_ms=[dict(zip(labels, row)) for row in rows]))
             medians = map(statistics.median, zip(*rows))
             times = ", ".join(f"{name} {ms:.1f}" for name, ms in zip(labels, medians))
             print(f"{binary} median ms: {times}", flush=True)
+
+    if args.output:
+        with args.output.open("x") as out:
+            json.dump(records, out, indent=2)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+import Middle (wrap)
+
+test fn affected() = print(wrap())
+
+test fn unrelated() = println(0)
+
+fn main() = print(wrap())

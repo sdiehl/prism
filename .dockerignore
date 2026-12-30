@@ -9,3 +9,4 @@
 /web/pkg
 /models/.lake
 /public
+/compiler/target

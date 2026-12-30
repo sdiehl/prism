@@ -1,0 +1,5 @@
+fn srand(n : Int) = [n]
+
+fn f(x : Int) : List(Int) @ noalloc = srand(x)
+
+fn main() = println(f(3))

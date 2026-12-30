@@ -3,6 +3,7 @@
 -- always judged beside the other constructors of its own type.
 import Syntax.Source (Span)
 import Core (..)
+import Elaborate.Types (layouts_named)
 import Data.List (map, filter, append, concat_map, replicate, foldl, is_nil)
 import Data.Foldable (length, any, elem)
 import Syntax.Ast (..)
@@ -124,7 +125,7 @@ fn variant_in(
 ) : Option((Variant, List(CoreType), Int)) =
   match ty of
     TData(name, args) =>
-      match filter(\(d : DataDef) -> d.name == name, data) of
+      match layouts_named(data, name) of
         [d] =>
           match (filter(
                 \(v : Variant) -> v.name == key || v.symbol == key,

@@ -1,0 +1,3 @@
+fn f(x : Int) : Int @ bounded_stack = factorial(x)
+
+fn main() = println(f(3))

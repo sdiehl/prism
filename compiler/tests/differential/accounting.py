@@ -65,6 +65,12 @@ def inventory(entry, lib, reference, schemes=None):
                 headers[key] += 1
             if kind == "data":
                 for derive in item.get("deriving", []):
+                    if derive["name"] == "Serialize":
+                        instance = "serialize" + item["name"]
+                        headers[owner, instance, derive["span"][0]] += 1
+                        for method in ("encode", "decode"):
+                            generated[owner, instance + "." + method] += 1
+                        continue
                     if derive["name"] != "Plate":
                         continue
                     name = item["name"]

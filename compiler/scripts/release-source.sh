@@ -12,8 +12,8 @@ mkdir "$work/prism-in-prism"
 (
     cd "$repo"
     COPYFILE_DISABLE=1 tar --exclude=__pycache__ --exclude='*.pyc' -cf - \
-      README.md LICENSE prism-version compiler-version prism.pr prism.lock justfile vendor/*.bundle \
-      single terminal vendor/linenoise vendor/seed.tar.gz vendor/prism_runtime.wasm vendor/int_to_float.inc src tests fixtures scripts assets benches
+      README.md LICENSE bootstrap.json prism-version compiler-version prism.pr prism.lock justfile vendor/*.bundle \
+      single terminal vendor/linenoise vendor/release vendor/seed.tar.gz vendor/prism_runtime.wasm vendor/int_to_float.inc src tests fixtures scripts assets benches
 ) | tar -xf - -C "$work/prism-in-prism"
 python3 -B "$work/prism-in-prism/scripts/successor.py" stamp "$work/prism-in-prism/src/Stage0.pr"
 COPYFILE_DISABLE=1 tar -czf "$1" -C "$work" prism-in-prism

@@ -1,0 +1,8 @@
+import Filesystem (..)
+import Path (relative)
+
+fn main() =
+  run_filesystem() fn
+    match list_dir(relative(["locked"])) of
+      Ok(_) => println("success")
+      Err(_) => println("refused")

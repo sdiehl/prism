@@ -44,7 +44,9 @@ exec ./replay emit annotated.lowered
     output = work / "program"
 
     def build(trace):
-        env = dict(os.environ, PRISM_HOME=str(image))
+        # The launcher chooses its split prefix or embedded resource directory.
+        env = os.environ.copy()
+        env.pop("PRISM_HOME", None)
         env.pop("PRISM_FRONTEND", None)
         if trace:
             env["PRISM_FRONTEND"] = str(wrapper)

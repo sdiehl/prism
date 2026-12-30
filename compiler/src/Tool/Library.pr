@@ -1,4 +1,5 @@
 -- | A single ordered source inventory for documentation and indexing.
+import Driver.Request (ReferenceOutput)
 import Frontend.Resolve (read_sources, Search, ModuleSource)
 import Frontend.Parser (parse_source_items)
 import Data.Foldable (any)
@@ -105,7 +106,7 @@ fn signature(line) =
 
 -- | Ask for all the installed modules in one worker invocation.
 pub fn signatures(lib : Library) =
-  let report = imported(lib, "reference")?
+  let report = imported(lib, ReferenceOutput)?
   let rows = filter_map(signature, split(ord('\n'), report))
   match rows of
     [] => Err("no standard library signatures")

@@ -1,4 +1,5 @@
 -- | Compile each test module once, then run each case in a bounded child.
+import Driver.Request (BatchTests, MachineTests, TestOutput)
 import Tool.TestControl (
   Controls, selected_tag, replay_args, bounded, exhausted_status
 )
@@ -12,6 +13,7 @@ import Proc (SetVar, command, collect, run_proc, text, Exited)
 import Data.List (
   append, concat_map, map, filter, sort_by, is_nil, chunks_of, zip, range
 )
+import Tool.TestCache (prepare_cache, lookup_suite, save_suite, Cache, Hit)
 import Tool.Atomic (publish_text)
 import Syntax.Parse (parse_source)
 import Syntax.Ast (IDecl)
@@ -30,6 +32,7 @@ let comma = 44
 type Run = Run {
   opts: Policy,
   binary: String,
+  cache: Option(Cache),
   limit: Int,
   home: String,
   worker: String,
@@ -78,7 +81,8 @@ pub type TestOptions = TestOptions {
   require_tests: Bool,
   control: Controls,
   batch_size: Int,
-  files_from: String
+  files_from: String,
+  reuse: String
 }
 
 type Group = Group {
@@ -142,15 +146,19 @@ fn discover_group(file : String, opts : TestOptions) =
 fn event(tag, fields) = println(encode(JObj(("event", JStr(tag)) :: fields)))
 
 fn compile_tests(run : Run, mode, file, expected) =
+  let entry = lookup_suite(run.cache, mode, file, expected, run.binary)
+  match entry of
+    Hit => Ok(())
+    _ =>
+      compile_fresh(run, mode, file, expected)?
+      save_suite(entry, run.binary)
+      Ok(())
+
+fn compile_fresh(run : Run, mode, file, expected) =
   let runtime = setting("PRISM_RUNTIME", "{run.home}/runtime")
-  let command_name =
-    if run.opts.general then
-      "{mode}-general"
-    else
-      mode
   let data = artifact_at(
       run.worker,
-      command_name,
+      TestOutput(mode, run.opts.general),
       file,
       (run.lib, run.roots),
       run.opts.level,
@@ -226,7 +234,7 @@ fn execute_group(run : Run, opts : TestOptions, group : Group) =
     if opts.listing || all(\(row) -> snd(row) /= "", group.names) then
       Ok(())
     else
-      compile_tests(run, "machine-tests", group.file, map(fst, group.names))
+      compile_tests(run, MachineTests, group.file, map(fst, group.names))
   match ready of
     Err(msg) =>
       eprintln("FAILED {group.file} {msg}")
@@ -247,7 +255,7 @@ fn execute_batch(run : Run, opts : TestOptions, groups : List(Group)) =
         \((i, g)) -> map(\(row) -> "{i}:{fst(row)}", g.names),
         numbered,
       )
-    match compile_tests(run, "test-batch", packet, keys) of
+    match compile_tests(run, BatchTests, packet, keys) of
       Err(msg) =>
         if opts.verbose then
           eprintln("retrying test modules separately: {msg}")
@@ -382,6 +390,15 @@ fn run_selected(path, limit, opts, options : TestOptions) =
     Run {
       opts = opts,
       binary = binary,
+      cache = if options.listing || options.reuse == ""
+        then None
+        else prepare_cache(
+            options.reuse,
+            home,
+            (lib, roots),
+            opts,
+            options.control.steps,
+          ),
       limit = limit,
       home = home,
       worker = worker,

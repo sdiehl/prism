@@ -1,0 +1,54 @@
+-- | Resolve package inputs before asking the frontend for an artifact.
+import Tool.Host (setting)
+import Tool.Package (on_disk, with_manifests, target)
+import Tool.Check (check_cache, check_cached)
+import Driver.Request (Operation, ReportRequest, CheckOutput)
+import Driver.Worker (request_within)
+
+type Resolution = FreshRequest(Operation) | UseReceipt
+
+fn resolved(source, resolution) =
+  let home = getenv("PRISM_HOME")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  if source /= "" && not(file_exists(source)) then
+    Err("{source}: file not found")
+  elif home == "" && getenv("PRISM_LIB") == "" then
+    Err("missing installation root, set PRISM_HOME or PRISM_LIB")
+  else
+    let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+    if not(file_exists(worker)) then
+      Err("missing frontend {worker}")
+    else
+      let cache =
+        match resolution of
+          UseReceipt => check_cache(lib)
+          FreshRequest(_) => None
+      let aim = with_manifests(cache, worker, lib, \() -> target(source))?
+      if not(file_exists(aim.entry)) then
+        Err("{aim.entry}: file not found")
+      else
+        match resolution of
+          UseReceipt => check_cached(cache, worker, aim.entry, lib, aim.roots)
+          FreshRequest(op) =>
+            request_within(worker, op, aim.entry, lib, aim.roots)
+
+-- | Resolve the entry and its dependencies before invoking the worker.
+pub fn frontend(source, op) = resolved(source, FreshRequest(op))
+
+-- | Check with the existing receipt policy unless a cold check was requested.
+pub fn frontend_check(source, cold) =
+  if cold then
+    frontend(source, ReportRequest(CheckOutput))
+  else
+    resolved(source, UseReceipt)
+
+-- | Supply the resolved worker, library, entry and ordered package roots.
+pub fn with_target(
+  source : String,
+  query : (String, String, String, List(String)) -> Result(a, String) ! {Env, FileSystem, IO}
+) : Result(a, String) ! {Env, FileSystem, IO} =
+  let home = getenv("PRISM_HOME")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let aim = on_disk(worker, lib, \() -> target(source))?
+  query(worker, lib, aim.entry, aim.roots)

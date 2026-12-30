@@ -1,6 +1,7 @@
 -- | Structural checks for a closed word program before backend emission.
 -- A word of unknown provenance carries no callable or nominal type proof.
 import Lowered (..)
+import Runtime.Primitive (select_primitive, Unsupported)
 import Ownership.Names (bindings)
 import Common.Refusal (Refusal, reject, attempt)
 import Data.Foldable (length, elem)
@@ -11,6 +12,7 @@ import Data.Map (map_empty, map_insert, map_lookup)
 type Shape = Unknown | Callable(Int) | Block(Int, Int)
 
 type Tables = Tables {
+  builtins: Map(String, Builtin),
   entries: Map(String, Entry),
   lifted: Map(Int, Lifted),
   literals: Map(Int, (String, Int)),
@@ -102,7 +104,17 @@ fn action(
       let _left = read(operand_atom(a))
       let _right = read(operand_atom(b))
       Unknown
-    Primitive(_, xs) | BuiltinCall(_, xs) =>
+    Primitive(op, xs) =>
+      match select_primitive(op, xs) of
+        (Unsupported, _) => reject("invalid primitive {op}/{length(xs)}")
+        _ => ()
+      let _args = map(read, xs)
+      Unknown
+    BuiltinCall(op, xs) =>
+      let Some(spec) = map_lookup(op, t.builtins)
+      else
+        reject("unknown builtin {op}")
+      count(op, length(spec.inputs), length(xs))
       let _args = map(read, xs)
       Unknown
     Initialize(a, b) =>
@@ -116,7 +128,13 @@ fn action(
       let _token = lookup(env, x)
       read(a)
 
-fn check(p : Program) : Unit ! {Refusal} =
+-- | Validate a subset of bodies against the entire revision's symbol tables.
+-- The caller must still verify the final combined program.
+pub fn verify_bodies(
+  p : Program,
+  direct : List(Entry),
+  lifted_bodies : List(Lifted)
+) : Unit ! {Refusal} =
   let entries = index_by(\(f : Entry) -> f.name, p.entries)
   let lifted = index_by(\(f : Lifted) -> f.id, p.lambdas)
   match (entries, lifted, index_by(snd, p.strings)) of
@@ -124,22 +142,25 @@ fn check(p : Program) : Unit ! {Refusal} =
     (_, Err(_), _) => reject("duplicate closure")
     (_, _, Err(_)) => reject("duplicate literal")
     (Ok(es), Ok(ls), Ok(ss)) =>
-      let t = Tables {
-        entries = es,
-        lifted = ls,
-        literals = ss,
-        arities = p.applications
-      }
+      let t =
+        Tables {
+          builtins = p.layout.builtins,
+          entries = es,
+          lifted = ls,
+          literals = ss,
+          arities = p.applications
+        }
       let visit = \(xs, b) -> action(t, introduce(map_empty, xs), b)
-      let _entries = map(\(f : Entry) -> visit(f.params, f.body), p.entries)
+      let _entries = map(\(f : Entry) -> visit(f.params, f.body), direct)
       let _lifted = map(
           \(f : Lifted) -> visit(append(f.captures, f.params), f.body),
-          p.lambdas,
+          lifted_bodies,
         )
       ()
 
 -- | Validate references, lexical scope and statically known word counts.
-pub fn verify(p : Program) : Result(Unit, String) = attempt(\() -> check(p))
+pub fn verify(p : Program) : Result(Unit, String) =
+  attempt(\() -> verify_bodies(p, p.entries, p.lambdas))
 
 fn check_arm(t, env, shape, arm) : Shape ! {Refusal} =
   let (pat, b) = arm

@@ -11,7 +11,7 @@ from release_image import inputs, tree_digest, verify
 from native_bootstrap import PHASES
 import archive
 import verify_archive
-from seed import STANDARD
+from seed import RELEASE_ROOT
 
 
 class ReleaseImage(unittest.TestCase):
@@ -69,7 +69,7 @@ class ReleaseArchive(unittest.TestCase):
         self.binary = self.dist / "prism"
         self.binary.write_bytes(b"changed")
         self.receipt = dict(compiler=self.version, backend="llvm", core_opt=2, backend_opt=2,
-                            sections=dict(removed_symbols=["unused"]), stdlib=STANDARD,
+                            sections=dict(removed_symbols=["unused"]), stdlib=RELEASE_ROOT,
                             sizes=dict(prism=dict(stripped=7, sha256="0" * 64)))
         (self.dist / "build.json").write_text(json.dumps(self.receipt))
 

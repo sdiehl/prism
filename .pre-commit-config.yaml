@@ -91,17 +91,11 @@ repos:
         always_run: true
         stages: [pre-push]
 
-      # Whole-corpus prism format check, identical to the CI "Check prism
-      # formatting" step: `prism fmt --check` with no path walks every *.pr
-      # outside target/. pass_filenames is off so a commit touching any .pr
-      # re-checks the entire corpus, not just its own changed files. A per-file
-      # check let a fixture an unrelated commit left unformatted slip past the
-      # hook yet fail CI; the whole-corpus walk closes that gap. The walk is
-      # non-strict, so an unparseable fixture (interp_empty/interp_unterm) is
-      # skipped with a notice, not failed.
+      # The same formatting checks as CI, run by the pinned release. Fixtures
+      # that must not parse stay outside its scope.
       - id: prism-fmt
         name: prism fmt --check
         language: system
-        entry: cargo run --quiet --bin prism -- fmt --check
+        entry: bash -c 'cd compiler && just fmt-check && "${PRISM:-prism}" fmt --check scripts/Ambient.pr scripts/BootstrapInputs.pr'
         files: \.pr$
         pass_filenames: false

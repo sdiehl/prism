@@ -1,0 +1,7 @@
+fn apply(f : ((Int) -> List(Int)) @ noalloc, x : Int) : List(Int) = f(x)
+
+fn boxit(x : Int) = [x]
+
+fn main() =
+  let k = apply
+  println(k(boxit, 1))

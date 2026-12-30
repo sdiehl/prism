@@ -1,0 +1,164 @@
+-- | Serve typed requests for both the embedded frontend and the standalone worker.
+import Frontend.Highlight (highlight)
+import Json (decode, JArr, JStr)
+import Reports.Problem (problem)
+import Reports.Render (render_problem)
+import Common.Refusal (attempt, or_reject, reject)
+import Data.String (str_join)
+import Frontend.Parser (parse_checked, parse_file_items)
+import Frontend.Resolve (Search)
+import Infer.Coverage (
+  DeferredRun, CheckOnly, CheckJson, ShowTypes, Identify, SemanticBundle,
+  TraceEffect, ConfigProfile, Timeline
+)
+import Runtime.Primitives (primitive_signatures, primitive_names)
+import Data.List (map)
+import Driver.Incremental (incremental, why_rebuild, cached_config)
+import Driver.Request (
+  Inputs, FrontendRequest, PrimitivesRequest, HighlightFile, SurfaceFile,
+  DefaultReport, Frontend, ReportRequest, At, CachedOutput, DiagnosticsRequest,
+  ReceiptRequest, CandidateRequest, TimelineRequest, ProfileRequest,
+  IdentityRequest, EffectRequest, CachedConfig, CachedCheck, RebuildReason,
+  SemanticEdit, BehaviorEdit, BatchTests, TestOutput
+)
+import Driver.CheckedBuild (checked_build)
+import Driver.ReportMode (report_mode)
+import Driver.Batch (test_suite, test_batch)
+import Driver.Frontend (
+  wired_types, manifest, check_items, infer_source, process_file
+)
+
+fn primitives_packet() =
+  let names = map(\(name) -> "name\t{name}\n", primitive_names())
+  let values =
+    map(\(p) -> "value\t{fst(p)}\t{snd(p)}\n", primitive_signatures())
+  (concat(str_join("", names), str_join("", values)), true)
+
+fn check_cached(kind, lib, dirs, file, place) =
+  let search = Search(lib, dirs)
+  let result =
+    if kind == CachedConfig then
+      match cached_config(file, place, lib) of
+        Some(packet) => Ok(packet)
+        None =>
+          attempt() fn
+            let text = read_file(file)
+            let items = or_reject(parse_file_items(file, text, false))
+            let report = manifest(file, search, text, items, true)
+            if not(report.complete) then
+              reject(report.text)
+            report.text
+    elif kind == CachedCheck then
+      incremental(file, search, wired_types, place)
+    else
+      why_rebuild(file, search, wired_types, place, kind == RebuildReason(true))
+  match result of
+    Err(msg) => reject("{file}: {msg}")
+    Ok(stats) => (stats, true)
+
+fn check_json(lib, dirs, file, warnings) =
+  let text = read_file(file)
+  match parse_checked(text) of
+    Err(fault) => (render_problem(fault, [("", file, text)], true), true)
+    Ok(items) =>
+      let result = attempt(
+          \() -> check_items((file, text), Search(lib, dirs), items, CheckJson),
+        )
+      match result of
+        Err(msg) => (render_problem(problem("check", msg), [], true), true)
+        Ok(report) =>
+          let output =
+            if report.complete && not(warnings) then
+              "[]"
+            else
+              report.text
+          (output, true)
+
+-- The installed driver passes --lib. Direct worker calls can use an
+-- unpacked image or an explicit library without a source checkout.
+fn default_library() =
+  let lib = getenv("PRISM_LIB")
+  let home = getenv("PRISM_HOME")
+  if lib /= "" then
+    lib
+  elif home /= "" then
+    "{home}/lib"
+  else
+    "lib"
+
+fn behavior_candidate(lib, dirs, file, candidate) =
+  let Ok(JArr([JStr(raw), JStr(request)])) = decode(read_file(candidate))
+  else
+    reject("invalid behavior request")
+  match infer_source(file, Search(lib, dirs), raw, Timeline(request)) of
+    Ok(report) if report.complete => (report.text, true)
+    Err(msg) => reject(msg)
+    _ => reject("incomplete behavior candidate")
+
+fn output_request(src : Inputs, out, selected, deferred) =
+  let mode = report_mode(out, selected)
+  match out of
+    TestOutput(BatchTests, _) =>
+      test_batch(src.library, src.roots, src.entry, mode)
+    TestOutput(_, _) => test_suite(src.library, src.roots, src.entry, mode)
+    _ =>
+      process_file(
+          src.entry,
+          Some(Search(src.library, src.roots)),
+          if deferred then DeferredRun(mode) else mode,
+        )
+
+fn serve(op, src : Inputs) =
+  let file = src.entry
+  let lib = src.library
+  let dirs = src.roots
+  let search = Search(lib, dirs)
+  match op of
+    ReportRequest(out) => output_request(src, out, None, false)
+    CachedOutput(out, level, dir) =>
+      checked_build(file, search, report_mode(out, Some(level)), dir)
+    At(out, level, deferred) => output_request(src, out, Some(level), deferred)
+    DiagnosticsRequest(warnings) => check_json(lib, dirs, file, warnings)
+    ReceiptRequest(kind, place) => check_cached(kind, lib, dirs, file, place)
+    TimelineRequest(path) =>
+      process_file(file, Some(search), Timeline(read_file(path)))
+    ProfileRequest(entry, format, budget) =>
+      process_file(
+          file,
+          Some(search),
+          ConfigProfile(entry, format, budget, "", []),
+        )
+    IdentityRequest(name) => process_file(file, Some(search), Identify(name))
+    EffectRequest(name, label) =>
+      process_file(file, Some(search), TraceEffect(name, label))
+    CandidateRequest(BehaviorEdit, candidate) =>
+      behavior_candidate(lib, dirs, file, candidate)
+    CandidateRequest(kind, candidate) =>
+      if not(file_exists(candidate)) then
+        reject("missing candidate")
+      let semantic = kind == SemanticEdit
+      let mode =
+        if semantic then
+          SemanticBundle([], [])
+        else
+          CheckOnly
+      let report =
+        or_reject(infer_source(file, search, read_file(candidate), mode))
+      if not(report.complete) then
+        reject("incomplete candidate")
+      (if semantic then "{report.text}\n" else report.text, true)
+
+-- | The embedded driver dispatches the same request without building argv.
+pub fn frontend_request(req : FrontendRequest) =
+  attempt() fn
+    match req of
+      PrimitivesRequest => primitives_packet()
+      HighlightFile(file) => (highlight(read_file(file)), true)
+      SurfaceFile(file) => process_file(file, None, ShowTypes)
+      DefaultReport(out, path) =>
+        process_file(
+            path,
+            Some(Search(default_library(), [])),
+            report_mode(out, None),
+          )
+      Frontend(op, src) => serve(op, src)

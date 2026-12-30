@@ -1671,7 +1671,7 @@ instance hashChar : Hash(Char)
   fn hash(x) = blake3(concat("C", show_int(ord(x))))
 
 instance hashFloat : Hash(Float)
-  fn hash(x) = blake3(concat("f", show_float(x)))
+  fn hash(x) = blake3(concat("f", if x == 0.0 then "0" else show_float(x)))
 
 instance hashStr : Hash(String)
   fn hash(x) = blake3(concat("s", concat(show_int(byte_len(x)), concat(":", x))))

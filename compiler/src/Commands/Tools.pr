@@ -1,0 +1,171 @@
+import Cli (arg_str, pure_p, opt_str, switch, build3, build4, map_p)
+import Tool.Diagnostics (diagnostic_page)
+import Tool.Format (format_files)
+import Tool.Lint (lint_files)
+import Tool.Report (pipeline_report)
+import Tool.Docs (document, DocOptions)
+import Tool.Package (lint_levels, target)
+import Driver.Source (frontend)
+import Driver.Request (
+  At, ReportRequest, MachineCode, TypesOutput, ObserveOutput
+)
+import Driver.Session (interactive)
+import Driver.Policy (Policy, Standard)
+import Commands.Arguments (leaf, tuple4, either_flag)
+import Commands.Context (package_action, library_for)
+import Commands.Diagnostic (usage_error, cli_failure)
+
+-- | Arguments for tools commands.
+pub type ToolsRequest
+  = ExplainCode(String)
+  | FormatFile(List(String), Bool, Bool)
+  | LintFiles(List(String), Bool, Bool, (Bool, Bool))
+  | Docs(String, String, DocOptions)
+  | PipelineReport(String)
+  | Interactive(Bool)
+
+-- | Parse explain command.
+pub fn explain_command(lift) =
+  leaf(
+      lift,
+      "explain",
+      "Explain a diagnostic code with an example and a fix",
+      map_p(
+          \(code) -> ExplainCode(code),
+          arg_str("CODE", "Diagnostic code such as E1001 or 1001"),
+        ),
+    )
+
+-- | Parse format command.
+pub fn format_command(lift, paths) =
+  leaf(
+      lift,
+      "fmt",
+      "Format files, directories or stdin",
+      build3(
+          \(name) -> \(check) -> \(stdout) -> FormatFile(name, check, stdout),
+          pure_p(paths),
+          switch("check", "", "Check formatting without writing"),
+          switch("stdout", "", "Print the formatted file without writing"),
+        ),
+    )
+
+fn lint_request(extra, json) =
+  \(advisory) -> \(native) -> \(interpret) -> LintFiles(extra, json, advisory, (native, interpret))
+
+-- | Parse lint command.
+pub fn lint_command(lift, extra, json) =
+  leaf(
+      lift,
+      "lint",
+      "Check source files or directories",
+      build4(
+          \(as_json) -> lint_request(extra, as_json),
+          json,
+          switch("advisory", "", "Report without failing"),
+          switch("native", "", "Run the installed native rules (default)"),
+          switch(
+              "interpret",
+              "",
+              "Run the installed rules in the Core evaluator",
+            ),
+        ),
+    )
+
+fn explain_code(code) =
+  match diagnostic_page(code) of
+    Some(page) =>
+      print(page)
+      Ok(())
+    None =>
+      eprint(
+          "Module Error[E7204]: unknown diagnostic code `{code}`: codes are spelled Ennnn, as printed at the head of a diagnostic",
+        )
+      exit(1)
+
+-- | Parse docs command.
+pub fn docs_command(lift, file) =
+  let actions = build4(
+      tuple4,
+      switch("test", "", "Check and run doc examples"),
+      either_flag("accept", "bless", "Rewrite stale output expectations"),
+      switch("check", "", "Check generated pages"),
+      switch(
+          "verify-manifest",
+          "",
+          "Rehash pages and verify the source and library roots",
+        ),
+    )
+  let settings =
+    build3(\(standard) -> \(open_page) -> \(flags) -> let (t,a,c,v) = flags in DocOptions {standard=standard,open_page=open_page,test=t,accept=a,check=c,verify=v}, switch("stdlib", "", "Document the installed library"), switch("open", "", "Open the generated index"), actions)
+  leaf(
+      lift,
+      "docs",
+      "Write Markdown API documentation",
+      build3(
+          \(f) -> \(d) -> \(o) -> Docs(f, d, o),
+          file,
+          opt_str("out", "o", "PATH", "Documentation directory", "target/docs"),
+          settings,
+        ),
+    )
+
+fn write_docs(source, dir, opts : DocOptions) =
+  let lib = library_for(source, opts.standard, false)?
+  document(lib, dir, opts)
+
+fn report_source(source) =
+  let aim = package_action(\() -> target(source))?
+  let opts = Policy { level = Standard, general = false, backend = "0" }
+  let types = frontend(aim.entry, ReportRequest(TypesOutput))
+  pipeline_report(aim.entry, types, \() -> frontend(aim.entry, At(MachineCode(false, true), opts.level, false))) fn
+    frontend(aim.entry, ReportRequest(ObserveOutput))
+
+fn check_style(names, json, advisory, interpret) =
+  let start =
+    match names of
+      file :: _ => file
+      [] => "."
+  let levels = package_action(\() -> lint_levels(start))?
+  lint_files(names, levels, json, advisory, interpret)
+
+fn style_file(name, check, stdout) =
+  if check && stdout then
+    cli_failure("--check and --stdout conflict", usage_error)
+  else
+    format_files(name, check, stdout)
+
+-- | Parse report command.
+pub fn report_command(lift, file) =
+  leaf(
+      lift,
+      "report",
+      "Inspect compiler stages and run the program",
+      map_p(PipelineReport, file),
+    )
+
+-- | Parse repl command.
+pub fn repl_command(lift) =
+  leaf(
+      lift,
+      "repl",
+      "Evaluate interactive entries",
+      map_p(
+          Interactive,
+          switch("no-banner", "", "Start directly at the prompt"),
+        ),
+    )
+
+-- | Run a parsed tools command.
+pub fn execute_tools(request : ToolsRequest) =
+  match request of
+    ExplainCode(code) => explain_code(code)
+    FormatFile(name, check, stdout) => style_file(name, check, stdout)
+    Interactive(quiet) => interactive(quiet)
+    Docs(source, dir, check) => write_docs(source, dir, check)
+    PipelineReport(source) => report_source(source)
+    LintFiles(names, json, advisory, (native, interpret)) =>
+      if native && interpret then
+        Err("choose --native or --interpret")
+      else
+        check_style(names, json, advisory, interpret)

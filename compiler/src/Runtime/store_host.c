@@ -196,6 +196,11 @@ int main(int argc, char **argv) {
         sync_parent(dir, "removal committed, durability uncertain");
         return 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "sync-parent")) {
+        const char *leaf;
+        sync_parent(open_parent(argv[2], &leaf), "generation committed, durability uncertain");
+        return 0;
+    }
     if (argc >= 3 && !strcmp(argv[1], "sync")) {
         for (int i = 2; i < argc; ++i) {
             struct stat st;

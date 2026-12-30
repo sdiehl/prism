@@ -1,0 +1,274 @@
+-- | Closed, pure Core before loop rewriting or specialization. The inference
+-- snapshot owns the interface check. All local identities are offsets into
+-- this body's fresh supply. Constructors come from the current layouts.
+import Core (..)
+import Common.Refusal (Refusal, reject, attempt)
+import Control.Fresh (fresh, run_fresh_from)
+import Data.Name (bound_name, fresh_binder, name_id)
+import Data.List (map, concat_map, is_nil, range, filter)
+import Data.Map (map_from_list, map_lookup)
+import Data.String (index_of, str_slice)
+import Json (Json, JStr, JInt, JBool, JNull, JArr, encode, decode)
+
+-- | Record the fresh supply used by a new body or a successful replay.
+pub type Receipt = Captured(Int, Int) | Replayed
+
+-- | Index current constructor layouts by datatype and symbol.
+pub fn variants(data : List(DataDef)) =
+  map_from_list(
+      concat_map(
+          \(d) -> map(\(v : Variant) -> ((d.name, v.symbol), v), d.variants),
+          data,
+        ),
+    )
+
+type Supply = Supply {
+  base: Int,
+  count: Int,
+  layouts: Map((String, String), Variant)
+}
+
+fn types(ts) = JArr(map(write_type, ts))
+
+fn write_type(t : CoreType) : Json ! {Refusal} =
+  match t of
+    TInt => JStr("i")
+    TBool => JStr("b")
+    TString => JStr("s")
+    TFloat => JStr("f")
+    TUnit => JStr("u")
+    TTuple(xs) => JArr([JStr("tuple"), types(xs)])
+    TData(n, xs) => JArr([JStr("data"), JStr(n), types(xs)])
+    TThunk(x) => JArr([JStr("thunk"), write_type(x)])
+    TFunction([], xs, r, []) => JArr([JStr("fn"), types(xs), write_type(r)])
+    _ => reject("open type")
+
+fn read_type(j : Json) : CoreType ! {Refusal} =
+  match j of
+    JStr(s) if s == "i" => TInt
+    JStr(s) if s == "b" => TBool
+    JStr(s) if s == "s" => TString
+    JStr(s) if s == "f" => TFloat
+    JStr(s) if s == "u" => TUnit
+    JArr([JStr(k), JArr(xs)]) if k == "tuple" => TTuple(map(read_type, xs))
+    JArr([JStr(k), JStr(n), JArr(xs)]) if k == "data" =>
+      TData(n, map(read_type, xs))
+    JArr([JStr(k), x]) if k == "thunk" => TThunk(read_type(x))
+    JArr([JStr(k), JArr(xs), r]) if k == "fn" =>
+      TFunction([], map(read_type, xs), read_type(r), [])
+    _ => reject("invalid template type")
+
+fn offset(s : Supply, n) =
+  let i = name_id(n) - s.base
+  if i < 0 || i >= s.count then
+    reject("external local")
+  else
+    JInt(i)
+
+fn write_local(s, x : Local) =
+  -- A resolver suffix is only a display hint and belongs to the old run.
+  let raw = x.binder.hint
+  let end = index_of("%", raw)
+  let hint =
+    if end < 0 then
+      raw
+    else
+      str_slice(raw, 0, end)
+  JArr([offset(s, bound_name(x.binder)), JStr(hint), write_type(x.ty)])
+
+fn slot(s : Supply, i, hint) =
+  if i < 0 || i >= s.count then
+    reject("invalid local slot")
+  else
+    run_fresh_from(s.base + i, \() -> fresh_binder(hint))
+
+fn read_local(s, j) =
+  let JArr([JInt(i), JStr(hint), t]) = j else reject("invalid binder")
+  Local { binder = slot(s, i, hint), ty = read_type(t) }
+
+fn ctor(v : Variant) = JArr([JStr(v.parent), JStr(v.symbol)])
+
+fn read_ctor(s : Supply, j) =
+  let JArr([JStr(n), JStr(key)]) = j else reject("invalid variant")
+  let Some(v) = map_lookup((n, key), s.layouts) else reject("missing variant")
+  v
+
+fn values(s, xs) : Json ! {Refusal} = JArr(map(\(x) -> write_value(s, x), xs))
+
+fn write_value(s : Supply, x : Value) : Json ! {Refusal} =
+  match x of
+    IntVal(n) => JInt(n)
+    TextVal(t) => JStr(t)
+    BoolVal(b) => JBool(b)
+    UnitVal => JNull
+    Var(n, ty, []) => JArr([offset(s, n), write_type(ty)])
+    Product(ts, vs) => JArr([JStr("pair"), types(ts), values(s, vs)])
+    Packed(v, ts, vs) => JArr([JStr("ctor"), ctor(v), types(ts), values(s, vs)])
+    Thunk(c) => JArr([JStr("delay"), write_comp(s, c)])
+    _ => reject("unsupported template value")
+
+fn read_values(s : Supply, xs : List(Json)) : List(Value) ! {Refusal} =
+  map(\(x) -> read_value(s, x), xs)
+
+fn read_value(s : Supply, j : Json) : Value ! {Refusal} =
+  match j of
+    JInt(n) => IntVal(n)
+    JStr(t) => TextVal(t)
+    JBool(b) => BoolVal(b)
+    JNull => UnitVal
+    JArr([JInt(i), t]) => Var(bound_name(slot(s, i, "")), read_type(t), [])
+    JArr([JStr(k), JArr(ts), JArr(vs)]) if k == "pair" =>
+      Product(map(read_type, ts), read_values(s, vs))
+    JArr([JStr(k), v, JArr(ts), JArr(vs)]) if k == "ctor" =>
+      Packed(read_ctor(s, v), map(read_type, ts), read_values(s, vs))
+    JArr([JStr(k), c]) if k == "delay" => Thunk(read_comp(s, c))
+    _ => reject("invalid template value")
+
+fn locals(s, xs) = JArr(map(\(x) -> write_local(s, x), xs))
+
+fn write_branch(s, branch) =
+  match branch of
+    Otherwise => JNull
+    Whole(x) => JArr([write_local(s, x)])
+    Split(xs) => JArr([JStr("split"), locals(s, xs)])
+    Unpack(v, ts, xs) =>
+      JArr([
+          ctor(v),
+          types(ts),
+          JArr(
+              map(
+                  \(x) -> match x of { Some(l) => write_local(s, l), None => JNull },
+                  xs,
+                ),
+            ),
+        ])
+
+fn read_branch(s, j) =
+  match j of
+    JNull => Otherwise
+    JArr([x]) => Whole(read_local(s, x))
+    JArr([JStr(k), JArr(xs)]) if k == "split" =>
+      Split(map(\(x) -> read_local(s, x), xs))
+    JArr([v, JArr(ts), JArr(xs)]) =>
+      Unpack(
+          read_ctor(s, v),
+          map(read_type, ts),
+          map(
+              \(x) -> match x of { JNull => None, _ => Some(read_local(s, x)) },
+              xs,
+            ),
+        )
+    _ => reject("invalid template pattern")
+
+fn write_comp(s : Supply, c : Comp) : Json ! {Refusal} =
+  let body =
+    match c.node of
+      Return(v) => [JStr("r"), write_value(s, v)]
+      Bind(a, x, b) =>
+        [JStr("b"), write_comp(s, a), write_local(s, x), write_comp(s, b)]
+      IfThenElse(v, a, b) =>
+        [JStr("if"), write_value(s, v), write_comp(s, a), write_comp(s, b)]
+      IntPrim(op, x, y) =>
+        [JStr("i"), JStr(op_tag(op)), write_value(s, x), write_value(s, y)]
+      FloatPrim(op, x, y) =>
+        [JStr("f"), JStr(op_tag(op)), write_value(s, x), write_value(s, y)]
+      Negate(v) => [JStr("neg"), write_value(s, v)]
+      Direct(name, ts, [], xs, []) =>
+        [JStr("d"), JStr(name), types(ts), values(s, xs)]
+      Lam([], ps, b) => [JStr("l"), locals(s, ps), write_comp(s, b)]
+      Force(x) => [JStr("force"), write_value(s, x)]
+      App(f, xs) => [JStr("app"), write_comp(s, f), values(s, xs)]
+      Switch(v, arms) =>
+        [
+            JStr("case"),
+            write_value(s, v),
+            JArr(
+                map(
+                    \(p) -> JArr([write_branch(s, fst(p)), write_comp(s, snd(p))]),
+                    arms,
+                  ),
+              ),
+          ]
+      _ => reject("unsupported template computation")
+  JArr(Cons(write_type(c.result), body))
+
+fn operator(tag) =
+  let ops = [
+      IntAdd,
+      IntSub,
+      IntMul,
+      IntDiv,
+      IntRem,
+      IntEq,
+      IntNe,
+      IntLt,
+      IntLe,
+      IntGt,
+      IntGe,
+    ]
+  let [op] = filter(\(x) -> op_tag(x) == tag, ops)
+  else
+    reject("invalid primitive")
+  op
+
+fn read_arm(s : Supply, j : Json) : (Branch, Comp) ! {Refusal} =
+  let JArr([p, body]) = j else reject("invalid arm")
+  (read_branch(s, p), read_comp(s, body))
+
+fn read_comp(s : Supply, j : Json) : Comp ! {Refusal} =
+  let JArr(t :: JStr(k) :: parts) = j else reject("invalid template")
+  let node =
+    match parts of
+      [v] if k == "r" => Return(read_value(s, v))
+      [a, x, b] if k == "b" =>
+        Bind(read_comp(s, a), read_local(s, x), read_comp(s, b))
+      [v, a, b] if k == "if" =>
+        IfThenElse(read_value(s, v), read_comp(s, a), read_comp(s, b))
+      [JStr(op), x, y] if k == "i" =>
+        IntPrim(operator(op), read_value(s, x), read_value(s, y))
+      [JStr(op), x, y] if k == "f" =>
+        FloatPrim(operator(op), read_value(s, x), read_value(s, y))
+      [v] if k == "neg" => Negate(read_value(s, v))
+      [JStr(n), JArr(ts), JArr(xs)] if k == "d" =>
+        Direct(n, map(read_type, ts), [], read_values(s, xs), [])
+      [JArr(ps), b] if k == "l" =>
+        Lam([], map(\(x) -> read_local(s, x), ps), read_comp(s, b))
+      [v] if k == "force" => Force(read_value(s, v))
+      [f, JArr(xs)] if k == "app" => App(read_comp(s, f), read_values(s, xs))
+      [v, JArr(arms)] if k == "case" =>
+        Switch(read_value(s, v), map(\(a) -> read_arm(s, a), arms))
+      _ => reject("invalid template node")
+  Comp { result = read_type(t), node = node }
+
+-- | Encode a closed pure body with binder offsets relative to its first fresh name.
+pub fn save(f : CoreFn, first, draws) =
+  if not(is_nil(f.row) && is_nil(f.rows) && is_nil(f.variables)) then
+    None
+  else
+    let s = Supply { base = first, count = draws, layouts = map_from_list([]) }
+    let Ok(packet) = attempt(
+        \() -> JArr([JStr(f.name), JInt(draws), locals(s, f.params), write_comp(s, f.body)]),
+      )
+    else
+      None
+    Some(encode(packet))
+
+-- | Validate on a private supply before advancing the real counter. Unused
+-- draws matter too, since the next definition must receive its usual IDs.
+pub fn restore(text, name, params, result, layouts) =
+  let Ok(JArr([JStr(n), JInt(draws), JArr(ps), body])) = decode(text) else None
+  if n /= name || draws < 0 || draws > byte_len(text) then
+    None
+  else
+    let read = \(base) -> let s = Supply { base = base, count = draws, layouts = layouts } in CoreFn { name = name, variables = [], rows = [], row = [], params = map(\(x) -> read_local(s, x), ps), body = read_comp(s, body) }
+    let Ok(preview) = attempt(\() -> read(0)) else None
+    if (map(\(x : Local) -> x.ty, preview.params) /= params
+        || preview.body.result /= result) then
+      None
+    elif draws == 0 then
+      Some(preview)
+    else
+      let first = fresh()
+      let _reserve = map(\(_) -> fresh(), range(1, draws))
+      let Ok(f) = attempt(\() -> read(first)) else None
+      Some(f)

@@ -4,7 +4,14 @@ type Point = Point { x: Int, y: Int }
 
 type Box = Box { pos: Point }
 
-fn wrap(n : Int) : Int @ bounded_stack = down(n)
+fn wrap(n : Int) : Int @ bounded_stack = n |> down
+
+fn countdown(n : Int) : Int @ bounded_stack =
+  if n == 0 then id(n) else (n - 1) |> countdown
+
+fn point_value(p : Point) : Option(Int) @ bounded_stack =
+  let sum = p.x + p.y
+  if sum == str_len("abc") then Some(sum) else None
 
 fn count_steps() : Int ! {} =
   var i := 0
@@ -15,9 +22,12 @@ fn count_steps() : Int ! {} =
     break
   i
 
+fn format_step(n : Int) : String @ bounded_stack = "{show_int(n)}"
+
 fn main() =
   let q = Box { pos = Point { x = 0, y = 0 } }
-  let r = { q | pos.x = count_steps(), pos.y = wrap(4) }
+  let r = { q | pos.x = count_steps(), pos.y = wrap(countdown(4)) }
   let f = \(v : Point) -> v
-  match f(r.pos) of
-    Point { x = n, .. } => println(n)
+  match point_value(f(r.pos)) of
+    Some(n) => println(format_step(n))
+    None => println(0)

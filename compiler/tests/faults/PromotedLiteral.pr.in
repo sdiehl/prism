@@ -1,0 +1,3 @@
+fn f() : Int @ noalloc = 1180591620717411303424
+
+fn main() = println(f())

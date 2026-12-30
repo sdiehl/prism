@@ -22,6 +22,7 @@ import Data.Foldable (elem, find, length)
 import Data.List (..)
 import Data.Map (map_empty, map_insert, map_lookup, map_member, map_delete)
 import Data.Name (bound_name, name_id)
+import Core.Locals (Locals, empty_locals, extend_local, local_value)
 import Data.String (str_join, starts_with, split)
 
 -- | A value at run time. Types are erased: a constructor is its tag, and a
@@ -34,8 +35,8 @@ pub type Datum
   | MText(String)
   | MTuple(List(Datum))
   | MData(Int, String, List(Datum))
-  | MClosure(Map(Int, Datum), List(Local), Comp)
-  | MThunk(Map(Int, Datum), Comp)
+  | MClosure(Locals(Datum), List(Local), Comp)
+  | MThunk(Locals(Datum), Comp)
   | MBuf(Buf)
   | MTensor(FloatBuf)
   | MIntegers(IntBuf)
@@ -45,16 +46,16 @@ pub type Datum
 -- | Work a computation left pending. Each frame that returns into a
 -- function names it, which is where a trace of the calls comes from.
 pub type Frame
-  = Then(String, Local, Comp, Map(Int, Datum))
+  = Then(String, Local, Comp, Locals(Datum))
   | Applying(List(Datum))
-  | Handler(String, Local, Comp, List(ClauseBody), Map(Int, Datum))
+  | Handler(String, Local, Comp, List(ClauseBody), Locals(Datum))
   | Masked(List(String))
   | Unwind(Cleanup)
   | Trigger(Int, List(Cleanup))
   | Held(Datum, List(Cleanup))
   | Landed
 
-type Cleanup = Cleanup(String, Comp, Map(Int, Datum))
+type Cleanup = Cleanup(String, Comp, Locals(Datum))
 
 -- | Why a run produced no value: the budget ran out inside the named calls,
 -- the program reached outside the sandbox, it failed by its own rules, or
@@ -106,7 +107,7 @@ type Point = Point {
 type Answer = Answer {
   clause: ClauseBody,
   owner: String,
-  env: Map(Int, Datum),
+  env: Locals(Datum),
   depth: Int
 }
 
@@ -285,20 +286,20 @@ fn start_machine(m : Machine, name, args) =
     never halt(why) => Err(why)
     return done => Ok(done)
 
-fn bound(x : Local, d : Datum, env : Map(Int, Datum)) : Map(Int, Datum) =
-  map_insert(name_id(bound_name(x.binder)), d, env)
+fn bound(x : Local, d : Datum, env : Locals(Datum)) : Locals(Datum) =
+  extend_local(env, name_id(bound_name(x.binder)), d)
 
 fn bound_all(
   xs : List(Local),
   ds : List(Datum),
-  env : Map(Int, Datum)
-) : Map(Int, Datum) ! {Halt} =
+  env : Locals(Datum)
+) : Locals(Datum) ! {Halt} =
   match (xs, ds) of
     ([], []) => env
     (x :: rest, d :: more) => bound_all(rest, more, bound(x, d, env))
     _ => halt(Illformed("wrong number of arguments"))
 
-fn operand(env : Map(Int, Datum), v : Value) : Datum ! {Halt} =
+fn operand(env : Locals(Datum), v : Value) : Datum ! {Halt} =
   match v of
     UnitVal => MUnit
     IntVal(i) | WordVal(i) | LongVal(i) => MInt(i)
@@ -310,11 +311,11 @@ fn operand(env : Map(Int, Datum), v : Value) : Datum ! {Halt} =
       MData(variant.tag, variant.symbol, operands(env, xs))
     Thunk(body) => MThunk(env, body)
     Var(key, _, _) =>
-      match map_lookup(name_id(key), env) of
+      match local_value(name_id(key), env) of
         Some(d) => d
         None => halt(Illformed("unbound local {name_id(key)}"))
 
-fn operands(env : Map(Int, Datum), vs : List(Value)) : List(Datum) ! {Halt} =
+fn operands(env : Locals(Datum), vs : List(Value)) : List(Datum) ! {Halt} =
   map(\(v) -> operand(env, v), vs)
 
 fn call(
@@ -336,7 +337,7 @@ fn call_body(
   match map_lookup(name, m.functions) of
     None => halt(Illformed("unknown function {name}"))
     Some(f) =>
-      let inner = bound_all(f.params, args, map_empty)
+      let inner = bound_all(f.params, args, empty_locals())
       let point = { at | owner = name }
       match m.cut of
         BeforeCall(target, nth) if target == name =>
@@ -401,7 +402,7 @@ fn resume_parcel(
 fn enter(
   m : Machine,
   c : Comp,
-  env : Map(Int, Datum),
+  env : Locals(Datum),
   was : Point
 ) : (Datum, Int) ! {Halt, Console} =
   if was.steps >= m.budget then
@@ -424,7 +425,13 @@ fn enter(
       resume_parcel(m, operand(env, v), at)
     Return(v) => leave(m, operand(env, v), at)
     Bind(first, x, rest) =>
-      enter(m, first, env, pushed(Then(at.owner, x, rest, env), at))
+      -- A returned operand cannot suspend. Charge the Return step as usual
+      -- and retain the ordinary frame for a budget stop or debugger cut.
+      match first.node of
+        Return(v) if at.steps < m.budget && live(m.cut) =>
+          let next = bound(x, operand(env, v), env)
+          enter(m, rest, next, { at | steps = at.steps + 1 })
+        _ => enter(m, first, env, pushed(Then(at.owner, x, rest, env), at))
     Direct(name, _, _, args, _) => call(m, name, operands(env, args), at)
     Force(v) =>
       match operand(env, v) of
@@ -456,38 +463,45 @@ fn enter(
           env,
           pushed(Masked(map(\(op : Operation) -> op.name, ops)), at),
         )
-    Perform(r, args) =>
-      match answering(r.op, at.stack, 0, 1) of
-        None =>
-          halt(Forbidden("effect {r.op.owner} is performed without a handler"))
-        Some(found) =>
-          let (captured, below) = split_at(found.depth, at.stack)
-          let clause = found.clause
-          let params = bound_all(clause.params, operands(env, args), found.env)
-          -- A private cell clause returns a state transformer. It always
-          -- resumes once when applied, so ownership stays with its frames.
-          -- Returning the transformer is not abandonment of the resumption.
-          let owed =
-            if (starts_with("get@", r.op.name) || starts_with("set@", r.op.name)) then
-              []
-            else
-              concat_map(\(frame) -> pending(at, frame), captured)
-          let ticket =
-            if is_nil(owed) then
-              0
-            else
-              at.steps
-          let inner = bound(clause.resume, MResume(ticket, captured), params)
-          let stack =
-            if ticket == 0 then
-              below
-            else
-              Cons(Trigger(ticket, owed), below)
-          let outside = { at | owner = found.owner, stack = stack }
-          enter(m, clause.body, inner, outside)
+    Perform(r, args) => perform_clause(m, r.op, args, env, at)
     _ =>
       let answer = finish_node(m.cut, env, c.node, at.steps)
       leave(m, answer, at)
+
+fn perform_clause(
+  m : Machine,
+  op : Operation,
+  args : List(Value),
+  env : Locals(Datum),
+  at : Point
+) : (Datum, Int) ! {Halt, Console} =
+  match answering(op, at.stack, 0, 1) of
+    None => halt(Forbidden("effect {op.owner} is performed without a handler"))
+    Some(found) =>
+      let (captured, below) = split_at(found.depth, at.stack)
+      let clause = found.clause
+      let params = bound_all(clause.params, operands(env, args), found.env)
+      -- A private cell clause returns a state transformer. It always
+      -- resumes once when applied, so ownership stays with its frames.
+      -- Returning the transformer is not abandonment of the resumption.
+      let owed =
+        if (starts_with("get@", op.name) || starts_with("set@", op.name)) then
+          []
+        else
+          concat_map(\(frame) -> pending(at, frame), captured)
+      let ticket =
+        if is_nil(owed) then
+          0
+        else
+          at.steps
+      let inner = bound(clause.resume, MResume(ticket, captured), params)
+      let stack =
+        if ticket == 0 then
+          below
+        else
+          Cons(Trigger(ticket, owed), below)
+      let outside = { at | owner = found.owner, stack = stack }
+      enter(m, clause.body, inner, outside)
 
 fn live(cut) =
   match cut of
@@ -564,7 +578,7 @@ fn host_value(name : String, answer : String) : Datum ! {Halt} =
 -- The nodes that finish in one step: arithmetic and the pure primitives.
 -- Whatever would reach the host stops the run instead.
 fn computed(
-  env : Map(Int, Datum),
+  env : Locals(Datum),
   node : CompNode,
   step : Int
 ) : Datum ! {Halt, Console} =
@@ -701,10 +715,10 @@ fn answers(arm : ClauseBody, op : Operation) : Bool =
   arm.request.op.name == op.name && arm.request.op.owner == op.owner
 
 fn chosen(
-  env : Map(Int, Datum),
+  env : Locals(Datum),
   d : Datum,
   arms : List((Branch, Comp))
-) : (Comp, Map(Int, Datum)) ! {Halt} =
+) : (Comp, Locals(Datum)) ! {Halt} =
   match arms of
     [] => halt(Illformed("no alternative matches"))
     (shape, body) :: rest =>
@@ -722,8 +736,8 @@ fn chosen(
 fn fields(
   xs : List(Option(Local)),
   ds : List(Datum),
-  env : Map(Int, Datum)
-) : Map(Int, Datum) ! {Halt} =
+  env : Locals(Datum)
+) : Locals(Datum) ! {Halt} =
   match (xs, ds) of
     ([], []) => env
     (None :: rest, _ :: more) => fields(rest, more, env)

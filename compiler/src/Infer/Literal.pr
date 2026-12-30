@@ -1,0 +1,20 @@
+-- | Fixed-width bounds apply to expressions and patterns alike.
+import Infer.IntegerRange (fits_signed, fits_unsigned)
+import Syntax.Source (Span)
+import Solve (VTy, VCon, TcFail, fail_at)
+
+-- | Negate the magnitude before checking the asymmetric signed boundary.
+pub fn check_magnitude(text, ty : VTy, negative, span : Span) : Unit ! {TcFail} =
+  match ty of
+    VCon(name, []) if name == "I64" || name == "U64" =>
+      match parse_int(text) of
+        Some(n) =>
+          let fits =
+            if name == "I64" then
+              fits_signed(if negative then 0 - n else n)
+            else
+              fits_unsigned(n)
+          if not(fits) then
+            fail_at("E1005", span, "integer literal out of range for {name}")
+        None => fail_at("E1005", span, "invalid integer literal")
+    _ => ()

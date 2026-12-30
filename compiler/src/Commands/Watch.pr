@@ -1,0 +1,25 @@
+import Tool.Watch (initial_watch, next_edit)
+import Commands.Diagnostic (diagnostic_text)
+import Cli (switch, build2)
+
+-- | Attach the watch flag only to commands supporting repeated execution.
+pub fn watchable(parser) =
+  build2(
+      \(request) -> \(watch) -> (request, watch),
+      parser,
+      switch("watch", "", "Repeat when project sources change"),
+    )
+
+fn watch_loop(run, state : (String, String)) =
+  match run() of
+    Err(msg) => eprintln(diagnostic_text(msg, false))
+    Ok(_) => ()
+  eprintln("watching {fst(state)} for changes")
+  let next = next_edit(state)?
+  eprintln("change detected")
+  watch_loop(run, next)
+
+-- | Keep watching after command failures, stopping only on a watch error.
+pub fn repeat_command(path, run) =
+  let state = initial_watch(path)?
+  watch_loop(run, state)

@@ -1,5 +1,6 @@
 -- | Generate API pages from the same parsed declarations and inferred types
 -- used by the compiler. Checking never opens a page for writing.
+import Driver.Request (TypesOutput)
 import Data.String (starts_with, split, str_join, to_lower, str_slice, trim)
 import Data.List (map, filter, filter_map)
 import Data.Foldable (find)
@@ -225,7 +226,7 @@ pub type DocOptions = DocOptions {
 
 fn project_docs(lib : Library, dir, o : DocOptions) =
   let [u] = lib.units else Err("expected a documentation entry")
-  let inferred = artifact_within(lib.worker, "infer", u.file, lib.lib, lib.roots)?
+  let inferred = artifact_within(lib.worker, TypesOutput, u.file, lib.lib, lib.roots)?
   let (index, page) = module_page(u, split(newline, inferred), false)?
   if fst(page) == fst(index) then
     Err("module name conflicts with index")

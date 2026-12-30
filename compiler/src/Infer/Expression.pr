@@ -10,7 +10,7 @@ import Data.List (..)
 import Data.Name (Name, fresh_binder, bound_name, name_id)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
-import Infer.IntegerRange (fits_signed, fits_unsigned)
+import Infer.Literal (check_magnitude)
 import Solve (..)
 import Core.Unboxed (unboxed_tuple, unboxed_record, unboxed_fields)
 import Json (JStr)
@@ -36,8 +36,8 @@ import Infer.Eligibility (
 )
 import Infer.Instance (
   candidates, Evidence, Used, Applied, Performed, NodeType, CellOps, Aliased,
-  Alias, LetScheme, DefaultInt, DefaultNeg, tell_use, Use, CellInfo, open_use,
-  open_selected, selected_heads, evidence_use
+  Alias, LetScheme, DefaultInt, DefaultNeg, tell_use, tell_operator, Use,
+  CellInfo, open_use, open_selected, selected_heads, evidence_use
 )
 import Infer.Pattern (infer_pat, field_type, split_ctor)
 import Infer.Mobility (mobility_note)
@@ -488,7 +488,7 @@ fn integer_type(
             VInt
         Some(VVar(v)) =>
           if given_numeric(VVar(v), env) then
-            tell_use(
+            tell_operator(
                 Use {
                   at = at,
                   name = target,
@@ -1139,22 +1139,6 @@ fn record_node(
       _ => tell(NodeType(sp, ty))
   ty
 
--- Negate the magnitude before checking the asymmetric signed boundary.
-fn check_magnitude(text, ty : VTy, negative, span : Span) : Unit ! {TcFail} =
-  match ty of
-    VCon(name, []) if name == "I64" || name == "U64" =>
-      match parse_int(text) of
-        Some(n) =>
-          let fits =
-            if name == "I64" then
-              fits_signed(if negative then 0 - n else n)
-            else
-              fits_unsigned(n)
-          if not(fits) then
-            fail_at("E1005", span, "integer literal out of range for {name}")
-        None => fail_at("E1005", span, "invalid integer literal")
-    _ => ()
-
 fn infer_neg(
   sp : Sp(Expr),
   value : Sp(Expr),
@@ -1179,7 +1163,7 @@ fn infer_neg(
       fail_at("E1015", sp.span, "expected a signed operand, found {n}")
     _ =>
       tell(DefaultNeg(operand))
-      tell_use(
+      tell_operator(
           Use {
             at = sp.span.lo,
             name = "<neg>",
@@ -1735,7 +1719,7 @@ fn infer_bin(
       else
         "Num"
     if op == "^" then
-      tell_use(
+      tell_operator(
           Use {
             at = 0,
             name = "",
@@ -1757,7 +1741,7 @@ fn infer_bin(
             || arg == word_vty) then
           ()
         else
-          tell_use(
+          tell_operator(
               Use {
                 at = at,
                 name = "<bin>",

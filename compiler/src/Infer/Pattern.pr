@@ -7,6 +7,7 @@ import Data.Foldable (elem, find)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
 import Solve (..)
+import Infer.Literal (check_magnitude)
 import Infer.Environment (
   want_constructor, want_record_constructor, CtorInfo, EnvEntry, mono,
   local_put, visible_ctor, InferScope, with_bindings
@@ -21,8 +22,17 @@ pub fn infer_pat(
   match sp.node of
     PWild => scope.env
     PVar(name) => local_put(name, mono(expected), scope.env)
-    PInt(_, _) =>
-      unify_v(expected, VInt)
+    PInt(text, suffix) =>
+      let lane =
+        match suffix of
+          SufI64 => long_vty
+          SufU64 => word_vty
+          SufNone =>
+            match zonk_head(expected) of
+              VCon(name, []) if name == "I64" || name == "U64" => VCon(name, [])
+              _ => VInt
+      unify_v(expected, lane)
+      check_magnitude(text, lane, false, sp.span)
       scope.env
     PFloat(_) =>
       unify_v(expected, VFloat)

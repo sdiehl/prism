@@ -1,5 +1,6 @@
 -- | Compare exact Core observations on explicit inputs. Never dispatch
 -- an ambient guest operation to the host during a patch judgment.
+import Driver.Request (BehaviorEdit)
 import Common.Refusal (attempt, or_reject, reject, Refusal)
 import Driver.Worker (candidate_artifact)
 import Semantic.Patch (preview, address)
@@ -160,9 +161,8 @@ fn candidate_report(run : Run, inputs) =
     encode(JArr([JStr("end"), JStr(""), JInt(0), JArr(reverse(inputs))]))
   let data = encode(JArr([JStr(run.raw), JStr(request)]))
   or_reject(publish_text(run.temp, data))
-  let response = or_reject(
-      candidate_artifact(run.worker, run.input, run.temp, "behavior-candidate"),
-    )
+  let response =
+    or_reject(candidate_artifact(run.worker, run.input, run.temp, BehaviorEdit))
   or_reject(packet(response))
 
 fn execute(

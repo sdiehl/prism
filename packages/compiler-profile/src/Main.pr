@@ -1,0 +1,111 @@
+import Compiler.Profile (Counts, rank, measure_run)
+import Data.List (map, reverse, foldl)
+import Json (encode, JObj, JStr, JInt, JArr, JBool)
+import Proc (run_proc)
+import Test.Complexity (growth)
+import Test.Performance (Budget, Costs, reduce_regression)
+import Test.Reduce (Strategy)
+
+let attempts = 128
+
+let subdivision = 2
+
+fn smaller(n : Int, i : Int) =
+  let delta = n / subdivision ^ (i + 1)
+  if delta > 0 then
+    Some(n - delta)
+  else
+    None
+
+fn paired_bytes(base, fresh, expected, n : Int) =
+  let a = measure_run(base, "{n}\n", expected)?
+  let b = measure_run(fresh, "{n}\n", expected)?
+  Ok(Costs { baseline = [a.bytes], candidate = [b.bytes] })
+
+fn reduce_bytes(base, fresh, answer : String, start, minimum) =
+  let limit = Budget { metric = "bytes", minimum = minimum, percent = 0 }
+  let strategy =
+    Strategy { key = \(n) -> show(n), size = \(n) -> n, child = smaller }
+  let r = reduce_regression(
+      start,
+      limit,
+      attempts,
+      strategy,
+      \(n) -> paired_bytes(base, fresh, "{answer}\n", n),
+    )?
+  Ok(encode(JObj([
+      ("input", JInt(r.value)),
+      ("path", JArr(map(JInt, r.path))),
+      ("probes", JInt(r.probes)),
+      ("unknown", JInt(r.unknown)),
+      ("exhausted", JBool(r.exhausted)),
+    ])))
+
+fn sample_row(pair : (Int, Counts)) =
+  let (n, c) = pair
+  JObj([
+      ("input", JInt(n)),
+      ("cells", JInt(c.cells)),
+      ("bytes", JInt(c.bytes)),
+      ("rc_inc", JInt(c.increments)),
+      ("rc_dec", JInt(c.decrements)),
+    ])
+
+fn extend(
+  binary,
+  answer : String,
+  prior : Result(List((Int, Counts)), String),
+  s
+) =
+  let acc = prior?
+  let Some(n) = parse_int(s) else Err("invalid size")
+  if n <= 0 then
+    Err("positive sizes required")
+  else
+    let cost = measure_run(binary, "{n}\n", "{answer}\n")?
+    Ok((n, cost) :: acc)
+
+fn series(binary, answer, sizes) =
+  let acc = foldl(\(prior, s) -> extend(binary, answer, prior, s), Ok([]), sizes)?
+  let rows = reverse(acc)
+  Ok(encode(JObj([
+      ("bytes", JStr(show(growth(map(\((n, c)) -> (n, c.bytes), rows))))),
+      ("cells", JStr(show(growth(map(\((n, c)) -> (n, c.cells), rows))))),
+      ("samples", JArr(map(sample_row, rows))),
+    ])))
+
+fn dispatch(words) =
+  match words of
+    [cmd, file, metric] if cmd == "rank" =>
+      let rows = rank(read_file(file), metric)?
+      Ok(
+          encode(
+              JArr(
+                  map(
+                      \(r) -> JObj([("phase", JStr(r.phase)), ("amount", JInt(r.amount))]),
+                      rows,
+                    ),
+                ),
+            ),
+        )
+    [cmd, base, fresh, answer, size, minimum] if cmd == "reduce-bytes" =>
+      let Some(n) = parse_int(size) else Err("invalid size")
+      let Some(m) = parse_int(minimum) else Err("invalid threshold")
+      if n <= 0 || m <= 0 then
+        Err("positive values required")
+      else
+        reduce_bytes(base, fresh, answer, n, m)
+    cmd :: binary :: answer :: sizes if cmd == "growth" =>
+      series(binary, answer, sizes)
+    _ =>
+      Err(
+          "expected rank FILE METRIC, growth PROGRAM ANSWER SIZES... or reduce-bytes BASE PROGRAM ANSWER SIZE MINIMUM",
+        )
+
+fn main() =
+  let words = args()
+  match run_proc(\() -> dispatch(words)) of
+    Ok(line) => println(line)
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)

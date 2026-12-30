@@ -1,0 +1,5 @@
+import Demand (apply)
+
+fn boxit(x : Int) = [x]
+
+fn main() = println(apply(boxit, 1))

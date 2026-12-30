@@ -1,0 +1,16 @@
+type Paint = Tone(Int)
+:{
+instance paintShow : Show(Paint)
+  fn show(x) = "custom"
+:}
+[Tone(1), Tone(2)]
+[Tone(1), Tone(2)]
+let saved = 41
+fn bump(x) = x + 1
+bump(saved)
+let saved = "word"
+saved
+it
+let make = let x = 2 in \(y) -> x + y
+make(40)
+:q

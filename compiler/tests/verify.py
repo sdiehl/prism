@@ -128,6 +128,44 @@ total fn caller(x : Int) : Int requires x >= 0 decreases x = positive(x)
 (assert (not (> (+ x0 1) x0)))
 (check-sat)
 """
+    # Repeated uses must not duplicate the whole previous expression.
+    # A failing regression still fits comfortably in memory at depth 12.
+    def doubling(depth, *, guarded):
+        body = "  let x = x + x\n" * depth
+        if guarded:
+            return (callee + "fn twice(x : Int) : Int =\n" + body
+                    + "  if x > 0 then positive(x) else 1\n")
+        return ("fn twice(x : Int) : Int requires x > 0 ensures |r| r > x =\n"
+                + body + "  x\n")
+
+    def query_size(src):
+        query = work / "query"
+        query.unlink(missing_ok=True)
+        result = run(src, "--solver", fake)
+        assert result.returncode and "inconclusive" in result.stderr, result
+        return query.stat().st_size
+
+    for guarded in (False, True):
+        small = query_size(doubling(6, guarded=guarded))
+        program = doubling(12, guarded=guarded)
+        large = query_size(program)
+        assert large <= 3 * small, (small, large)
+        proved = run(program)
+        label = "call preconditions" if guarded else "ensures 1"
+        assert proved.returncode == 0 and label in proved.stdout, proved
+        if guarded:
+            wrong = run(program.replace("if x > 0", "if x >= 0"))
+            assert wrong.returncode and "refuted" in wrong.stderr, wrong
+    nested = """logic fn diff(x : Int, y : Int) : Int = let x = x + 1 in x - y
+fn outer(x : Int) : Int ensures |r| diff(r, x) == 2 =
+  let y = x + 1
+  y
+"""
+    ok = run(nested)
+    assert ok.returncode == 0 and "verified" in ok.stdout, ok
+    wrong = run(nested.replace("diff(r, x)", "diff(x, r)"))
+    assert wrong.returncode and "refuted" in wrong.stderr, wrong
+
     first = run(inc, "--solvers", f"z3,{fake}")
     assert first.returncode == 0, first
     split = run(inc, "--solvers", f"z3,{fake}", "--require-agreement")

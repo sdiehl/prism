@@ -1,0 +1,325 @@
+-- | The worker boundary. Neither the compiler nor the in-process frontend
+-- needs to reconstruct policy from command names.
+import Driver.Policy (Level, level_name, parse_level)
+import Data.List (append, concat_map)
+import Data.Foldable (find)
+
+-- | Ordered roots are significant, even when a directory occurs twice.
+pub type Inputs = Inputs {
+  entry: String,
+  library: String,
+  roots: List(String)
+} deriving (Eq)
+
+-- | A worker invocation, including short forms used by bootstrap tools.
+pub type FrontendRequest
+  = PrimitivesRequest
+  | HighlightFile(String)
+  | SurfaceFile(String)
+  | DefaultReport(Output, String)
+  | Frontend(Operation, Inputs)
+  deriving (Eq)
+
+-- | A request with explicit source inputs. At carries the level and hole deferral.
+pub type Operation
+  = ReportRequest(Output)
+  | At(Output, Level, Bool)
+  | CachedOutput(Output, Level, String)
+  | DiagnosticsRequest(Bool)
+  | ReceiptRequest(ReceiptMode, String)
+  | CandidateRequest(CandidateMode, String)
+  | TimelineRequest(String)
+  | ProfileRequest(String, String, Int)
+  | IdentityRequest(String)
+  | EffectRequest(String, String)
+  deriving (Eq)
+
+-- | Which receipt to produce or explain.
+pub type ReceiptMode
+  = CachedConfig
+  | CachedCheck
+  | RebuildReason(Bool)
+  deriving (Eq)
+
+-- | How to check replacement text under the original file identity.
+pub type CandidateMode = CheckEdit | SemanticEdit | BehaviorEdit deriving (Eq)
+
+-- | Select a test suite, an individual module or a batch.
+pub type TestKind = SuiteOutput | MachineTests | BatchTests deriving (Eq)
+
+-- | MachineCode selects the general convention and saved artifacts independently.
+pub type Output
+  = IndexOutput(Bool)
+  | BundleOutput
+  | ParseOutput
+  | TypesOutput
+  | CoverageOutput
+  | SchemesOutput
+  | InterfacesOutput
+  | ReferenceOutput
+  | ProofsOutput
+  | CoreOutput
+  | ReadableCoreOutput
+  | SessionOutput(Bool)
+  | CoreCoverageOutput
+  | TraceOutput
+  | PlanOutput(Bool)
+  | OptimizedOutput
+  | SitesOutput(Bool)
+  | MachineCode(Bool, Bool)
+  | NativeOutput(Bool)
+  | LoweredOutput(Bool)
+  | BoundedOutput
+  | CheckOutput
+  | ConfigOutput
+  | ObserveOutput
+  | StepsOutput
+  | ExampleOutput
+  | DocsOutput(Bool)
+  | TestOutput(TestKind, Bool)
+  deriving (Eq)
+
+-- | The legacy error for malformed worker arguments.
+pub let usage : String =
+  "usage: prism-in-prism [parse|check|infer|coverage|schemes|core|core-coverage|trace|optimized|lowered|lowered-bounded|lowered-general|native|native-general|config [--lib DIR [--root DIR]...]] FILE.pr"
+
+fn spelling(output : Output) =
+  match output of
+    IndexOutput(false) => "semantic-index"
+    IndexOutput(true) => "semantic-objects"
+    BundleOutput => "semantic-bundle"
+    ParseOutput => "parse"
+    TypesOutput => "infer"
+    CoverageOutput => "coverage"
+    SchemesOutput => "schemes"
+    InterfacesOutput => "interfaces"
+    ReferenceOutput => "reference"
+    ProofsOutput => "obligations"
+    CoreOutput => "core"
+    ReadableCoreOutput => "readable-core"
+    SessionOutput(false) => "session-core"
+    SessionOutput(true) => "expression-core"
+    CoreCoverageOutput => "core-coverage"
+    TraceOutput => "trace"
+    PlanOutput(false) => "plan"
+    PlanOutput(true) => "check-plan"
+    OptimizedOutput => "optimized"
+    SitesOutput(false) => "sites"
+    SitesOutput(true) => "sites-general"
+    MachineCode(false, false) => "machine"
+    MachineCode(true, false) => "machine-general"
+    MachineCode(false, true) => "machine-save"
+    MachineCode(true, true) => "machine-save-general"
+    NativeOutput(false) => "native"
+    LoweredOutput(false) => "lowered"
+    BoundedOutput => "lowered-bounded"
+    LoweredOutput(true) => "lowered-general"
+    CheckOutput => "check"
+    NativeOutput(true) => "native-general"
+    ConfigOutput => "config"
+    ObserveOutput => "observe"
+    StepsOutput => "steps"
+    ExampleOutput => "example"
+    DocsOutput(true) => "doc-run"
+    DocsOutput(false) => "doc-check"
+    TestOutput(SuiteOutput, false) => "test-suite"
+    TestOutput(SuiteOutput, true) => "test-suite-general"
+    TestOutput(BatchTests, false) => "test-batch"
+    TestOutput(BatchTests, true) => "test-batch-general"
+    TestOutput(MachineTests, false) => "machine-tests"
+    TestOutput(MachineTests, true) => "machine-tests-general"
+
+let outputs : List(Output) =
+  [
+      IndexOutput(false),
+      IndexOutput(true),
+      BundleOutput,
+      ParseOutput,
+      TypesOutput,
+      CoverageOutput,
+      SchemesOutput,
+      InterfacesOutput,
+      ReferenceOutput,
+      ProofsOutput,
+      CoreOutput,
+      ReadableCoreOutput,
+      SessionOutput(false),
+      SessionOutput(true),
+      CoreCoverageOutput,
+      TraceOutput,
+      PlanOutput(false),
+      PlanOutput(true),
+      OptimizedOutput,
+      SitesOutput(false),
+      SitesOutput(true),
+      MachineCode(false, false),
+      MachineCode(true, false),
+      MachineCode(false, true),
+      MachineCode(true, true),
+      NativeOutput(false),
+      LoweredOutput(false),
+      BoundedOutput,
+      LoweredOutput(true),
+      CheckOutput,
+      NativeOutput(true),
+      ConfigOutput,
+      ObserveOutput,
+      StepsOutput,
+      ExampleOutput,
+      DocsOutput(true),
+      DocsOutput(false),
+      TestOutput(SuiteOutput, false),
+      TestOutput(SuiteOutput, true),
+      TestOutput(BatchTests, false),
+      TestOutput(BatchTests, true),
+      TestOutput(MachineTests, false),
+      TestOutput(MachineTests, true),
+    ]
+
+fn receipt_name(kind) =
+  match kind of
+    CachedConfig => "config-cached"
+    CachedCheck => "check-cached"
+    RebuildReason(false) => "why-rebuild"
+    RebuildReason(true) => "why-rebuild-json"
+
+fn prefix(op) =
+  match op of
+    ReportRequest(out) => [spelling(out)]
+    CachedOutput(out, level, dir) =>
+      [spelling(out), "--opt", level_name(level), "--reuse-core", dir]
+    At(out, level, _) => [spelling(out), "--opt", level_name(level)]
+    DiagnosticsRequest(warn) =>
+      [if warn then "check-diagnostics" else "check-json"]
+    ReceiptRequest(kind, place) => [receipt_name(kind), "--receipt", place]
+    CandidateRequest(CheckEdit, path) => ["check-candidate", path]
+    CandidateRequest(SemanticEdit, path) => ["semantic-candidate", path]
+    CandidateRequest(BehaviorEdit, path) => ["behavior-candidate", path]
+    TimelineRequest(path) => ["timeline", path]
+    ProfileRequest(entry, format, budget) =>
+      ["config-profile", entry, format, show(budget)]
+    IdentityRequest(name) => ["identity", name]
+    EffectRequest(name, label) => ["why-effect", name, label]
+
+-- | Only the external process needs argv. Keep packet contents in a single argument.
+pub fn encode_request(req : FrontendRequest) =
+  match req of
+    PrimitivesRequest => ["--primitives"]
+    HighlightFile(path) => ["tokens", path]
+    SurfaceFile(path) => [path]
+    DefaultReport(out, path) => [spelling(out), path]
+    Frontend(op, src) =>
+      let flags =
+        match op of
+          At(_, _, true) => ["--defer-holes"]
+          _ => []
+      let dirs = concat_map(\(d) -> ["--root", d], src.roots)
+      append(
+          prefix(op),
+          "--lib" :: src.library :: append(flags, append(dirs, [src.entry])),
+        )
+
+fn roots(rest : List(String)) : Option((List(String), String)) =
+  match rest of
+    [path] => Some(([], path))
+    flag :: dir :: more if flag == "--root" =>
+      let Some((dirs, path)) = roots(more) else None
+      Some((dir :: dirs, path))
+    _ => None
+
+fn source_request(op, lib, rest) =
+  let Some((dirs, path)) = roots(rest) else None
+  Some(Frontend(op, Inputs { entry = path, library = lib, roots = dirs }))
+
+fn output_named(cmd) = find(\(out) -> spelling(out) == cmd, outputs)
+
+fn report_named(cmd) =
+  match output_named(cmd) of
+    Some(TestOutput(_, _)) => None
+    other => other
+
+fn configured(out, level, lib, rest) =
+  match out of
+    TestOutput(_, _) => source_request(At(out, level, false), lib, rest)
+    _ =>
+      let (defer, remaining) =
+        match rest of
+          flag :: more if flag == "--defer-holes" => (true, more)
+          _ => (false, rest)
+      let allowed =
+        match out of
+          TypesOutput | CheckOutput => defer
+          MachineCode(_, _) | NativeOutput(_) => true
+          LoweredOutput(_) | BoundedOutput => true
+          SitesOutput(_) | SessionOutput(_) => true
+          CoreOutput | ReadableCoreOutput | PlanOutput(_) => true
+          _ => false
+      if allowed then
+        source_request(At(out, level, defer), lib, remaining)
+      else
+        None
+
+-- Parse positional arguments by arity. A symbol, label or path can itself
+-- be named "--lib", so splitting on the first such word would lose data.
+fn header(cmd, args0 : List(String)) : Option((Operation, List(String))) =
+  match args0 of
+    entry :: format :: steps :: more if cmd == "config-profile" =>
+      let Some(budget) = parse_int(steps) else None
+      Some((ProfileRequest(entry, format, budget), more))
+    name :: label :: more if cmd == "why-effect" =>
+      Some((EffectRequest(name, label), more))
+    value :: more if cmd == "timeline" => Some((TimelineRequest(value), more))
+    value :: more if cmd == "identity" => Some((IdentityRequest(value), more))
+    value :: more if cmd == "check-candidate" =>
+      Some((CandidateRequest(CheckEdit, value), more))
+    value :: more if cmd == "semantic-candidate" =>
+      Some((CandidateRequest(SemanticEdit, value), more))
+    value :: more if cmd == "behavior-candidate" =>
+      Some((CandidateRequest(BehaviorEdit, value), more))
+    flag :: value :: more if flag == "--receipt" =>
+      let Some(kind) = find(\(k) -> receipt_name(k) == cmd, [
+          CachedConfig,
+          CachedCheck,
+          RebuildReason(false),
+          RebuildReason(true),
+        ])
+      else
+        None
+      Some((ReceiptRequest(kind, value), more))
+    flag :: value :: option :: dir :: more if flag == "--opt" && option == "--reuse-core" =>
+      let Some(out) = output_named(cmd) else None
+      let Some(level) = parse_level(value) else None
+      match out of
+        MachineCode(_, _) | NativeOutput(_) | LoweredOutput(_) | BoundedOutput =>
+          Some((CachedOutput(out, level, dir), more))
+        _ => None
+    flag :: value :: more if flag == "--opt" =>
+      let Some(out) = output_named(cmd) else None
+      let Some(level) = parse_level(value) else None
+      Some((At(out, level, false), more))
+    _ if cmd == "check-json" || cmd == "check-diagnostics" =>
+      Some((DiagnosticsRequest(cmd == "check-diagnostics"), args0))
+    _ if cmd == "test-suite" =>
+      Some((ReportRequest(TestOutput(SuiteOutput, false)), args0))
+    _ =>
+      let Some(out) = report_named(cmd) else None
+      Some((ReportRequest(out), args0))
+
+-- | Decode both the short bootstrap forms and the installed driver's requests.
+pub fn decode_request(argv : List(String)) : Option(FrontendRequest) =
+  match argv of
+    [flag] if flag == "--primitives" => Some(PrimitivesRequest)
+    [path] => Some(SurfaceFile(path))
+    [cmd, path] if cmd == "tokens" => Some(HighlightFile(path))
+    [cmd, path] =>
+      let Some(out) = report_named(cmd) else None
+      Some(DefaultReport(out, path))
+    cmd :: args0 =>
+      let Some((op, flag :: lib :: rest)) = header(cmd, args0) else None
+      if flag /= "--lib" then
+        None
+      else
+        match op of
+          At(out, level, _) => configured(out, level, lib, rest)
+          _ => source_request(op, lib, rest)
+    [] => None
