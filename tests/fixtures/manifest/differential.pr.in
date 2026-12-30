@@ -6,7 +6,7 @@ fn base() : Project =
   {{ project("a", "1")
   | authors = ["A <a@example.com>"]
   , maintainers = ["a@example.com"]
-  , license = "MIT"
+  , license = MIT
   }}
 
 fn decoded(text : String) : String =

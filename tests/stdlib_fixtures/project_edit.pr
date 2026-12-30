@@ -16,16 +16,16 @@ fn edited() : List((String, String)) =
           "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [{entry()}] \}\n",
         ),
       (
-          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | license = \"MIT\"\n  \}\n",
-          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | license = \"MIT\"\n  , dependencies = [{entry()}]\n  \}\n",
+          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | license = MIT\n  \}\n",
+          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | license = MIT\n  , dependencies = [{entry()}]\n  \}\n",
         ),
       (
-          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | authors = [\"a\"]\n  , license = \"MIT\"\n  \}\n",
-          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | authors = [\"a\"]\n  , license = \"MIT\"\n  , dependencies = [{entry()}]\n  \}\n",
+          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | authors = [\"a\"]\n  , license = MIT\n  \}\n",
+          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | authors = [\"a\"]\n  , license = MIT\n  , dependencies = [{entry()}]\n  \}\n",
         ),
       (
-          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [], license = \"MIT\" \}\n",
-          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [{entry()}], license = \"MIT\" \}\n",
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [], license = MIT \}\n",
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [{entry()}], license = MIT \}\n",
         ),
       (
           "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [path_dependency(\"a\", \"../a\")] \}\n",
@@ -44,8 +44,8 @@ fn edited() : List((String, String)) =
           "{head()}\{\n  project(\"demo\", \"0.1.0\")\n  | dependencies = [\n      path_dependency(\"a\", \"../a\"),\n      {entry()},\n    ]\n\}\n",
         ),
       (
-          "{head()}Project \{ ..project(\"demo\", \"0.1.0\"), license = \"MIT\" \}\n",
-          "{head()}Project \{ ..project(\"demo\", \"0.1.0\"), license = \"MIT\", dependencies = [{entry()}] \}\n",
+          "{head()}Project \{ ..project(\"demo\", \"0.1.0\"), license = MIT \}\n",
+          "{head()}Project \{ ..project(\"demo\", \"0.1.0\"), license = MIT, dependencies = [{entry()}] \}\n",
         ),
       (
           "import Project as P\n\nfn config() = P.project(\"demo\", \"0.1.0\")\n",

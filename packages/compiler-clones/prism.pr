@@ -4,7 +4,7 @@ fn config() : Project =
   { project("compiler-clones", "0.1.0")
   | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
   , maintainers = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
-  , license = "MIT"
+  , license = MIT
   , description = Some("Structural clone detection for Prism source trees.")
   , changes_files = ["../../CHANGELOG.md"]
   , license_files = ["../../LICENSE"]

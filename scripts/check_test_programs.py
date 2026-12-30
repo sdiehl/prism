@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep multiline Prism test inputs readable in Rust."""
+"""Check the Prism fixture inventory or legacy Rust inline test programs."""
 
 import re
 import sys
@@ -64,8 +64,10 @@ def violations(path, text):
 
 def main():
     failed = False
+    seen = False
     for directory in ("tests", "src", "crates"):
         for source in sorted((ROOT / directory).rglob("*.rs")):
+            seen = True
             path = source.relative_to(ROOT)
             for line in violations(path, source.read_text()):
                 print(f"{path}:{line}: escaped multiline Prism input. "
@@ -73,6 +75,10 @@ def main():
                       "or include_str! from tests/fixtures/ for long or shared programs.",
                       file=sys.stderr)
                 failed = True
+    if not seen:
+        from behavior import inventory
+        cases = inventory()
+        print(f"Checked {len(cases)} behavior entries and template coverage")
     return int(failed)
 
 

@@ -1,0 +1,46 @@
+-- | Polymorphic constructors, tuple patterns and nested recursion.
+pub type Tree(a) = Leaf(a) | Fork(Tree(a), Tree(a)) deriving (Eq, Show)
+
+-- | Construct one leaf.
+pub fn singleton(x) = Leaf(x)
+
+-- | Count leaves in a binary tree.
+pub fn size(t : Tree(a)) : Int =
+  match t of
+    Leaf(_) => 1
+    Fork(l, r) => size(l) + size(r)
+
+-- | Exchange two fields of possibly different types.
+pub fn swap_pair(pair : (a, b)) =
+  match pair of
+    (a, b) => (b, a)
+
+-- | Read the leftmost leaf.
+pub fn first_leaf(t : Tree(a)) : Option(a) =
+  match t of
+    Leaf(x) => Some(x)
+    Fork(l, _) => first_leaf(l)
+
+-- | Return the magnitude of a signed input.
+pub fn classify(n : Int) =
+  if n < 0 then
+    0 - n
+  else
+    n
+
+-- | Ignore the second argument.
+pub fn keep_left(x : Int, y : Int) = x
+
+fn main() = println(size(singleton(1)))
+
+-- A global whose name coincides with the generated parameter.
+fn x0(n : Int) = n + 1
+
+-- | Call a function whose name is also a generated binder.
+pub fn increment(n : Int) = x0(n)
+
+-- | A datatype whose fields refer to a separate declaration.
+pub type Box(a) = Wrap(Tree(a)) deriving (Eq, Show)
+
+-- | Construct a boxed tree with one leaf.
+pub fn box_leaf(n : Int) = Wrap(Leaf(n))

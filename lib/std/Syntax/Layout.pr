@@ -1,127 +1,15 @@
--- | The Prism-language reimplementation of the compiler's layout pass: the
--- offside rule that splices the virtual block delimiters.
---
--- It turns the raw token stream into the post-layout `parse` stream by splicing
--- `VOpen`/`VClose`/`VSemi` and by opening a bare-indent body after each
--- `class`/`instance`/`effect` head. The Rust `lex` pipeline stays the
--- authoritative oracle; this module reproduces its output so the two can be
--- diffed, never used as a silent fallback.
---
--- The pipeline mirrors the compiler exactly: `lex_raw` (Syntax.Lex) yields the
--- decoded raw tokens. The driver inserts a zero-width head opener after every
--- declaration head (the head runs to the last token on the keyword's line); the
--- offside driver walks the injected stream with an indent stack, a bracket
--- depth, and a carried-opener flag, emitting the virtual delimiters at zero-width
--- spans; and the synthetic head openers are dropped from the result. The whole
--- file is one Eager top-level block, opened at the first token and closed at end
--- of input, and a block only opens after an opener that begins a deeper new line
--- (the Conditional opener rule), so a one-line `let x = e` stays flat.
+-- | Prism layout uses byte columns, an eager file block and conditional
+-- openers. The lexer removes comments before layout sees the token stream.
 
-import Data.List (..)
-import Data.Maybe (..)
-import Data.Result (..)
-import Syntax.Source (..)
+import Syntax.Offside (
+  Rules, Bytes, opening, closing, carrier, opener, heading, insert_layout
+)
+import Syntax.Source (Span)
 import Syntax.Token (..)
-import Syntax.Lex (..)
+import Syntax.Lex (lex_raw, LexError)
+import Data.Result (..)
+import Data.Maybe (..)
 
--- The line-feed byte, the only terminator the offside pass counts lines by.
-fn ly_lf() : Int @ {bounded_stack, noalloc} = 10
-
--- The offside driver's state: the indent stack (top = head), whether the last
--- opener is still pending a block, whether an opener is being carried across a
--- bracket group, the open-bracket depth, the line of the previous token, the
--- start offset of the line that token sits on (the origin every column is
--- measured from), and the end offset of the previous token (where a virtual
--- close or separator anchors).
-type LState = LState {
-  stack: List(Int),
-  pending_opener: Bool,
-  carrying: Bool,
-  bracket_depth: Int,
-  prev_line: Option(Int),
-  prev_off: Int,
-  line_off: Int,
-  last_hi: Int
-}
-
--- One entry of the injected stream: a real token, or a synthetic head opener at
--- a zero-width offset (the elided `where` of a declaration body).
-type LEntry = LTok(Token) | LHead(Int)
-
--- The result of one driver step: the new state and the reversed output so far.
-type StepR = StepR(LState, List(Token))
-
--- The result of the virtual-emission phase: the new stack and reversed output,
--- and the recomputed opener and carry flags.
-type Ph1R = Ph1R { stack: List(Int), out: List(Token), po: Bool, carry: Bool }
-
--- The result of the bracket-depth phase: the new depth and the opener and carry
--- flags after a carried opener may have re-armed on a closing bracket.
-type Ph2R = Ph2R { depth: Int, po: Bool, carry: Bool }
-
--- The result of collapsing the indent stack down to a column: the trimmed stack
--- and the reversed output with any closes or separator appended.
-type CloseR = CloseR { stack: List(Int), out: List(Token) }
-
--- One indent-stack action at a fresh line: pop a deeper frame, separate a
--- sibling at the same column, or do nothing.
-type Close3 = CPop | CSep | CNone
-
--- What crossing the gap [a, b) does to the driver's line bookkeeping: the number
--- of newlines in it, and the start of the line `b` sits on, which is the byte
--- after the last of those newlines, or the unchanged `keep` when the gap holds
--- none. Entries are scanned in offset order, so one forward pass over the gap
--- just crossed carries both facts and every byte of the source is read once.
---
--- Counting lines from byte zero, or scanning left from each entry to find its
--- line start, would instead cost entries times bytes. A file whose tokens all
--- sit on one long line is exactly where that bites, and that is the shape a
--- deeply nested type, pattern, or expression has.
-fn ly_gap(text : String, a : Int, b : Int, keep : Int) : (Int, Int) =
-  ly_scan_gap(text, a, b, 0, keep)
-
-fn ly_scan_gap(
-  text : String,
-  i : Int,
-  hi : Int,
-  lines : Int,
-  start : Int
-) : (Int, Int) =
-  if i >= hi then
-    (lines, start)
-  elif byte_at(text, i) == ly_lf() then
-    ly_scan_gap(text, i + 1, hi, lines + 1, i + 1)
-  else
-    ly_scan_gap(text, i + 1, hi, lines, start)
-
--- The line `prev_off` sits on: zero before any entry has been seen, which is
--- the line byte zero sits on.
-fn ly_prev_line(st : LState) : Int @ {bounded_stack, noalloc} =
-  match st.prev_line of
-    Some(l) => l
-    None => 0
-
--- The head of an indent stack, or None when empty.
-fn ly_top(xs : List(Int)) : Option(Int) @ bounded_stack =
-  match xs of
-    [] => None
-    h :: _ => Some(h)
-
--- The tail of an indent stack.
-fn ly_pop(xs : List(Int)) : List(Int) @ bounded_stack =
-  match xs of
-    [] => Nil
-    _ :: t => t
-
--- Whether an indent stack holds more than `floor` frames. Answered by walking
--- `floor` frames rather than the whole stack, since the floor is a small
--- constant and the stack is as deep as the source nests.
-fn ly_deeper_than(xs : List(Int), floor : Int) : Bool @ bounded_stack =
-  match xs of
-    [] => false
-    _ :: t => floor <= 0 || ly_deeper_than(t, floor - 1)
-
--- A zero-width virtual token of the given kind at `off`.
 fn ly_virt(k : TokenKind, off : Int) : Token @ bounded_stack =
   Token {
     kind = k,
@@ -136,9 +24,7 @@ fn ly_vclose(off : Int) : Token @ bounded_stack = ly_virt(TVClose, off)
 fn ly_vsep(off : Int) : Token @ bounded_stack = ly_virt(TVSemi, off)
 
 -- The fixed tokens that open a layout block: their following indented line is
--- the block. Matches the compiler's `opens_block` set (the synthetic head opener
--- is handled separately as `LHead`). Direct comparisons, as in the bracket
--- predicates below, so the per-token query allocates nothing.
+-- the block. The declaration heads below also open a block after their line.
 fn ly_opens_block(k : TokenKind) : Bool =
   match k of
     TFixed(s) =>
@@ -183,266 +69,35 @@ fn ly_opens_decl(k : TokenKind) : Bool =
     TFixed(s) => s == "class" || s == "instance" || s == "effect"
     _ => false
 
--- The start offset of an entry.
-fn ly_e_lo(e : LEntry) : Int @ {bounded_stack, noalloc} =
-  match e of
-    LTok(t) => t.span.lo
-    LHead(o) => o
-
--- The end offset of an entry.
-fn ly_e_hi(e : LEntry) : Int @ {bounded_stack, noalloc} =
-  match e of
-    LTok(t) => t.span.hi
-    LHead(o) => o
-
--- Whether the entry opens a block: a real opener, or a head opener.
-fn ly_e_opener(e : LEntry) : Bool =
-  match e of
-    LTok(t) => ly_opens_block(t.kind)
-    LHead(_) => true
-
-fn ly_e_bopen(e : LEntry) : Bool =
-  match e of
-    LTok(t) => ly_is_bopen(t.kind)
-    LHead(_) => false
-
-fn ly_e_bclose(e : LEntry) : Bool =
-  match e of
-    LTok(t) => ly_is_bclose(t.kind)
-    LHead(_) => false
-
-fn ly_e_carry(e : LEntry) : Bool =
-  match e of
-    LTok(t) => ly_is_carry(t.kind)
-    LHead(_) => false
-
--- Whether text[lo, hi) contains a newline.
-fn ly_has_nl(text : String, lo : Int, hi : Int) : Bool @ bounded_stack =
-  if lo >= hi then
-    false
-  elif byte_at(text, lo) == ly_lf() then
-    true
+fn roles(t : Token) : Int =
+  let k = t.kind
+  if ly_is_bopen(k) then
+    opening
+  elif ly_is_bclose(k) then
+    closing
+  elif ly_is_carry(k) then
+    opener + carrier
+  elif ly_opens_block(k) then
+    opener
+  elif ly_opens_decl(k) then
+    heading
   else
-    ly_has_nl(text, lo + 1, hi)
-
--- Whether two adjacent tokens stay on one line.
-fn ly_same_line(
-  text : String,
-  prev_hi : Int,
-  next_lo : Int
-) : Bool @ bounded_stack =
-  if ly_has_nl(text, prev_hi, next_lo) then
-    false
-  else
-    true
-
--- The indent-stack action at column `col`: pop a deeper frame above the floor,
--- separate a sibling at the same column, else nothing. The floor frames are
--- never popped by a line break (Eager keeps the top-level block open).
-fn ly_stack_step(stack : List(Int), col : Int, floor : Int) : Close3 =
-  match ly_top(stack) of
-    None => CNone
-    Some(top) =>
-      if top > col && ly_deeper_than(stack, floor) then
-        CPop
-      elif top == col then
-        CSep
-      else
-        CNone
-
--- Collapse the stack down to `col`, emitting a virtual close per popped frame
--- (anchored at the previous token's end) and a virtual separator for a sibling.
-fn ly_close_loop(
-  stack : List(Int),
-  col : Int,
-  last_hi : Int,
-  out : List(Token)
-) : CloseR =
-  match ly_stack_step(stack, col, 1) of
-    CPop =>
-      ly_close_loop(ly_pop(stack), col, last_hi, Cons(ly_vclose(last_hi), out))
-    CSep => CloseR { stack = stack, out = Cons(ly_vsep(last_hi), out) }
-    CNone => CloseR { stack = stack, out = out }
-
--- Whether this token begins a fresh line relative to the previous token.
-fn ly_is_newline(
-  prev : Option(Int),
-  cur : Int
-) : Bool @ {bounded_stack, noalloc} =
-  match prev of
-    None => true
-    Some(pl) => cur > pl
-
--- Whether no token has been seen yet (the Eager top-level block is still unopen).
-fn ly_first(prev : Option(Int)) : Bool @ {bounded_stack, noalloc} =
-  match prev of
-    None => true
-    Some(_) => false
-
--- The virtual-emission phase: while not inside brackets, open a block for a
--- pending opener that begins a deeper new line (or the very first token), else
--- collapse the stack at a new line; then recompute the opener and carry flags.
--- Inside brackets nothing is emitted and both flags are preserved.
--- lint: allow(L0103)
-fn ly_phase1(
-  e : LEntry,
-  st : LState,
-  lo : Int,
-  col : Int,
-  new_line : Bool,
-  in_brackets : Bool,
-  bopen : Bool,
-  out : List(Token)
-) : Ph1R =
-  if in_brackets then
-    Ph1R {
-      stack = st.stack,
-      out = out,
-      po = st.pending_opener,
-      carry = st.carrying
-    }
-  else
-    let top_deeper =
-      match ly_top(st.stack) of
-        None => true
-        Some(t) => col > t
-    let opens = st.pending_opener && new_line && top_deeper
-    let po1 = ly_e_opener(e)
-    let carry1 = ly_e_carry(e) || st.carrying && ly_not(new_line) && bopen
-    if opens || ly_first(st.prev_line) then
-      Ph1R {
-        stack = Cons(col, st.stack),
-        out = Cons(ly_vopen(lo), out),
-        po = po1,
-        carry = carry1
-      }
-    elif new_line then
-      match ly_close_loop(st.stack, col, st.last_hi, out) of
-        CloseR { stack = stack2, out = out2 } =>
-          Ph1R { stack = stack2, out = out2, po = po1, carry = carry1 }
-    else
-      Ph1R { stack = st.stack, out = out, po = po1, carry = carry1 }
-
--- Boolean negation, spelled locally to keep call sites terse.
-fn ly_not(b : Bool) : Bool @ {bounded_stack, noalloc} =
-  if b then
-    false
-  else
-    true
-
--- The bracket-depth phase: a bracket open deepens the group; a bracket close
--- shallows it and, when the outermost group closes while a carried opener is
--- live, re-arms the pending opener so a following indented line opens a block.
-fn ly_phase2(
-  bopen : Bool,
-  bclose : Bool,
-  depth : Int,
-  po : Bool,
-  carry : Bool
-) : Ph2R =
-  if bopen then
-    Ph2R { depth = depth + 1, po = po, carry = carry }
-  elif bclose then
-    let d2 =
-      if depth > 0 then
-        depth - 1
-      else
-        0
-    if d2 == 0 && carry then
-      Ph2R { depth = d2, po = true, carry = false }
-    else
-      Ph2R { depth = d2, po = po, carry = carry }
-  else
-    Ph2R { depth = depth, po = po, carry = carry }
-
--- One driver step over an entry: run the virtual-emission and bracket phases,
--- emit the real token (a head opener is dropped), and advance the previous-line
--- and previous-end bookkeeping.
-fn ly_step(text : String, e : LEntry, st : LState, out : List(Token)) : StepR =
-  let lo = ly_e_lo(e)
-  let hi = ly_e_hi(e)
-  let (crossed, line_off) = ly_gap(text, st.prev_off, lo, st.line_off)
-  let col = lo - line_off
-  let cur_line = ly_prev_line(st) + crossed
-  let new_line = ly_is_newline(st.prev_line, cur_line)
-  let in_brackets = st.bracket_depth > 0
-  let bopen = ly_e_bopen(e)
-  let bclose = ly_e_bclose(e)
-  match ly_phase1(e, st, lo, col, new_line, in_brackets, bopen, out) of
-    Ph1R { stack = stack1, out = out1, po = po1, carry = carry1 } =>
-      match ly_phase2(bopen, bclose, st.bracket_depth, po1, carry1) of
-        Ph2R { depth = depth2, po = po2, carry = carry2 } =>
-          let out3 =
-            match e of
-              LHead(_) => out1
-              LTok(t) => Cons(t, out1)
-          let ploff =
-            if hi > lo then
-              hi - 1
-            else
-              lo
-          let (inner, ploff_line) = ly_gap(text, lo, ploff, line_off)
-          let st2 =
-            LState {
-              stack = stack1,
-              pending_opener = po2,
-              carrying = carry2,
-              bracket_depth = depth2,
-              prev_line = Some(cur_line + inner),
-              prev_off = ploff,
-              line_off = ploff_line,
-              last_hi = hi
-            }
-          StepR(st2, out3)
-
--- Close every open block at end of input, emitting a virtual close per frame.
--- lint: allow(L0105)
-fn ly_drain(stack : List(Int), last_hi : Int, out : List(Token)) : List(Token) =
-  match stack of
-    [] => reverse(out)
-    _ :: rest => ly_drain(rest, last_hi, Cons(ly_vclose(last_hi), out))
-
--- Only the next gap can end a declaration head. Emit the opener here
--- instead of allocating and reversing a second stream of entries.
-fn ly_run(
-  text : String,
-  toks : List(Token),
-  in_head : Bool,
-  st : LState,
-  out : List(Token)
-) : List(Token) =
-  match toks of
-    [] => ly_drain(st.stack, st.last_hi, out)
-    t :: rest =>
-      match ly_step(text, LTok(t), st, out) of
-        StepR(st2, out2) =>
-          if in_head || ly_opens_decl(t.kind) then
-            let continues =
-              match rest of
-                [] => false
-                next :: _ => ly_same_line(text, t.span.hi, next.span.lo)
-            if continues then
-              ly_run(text, rest, true, st2, out2)
-            else
-              match ly_step(text, LHead(t.span.hi), st2, out2) of
-                StepR(st3, out3) => ly_run(text, rest, false, st3, out3)
-          else
-            ly_run(text, rest, false, st2, out2)
+    0
 
 -- | Apply layout to the raw tokens of the same source text.
 pub fn layout_tokens(text : String, toks : List(Token)) : List(Token) =
-  let st0 =
-    LState {
-      stack = Nil,
-      pending_opener = false,
-      carrying = false,
-      bracket_depth = 0,
-      prev_line = None,
-      prev_off = 0,
-      line_off = 0,
-      last_hi = 0
+  let rules =
+    Rules {
+      eager = true,
+      always = false,
+      columns = Bytes,
+      shape = roles,
+      range = \(t) -> (t.span.lo, t.span.hi),
+      open = ly_vopen,
+      separator = ly_vsep,
+      close = ly_vclose
     }
-  ly_run(text, toks, false, st0, Nil)
+  insert_layout(rules, text, toks)
 
 -- | Tokenize and lay out `text`, reproducing the compiler's post-layout `parse`
 -- stream: the raw tokens with the virtual block delimiters spliced in and the

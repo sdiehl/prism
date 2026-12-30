@@ -1,0 +1,5 @@
+fn main() =
+  let [s] = args() else exit(1)
+  let Some(x) = parse_int(s) else exit(1)
+  println(x - x)
+  println(x + 1 - x)

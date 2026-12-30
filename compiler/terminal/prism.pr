@@ -1,9 +1,12 @@
+import Json (FromJson, JStr)
 import Project (..)
 
+-- The pinned compiler reads this file too, and there a license is a string. Write
+-- `license = MIT` once that compiler has the type.
 fn config() : Project =
   { project("interactive", "0.1.0")
   | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
   , maintainers = ["stephen.m.diehl@gmail.com"]
-  , license = "MIT"
+  , license = from_json(JStr("MIT")) ?? project("", "").license
   , entry = "src/Interactive.pr"
   }

@@ -1,0 +1,31 @@
+import Control.State (get, put)
+
+fn twice(x : Int) : Int =
+  handle get() with
+    get() resume k => k(x) + k(x)
+    put(_v) resume k => k(())
+    return v => v
+
+fn cleanup(x : Int) : Int =
+  handle if x < 0 then fail() else x with
+    never fail() => 0
+    return v => v
+    finally => ()
+
+fn again(x : Int) : Int ! {Fail} =
+  if x < 0 then
+    fail()
+  else
+    again(x)
+
+fn recursive(x : Int) : Int =
+  handle again(x) with
+    never fail() => 0
+    return v => v
+
+fn unsafe_ratio(x : Int) : Int =
+  handle if x < 0 then fail() else 1 / x with
+    never fail() => 0
+    return v => v
+
+fn main() = ()

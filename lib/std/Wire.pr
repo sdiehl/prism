@@ -86,6 +86,8 @@
 -- itself `Stable`, so the derivability is the proof that a frozen format contains
 -- no unserializable value.
 
+-- lint: allow-file(L0110)
+
 import Data.List (..)
 import Data.Foldable (..)
 import Data.Map (..)

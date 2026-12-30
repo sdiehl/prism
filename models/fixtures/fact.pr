@@ -4,4 +4,6 @@ fn fact(n : Int) : Int =
   else
     n * fact(n - 1)
 
-fn main() : Int = fact(6)
+fn oracle_value() : Int = fact(6)
+
+fn main() = println(oracle_value())

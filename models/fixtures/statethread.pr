@@ -8,10 +8,12 @@ fn prog() : Int ! {State} =
   let y = get()
   y * 10
 
-fn main() : Int =
+fn oracle_value() : Int =
   let f =
     handle prog() with
       get() resume k => \(s) -> k(s)(s)
       put(n) resume k => \(_s) -> k(())(n)
       return r => \(_s) -> r
   f(0)
+
+fn main() = println(oracle_value())

@@ -1,6 +1,8 @@
 -- | What the actions of the Prism grammar build. Everything here is a pure
 -- function of trees and spans, so the grammar stays a page of productions.
 
+-- lint: allow-file(L0110)
+
 import Data.Foldable (all, length)
 import Data.List (append, foldr, is_nil, map)
 import Data.Maybe (..)

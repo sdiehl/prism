@@ -5,6 +5,7 @@ import Semantic.Pin (library_pin, historical_pin, library_root)
 import Common.Refusal (Refusal, attempt, or_reject, reject)
 import Data.Result (map_err)
 import Data.String (str_join)
+import Driver.Locations (located)
 import Frontend.Parser (parse_surface, parse_source_items, parse_file_items)
 import Frontend.Resolve (Search, Sources, read_sources_for)
 import Infer (infer_sources)
@@ -14,6 +15,7 @@ import Infer.Coverage (
 )
 import Driver.Configure (entry_declared, with_codec, profile_source, shape_rows)
 import Common.Content (framed)
+import Driver.Locations (located)
 import Frontend.Parser (parse_written)
 import Desugar.Stable (clear_stable)
 import Data.List (map, filter, sort_by, filter_map)
@@ -153,7 +155,7 @@ pub fn check_loaded(source, mode, save, prelude_data, deps : Sources) =
     if save && report.complete then
       { report | text = config_receipt(deps, library, raw, report.text) }
     else
-      report
+      located(mode, items, deps, report)
 
 -- | Preserve worker output framing across both inference paths.
 pub fn render_output(mode, report : Report) =

@@ -1,22 +1,13 @@
 import Prism
 import Lean.Data.Json
 
-/-
-This is the decoder for `prism dump core-json`. The Rust compiler emits tagged
-Core JSON, and this file turns it back into the Lean `Core` type so the CEK
-oracle can run exactly what the compiler built.
-
-The decoder is intentionally executable code, not proof code. It rejects Core
-features this model does not cover yet, and it keeps the pure plus effectful
-fragment honest across the Rust and Lean boundary.
--/
+/- Decode the self-hosted compiler's prism.typed-core prefix streams. The
+compiler checks types before export. The CEK erases type and row annotations,
+but we still consume their full grammar to keep term boundaries unambiguous.
+This executable translation is outside the machine proofs. -/
 namespace Prism.Json
 
 open Lean (Json)
-
-private def jStr (j : Json) (k : String) : Except String String := (j.getObjVal? k) >>= (·.getStr?)
-
-private def jOpt (j : Json) (k : String) : Option Json := (j.getObjVal? k).toOption
 
 def jBinOp : String → Except String BinOp
   | "add" => .ok .add
@@ -44,123 +35,209 @@ def jBinOp : String → Except String BinOp
   | "gef" => .ok .gef
   | s => .error s!"unknown binop {s}"
 
--- The lane tag is the Debug name of `NegLane` in `src/core/cbpv.rs`; both
--- integer lanes decode to the model's unbounded `int` negation.
 def jNegLane : String → Except String NegLane
   | "Int" => .ok .int
   | "I64" => .ok .i64
   | "Float" => .ok .float
   | s => .error s!"unknown neg lane {s}"
 
-def jStrList (j : Json) : Except String (List String) := do
-  (← j.getArr?).toList.mapM (·.getStr?)
+private abbrev Read := StateT (List Json) (Except String)
+
+private def token : Read Json := do
+  let x :: xs ← get | throw "unexpected end of Core stream"
+  set xs
+  return x
+
+private def word : Read String := do liftM (← token).getStr?
+private def count : Read Nat := do liftM (← token).getNat?
+private def flag : Read Bool := do liftM (← token).getBool?
+
+private def expect (s : String) : Read Unit := do
+  let t ← word
+  unless s == t do throw s!"expected {s}, found {t}"
+
+private def vector {α} (read : Read α) : Read (List α) := do
+  let mut xs := []
+  for _ in [:← count] do xs := (← read) :: xs
+  return xs.reverse
+
+private def many {α} (read : Read α) : Read Unit := do
+  for _ in [:← count] do discard read
+
+private def binder : Read Unit := do
+  match ← word with
+  | "Type" | "Row" => discard word
+  | t => throw s!"unknown binder {t}"
 
 mutual
+private partial def sourceTy : Read Unit := do
+  match ← word with
+  | "Unit" | "Int" | "Str" | "Bool" | "Float" | "Char" | "I64" | "U64" => pure ()
+  | "Nat" => discard count
+  | "Var" => discard word
+  | "Con" => discard word; many sourceTy
+  | "Tuple" | "UnboxedTuple" => many sourceTy
+  | "UnboxedRecord" => many (discard word *> sourceTy)
+  | "OrNull" => sourceTy
+  | "Fun" => many sourceTy; row; sourceTy
+  | "Forall" | "RowForall" => discard word; sourceTy
+  | "Row" => row
+  | "App" => sourceTy; sourceTy
+  | t => throw s!"unknown source type {t}"
 
-partial def jValue (j : Json) : Except String Value := do
-  match (← jStr j "v") with
-    | "var" => return .var (← jStr j "x")
-    -- `int`/`i64`/`u64` are the three width tags emitted by `src/core/json.rs`
-    -- (mirroring the `hash.rs` split). The model's `Value.int` is unbounded, so
-    -- all three decode to it: the value is preserved but fixed-width wraparound
-    -- is not modeled, so an overflow divergence is invisible to the differential
-    -- harness until the CEK model gains fixed-width arithmetic.
-    | "int" => return .int (← (← j.getObjVal? "n").getInt?)
-    | "i64" => return .int (← (← j.getObjVal? "n").getInt?)
-    | "u64" => return .int (← (← j.getObjVal? "n").getInt?)
-    | "float" => return .float (← (← j.getObjVal? "f").getNum?).toFloat
-    | "bool" => return .bool (← (← j.getObjVal? "b").getBool?)
-    | "unit" => return .unit
-    | "str" => return .str (← jStr j "s")
-    | "thunk" => return .thunk (← jComp (← j.getObjVal? "c"))
-    | "ctor" =>
-      return .ctor
-        (← jStr j "name")
-        (← (← j.getObjVal? "tag").getNat?)
-        (← jList jValue (← j.getObjVal? "args"))
-    | "tuple" => return .tuple (← jList jValue (← j.getObjVal? "args"))
-    | t => .error s!"unknown value tag {t}"
-
-partial def jPat (j : Json) : Except String Pat := do
-  match (← jStr j "p") with
-    | "wild" => return .wild
-    | "var" => return .var (← jStr j "x")
-    | "int" => return .int (← (← j.getObjVal? "n").getInt?)
-    | "bool" => return .bool (← (← j.getObjVal? "b").getBool?)
-    | "ctor" => return .ctor (← jStr j "name") (← jList jPat (← j.getObjVal? "args"))
-    | "tuple" => return .tuple (← jList jPat (← j.getObjVal? "args"))
-    | t => .error s!"unknown pat tag {t}"
-
-partial def jComp (j : Json) : Except String Comp := do
-  match (← jStr j "c") with
-    | "ret" => return .ret (← jValue (← j.getObjVal? "v"))
-    | "bind" => return .bind (← jComp (← j.getObjVal? "m")) (← jStr j "x") (← jComp (← j.getObjVal? "n"))
-    | "force" => return .force (← jValue (← j.getObjVal? "v"))
-    | "lam" => return .lam (← jStrList (← j.getObjVal? "xs")) (← jComp (← j.getObjVal? "body"))
-    | "app" => return .app (← jComp (← j.getObjVal? "f")) (← jList jValue (← j.getObjVal? "args"))
-    | "ite" =>
-      return .ite
-        (← jValue (← j.getObjVal? "cond"))
-        (← jComp (← j.getObjVal? "t"))
-        (← jComp (← j.getObjVal? "e"))
-    | "prim" => return .prim (← jBinOp (← jStr j "op")) (← jValue (← j.getObjVal? "a")) (← jValue (← j.getObjVal? "b"))
-    | "neg" => return .neg (← jNegLane (← jStr j "lane")) (← jValue (← j.getObjVal? "v"))
-    | "call" => return .call (← jStr j "name") (← jList jValue (← j.getObjVal? "args"))
-    | "case" => return .case (← jValue (← j.getObjVal? "scrut")) (← jArms (← j.getObjVal? "arms"))
-    | "doOp" => return .doOp (← jStr j "name") (← jList jValue (← j.getObjVal? "args"))
-    | "mask" => return .mask (← jStrList (← j.getObjVal? "ops")) (← jComp (← j.getObjVal? "body"))
-    | "handle" =>
-      let retVar := (jOpt j "retVar").bind (·.getStr?.toOption)
-      let retBody ← match jOpt j "retBody" with
-        | some b => some <$> jComp b
-        | none => pure none
-      return .handle (← jComp (← j.getObjVal? "body")) retVar retBody (← jList jHandleOp (← j.getObjVal? "ops"))
-    | "print" => return .print (← jValue (← j.getObjVal? "v"))
-    | "printf" => return .printf (← jValue (← j.getObjVal? "v"))
-    | "prints" => return .prints (← jValue (← j.getObjVal? "v"))
-    | "printNl" => return .print .unit
-    | "readInt" => return .readInt
-    | "readLine" => return .readInt
-    | "rand" => return .readInt
-    | "srand" => return .drop (← jValue (← j.getObjVal? "v"))
-    | "err" => return .err (← jValue (← j.getObjVal? "v"))
-    | "floatBuiltin" => return .floatBuiltin (← jStr j "name") (← jValue (← j.getObjVal? "v"))
-    | "strBuiltin" => return .strBuiltin (← jStr j "name") (← jList jValue (← j.getObjVal? "args"))
-    | "dup" => return .dup (← jValue (← j.getObjVal? "v"))
-    | "drop" => return .drop (← jValue (← j.getObjVal? "v"))
-    | "withReuse" =>
-      return .withReuse
-        (← jStr j "tok")
-        (← jValue (← j.getObjVal? "freed"))
-        (← jComp (← j.getObjVal? "body"))
-    | "reuse" => return .reuse (← jStr j "tok") (← jValue (← j.getObjVal? "v"))
-    | "refNew" | "refGet" | "refSet" => .error "ref cells are outside the differential fragment the model covers"
-    | t => .error s!"unknown comp tag {t}"
-
--- IO / builtins erased to the model's forms (effects are lowered away here).
-partial def jHandleOp (j : Json) : Except String HandleOp := do
-  return .mk
-    (← jStr j "name")
-    (← jStrList (← j.getObjVal? "params"))
-    (← jStr j "resume")
-    (← jComp (← j.getObjVal? "body"))
-
-partial def jArms (j : Json) : Except String (List (Pat × Comp)) := do
-  let arr ← j.getArr?
-  arr.toList.mapM fun a => do
-    return ((← jPat (← a.getObjVal? "pat")), (← jComp (← a.getObjVal? "body")))
-
-partial def jList {α : Type} (f : Json → Except String α) (j : Json) : Except String (List α) := do
-  (← j.getArr?).toList.mapM f
-
+private partial def row : Read Unit := do
+  match ← word with
+  | "Empty" => pure ()
+  | "Var" => discard word
+  | "Extend" => discard word; many sourceTy; row
+  | t => throw s!"unknown row {t}"
 end
 
-def jCoreFn (j : Json) : Except String CoreFn := do
-  return ⟨(← jStr j "name"), (← jStrList (← j.getObjVal? "params")), (← jComp (← j.getObjVal? "body"))⟩
+private def typeArg : Read Unit := do
+  match ← word with
+  | "Type" => sourceTy
+  | "Row" => row
+  | t => throw s!"unknown type argument {t}"
 
-/-- Decode a whole `prism dump core-json` program into a `Core`. -/
+mutual
+private partial def ty : Read Unit := do
+  match ← word with
+  | "Source" => sourceTy
+  | "Thunk" => ty; row
+  | "Function" => signature
+  | t => throw s!"unknown Core type {t}"
+
+private partial def signature : Read Unit := do
+  many binder
+  many ty
+  ty
+  row
+end
+
+private def binding : Read String := do
+  let x ← word
+  ty
+  expect "Identity"
+  return x
+
+private def fieldPat : Read Pat := do
+  if ← flag then return .var (← binding) else return .wild
+
+private def pattern : Read Pat := do
+  match ← word with
+  | "Wild" => return .wild
+  | "Var" => return .var (← binding)
+  | "Tuple" => return .tuple (← vector fieldPat)
+  | "Ctor" =>
+    let name ← word
+    many typeArg
+    return .ctor name (← vector fieldPat)
+  | t => throw s!"unknown pattern {t}"
+
+private def operation : Read String := do
+  let name ← word
+  many typeArg
+  return name
+
+mutual
+private partial def value : Read Value := do
+  ty
+  match ← word with
+  | "Unit" => return .unit
+  | "Str" => return .str (← word)
+  | "Tuple" => return .tuple (← vector value)
+  -- Literal widths are erased. Fixed-width arithmetic is outside this model.
+  | "Int" | "I64" | "U64" => return .int (← liftM (← token).getInt?)
+  | "Bool" => return .bool (← flag)
+  | "Var" => return .var (← operation)
+  | "Ctor" =>
+    let name ← word
+    let tag ← count
+    many typeArg
+    return .ctor name tag (← vector value)
+  | "Thunk" => return .thunk (← comp)
+  | t => throw s!"unknown value {t}"
+
+private partial def clause : Read HandleOp := do
+  return .mk (← operation) (← vector binding) (← binding) (← comp)
+
+private partial def comp : Read Comp := do
+  ty
+  row
+  match ← word with
+  | "Return" => return .ret (← value)
+  | "Bind" => return .bind (← comp) (← binding) (← comp)
+  | "Force" => return .force (← value)
+  | "Lam" => return .lam (← vector binding) (← comp)
+  | "App" =>
+    let callee ← comp
+    many typeArg
+    return .app callee (← vector value)
+  | "If" => return .ite (← value) (← comp) (← comp)
+  | "Case" => return .case (← value) (← vector (do return (← pattern, ← comp)))
+  | "Call" => return .call (← operation) (← vector value)
+  | "Do" => return .doOp (← operation) (← vector value)
+  | "Mask" => return .mask (← vector word) (← comp)
+  | "Handle" =>
+    let body ← comp
+    let x ← if ← flag then some <$> binding else pure none
+    let ret ← if ← flag then some <$> comp else pure none
+    if ← flag then throw "finally is outside the CEK fragment"
+    let ops ← vector clause
+    -- Forwarded operations have no clause. CEK searches the outer handlers.
+    many (discard word *> discard word *> many sourceTy)
+    return .handle body x ret ops
+  | "Prim" => return .prim (← liftM (jBinOp (← word).toLower)) (← value) (← value)
+  | "Neg" => return .neg (← liftM (jNegLane (← word))) (← value)
+  | "StrBuiltin" =>
+    let name ← operation
+    let args ← vector value
+    match name, args with
+    | "ParseFloat", [.str s] =>
+      let n ← liftM (Lean.Json.parse s >>= (·.getNum?))
+      return .ret (.float n.toFloat)
+    | "ShowInt", _ | "ShowFloat", _ | "ShowU64", _ | "ShowI64", _ | "Concat", _ =>
+      return .err (.str name)
+    | _, _ => throw s!"unsupported builtin {name}"
+  | "Io" =>
+    -- The native wrapper prints the observed value. Reaching its display
+    -- primitives from the computation under test must fail, never return Unit.
+    let name ← word
+    many value
+    return .err (.str name)
+  | t => throw s!"unsupported computation {t}"
+end
+
+private def definition : Read CoreFn := do
+  let name ← word
+  let params ← vector binding
+  let body ← comp
+  signature
+  unless (← count) == 0 do throw "unexpected function metadata"
+  return ⟨name, params, body⟩
+
+private def declarations (version : Nat) : Read Unit := do
+  let param := if version == 4 then binder else discard word
+  many (discard word *> many param *> many (discard word *> many sourceTy))
+  if version >= 3 then
+    many (discard word *> discard word *> many word *> many param *> many sourceTy *> sourceTy)
+
+private def decode {α} (read : Read α) (j : Json) : Except String α := do
+  let (result, rest) ← read.run (← j.getArr?).toList
+  unless rest.isEmpty do throw "trailing Core tokens"
+  return result
+
 def coreOfJson (src : String) : Except String Core := do
-  let j ← Json.parse src
-  return ⟨(← (← (← j.getObjVal? "fns").getArr?).toList.mapM jCoreFn)⟩
+  let j ← Lean.Json.parse src
+  let version ← match ← (← j.getObjVal? "schema").getStr? with
+    | "prism.typed-core/1" => pure 1
+    | "prism.typed-core/2" => pure 2
+    | "prism.typed-core/3" => pure 3
+    | "prism.typed-core/4" => pure 4
+    | s => throw s!"unknown Core schema {s}"
+  if version > 1 then decode (declarations version) (← j.getObjVal? "declarations")
+  let fs ← (← (← j.getObjVal? "functions").getArr?).toList.mapM fun f => do
+    decode definition (← f.getObjVal? "tokens")
+  return ⟨fs⟩
 
 end Prism.Json

@@ -1,0 +1,422 @@
+-- | Rewrite declaration tiles against one immutable generation. Resolve every
+-- target before checking the combined program, so mutually dependent edits
+-- do not have to typecheck individually.
+import Store.Tree (
+  project_index, Review, ledger_of, verified_files, object, external_inputs,
+  write_member, write_member_bytes, project_tree, parsed
+)
+import Refactor.Apply (load_bindings, apply_plan)
+import Refactor.Bindings (
+  token, subject, key, describe_all, bind_all, deserialize, serialize
+)
+import Store.Index (store_text)
+import Store.Native (core_subjects)
+import Semantic.Graph (Subject)
+import Semantic.Patch (
+  project_proposal, project_edits, refactor_proposal, structural_plan,
+  DefinitionEdit, SourceEdit
+)
+import Semantic.Project (projection_scheme, project_snapshot, projection_row)
+import Common.Content (digest)
+import Common.Refusal (reject, attempt)
+import Data.Map (map_from_list, map_lookup, map_size)
+import Data.List (map, concat_map, filter, is_nil, filter_map, zip)
+import Data.Foldable (length)
+import Data.String (str_join, split, starts_with)
+import Driver.Source (with_target)
+import Driver.Request (IndexOutput)
+import Driver.Worker (artifact_within)
+import Store.Delta (classify)
+import Store.GraphBuild (TargetBuild, with_cache, check_graph)
+import Tool.Host (utility, search_tool)
+import Path (path, path_str, parent, file_name)
+
+let tab = 9
+
+let newline = 10
+
+-- | Only declarations owned by a projected module can be edited.
+pub type Revision = Revision {
+  dir: String,
+  store: String,
+  id: String,
+  ledger: String,
+  linked: List((Subject, String)),
+  root: String,
+  projection: String,
+  rows: List(String),
+  subjects: Map(String, (String, String))
+}
+
+fn lines(text) = filter(\(s) -> s /= "", split(newline, text))
+
+-- | Relink before trusting any subject or imported edge.
+pub fn revision(dir : String) =
+  let (root, projection, core, files) = project_index(dir)
+  let Ok(p) = path(dir) else reject("invalid generation path")
+  let Some(base) = parent(p) else reject("missing store directory")
+  let stamp = store_text("{dir}/index/canonical")
+  let _ :: rows = lines(files) else reject("missing projection")
+  let linked = core_subjects(core)
+  let subjects = map_from_list(map(\((s, h)) -> (s.key, (h, s.body)), linked))
+  Revision {
+    dir = dir,
+    store = path_str(base),
+    id = digest(stamp),
+    ledger = ledger_of(stamp),
+    linked = linked,
+    root = root,
+    projection = projection,
+    rows = rows,
+    subjects = subjects
+  }
+
+fn resolve(r : Revision, key : String) =
+  let Some((address, body)) = map_lookup(key, r.subjects)
+  else
+    reject("unknown Core subject {key}")
+  let _body = object(r.dir, body)
+  address
+
+-- | Generate a sealed edit. The generation pin includes source spelling.
+pub fn propose(dir, name : String, replacement) =
+  attempt() fn
+    let r = revision(dir)
+    let key =
+      if starts_with("def ", name) then
+        name
+      else
+        "def {name}"
+    project_proposal(r.id, key, resolve(r, key), store_text(replacement))
+
+type Change = Change { key: String, local: String, text: String }
+
+fn definition_change(r : Revision, edit) =
+  match edit of
+    DefinitionEdit(key, h, local, text) =>
+      if resolve(r, key) /= h then
+        reject("stale Core address for {key}")
+      Some(Change { key = key, local = local, text = text })
+    SourceEdit(_, _, _) => None
+
+fn edit_key(edit) =
+  match edit of
+    DefinitionEdit(key, _, _, _) => key
+    SourceEdit(file, _, _) => "file {file}"
+
+fn target(owner : String, label : String, edit : Change) =
+  let name = edit.local
+  label == "def {name}"
+    && (if owner == "" then edit.key == label else edit.key == "def {owner}.{name}" || edit.key == "def {owner}@{name}")
+
+fn tile(dir, owner, edits, row) =
+  let [label, h] = split(tab, row) else reject("invalid declaration tile")
+  let old = object(dir, h)
+  match filter(\(edit) -> target(owner, label, edit), edits) of
+    [] => (old, row, [])
+    [edit] =>
+      if old == edit.text then
+        reject("unchanged replacement for {edit.key}")
+      (edit.text, "{label}\t{digest(edit.text)}", [edit.key])
+    _ => reject("ambiguous graph edit")
+
+-- | An in-memory file, including its proposed declaration table.
+pub type Member = Member {
+  file: String,
+  text: String,
+  row: String,
+  edited: List(String),
+  entry: Bool
+}
+
+fn member(dir, edits, row) =
+  match split(tab, row) of
+    [kind, file, owner, table] if kind == "file" =>
+      let parts =
+        map(\(item) -> tile(dir, owner, edits, item), lines(object(dir, table)))
+      let text = str_join("", map(\((s, _, _)) -> s, parts))
+      let index = str_join("", map(\((_, line, _)) -> "{line}\n", parts))
+      let updated = "file\t{file}\t{owner}\t{digest(index)}"
+      Member {
+        file = file,
+        text = text,
+        row = updated,
+        edited = concat_map(\((_, _, xs)) -> xs, parts),
+        entry = owner == ""
+      }
+    [kind, file, h] if kind == "carried" =>
+      Member {
+        file = file,
+        text = object(dir, h),
+        row = row,
+        edited = [],
+        entry = false
+      }
+    _ => reject("invalid project member")
+
+-- | Reconstruct without consulting the working tree.
+pub fn members(r : Revision) = map(\(row) -> member(r.dir, [], row), r.rows)
+
+-- | A diff saved from this checkout may already be present in the working
+-- file. Any third version needs an explicit resolution before publication.
+pub fn check_source(file : String, before, after) =
+  if not(file_exists(file)) then
+    reject("missing working source {file}")
+  let live = store_text(file)
+  if live /= before && live /= after then
+    reject("working source conflict in {file}")
+  ()
+
+fn apply_source(edits, m : Member) =
+  let changes = filter_map(
+      \(e) -> match e of { SourceEdit(file, h, raw) if file == m.file => Some((h, raw)), _ => None },
+      edits,
+    )
+  match changes of
+    [] => m
+    [(h, raw)] =>
+      if not(is_nil(m.edited)) then
+        reject("overlapping source and definition edits in {m.file}")
+      let [kind, _, owner, _] = split(tab, m.row)
+      else
+        reject("expected a source module")
+      if kind /= "file" || h /= digest(m.text) || raw == m.text then
+        reject("source conflict in {m.file}")
+      check_source(m.file, m.text, raw)
+      let updated = projection_row(parsed(owner, m.file, raw))
+      { m | row = updated, text = raw, edited = ["file {m.file}"] }
+    _ => reject("duplicate source edit in {m.file}")
+
+fn module_of(m : Member) =
+  match split(tab, m.row) of
+    [kind, file, owner, _] if kind == "file" =>
+      Some(parsed(owner, file, m.text))
+    _ => None
+
+-- | Associate each linked subject with the binding that owns it. A
+-- generation before the first edit derives its ids from the same seed.
+pub fn subject_ids(dir) =
+  let r = revision(dir)
+  let units = filter_map(module_of, members(r))
+  let bindings = load_bindings(units, r.ledger, r.id)
+  map_from_list(map(\(b) -> (subject_name(r, b), token(b)), bindings))
+
+fn subject_name(r : Revision, b) =
+  match map_lookup(subject(b), r.subjects) of
+    Some(_) => subject(b)
+    None => key(b)
+
+-- | Inspect the immutable source namespace without reading the checkout.
+pub fn list_bindings(dir) =
+  attempt() fn
+    let r = revision(dir)
+    let units = filter_map(module_of, members(r))
+    describe_all(r.subjects, load_bindings(units, r.ledger, r.id))
+
+-- | Review and replay use the exact same ordered plan.
+pub fn refactor(dir, file) =
+  attempt() fn
+    let r = revision(dir)
+    refactor_proposal(r.id, store_text(file))
+
+fn projected(index, m : Member) =
+  match map_lookup(m.file, index) of
+    Some(u) =>
+      let row = projection_row(u)
+      { m | text = u.raw, row = row }
+    None => m
+
+fn prepare(r : Revision, inputs) =
+  match structural_plan(r.id, inputs) of
+    Some(rows) =>
+      let files = members(r)
+      let units = filter_map(module_of, files)
+      let (updated, ledger, checks) =
+        apply_plan(units, r.ledger, r.id, r.subjects, rows)
+      let index = map_from_list(map(\(u) -> (u.file, u), updated))
+      (map(\(m) -> projected(index, m), files), ledger, checks)
+    None =>
+      let files = ordinary(r, inputs)
+      let ledger =
+        if r.ledger == "" then
+          ""
+        else
+          serialize(
+              bind_all(
+                  filter_map(module_of, files),
+                  deserialize(r.ledger),
+                  r.id,
+                ),
+            )
+      (files, ledger, [])
+
+fn ordinary(r : Revision, inputs) =
+  let edits = concat_map(\(line) -> project_edits(r.id, line), inputs)
+  let keys = map(\(edit) -> (edit_key(edit), ()), edits)
+  if is_nil(keys) || map_size(map_from_list(keys)) /= length(keys) then
+    reject("empty or duplicate graph edit")
+  let defs = filter_map(\(e) -> definition_change(r, e), edits)
+  let files =
+    map(\(row) -> apply_source(edits, member(r.dir, defs, row)), r.rows)
+  let applied =
+    map(\(key) -> (key, ()), concat_map(\(m : Member) -> m.edited, files))
+  if (length(applied) /= length(keys)
+      || map_size(map_from_list(applied)) /= length(keys)) then
+    reject("replacement must name one owned declaration per edit")
+  files
+
+fn changed_unit(dir, pair : (String, Member)) =
+  let (row, m) = pair
+  let current = m.row
+  if row == current then
+    None
+  else
+    let Some(after) = module_of(m) else reject("edited a carried file")
+    let Some(before) = module_of(member(dir, [], row))
+    else
+      reject("expected source")
+    Some((before, after))
+
+fn plan(r : Revision, file, work, expected) =
+  let (files, ledger, checks) =
+    if file == "" then
+      (members(r), r.ledger, [])
+    else
+      prepare(r, lines(store_text(file)))
+  let [entry] = filter(\(m : Member) -> m.entry, files)
+  else
+    reject("expected one project entry")
+  let changed = filter_map(\(p) -> changed_unit(r.dir, p), zip(r.rows, files))
+  let delta = classify(changed)
+  let external = external_inputs(r.dir, ".")
+  let _copied = map(
+      \(name) -> write_member_bytes(work, name, read_file_bytes(name)),
+      external,
+    )
+  let _written = map(\(m : Member) -> write_member(work, m.file, m.text), files)
+  let projection = digest(
+      concat(
+          str_join(
+              "\n",
+              projection_scheme :: map(\(m : Member) -> m.row, files),
+            ),
+          "\n",
+        ),
+    )
+  let _changed =
+    if file /= "" && projection == r.projection then
+      reject("unchanged source projection")
+  (
+      "{work}/{entry.file}",
+      delta,
+      Review {
+        projection = projection,
+        reviewed = expected,
+        ledger = ledger,
+        preserved = checks
+      },
+    )
+
+-- | Stage a checked generation without invoking the backend.
+pub fn stage(dir, file, expected) = run_edit(dir, file, expected, "")
+
+-- | The empty edit path is reserved for priming an exact known generation.
+pub fn graph_build(dir, file, out) =
+  if out == "" then
+    Err("missing executable path")
+  else
+    run_edit(dir, file, "", out)
+
+fn run_edit(dir, file, reviewed, out) =
+  let r = attempt(\() -> revision(dir))?
+  let expected =
+    if file == "" then
+      r.id
+    else
+      reviewed
+  with_cache(r.store) fn(work, cache)
+    let (entry, delta, review) = attempt(\() -> plan(r, file, work, expected))?
+    let ready =
+      if file_exists("vendor") then
+        let cp = search_tool("cp")?
+        utility(cp, ["-R", "vendor", work])?
+        Ok(())
+      else
+        Ok(())
+    ready?
+    check_graph(
+        TargetBuild {
+          store = r.store,
+          origin = r.dir,
+          delta = delta,
+          base = r.id,
+          linked = r.linked,
+          cache = cache,
+          output = out
+        },
+        entry,
+        review,
+      )
+
+-- | Verify that this generation is the reviewed sibling, never a path
+-- borrowed from a different store.
+pub fn transition(dir, candidate) =
+  let before = revision(dir)
+  let after = revision(candidate)
+  if before.store /= after.store || before.id == after.id then
+    reject("expected a distinct candidate in the same store")
+  let Ok(p) = path(candidate) else reject("invalid generation path")
+  if file_name(p) /= Some(after.id) then
+    reject("expected a content-addressed candidate directory")
+  (before, after)
+
+-- | Rejudge the complete transaction. The host compares and swaps HEAD
+-- under its writer lock only after the immutable generation is durable.
+pub fn publish(dir, plan_file, candidate) =
+  let (before, after) = attempt(\() -> transition(dir, candidate))?
+  let report = stage(dir, plan_file, after.id)?
+  advance(before, after)?
+  Ok(report)
+
+fn advance(before : Revision, after : Revision) =
+  utility("{getenv("PRISM_HOME")}/bin/store-host", [
+      "advance",
+      before.store,
+      before.id,
+      after.id,
+    ])
+
+-- | Only the recorded parent may be restored. Recheck both generation
+-- paths and the complete previous tree before swapping the durable head.
+pub fn rollback(current, previous) =
+  let pair =
+    attempt() fn
+      let (prior, now) = transition(previous, current)
+      let _reverse = transition(current, previous)
+      if store_text("{now.store}/HEAD") /= "{prior.id} {now.id}\n" then
+        reject("not the current head and its predecessor")
+      let _files = verified_files(previous, ".")
+      (now, prior)
+  let (now, prior) = pair?
+  advance(now, prior)?
+  Ok("generation\t{previous}")
+
+-- | Recompute both identities from an independent source tree. Do not
+-- write a generation or consult the working project's source files.
+pub fn reimport(r : Revision, entry) =
+  with_target(entry) fn(worker, lib, source, roots)
+    let core = artifact_within(worker, IndexOutput(false), source, lib, roots)?
+    let tree = project_tree(source, read_file(source), roots)?
+    attempt() fn
+      let s = project_snapshot(
+          core,
+          tree.lock,
+          tree.units,
+          tree.carried,
+          tree.external,
+        )
+      if s.projection /= r.projection then
+        reject("Git source projection differs from generation")
+      if s.root /= r.root then
+        reject("Git semantic root differs from generation")
+      ()

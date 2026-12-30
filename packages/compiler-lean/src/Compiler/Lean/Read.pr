@@ -1,0 +1,567 @@
+-- | Decode only selected function bodies. Other functions, including a
+-- program's IO entry point, may be outside the fragment.
+import Compiler.Lean.Model (
+  Ty, Scalar, Param, Named, Product, Comparator, Layout, Local, Wild, Whole,
+  Split, Unpack, Expr, Ref, Number, Truth, UnitLit, Pack, Construct, Invoke,
+  Compare, Binary, Negative, Bind, Choose, Inspect, Definition, Refusal, reject
+)
+import Compiler.Lean.Handlers (
+  Action, Value, Sequence, Branch, Request, Install, Lambda, Apply, Call,
+  eliminate
+)
+import Data.String (starts_with)
+import Control.State (State, get, put, eval_state)
+import Data.List (map)
+import Data.Foldable (length, elem)
+import Data.Set (set_size, set_from_list)
+import Json (Json, JStr, JInt, JBool, JArr, JObj, decode)
+
+-- | Index function tokens without interpreting unrelated bodies.
+-- JSON token streams have no Eq or Show instances.
+-- lint: allow(L0203)
+pub type Document = Document {
+  layouts: List(Layout),
+  operations: List((String, String)),
+  entries: List((String, List(Json)))
+}
+
+fn token() : Json ! {State(List(Json)), Refusal} =
+  match get() of
+    x :: xs =>
+      put(xs)
+      x
+    [] => reject("unexpected end of Core tokens")
+
+fn word() =
+  let JStr(s) = token() else reject("expected a Core name")
+  s
+
+fn integer() =
+  let JInt(n) = token() else reject("expected integer")
+  n
+
+fn count() =
+  let n = integer()
+  if n < 0 then
+    reject("negative vector size")
+  n
+
+fn expect(s) =
+  let actual = word()
+  if actual /= s then
+    reject("expected {s}, found {actual}")
+
+fn many(
+  n : Int,
+  read : () -> a ! {State(List(Json)), Refusal}
+) : List(a) ! {State(List(Json)), Refusal} =
+  if n == 0 then
+    Nil
+  else
+    Cons(read(), many(n - 1, read))
+
+fn vector(read) = many(count(), read)
+
+fn finish() : Unit ! {State(List(Json)), Refusal} =
+  match get() of
+    [] => ()
+    _ => reject("trailing Core tokens")
+
+-- A layout or operation unrelated to the selected roots can mention
+-- unsupported types. Consume its complete shape and defer the refusal.
+fn skip_row() : Unit ! {State(List(Json)), Refusal} =
+  match word() of
+    k if k == "Empty" => ()
+    k if k == "Var" =>
+      word()
+      ()
+    k if k == "Extend" =>
+      word()
+      vector(source)
+      skip_row()
+    k => reject("unknown row {k}")
+
+fn source() : Ty ! {State(List(Json)), Refusal} =
+  match word() of
+    k if k == "Var" => Param(word())
+    k if k == "Con" => Named(word(), vector(source))
+    k if k == "Tuple" => Product(vector(source))
+    k if elem(k, ["Int", "Unit", "Bool", "Str", "Float", "I64", "U64", "Char"]) =>
+      Scalar(k)
+    k if k == "Nat" =>
+      count()
+      Scalar(k)
+    k if k == "Fun" =>
+      vector(source)
+      skip_row()
+      source()
+      Scalar(k)
+    k if k == "Row" =>
+      skip_row()
+      Scalar(k)
+    k if k == "Forall" || k == "RowForall" =>
+      word()
+      source()
+      Scalar(k)
+    k if k == "UnboxedTuple" =>
+      vector(source)
+      Scalar(k)
+    k if k == "UnboxedRecord" =>
+      vector(\() -> (word(), source()))
+      Scalar(k)
+    k if k == "OrNull" || k == "App" =>
+      source()
+      if k == "App" then
+        source()
+        ()
+      Scalar(k)
+    k => reject("unknown source type {k}")
+
+fn require_pure(t : Ty) : Unit ! {Refusal} =
+  match t of
+    Scalar(k) =>
+      if not(elem(k, ["Int", "Unit", "Bool"])) then
+        reject("unsupported type {k} in pure extraction")
+    Comparator(_, _) => reject("nested comparator")
+    Param(_) => ()
+    Named(_, ts) | Product(ts) =>
+      map(require_pure, ts)
+      ()
+
+fn supported_source() =
+  let t = source()
+  require_pure(t)
+  t
+
+-- A dictionary slot is a thunk of a closed binary comparison signature.
+-- Only translate an explicit parameter application, never a hidden lambda.
+fn comparison() : Ty ! {State(List(Json)), Refusal} =
+  expect("Function")
+  if count() /= 0 then
+    reject("higher-order polymorphic comparator")
+  let [a, b] = vector(\() -> let _ = expect("Source") in supported_source())
+  else
+    reject("higher-order parameter is not a binary comparator")
+  expect("Source")
+  let result = supported_source()
+  if a /= b || not(elem(result, [Scalar("Int"), Scalar("Bool")])) then
+    reject("higher-order parameter is not a comparator")
+  empty_row()
+  Comparator(a, result)
+
+fn ty() : Ty ! {State(List(Json)), Refusal} =
+  let head = word()
+  if head == "Thunk" then
+    let t = comparison()
+    empty_row()
+    t
+  elif head == "Source" then
+    supported_source()
+  else
+    reject("higher-order or unknown Core type {head}")
+
+fn param() =
+  expect("Type")
+  word()
+
+fn type_arg() =
+  expect("Type")
+  supported_source()
+
+fn empty_row() =
+  match word() of
+    tag if tag == "Empty" => ()
+    tag if tag == "Extend" =>
+      reject("effect {word()} is outside the pure fragment")
+    r => reject("unsupported effect row {r}")
+
+fn local() =
+  let x = Local { key = word(), ty = ty() }
+  expect("Identity")
+  x
+
+fn optional_local() =
+  let JBool(present) = token() else reject("expected field flag")
+  if present then
+    Some(local())
+  else
+    None
+
+fn read_pattern() =
+  match word() of
+    tag if tag == "Wild" => Wild
+    tag if tag == "Var" => Whole(local())
+    tag if tag == "Tuple" => Split(vector(optional_local))
+    tag if tag == "Ctor" =>
+      let name = word()
+      vector(type_arg)
+      Unpack(name, vector(optional_local))
+    p => reject("unsupported pattern {p}")
+
+fn value() : Expr ! {State(List(Json)), Refusal} = atom(ty())
+
+fn atom(t : Ty) : Expr ! {State(List(Json)), Refusal} =
+  match word() of
+    tag if tag == "Var" =>
+      let x = word()
+      if count() /= 0 then
+        reject("higher-order variable")
+      Ref(x)
+    tag if tag == "Int" => Number(integer())
+    tag if tag == "Unit" => UnitLit
+    tag if tag == "Bool" =>
+      let JBool(b) = token() else reject("expected boolean")
+      Truth(b)
+    tag if tag == "Tuple" => Pack(vector(value))
+    tag if tag == "Ctor" =>
+      let Named(owner, _) = t else reject("expected constructor type")
+      Construct(owner, word(), count(), vector(type_arg), vector(value))
+    v => reject("unsupported value {v}")
+
+fn computation() : (Ty, Expr) ! {State(List(Json)), Refusal} =
+  let t = ty()
+  empty_row()
+  let body =
+    match word() of
+      tag if tag == "Return" => value()
+      tag if tag == "Bind" =>
+        let (rhs_ty, rhs) = computation()
+        let x = local()
+        if rhs_ty /= x.ty then
+          reject("binding type mismatch")
+        Bind(x, rhs, snd(computation()))
+      tag if tag == "If" =>
+        Choose(value(), snd(computation()), snd(computation()))
+      tag if tag == "Case" =>
+        let st = ty()
+        Inspect(
+            st,
+            atom(st),
+            vector(\() -> (read_pattern(), snd(computation()))),
+          )
+      tag if tag == "App" =>
+        let signature = comparison()
+        empty_row()
+        expect("Force")
+        if ty() /= signature then
+          reject("inconsistent comparator signature")
+        expect("Var")
+        let key = word()
+        if count() /= 0 || count() /= 0 then
+          reject("polymorphic comparator application")
+        let [a, b] = vector(value) else reject("comparator needs two arguments")
+        Compare(Ref(key), a, b)
+      tag if tag == "Call" => Invoke(word(), vector(type_arg), vector(value))
+      tag if tag == "Prim" => Binary(word(), value(), value())
+      tag if tag == "Neg" =>
+        expect("Int")
+        Negative(value())
+      k => reject("unsupported computation {k}")
+  (t, body)
+
+-- Only closed State and Fail rows and the compiler's private state cells
+-- can be interpreted. The function itself must still have an empty row.
+fn handler_row() : Unit ! {State(List(Json)), Refusal} =
+  match word() of
+    k if k == "Empty" => ()
+    k if k == "Extend" =>
+      let label = word()
+      let ts = vector(supported_source)
+      if (not(
+            label == "Fail" && ts == []
+              || (label == "Control.State.State" || starts_with("Var@", label))
+                && length(ts) == 1,
+          )) then
+        reject("unsupported handler effect {label}")
+      handler_row()
+    _ => reject("open handler row")
+
+fn unary() : Unit ! {State(List(Json)), Refusal} =
+  expect("Function")
+  if count() /= 0 || count() /= 1 then
+    reject("expected a monomorphic unary continuation")
+  expect("Source")
+  supported_source()
+  handler_type()
+  handler_row()
+
+fn handler_type() : Option(Ty) ! {State(List(Json)), Refusal} =
+  match word() of
+    k if k == "Source" => Some(supported_source())
+    k if k == "Thunk" =>
+      unary()
+      empty_row()
+      None
+    _ => reject("unsupported handler type")
+
+fn handler_local() =
+  let key = word()
+  let t = handler_type()
+  expect("Identity")
+  (key, t)
+
+fn operation(doc : Document) =
+  let op = word()
+  let [_t] = vector(type_arg) else reject("unexpected handler type arguments")
+  let Some(label) = assoc_get(doc.operations, op)
+  else
+    reject("undeclared operation {op}")
+  let allowed =
+    match op of
+      k if k == "fail" => label == "Fail"
+      k if elem(k, ["Control.State.get", "Control.State.put"]) =>
+        label == "Control.State.State"
+      k if starts_with("get@", k) || starts_with("set@", k) =>
+        starts_with("Var@", label)
+      _ => false
+  if not(allowed) then
+    reject("unsupported handler operation {op} for {label}")
+  op
+
+fn flag() =
+  let JBool(b) = token() else reject("expected handler flag")
+  b
+
+fn arm(doc) =
+  let name = operation(doc)
+  let params = vector(local)
+  let (resume, None) = handler_local() else reject("expected a resume function")
+  (name, map(\(p) -> p.key, params), resume, snd(action(doc)))
+
+fn install(doc) =
+  let body = snd(action(doc))
+  if not(flag()) then
+    reject("missing handler return binder")
+  let x = local()
+  if not(flag()) then
+    reject("missing handler return clause")
+  let ret = snd(action(doc))
+  if flag() then
+    reject("handler cleanup is unsupported")
+  let arms = vector(\() -> arm(doc))
+  let names =
+    map(\(a) -> let (key, _, _, _) = a in key, arms)
+  if set_size(set_from_list(names)) /= length(names) then
+    reject("duplicate handler arm")
+  if count() /= 0 then
+    reject("handler forwarding is unsupported")
+  Install(body, x.key, ret, arms)
+
+fn function_ref() =
+  let None = handler_type() else reject("expected a local function")
+  expect("Var")
+  let name = word()
+  if count() /= 0 then
+    reject("polymorphic handler function")
+  name
+
+fn returned(doc) =
+  match handler_type() of
+    Some(t) => Value(atom(t))
+    None =>
+      match word() of
+        k if k == "Var" =>
+          let x = word()
+          if count() /= 0 then
+            reject("polymorphic handler variable")
+          Value(Ref(x))
+        k if k == "Thunk" =>
+          unary()
+          empty_row()
+          expect("Lam")
+          let [x] = vector(local) else reject("expected unary state thread")
+          Lambda(x.key, snd(action(doc)))
+        _ => reject("unsupported handler closure")
+
+fn action(doc) : (Option(Ty), Action) ! {State(List(Json)), Refusal} =
+  let t = handler_type()
+  handler_row()
+  let body =
+    match word() of
+      k if k == "Return" => returned(doc)
+      k if k == "Handle" => install(doc)
+      k if k == "Call" =>
+        let name = word()
+        if count() /= 0 then
+          reject("polymorphic handler call to {name}")
+        Call(name, vector(value))
+      k if k == "Do" => Request(operation(doc), vector(value))
+      k if k == "If" => Branch(value(), snd(action(doc)), snd(action(doc)))
+      k if k == "Bind" =>
+        let (rhs, a) = action(doc)
+        let (x, ty_x) = handler_local()
+        if rhs /= ty_x then
+          reject("handler binding type mismatch")
+        Sequence(a, x, ty_x, snd(action(doc)))
+      k if k == "Prim" =>
+        let op = word()
+        if (not(elem(op, [
+              "Add",
+              "Sub",
+              "Mul",
+              "Eq",
+              "Ne",
+              "And",
+              "Or",
+              "Lt",
+              "Gt",
+              "Le",
+              "Ge",
+            ]))) then
+          reject("unsafe handler primitive {op}")
+        Value(Binary(op, value(), value()))
+      k if k == "Neg" =>
+        expect("Int")
+        Value(Negative(value()))
+      k if k == "App" =>
+        unary()
+        empty_row()
+        expect("Force")
+        let f = function_ref()
+        if count() /= 0 then
+          reject("polymorphic resumption")
+        let [x] = vector(value) else reject("expected one resumption value")
+        Apply(f, x)
+      k => reject("unsupported handler computation {k}")
+  (t, body)
+
+fn helper(doc) =
+  let xs = vector(local)
+  let (Some(result), body) = action(doc)
+  else
+    reject("handler helper must return data")
+  if count() /= 0 then
+    reject("polymorphic handler helper")
+  let inputs = vector(ty)
+  let output = ty()
+  handler_row()
+  if inputs /= map(\(x) -> x.ty, xs) || output /= result then
+    reject("handler signature mismatch")
+  if count() /= 0 then
+    reject("unsupported handler metadata")
+  finish()
+  (map(\(x) -> x.key, xs), body)
+
+fn resolve_helper(doc : Document, name : String) =
+  let Some(ts) = assoc_get(doc.entries, name)
+  else
+    reject("missing handler helper {name}")
+  eval_state(ts, \() -> helper(doc))
+
+fn has_handler(tokens : List(Json)) : Bool =
+  match tokens of
+    JStr(a) :: JStr(b) :: rest if a == "Empty" && b == "Handle" => true
+    _ :: rest => has_handler(rest)
+    [] => false
+
+fn function_body(doc, xs) =
+  if has_handler(get()) then
+    let (Some(t), body) = action(doc) else reject("handler must return data")
+    (t, eliminate(xs, body, \(name) -> resolve_helper(doc, name)))
+  else
+    computation()
+
+fn definition(doc, name) =
+  let xs = vector(local)
+  let (result, body) = function_body(doc, xs)
+  let vs = vector(param)
+  let inputs = vector(ty)
+  let output = ty()
+  empty_row()
+  if inputs /= map(\(x) -> x.ty, xs) || output /= result then
+    reject("signature disagrees with body")
+  if count() /= 0 then
+    reject("unsupported function metadata")
+  finish()
+  Definition {
+    name = name,
+    variables = vs,
+    params = xs,
+    result = result,
+    body = body
+  }
+
+-- | Decode the named function and check its trailing signature.
+pub fn read_function(doc : Document, name : String) : Definition ! {Refusal} =
+  let Some(ts) = assoc_get(doc.entries, name) else reject("missing definition")
+  eval_state(ts, \() -> definition(doc, name))
+
+fn declared_param(kinded) =
+  if kinded then
+    let k = word()
+    if k /= "Row" && k /= "Type" then
+      reject("unknown parameter kind {k}")
+    (k, word())
+  else
+    ("Type", word())
+
+fn layout(kinded) =
+  let name = word()
+  let vs = vector(\() -> declared_param(kinded))
+  let cs = vector(\() -> (word(), vector(source)))
+  Layout {
+    name = name,
+    variables = map(snd, vs),
+    rows = elem("Row", map(fst, vs)),
+    variants = cs
+  }
+
+let with_data = 2
+
+let with_operations = 3
+
+let with_kinds = 4
+
+fn declarations(version) =
+  let ds = vector(\() -> layout(version == with_kinds))
+  let operations =
+    if version >= with_operations then
+      vector() fn
+        let key = word()
+        let label = word()
+        vector(word)
+        vector(\() -> declared_param(version == with_kinds))
+        vector(source)
+        source()
+        (key, label)
+    else
+      []
+  finish()
+  (ds, operations)
+
+fn field(j, key) =
+  let JObj(xs) = j else reject("expected Core object")
+  let Some(v) = assoc_get(xs, key) else reject("missing field {key}")
+  v
+
+fn entry(j) =
+  let JArr(JStr(name) :: ts) = field(j, "tokens")
+  else
+    reject("expected function token stream")
+  (name, ts)
+
+-- | Read the schema and declaration table from an exported module.
+pub fn document(text : String) : Document ! {Refusal} =
+  let Ok(j) = decode(text) else reject("invalid Core JSON")
+  let version =
+    match field(j, "schema") of
+      JStr(tag) if tag == "prism.typed-core/1" => 1
+      JStr(tag) if tag == "prism.typed-core/2" => with_data
+      JStr(tag) if tag == "prism.typed-core/3" => with_operations
+      JStr(tag) if tag == "prism.typed-core/4" => with_kinds
+      _ => reject("unknown typed Core schema")
+  let (ds, operations) =
+    if version == 1 then
+      ([], [])
+    else
+      let JArr(ts) = field(j, "declarations")
+      else
+        reject("expected declarations")
+      eval_state(ts, \() -> declarations(version))
+  let JArr(fs) = field(j, "functions") else reject("expected functions")
+  let entries = map(entry, fs)
+  if set_size(set_from_list(map(fst, entries))) /= length(fs) then
+    reject("duplicate function")
+  if set_size(set_from_list(map(\(d) -> d.name, ds))) /= length(ds) then
+    reject("duplicate datatype")
+  Document { layouts = ds, entries = entries, operations = operations }

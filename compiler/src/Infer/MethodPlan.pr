@@ -1,0 +1,104 @@
+-- | Find inherited and specialized class methods required by a project.
+
+import Data.Set (set_member, set_insert)
+import Data.Foldable (any, elem)
+import Data.List (..)
+import Syntax.Ast (..)
+import Solve (..)
+
+-- | Recognize standard method implementations.
+pub fn standard_method(item : Item) =
+  match item of
+    IInstance { head = h, cls = c, .. } => standard_instance(h, c)
+    _ => false
+
+-- The prelude classes whose parameter stands for a type constructor.
+-- | Collect class definitions used for constructor dispatch.
+pub fn constructor_classes(prelude : List(Item)) : List(String) =
+  concat_map(
+      \(i) -> match i of { IClass { name = n, param = p, methods = ms, .. } if any(\(m : Method) -> applies(p, m.ty), ms) => [n], _ => [] },
+      prelude,
+    )
+
+fn applies(param : String, t : Ty) : Bool =
+  match t of
+    TyApp(n, ts) => n == param || any(\(x) -> applies(param, x), ts)
+    TyCon(_, ts) | TyTuple(ts) => any(\(x) -> applies(param, x), ts)
+    TyFun(args, _, ret) => any(\(x) -> applies(param, x), Cons(ret, args))
+    _ => false
+
+-- An instance of such a class is linked when the program calls one of
+-- its methods by name.
+-- | Find methods lifted through constructor instances.
+pub fn lifted_method(
+  classes : List(String),
+  called : Map(String, Unit),
+  item : Item
+) : Bool =
+  match item of
+    IInstance { cls = c, decls = ds, .. } =>
+      elem(c, classes) && any(\(d : Decl) -> set_member(d.name, called), ds)
+    _ => false
+
+fn standard_instance(head : Ty, cls : String) =
+  match head of
+    TyTuple(_) => true
+    TyCon(n, _) => n == "List" && cls == "Show"
+    TyStr => cls == "Show" || cls == "Hash"
+    TyFloat | TyI64 | TyU64 => not(cls == "Show")
+    TyChar => cls == "Ord" || cls == "Hash"
+    TyInt | TyBool | TyUnit => not(cls == "Eq" || cls == "Ord" || cls == "Show")
+    _ => false
+
+type ClassMethods = ClassMethods {
+  owner: String,
+  parents: List(String),
+  names: List(String)
+}
+
+fn roster_entry(i : Item) : List(ClassMethods) =
+  match i of
+    IClass { name = n, supers = ps, methods = ms, .. } =>
+      let names = map(\(m : Method) -> m.name, ms)
+      [ClassMethods { owner = n, parents = ps, names = names }]
+    _ => []
+
+fn method_roster(prelude : List(Item)) : List(ClassMethods) =
+  concat_map(roster_entry, prelude)
+
+fn class_ancestors(classes : List(ClassMethods), key : String) : List(String) =
+  concat_map(\(c : ClassMethods) -> ancestors_through(classes, key, c), classes)
+
+fn ancestors_through(
+  classes : List(ClassMethods),
+  key : String,
+  c : ClassMethods
+) : List(String) =
+  if c.owner == key then
+    concat_map(\(p) -> Cons(p, class_ancestors(classes, p)), c.parents)
+  else
+    []
+
+-- A constraint on a class asks its caller for the methods of every
+-- superclass, so calling one method of a class calls for those as well.
+-- | Include dependencies inherited through superclasses.
+pub fn inherited_calls(
+  prelude : List(Item),
+  called : Map(String, Unit)
+) : Map(String, Unit) =
+  let classes = method_roster(prelude)
+  let live = filter(
+      \(c : ClassMethods) -> any(\(m) -> set_member(m, called), c.names),
+      classes,
+    )
+  let above =
+    concat_map(\(c : ClassMethods) -> class_ancestors(classes, c.owner), live)
+  let extra =
+    concat_map(\(c : ClassMethods) -> inherited_names(above, c), classes)
+  foldr(\(n, acc) -> set_insert(n, acc), called, extra)
+
+fn inherited_names(above : List(String), c : ClassMethods) : List(String) =
+  if elem(c.owner, above) then
+    c.names
+  else
+    []

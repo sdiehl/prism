@@ -1,0 +1,70 @@
+-- | Logical word signatures and closure layout shared by both generators.
+-- The clients supply their physical types and construct their own IR.
+import Backend.Mangle (native_symbol, number_closure, arm_label)
+import Lowered (Layout, Program, Entry, Lifted)
+import Common.Refusal (reject)
+import Data.List (append, flatten, map, map_accum, replicate)
+import Data.Index (group_by)
+import Data.Map (map_from_list, map_lookup_default, map_values, map_size)
+import Data.Foldable (length)
+import Data.Set (set_from_list, set_to_list)
+
+-- | A machine word may also carry a pointer on a target with a single
+-- integer register class. LLVM keeps those two types distinct.
+pub type Types(t) = Types { word: t, pointer: t, double: t, void: t }
+
+fn physical(types : Types(t), name : String) =
+  if name == "Word" then
+    types.word
+  elif name == "Pointer" || name == "CString" then
+    types.pointer
+  elif name == "Double" then
+    types.double
+  elif name == "Void" then
+    types.void
+  else
+    reject("unknown ABI type {name}")
+
+fn prototype(types : Types(t), make : (t, List(t)) -> a, row) =
+  let (name, result, params) = row
+  let out = physical(types, result)
+  let inputs = map(\(s) -> physical(types, s), params)
+  (name, make(out, inputs))
+
+-- | Register forward references before walking any body.
+pub fn signatures(p : Program, types : Types(t), make : (t, List(t)) -> a) =
+  let entry = \(f : Entry) -> (native_symbol(f.name), make(types.word, replicate(length(f.params), types.word)))
+  let runtime = map(\(row) -> prototype(types, make, row), p.layout.runtime)
+  map_from_list(append(map(entry, p.entries), runtime))
+
+-- | Fields start after the header. Unbound slots still take one word.
+pub fn field_offset(layout : Layout, i : Int) = layout.header + layout.word * i
+
+-- | The immortal literal header excludes the trailing nul from the byte count.
+pub fn literal_header(layout : Layout, s : String) =
+  [layout.static_cell, layout.string_tag, byte_len(s)]
+
+-- | Arity groups have disjoint, dense tag ranges. Only arities actually
+-- applied get dispatchers, including applications with no matching closures.
+pub type Dispatch = Dispatch {
+  groups: Map(Int, List(Lifted)),
+  tags: Map(Int, Int),
+  applications: List(Int)
+}
+
+-- | Keep the lifted identity stable while numbering by dispatch order.
+pub fn dispatch_table(p : Program) =
+  let groups = group_by(\(f : Lifted) -> length(f.params), p.lambdas)
+  let (next, pairs) = map_accum(number_closure, 1, flatten(map_values(groups)))
+  let tags = map_from_list(pairs)
+  if map_size(tags) /= next - 1 then
+    reject("duplicate lifted function")
+  Dispatch(groups, tags, set_to_list(set_from_list(p.applications)))
+
+-- | A dispatcher accepts only closures of its own arity.
+pub fn applicable(table : Dispatch, n : Int) =
+  map_lookup_default(n, [], table.groups)
+
+-- | The target supplies its own switch constant representation.
+pub fn dispatch_cases(fs : List(Lifted), tag) =
+  map(\(f : Lifted) -> (tag(f.id), arm_label(f)), fs)

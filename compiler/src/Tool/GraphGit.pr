@@ -1,0 +1,260 @@
+-- | Export only the reviewed projection. Git owns publication of its ref.
+-- A private index keeps the working tree, current branch and staged edits
+-- out of the commit even if another file has unrelated changes.
+import Store.Edit (Revision, Member, members, transition, reimport)
+import Tool.Package (manifest_names, folder)
+import Store.Tree (
+  stored_layout, external_inputs, write_member, write_member_bytes
+)
+import Store.Index (store_text)
+import Tool.Execution (scratch)
+import Tool.Host (utility, search_tool, run)
+import Common.Refusal (attempt, reject)
+import Proc (command, collect, run_proc, Exited, text, SetVar, Feed, check)
+import Data.List (map, append, filter, is_nil)
+import Data.Map (map_lookup, map_from_list, map_lookup_default)
+import Data.String (trim, ends_with, str_slice, split)
+import Data.Foldable (length)
+
+let tab = 9
+
+let space = 32
+
+type Pair = Pair {
+  base: Revision,
+  candidate: Revision,
+  files: List(Member),
+  edits: List((Member, Member))
+}
+
+fn changed(index, m : Member) =
+  let Some(n) = map_lookup(m.file, index)
+  else
+    reject("missing candidate file {m.file}")
+  (m, n)
+
+fn compare_files(base, candidate) =
+  let (r, s) = transition(base, candidate)
+  let files = members(r)
+  let proposed = members(s)
+  if length(files) /= length(proposed) then
+    reject("candidate changed file membership")
+  let index = map_from_list(map(\(m : Member) -> (m.file, m), proposed))
+  let edits = filter(
+      \((old, new)) -> old.text /= new.text,
+      map(\(m) -> changed(index, m), files),
+    )
+  if is_nil(edits) then
+    reject("empty Git change")
+  Pair { base = r, candidate = s, files = files, edits = edits }
+
+fn export_pair(work : String, prefix : String, pair : (Member, Member)) =
+  let (old, new) = pair
+  let file = "{prefix}{old.file}"
+  write_member("{work}/a", file, old.text)
+  write_member("{work}/b", file, new.text)
+
+-- | Prefix used by ordinary repository-relative Git diffs.
+pub fn relative_project(git) =
+  let line = utility(git, ["rev-parse", "--show-prefix"])?
+  if ends_with("\n", line) then
+    Ok(str_slice(line, 0, byte_len(line) - 1))
+  else
+    Err("invalid Git prefix")
+
+fn diff(git, work, prefix, pair : Pair) =
+  attempt(\() -> map(\(p) -> export_pair(work, prefix, p), pair.edits))?
+  let cmd = command(git, [
+      "-C",
+      work,
+      "diff",
+      "--no-index",
+      "--no-prefix",
+      "--binary",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--no-renames",
+      "--",
+      "a",
+      "b",
+    ])
+  let result = run_proc(\() -> collect(cmd))
+  match (result.status, text(result.out)) of
+    (Exited(1), Some(output)) if output /= "" => Ok(output)
+    _ => Err("could not produce a complete Git diff")
+
+-- | A Git-compatible patch can also be generated outside a Git checkout.
+pub fn graph_diff(base, candidate) =
+  let pair = attempt(\() -> compare_files(base, candidate))?
+  let git = search_tool("git")?
+  let prefix =
+    match relative_project(git) of
+      Ok(s) => s
+      Err(_) => ""
+  scratch(\(work) -> diff(git, work, prefix, pair))
+
+fn clean(accepted, m : Member) =
+  let live = store_text(m.file)
+  if (live /= m.text && live /= map_lookup_default(m.file, m.text, accepted)) then
+    reject("working source differs from base: {m.file}")
+  m.file
+
+fn published(pair : Pair) =
+  let old = pair.base
+  let new = pair.candidate
+  if store_text("{old.store}/HEAD") /= "{old.id} {new.id}\n" then
+    reject("expected the published project transition")
+  let accepted = map_from_list(map(\((_, m)) -> (m.file, m.text), pair.edits))
+  let files = map(\(m) -> clean(accepted, m), pair.files)
+  append(files, external_inputs(old.dir, "."))
+
+fn verify_worktree(git, pair) =
+  let paths = attempt(\() -> published(pair))?
+  utility(
+      git,
+      append(
+          ["--literal-pathspecs", "ls-files", "--error-unmatch", "--"],
+          paths,
+        ),
+    )?
+  utility(
+      git,
+      append(
+          [
+              "--literal-pathspecs",
+              "diff",
+              "--quiet",
+              "--cached",
+              "--no-ext-diff",
+              "HEAD",
+              "--",
+            ],
+          paths,
+        ),
+    )?
+  Ok(())
+
+fn index_command(git, work : String, argv, input) =
+  let cmd = command(git, argv)
+  run(
+      { cmd | input = Feed(buf_of_string(input)), env_edits = [SetVar("GIT_INDEX_FILE", "{work}/index")] },
+    )
+
+fn write_tree(git, work, head, patch, top) =
+  index_command(git, work, ["read-tree", head], "")?
+  index_command(
+      git,
+      work,
+      ["-C", top, "apply", "--cached", "--whitespace=nowarn", "-"],
+      patch,
+    )?
+  let tree = index_command(git, work, ["write-tree"], "")?
+  Ok(trim(tree))
+
+fn install(git, head : String, branch : String, commit : String) =
+  let cmd = command(git, ["update-ref", "--stdin"])
+  let transaction = "start\nverify HEAD {head}\ncreate refs/heads/{branch} {commit}\nprepare\ncommit\n"
+  run({ cmd | input = Feed(buf_of_string(transaction)) })?
+  Ok(commit)
+
+-- Git's object database is the independent source for this check. Reading
+-- blobs avoids checkout filters, export substitutions and the live index.
+fn trailers(pair : Pair) =
+  let r = pair.candidate
+  "Prism-Base: {pair.base.id}\nPrism-Generation: {r.id}\nPrism-Root: {r.root}\nPrism-Projection: {r.projection}"
+
+fn restore_blob(git, work, row : String) =
+  let [meta, file] = split(tab, row) else reject("invalid Git tree entry")
+  let [mode, kind, oid] = split(space, meta) else reject("invalid Git object")
+  if kind /= "blob" || mode /= "100644" && mode /= "100755" then
+    reject("expected a regular Git file {file}")
+  let result = run_proc(\() -> collect(command(git, ["cat-file", "blob", oid])))
+  let Ok(bytes) = check(result) else reject("cannot read Git blob {oid}")
+  write_member_bytes(work, file, bytes)
+
+fn paths(files) =
+  let [entry] = filter(\(m : Member) -> m.entry, files)
+  else
+    reject("expected one project entry")
+  let names = map(\(m : Member) -> m.file, files)
+  let selected =
+    match stored_layout(entry.file, names) of
+      Some((_, prefix, _)) if prefix == "" => ["."]
+      Some(_) =>
+        append([folder(entry.file), "prism.lock", "vendor"], manifest_names)
+      None => names
+  (entry.file, selected)
+
+fn verify_tree(git, rev, r : Revision, files) =
+  let (entry, selected) = attempt(\() -> paths(files))?
+  let listing = utility(
+      git,
+      append(
+          ["--literal-pathspecs", "ls-tree", "-r", "-z", rev, "--"],
+          selected,
+        ),
+    )?
+  let rows = filter(\(s) -> s /= "", split(0, listing))
+  scratch() fn(work)
+    attempt(\() -> map(\(row) -> restore_blob(git, work, row), rows))?
+    reimport(r, "{work}/{entry}")
+
+fn sole_parent(git, hash) =
+  let parents = utility(git, ["show", "-s", "--format=%P", hash])?
+  match split(space, trim(parents)) of
+    [previous] if previous /= "" => Ok(previous)
+    _ => Err("expected one Git parent")
+
+fn verify_commit(git, pair : Pair, hash : String) =
+  let body = utility(git, ["show", "-s", "--format=%B", hash])?
+  if not(ends_with("\n\n{trailers(pair)}", trim(body))) then
+    Err("commit does not record this project transition")
+  else
+    let previous = sole_parent(git, hash)?
+    verify_tree(git, previous, pair.base, pair.files)?
+    verify_tree(git, hash, pair.candidate, pair.files)?
+    Ok(hash)
+
+-- | Check a commit after transport, independently of the current store head.
+pub fn graph_verify(base, candidate, revision) =
+  let git = search_tool("git")?
+  let pair = attempt(\() -> compare_files(base, candidate))?
+  let hash = utility(git, ["rev-parse", "--verify", "--end-of-options", revision])?
+  verify_commit(git, pair, trim(hash))
+
+fn build_commit(git, pair, head, message) =
+  let prefix = relative_project(git)?
+  let top = utility(git, ["rev-parse", "--show-toplevel"])?
+  scratch() fn(work)
+    let patch = diff(git, work, prefix, pair)?
+    let tree = write_tree(git, work, head, patch, trim(top))?
+    utility(git, [
+        "commit-tree",
+        tree,
+        "-p",
+        head,
+        "-m",
+        message,
+        "-m",
+        trailers(pair),
+      ])
+
+fn commit_pair(git, pair, branch : String, message : String) =
+  let current = utility(git, ["rev-parse", "--verify", "HEAD"])?
+  let head = trim(current)
+  verify_worktree(git, pair)?
+  let hash = build_commit(git, pair, head, message)?
+  verify_commit(git, pair, trim(hash))?
+  verify_worktree(git, pair)?
+  install(git, head, branch, trim(hash))
+
+-- | Create a new local branch only. Never check it out or move an existing ref.
+pub fn graph_commit(base, candidate, branch : String, message : String) =
+  if branch == "" || trim(message) == "" then
+    Err("supply --branch and --message")
+  else
+    let git = search_tool("git")?
+    utility(git, ["check-ref-format", "refs/heads/{branch}"])?
+    let pair = attempt(\() -> compare_files(base, candidate))?
+    commit_pair(git, pair, branch, message)

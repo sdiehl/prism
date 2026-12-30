@@ -1,5 +1,7 @@
-type Vec2 = Vec2(Int, Int)
+type Vec2 = Vec2(Int, Int) deriving (Show)
 
-fn main() : Vec2 =
+fn oracle_value() : Vec2 =
   match Vec2(3, 4) of
     Vec2(_x, y) => Vec2(9, y)
+
+fn main() = println(oracle_value())

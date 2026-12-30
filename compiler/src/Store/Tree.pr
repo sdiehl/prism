@@ -1,0 +1,505 @@
+-- | Publish a project root together with its source projection as one
+-- generation, and write the source tree back out of a generation. The way
+-- back reads only stored objects. It never invokes a compiler. It writes
+-- nothing until every external file the root names is present below the
+-- destination with the recorded digest.
+import Semantic.Graph (schema)
+import Semantic.Project (
+  Member, Snapshot, Coverage, project_snapshot, project_scheme,
+  projection_scheme
+)
+import Store.Transaction (Generation, generation)
+import Store.Index (text_object, store_text)
+import Store.Native (core_objects, inspect_core, core_subjects)
+import Tool.Host (utility)
+import Tool.Package (folder, manifest_name, project_layout)
+import Tool.Execution (scratch)
+import Data.Set (set_size, set_from_list)
+import Data.Map (map_to_list, map_from_list, map_lookup)
+import Store.Object (valid_digest)
+import Tool.Library (Source, project_units)
+import Tool.Atomic (write_whole)
+import Frontend.Parser (parse_written)
+import Common.Content (digest)
+import Common.Refusal (Refusal, reject, attempt, or_reject)
+import Filesystem (run_filesystem, make_dir, explain, walk)
+import Path (path, parent, join, relative, path_str, file_name, extension)
+import Data.List (map, filter, filter_map, concat_map, append, drop)
+import Data.Foldable (length, all, sum, elem)
+import Data.Bytes (bytes_to_string, read_bytes)
+import Data.String (split, str_join, str_slice, starts_with, to_lower)
+
+let receipt_header = 4
+
+let managed = "prism.project-store/3\n"
+
+let legacy_version = "prism.project-store/1\n"
+
+let store_version = "prism.project-store/2\n"
+
+let tab = 9
+
+let newline = 10
+
+let slash = 47
+
+fn below(dir : String, file : String) : Option(String) =
+  let prefix = "{dir}/"
+  if starts_with(prefix, file) then
+    Some(str_slice(file, byte_len(prefix), byte_len(file)))
+  elif dir == "." && not(starts_with("/", file)) then
+    Some(file)
+  else
+    None
+
+-- | Read the items as written. A derived instance has no extent of its own.
+pub fn parsed(name : String, file : String, raw : String) : Member ! {Refusal} =
+  match parse_written(raw) of
+    Ok(items) => Member { name = name, file = file, raw = raw, items = items }
+    Err(fault) => reject("{file}: {fault.message}")
+
+-- | What one snapshot reads: the modules, the manifest and lock it carries
+-- whole, the files it names by digest, and the lock text.
+pub type Tree = Tree {
+  units: List(Member),
+  carried: List((String, String)),
+  external: List((String, String)),
+  lock: String
+}
+
+fn on_disk(dir : String) =
+  manifest_name(\(name : String) -> file_exists("{dir}/{name}"))
+
+fn listed_manifest(dir : String, names : List(String)) =
+  manifest_name() fn(name : String)
+    elem(if dir == "." then name else "{dir}/{name}", names)
+
+-- | A stored tree is rooted at its package. Never search the caller's
+-- working directory for a manifest while restoring a generation.
+pub fn stored_layout(entry, names) =
+  match (project_layout(folder(entry), \(dir) -> listed_manifest(dir, names))) of
+    Some((base, _, _)) if base /= "." => reject("misplaced project manifest")
+    found => found
+
+fn text_of(file : String) : String ! {FileSystem, Refusal} =
+  match bytes_to_string(read_bytes(file)) of
+    Some(s) => s
+    None => reject("{file} is not text")
+
+fn present(base : String, name : String) : List((String, String)) =
+  if file_exists("{base}/{name}") then
+    [(name, text_of("{base}/{name}"))]
+  else
+    []
+
+-- Every file under the source directory that is not a module. Hidden files
+-- and links are stepped over.
+fn beside(dir : String, prefix : String) =
+  let Ok(top) = path(dir) else reject("invalid source directory {dir}")
+  let found =
+    match run_filesystem(\() -> walk(top)) of
+      Ok(files) => files
+      Err(e) => reject(explain(e))
+  let hidden = \(p) -> match file_name(p) of { Some(n) => starts_with(".", n), None => true }
+  let wanted = \(p) -> extension(p) /= Some("pr") && not(hidden(p))
+  map(
+      \(p) -> ("{prefix}{path_str(p)}", buf_hash(read_file_bytes("{dir}/{path_str(p)}"))),
+      filter(wanted, found),
+    )
+
+-- | The entry and every project module it reaches, relative to the package
+-- directory. Installed libraries and vendored packages stay behind pins.
+-- The manifest and lock are carried whole. Any other file under the source
+-- directory is external.
+pub fn project_tree(entry : String, raw : String, roots : List(String)) =
+  attempt() fn
+    let Ok(file) = path(entry) else reject("invalid source path {entry}")
+    let dir =
+      match parent(file) of
+        Some(p) => path_str(p)
+        None => "."
+    let Some(leaf) = file_name(file) else reject("invalid source path {entry}")
+    let imported = or_reject(project_units(entry, raw, roots))
+    let home = project_layout(dir, on_disk)
+    let prefix =
+      match home of
+        Some((_, below_base, _)) => below_base
+        None => ""
+    let local = \(s : Source) -> match below(dir, s.file) of { Some(rel) => Some(parsed(s.name, "{prefix}{rel}", s.raw)), None => None }
+    let units =
+      Cons(parsed("", "{prefix}{leaf}", raw), filter_map(local, imported))
+    match home of
+      None => Tree { units = units, carried = [], external = [], lock = "" }
+      Some((base, _, manifest)) =>
+        let lock = present(base, "prism.lock")
+        Tree {
+          units = units,
+          carried = append(present(base, manifest), lock),
+          external = beside(dir, prefix),
+          lock = str_join("", map(\((_, text)) -> text, lock))
+        }
+
+fn stamp_for(root, projection, ledger : String) =
+  if ledger == "" then
+    binding(root, projection)
+  else
+    "{managed}{project_scheme}\t{root}\n{projection_scheme}\t{projection}\n{digest(ledger)}\n{ledger}"
+
+-- | The ledger belongs to a generation, not to its semantic or source root.
+pub fn ledger_of(stamp) =
+  if starts_with(managed, stamp) then
+    str_join("\n", drop(receipt_header, split(newline, stamp)))
+  else
+    ""
+
+-- | A pure namespace edit must preserve every linked function address.
+pub type Review = Review {
+  projection: String,
+  reviewed: String,
+  ledger: String,
+  preserved: List((String, String, String))
+}
+
+fn check_links(core, preserved) =
+  if length(preserved) > 0 then
+    let links = map_from_list(map(\((s, h)) -> (s.key, h), core_subjects(core)))
+    let _checks = map(
+        \((name, alt, h)) -> if map_lookup(name, links) /= Some(h) && map_lookup(alt, links) /= Some(h) then reject("refactor changed binding or implementation of {name}") else (),
+        preserved,
+      )
+    ()
+  ()
+
+fn binding(root : String, projection : String) =
+  "{store_version}{project_scheme}\t{root}\n{projection_scheme}\t{projection}\n"
+
+fn summary(dir : String, s : Snapshot) : String =
+  let open = concat_map(
+      \(c : Coverage) -> map(\(label) -> "open\t{c.file}\t{label}", c.open),
+      s.coverage,
+    )
+  let untiled = map(
+      \(c : Coverage) -> "untiled\t{c.file}",
+      filter(\(c : Coverage) -> not(c.tiled), s.coverage),
+    )
+  let head = [
+      "root\t{s.root}",
+      "projection\t{s.projection}",
+      "generation\t{dir}",
+      "modules\t{length(s.coverage)}",
+      "declarations\t{sum(map(\(c : Coverage) -> c.declarations, s.coverage))}",
+      "open\t{length(open)}",
+      "untiled\t{length(untiled)}",
+      "carried\t{s.carried}",
+      "external\t{s.external}",
+    ]
+  str_join("\n", append(head, append(untiled, open)))
+
+-- | Publish the generation named by both roots under `container`. The
+-- answer reports the roots and every declaration without a Core identity.
+pub fn publish_tree(container : String, stream : String, tree : Tree) =
+  let (summary_text, _) = publish_checked(container, stream, tree, None)?
+  Ok(summary_text)
+
+-- | Bind a checked transaction to the exact source tiles it proposed and,
+-- during publication, the precise generation previously reviewed.
+pub fn publish_checked(container, stream, tree : Tree, expected : Option(Review)) =
+  attempt() fn
+    let (parts, linked) = core_objects(stream)
+    (publish_parts(container, parts, tree, expected, ""), linked)
+
+-- | Reuse verified Core only after the caller has proved that the changed
+-- files have identical layout tokens and surface syntax.
+pub fn reproject(container, origin, tree, review) =
+  attempt() fn
+    let (root, _, core, _) = project_index(origin)
+    let bodies =
+      map(\((s, _)) -> (s.body, object(origin, s.body)), core_subjects(core))
+    publish_parts(container, (core, bodies), tree, Some(review), root)
+
+fn publish_parts(
+  container,
+  parts,
+  tree : Tree,
+  expected : Option(Review),
+  prior
+) =
+  let (core, bodies) = parts
+  let s =
+    project_snapshot(core, tree.lock, tree.units, tree.carried, tree.external)
+  if prior /= "" && prior /= s.root then
+    reject("source-only edit changed project inputs")
+  let ledger =
+    match expected of
+      Some(r) => r.ledger
+      None => ""
+  let stamp = stamp_for(s.root, s.projection, ledger)
+  match expected of
+    Some(
+      Review {
+        projection = projection,
+        reviewed = reviewed,
+        preserved = preserved,
+        ..
+      }
+    ) =>
+      check_links(core, preserved)
+      if projection /= s.projection then
+        reject(
+            "edit changed the source projection outside the selected declarations",
+          )
+      if reviewed /= "" && reviewed /= digest(stamp) then
+        reject("rechecked generation differs from candidate")
+      if (not(all(\(c : Coverage) -> c.tiled && length(c.open) == 0, s.coverage))) then
+        reject("incomplete project coverage")
+    None => ()
+  let files = Generation {
+    version = if ledger == "" then store_version else managed,
+    names = s.record,
+    deps = s.files,
+    seal = stamp
+  }
+  let unique = map_to_list(map_from_list(append(bodies, s.objects)))
+  let objects = map(\((h, text)) -> (h, buf_of_string(text)), unique)
+  let dir =
+    run_filesystem(\() -> generation(container, digest(stamp), files, objects))
+  summary(dir, s)
+
+-- | Read a single verified source tile.
+pub fn object(root : String, h : String) : String ! {FileSystem, Refusal} =
+  let text = text_object(root, h)
+  if digest(text) /= h then
+    reject("corrupt source object {h}")
+  text
+
+fn segment(root : String, row : String) =
+  match split(tab, row) of
+    [_, h] if valid_digest(h) => object(root, h)
+    _ => reject("invalid source segment")
+
+fn rows(text : String) : List(String) =
+  filter(\(s) -> s /= "", split(newline, text))
+
+fn confined(file : String) : Bool =
+  all(
+      \(part) -> part /= "" && part /= "." && part /= ".." && to_lower(part) /= ".git",
+      split(slash, file),
+    )
+
+-- A module is its segments in order. A carried file is one object.
+fn content(root : String, row : String) =
+  match split(tab, row) of
+    [kind, file, _, table] if kind == "file" && valid_digest(table) =>
+      (
+          file,
+          str_join(
+              "",
+              map(\(r) -> segment(root, r), rows(object(root, table))),
+            ),
+        )
+    [kind, file, h] if kind == "carried" && valid_digest(h) =>
+      (file, object(root, h))
+    _ => reject("invalid source row")
+
+-- The destination must already hold each external file the root names.
+fn witness(dest : String, row : String) =
+  match split(tab, row) of
+    [kind, file, h] if kind == "external" =>
+      if not(confined(file)) then
+        reject("invalid source path {file}")
+      elif not(file_exists("{dest}/{file}")) then
+        reject("missing external file {file}")
+      else
+        or_reject(utility("{getenv("PRISM_HOME")}/bin/store-host", [
+            "witness",
+            dest,
+            file,
+          ]))
+        if buf_hash(read_file_bytes("{dest}/{file}")) /= h then
+          reject("external file {file} differs")
+        [file]
+    _ => []
+
+-- | Write a verified projection into a fresh, private workspace.
+pub fn write_member(dest : String, file : String, text : String) =
+  write_member_bytes(dest, file, buf_of_string(text))
+
+-- | Keep external inputs byte-exact, including binary resources.
+pub fn write_member_bytes(dest : String, file : String, bytes : Buf) =
+  if not(confined(file)) then
+    reject("invalid source path {file}")
+  let Ok(base) = path(dest) else reject("invalid destination {dest}")
+  let target = join(base, relative(split(slash, file)))
+  let Some(dir) = parent(target) else reject("invalid source path {file}")
+  let wrote = run_filesystem(
+      \() -> match make_dir(dir) of { Err(e) => Err(e), Ok(_) => write_whole(target, bytes) },
+    )
+  match wrote of
+    Ok(_) => file
+    Err(e) => reject(explain(e))
+
+fn entry_path(row) =
+  match split(tab, row) of
+    [kind, file, owner, _] if kind == "file" && owner == "" => Some(file)
+    _ => None
+
+fn check_layout(dest : String, listing, names) =
+  let [entry] = filter_map(entry_path, listing)
+  else
+    reject("expected one project entry")
+  let expected = stored_layout(entry, names)
+  match expected of
+    None => ()
+    Some((_, _, manifest)) =>
+      let lookup = \(dir : String) -> manifest_name(\(name : String) -> dir == "." && name == manifest || file_exists("{dest}/{dir}/{name}"))
+      if project_layout(folder(entry), lookup) /= expected then
+        reject("destination manifest conflicts with {manifest}")
+      ()
+
+-- | Verify the whole reachable object graph before staging any writes.
+pub fn verified_files(root, dest) =
+  let (_, _, core, files) = project_index(root)
+  let named = rows(store_text("{root}/index/names"))
+  let _externals = concat_map(\(row) -> witness(dest, row), named)
+  let _records = map(\(row) -> verify_record(root, row), named)
+  let subjects = core_subjects(core)
+  if store_text("{root}/VERSION") /= legacy_version then
+    let _checked = map(\((s, _)) -> byte_len(object(root, s.body)), subjects)
+    ()
+  let listing = drop(1, rows(files))
+  let members = map(\(row) -> content(root, row), listing)
+  let names = map(fst, members)
+  if (not(all(confined, names)) || set_size(set_from_list(names)) /= length(names)) then
+    reject("invalid source path")
+  check_layout(dest, listing, names)
+  members
+
+fn verify_record(root, row) =
+  match split(tab, row) of
+    [kind, _, h] if kind == "module" =>
+      let _record = object(root, h)
+      ()
+    _ => ()
+
+-- | Stage verified bytes privately. The host checks the entire destination
+-- and creates each leaf exclusively below pinned directory descriptors.
+pub fn checkout_tree(root : String, dest : String) =
+  let members = attempt(\() -> verified_files(root, dest))?
+  scratch() fn(work)
+    let names = attempt(
+        \() -> map(\((file, text)) -> write_member(work, file, text), members),
+      )?
+    utility(
+        "{getenv("PRISM_HOME")}/bin/store-host",
+        append(["checkout", work, dest], names),
+      )?
+    Ok("{length(names)} files")
+
+-- | Distinguish a generation directory from a source project.
+pub fn project_store(dir : String) =
+  let file = "{dir}/VERSION"
+  file_exists(file) && starts_with("prism.project-store/", read_file(file))
+
+-- | Verify both roots and their binding before reading the linked index.
+pub fn project_index(dir : String) =
+  let version = store_text("{dir}/VERSION")
+  if (version /= managed && version /= store_version && version /= legacy_version) then
+    reject(
+        "expected a project snapshot with Core objects, run prism store snapshot",
+      )
+  let record = store_text("{dir}/index/names")
+  let files = store_text("{dir}/index/deps")
+  let root = digest(record)
+  let projection = digest(files)
+  let stamp =
+    if version == legacy_version then
+      "{project_scheme}\t{root}\n{projection_scheme}\t{projection}\n"
+    elif version == managed then
+      stamp_for(
+          root,
+          projection,
+          ledger_of(store_text("{dir}/index/canonical")),
+        )
+    else
+      binding(root, projection)
+  if store_text("{dir}/index/canonical") /= stamp then
+    reject("inconsistent project seal")
+  let Ok(base) = path(dir) else reject("invalid project path")
+  match file_name(base) of
+    Some(id) if valid_digest(id) && digest(stamp) /= id =>
+      reject("wrong project generation")
+    _ => ()
+  let scheme :: line :: _ = rows(record) else reject("missing project index")
+  let [kind, expected, h] = split(tab, line)
+  else
+    reject("invalid project index")
+  if (scheme /= project_scheme
+      || kind /= "core"
+      || not(valid_digest(h))
+      || not(starts_with("{projection_scheme}\n", files))) then
+    reject("invalid project format")
+  let core = object(dir, h)
+  if not(starts_with("{schema}\t{expected}\n", core)) then
+    reject("wrong linked Core root")
+  (root, projection, core, files)
+
+-- Match the declaration in the sealed projection by the same public or
+-- private spelling used to bind it. Generated subjects have no source span.
+fn excerpt(dir, key : String, row : String) =
+  match split(tab, row) of
+    [kind, file, owner, table] if kind == "file" && valid_digest(table) =>
+      let prefix =
+        if owner == "" then
+          ""
+        else
+          "{owner}."
+      let private_prefix =
+        if owner == "" then
+          ""
+        else
+          "{owner}@"
+      if (not(
+            starts_with("def {prefix}", key)
+              || starts_with("def {private_prefix}", key),
+          )) then
+        []
+      else
+        let matches = concat_map(
+            \(line) -> matching(dir, key, (prefix, private_prefix), line),
+            rows(object(dir, table)),
+          )
+        map(\(text : String) -> "{file}\n{text}", matches)
+    _ => []
+
+fn matching(dir, key : String, prefixes : (String, String), line) =
+  let (prefix, private_prefix) = prefixes
+  match split(tab, line) of
+    [label, h] if starts_with("def ", label) && valid_digest(h) =>
+      let name = str_slice(label, byte_len("def "), byte_len(label))
+      if (key == "def {prefix}{name}" || key == "def {private_prefix}{name}") then
+        [object(dir, h)]
+      else
+        []
+    _ => []
+
+-- | Show the original spelling when available. JSON carries the normalized
+-- body even for generated definitions and installed library dependencies.
+pub fn project_query(dir, name, verb, json) =
+  attempt() fn
+    let (root, _, core, files) = project_index(dir)
+    let (key, answer, raw) =
+      inspect_core(dir, core, (project_scheme, root), name, (verb, json))
+    if json || verb /= "show" then
+      answer
+    else
+      match (concat_map(\(line) -> excerpt(dir, key, line), rows(files))) of
+        [source] => "{answer}\n{source}"
+        _ => "{answer}\n{raw}"
+
+-- | Inputs outside the projection are witnessed against the semantic root.
+pub fn external_inputs(dir : String, inputs : String) =
+  let record = store_text("{dir}/index/names")
+  concat_map(\(line) -> witness(inputs, line), rows(record))
+
+-- | The generation directory commits to both roots.
+pub fn generation_id(root, projection) = digest(binding(root, projection))

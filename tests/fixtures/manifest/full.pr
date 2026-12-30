@@ -4,7 +4,7 @@ fn config() : Project =
   { project("demo", "1.2.3")
   | authors = ["A. Developer <dev@example.com>", "B. Developer <b@example.com>"]
   , maintainers = ["dev@example.com"]
-  , license = "Apache-2.0"
+  , license = Apache_2_0
   , description = Some("A small demo.")
   , homepage = Some("https://example.com/demo")
   , issues = Some("https://example.com/demo/issues")

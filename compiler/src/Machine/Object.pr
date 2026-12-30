@@ -1,6 +1,7 @@
 -- | Turn selected code into section bytes, symbols and relocations.
 -- Offsets count bytes. Branches between blocks of one
 -- function resolve here. References to symbols are left to the linker.
+import Wire (Serialize)
 import Machine.Arm64 (field, pow2, b)
 import Machine.IR (Data, Datum, WordDatum, TextDatum)
 import Common.Refusal (Refusal, reject)
@@ -16,7 +17,7 @@ pub type Fixup
   | AddressSite
   | PageOffset12
   | LoadOffset64
-  deriving (Eq, Show)
+  deriving (Eq, Show, Serialize)
 
 -- | ARM branches count words from the instruction. A Rel32 counts bytes
 -- from the end of the displacement field, following the x86 opcode.
@@ -26,18 +27,34 @@ pub type Item
   | Rel32(String)
   | TableEntry(Int, String)
   | Mark(String)
+  | Unwind(Rule)
   | Far(Int, String)
   | Near(Int, Int, String)
   | Linked(Int, Fixup, String)
 
+-- | Zero-width changes to the frame after the preceding instruction.
+-- A saved register location counts words below the caller's stack pointer.
+pub type Rule
+  = Pushed
+  | Anchored
+  | Saved(Int, Int)
+  | Popped
+  | ResumeFrame
+  deriving (Serialize)
+
 -- | A reference from the text section to a symbol.
-pub type Reloc = Reloc { offset: Int, symbol: String, kind: Fixup }
+pub type Reloc = Reloc {
+  offset: Int,
+  symbol: String,
+  kind: Fixup
+} deriving (Serialize)
 
 -- | Section contents with symbol offsets relative to their own section.
 -- Relocations are in descending address order.
 pub type Object = Object {
   text: Buf,
   functions: List((String, Int)),
+  rules: List((Int, Rule)),
   relocs: List(Reloc),
   constants: Buf,
   data: List((String, Int))
@@ -91,6 +108,7 @@ fn marks(
 ) : Map(String, Int) =
   match items of
     [] => table
+    Unwind(_) :: rest => marks(rest, index, table)
     Mark(l) :: rest => marks(rest, index, map_insert(l, index, table))
     Octets(bs) :: rest => marks(rest, index + length(bs), table)
     _ :: rest => marks(rest, index + instruction_bytes, table)
@@ -100,7 +118,11 @@ type Scope = Scope { name: String, table: Map(String, Int) }
 
 -- What the encoder collects beside the bytes. The walk stays free of
 -- effects so the text buffer has one owner and every append is in place.
-type Notes = Notes { relocs: List(Reloc), faults: List(String) }
+type Notes = Notes {
+  rules: List((Int, Rule)),
+  relocs: List(Reloc),
+  faults: List(String)
+}
 
 fn distance(
   scope : Scope,
@@ -144,6 +166,9 @@ fn encode_instructions(
 ) : (List(Encoded), Notes) =
   match items of
     [] => (text, notes)
+    Unwind(rule) :: rest =>
+      let noted = { notes | rules = (index, rule) :: notes.rules }
+      encode_instructions(scope, rest, index, text, noted)
     Mark(_) :: rest => encode_instructions(scope, rest, index, text, notes)
     Plain(w) :: rest =>
       encode_instructions(
@@ -180,8 +205,7 @@ fn encode_instructions(
         Ok(d) =>
           encode_instructions(scope, rest, after, Instruction(d) :: text, notes)
         Err(fault) =>
-          let noted =
-            Notes { relocs = notes.relocs, faults = fault :: notes.faults }
+          let noted = { notes | faults = fault :: notes.faults }
           encode_instructions(scope, rest, after, Instruction(0) :: text, noted)
     Near(w, _, l) :: rest =>
       let (op, found) = branch(
@@ -213,7 +237,7 @@ fn encode_instructions(
         )
     Linked(w, kind, symbol) :: rest =>
       let r = Reloc { offset = index, symbol = symbol, kind = kind }
-      let noted = Notes { relocs = r :: notes.relocs, faults = notes.faults }
+      let noted = { notes | relocs = r :: notes.relocs }
       encode_instructions(
           scope,
           rest,
@@ -236,7 +260,8 @@ fn relax(raw) =
 -- The continuation for a function can keep its input alive. Encode into a
 -- fresh buffer so it cannot retain the growing text section. Join once in
 -- a pure loop, where the destination stays uniquely owned.
-fn join_text(out : Buf, chunks : List(Buf)) : Buf =
+-- | Concatenate function or fragment sections in emission order.
+pub fn join_text(out : Buf, chunks : List(Buf)) : Buf =
   match chunks of
     [] => out
     chunk :: rest => join_text(copy(out, chunk, 0), rest)
@@ -296,13 +321,14 @@ pub fn assemble(
   fs : List((String, List(Item))),
   cs : List(Data)
 ) : Object ! {Refusal} =
-  let clean = Notes { relocs = [], faults = [] }
+  let clean = Notes { rules = [], relocs = [], faults = [] }
   let (text, starts, notes) = functions(fs, 0, [], [], clean)
   refuse(reverse(notes.faults))
   let (bytes, data) = constants(cs, buf_empty(), [])
   Object {
     text = text,
     functions = starts,
+    rules = reverse(notes.rules),
     relocs = notes.relocs,
     constants = bytes,
     data = data

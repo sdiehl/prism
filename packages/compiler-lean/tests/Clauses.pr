@@ -1,0 +1,33 @@
+-- Shadowing in a logic function must preserve the caller's arguments.
+logic fn diff(x : Int, y : Int) : Int =
+  let x = x + 1
+  x - y
+
+fn increase(x : Int) : Int
+  requires x >= 0
+  ensures |r| diff(r, x) == 2
+  ensures |r| r > 0
+  = x + 1
+
+fn negate_if(b : Bool, x : Int) : Int
+  requires b || x /= 0
+  ensures |r| if b then r == -x else r == x
+  =
+    if b then
+      -x
+    else
+      x
+
+fn zero() : Int
+  ensures |r| r == 0
+  = 0
+
+fn wrong(x : Int) : Int
+  ensures |r| r > x
+  = x
+
+fn nonlinear(x : Int) : Int
+  ensures |r| r >= 0
+  = x * x
+
+fn main() = ()

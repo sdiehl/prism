@@ -77,6 +77,20 @@ fn apply_once(f : ((Int) -> Int) @ once, value : Int) : Int =
   f(value) + f(value)
 ```
 
+A handler can resume the code after an operation twice, even if you wrote only one call to `f`. Prism checks this before it infers effects. A preceding `println`, a `map` with a pure lambda, or even interpolation like `"a{2}b"` can therefore cause E6059. If the order is right for your program, call the callback first and keep its result.
+
+```prism
+fn report(f : (() -> Int) @ once) =
+  let answer = f()
+  println(answer)
+
+fn main() = report(\() -> 42)
+```
+
+```output
+42
+```
+
 Python can write “called at most once” in a docstring or wrap the callback in a runtime guard. Prism makes the restriction visible before the program runs.
 
 The unrestricted default has a spelled form, `@ many`: it admits repeated use, is exclusive with `once`, and a `once` value never fits a `many` slot (the reverse always does).

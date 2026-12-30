@@ -50,6 +50,7 @@ _Noreturn void prism_error_int(long n) {
 }
 
 long prism_prim_read_int(void) {
+    fflush(stdout);
     /* Line-oriented to match the interpreter oracle: consume a whole line and
      * parse its trimmed contents, so a following read_line sees the next line
      * rather than the leftover newline a bare scanf("%ld") would strand. */
@@ -71,7 +72,7 @@ long prism_prim_read_int(void) {
          * trailing ASCII whitespace, which `str::trim` also drops, may follow
          * the digits; strtol has already skipped the leading whitespace. */
         while (isspace((unsigned char)*end)) end++;
-        ok = *end == '\0';
+        ok = end == buf + len;
     }
     free(buf);
     if (!ok) {
@@ -98,6 +99,11 @@ long prism_prim_read_line(void) {
         return prism_str_lit("", 0);
     }
     while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
+    if (!prism_utf8_valid((const unsigned char *)buf, n)) {
+        free(buf);
+        fprintf(stderr, "fatal: read_line: stream did not contain valid UTF-8\n");
+        exit(1);
+    }
     long cell = prism_str_lit(buf, n);
     free(buf);
     return cell;
@@ -225,12 +231,22 @@ static _Noreturn void prism_read_fatal(const char *why, long path) {
     exit(1);
 }
 
+/* Paths and commands have no length at the libc boundary. Check exactly
+ * the view's bytes before passing anything to the host. */
+static char *prism_host_string(long value) {
+    if (memchr(prism_str_data(value), 0, (size_t)prism_str_len_bytes(value))) {
+        fputs("prism: interior NUL in path or command\n", stderr);
+        exit(1);
+    }
+    return prism_str_cstr(value);
+}
+
 /* fopen on a path cell, the one place the file operations cross into libc. A
  * string value's bytes cannot be passed to a call that reads to a terminator (a
  * view's window is followed by its parent's next byte), so the path is copied
  * NUL-terminated for the duration of the call. */
 static FILE *prism_fopen_path(long path, const char *mode) {
-    char *name = prism_str_cstr(path);
+    char *name = prism_host_string(path);
     FILE *f = fopen(name, mode);
     free(name);
     return f;
@@ -382,7 +398,7 @@ long prism_prim_file_exists(long path) {
 }
 
 long prism_remove_file(long path) {
-    char *name = prism_str_cstr(path);
+    char *name = prism_host_string(path);
     if (remove(name) != 0 && errno != ENOENT) {
         fprintf(stderr, "prism: remove_file: cannot remove %s (errno %d)\n", name, errno);
         free(name);
@@ -395,7 +411,7 @@ long prism_remove_file(long path) {
 /* Run a shell command, returning its exit code (-1 on spawn failure or signal
    death). The result is a raw int the call site retags as an Int. */
 long prism_system(long cmd) {
-    char *line = prism_str_cstr(cmd);
+    char *line = prism_host_string(cmd);
     int rc = system(line);
     free(line);
     if (rc == -1 || !WIFEXITED(rc)) return -1;

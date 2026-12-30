@@ -4,6 +4,7 @@ import Common.Content (digest, framed)
 import Common.Refusal (attempt, or_reject, reject)
 import Driver.Frontend (load_prelude, render_output, wired_types)
 import Driver.Incremental (skeleton)
+import Driver.Locations (located)
 import Frontend.Parser (parse_file_items)
 import Frontend.Resolve (Search, Sources, read_sources, ModuleSource)
 import Infer (infer_import)
@@ -22,7 +23,8 @@ import Data.String (index_of, str_slice, split, str_join)
 import Data.Maybe (unwrap_or)
 import Json (Json, JObj, JArr, JStr, JNull, encode, decode)
 import Driver.ReuseReport (record_reuse, read_snapshot)
-import Syntax.Ast (IDecl)
+import Syntax.Ast (IDecl, Item)
+import Infer.Coverage (SemanticIndex, EmitNative, GraphNative)
 import Stage0 (compiler_version)
 import Tool.Atomic (publish_text)
 import Tool.Host (ensure_dir, utility)
@@ -70,6 +72,7 @@ type Snapshot = Snapshot {
   name: String,
   state: String,
   opened: Option(OpenedNames),
+  partial: Option((String, List(String))),
   entries: List(Trial)
 }
 
@@ -161,15 +164,15 @@ fn pack(opened : OpenedNames, entries : List(Trial)) =
 
 -- Every file owns its bodies. Consumers depend on the checked scheme of
 -- the reference they actually use, never on another file's body digest.
-fn candidates(dir : String, search, deps : Sources, items, raw) =
+fn candidates(dir : String, search, deps : Sources, items, context) =
+  let (raw, partial) = context
   if is_nil(deps.modules) && is_nil(deps.library) then
     ("", [])
   else
     let modules =
       map_from_list(map(\(m : ModuleSource) -> (m.path, m.items), deps.modules))
     let Some(env) = identity(search, deps, items, raw, modules) else ("", [])
-    let files =
-      map_from_list(map(\((key, _, text)) -> (key, digest(text)), deps.files))
+    let files = map_from_list(map(\((key, _, text)) -> (key, text), deps.files))
     -- Keep library contents fully pinned in identity, even for implicit
     -- imports. A different entry body can reach a different subset of the
     -- same library, so keep unused slots when publishing a partial slice.
@@ -177,18 +180,61 @@ fn candidates(dir : String, search, deps : Sources, items, raw) =
         env,
         append(
             concat_map(
-                \(m) -> module_entries(dir, env, files, m),
+                \(m) -> module_entries(dir, env, files, m, partial),
                 deps.modules,
               ),
             concat_map(
-                \(m) -> module_entries("{dir}/std", env, files, m),
+                \(m) -> module_entries("{dir}/std", env, files, m, false),
                 deps.library,
               ),
           ),
       )
 
-fn module_entries(dir : String, env, files, m : ModuleSource) =
-  let Some(stamp) = map_lookup(m.path, files) else []
+fn empty_slot(name) =
+  Trial { name = name, core = None, evidence = None, template = None }
+
+-- Reuse a trial only at the same declaration in the same environment.
+-- Never carry the module's opened names across an edit. All restored
+-- evidence still passes the ordinary dependency and typed Core checks.
+fn previous(dir : String, locator : String, stamps, names, context) =
+  let (env, owner) = context
+  let Some(record) = slot_record(dir, locator) else None
+  let stamp :: prior = split(ord('\n'), record) else None
+  let key = digest(encode(strings([env, stamp, owner])))
+  if length(prior) /= length(names) then
+    None
+  else
+    matched_slots(dir, key, names, (prior, stamps))
+
+fn slot_record(dir : String, locator : String) =
+  let Some(text) = read_snapshot("{dir}/{locator}.slots") else None
+  validated(text, locator)
+
+fn matched_slots(
+  dir : String,
+  key : String,
+  names,
+  versions : (List(String), List(String))
+) =
+  let (prior, stamps) = versions
+  let Some(saved) = read_snapshot("{dir}/{key}.core") else None
+  let Some((_, entries)) = unpack(saved, key, names) else None
+  Some(
+      map(
+          \((slot, pair)) -> if fst(pair) == snd(pair) then slot else empty_slot(slot.name),
+          zip(entries, zip(prior, stamps)),
+        ),
+    )
+
+fn slot_stamps(raw, items) =
+  concat_map(
+      \(item : Item) -> match item of { IDecl { decl = d, .. } => [digest(concat(framed(d.name), str_slice(raw, d.span.lo, d.span.hi)))], _ => [] },
+      items,
+    )
+
+fn module_entries(dir : String, env, files, m : ModuleSource, partial) =
+  let Some(text) = map_lookup(m.path, files) else []
+  let stamp = digest(text)
   let names = concat_map(
       \(item) -> match item of { IDecl { decl = d, .. } => ["{m.path}.{d.name}"], _ => [] },
       m.items,
@@ -204,23 +250,29 @@ fn module_entries(dir : String, env, files, m : ModuleSource) =
           match unpack(text, key, names) of
             None => ("invalid snapshot", None)
             Some(rows) => ("validated", Some(rows))
+    let locator = digest(encode(strings([env, m.path])))
+    let stamps =
+      if partial then
+        slot_stamps(text, m.items)
+      else
+        []
     let (opened, entries) =
       match restored of
         Some((names, saved)) => (Some(names), saved)
         None =>
-          (
-              None,
-              map(
-                  \(name) -> Trial { name = name, core = None, evidence = None, template = None },
-                  names,
-                ),
-            )
+          let candidates0 =
+            if partial then
+              previous(dir, locator, stamps, names, (env, m.path))
+            else
+              None
+          (None, unwrap_or(map(empty_slot, names), candidates0))
     [
         Snapshot {
           dir = dir,
           key = key,
           name = m.path,
           state = state,
+          partial = if partial then Some((locator, stamp :: stamps)) else None,
           opened = opened,
           entries = entries
         },
@@ -249,7 +301,11 @@ fn compile_entry(file, search, mode, dir) =
   let items = or_reject(parse_file_items(file, text, false))
   let (raw, base) = load_prelude(search)
   let deps = or_reject(read_sources((file, text), search, items, base))
-  let (env, snapshots) = candidates(dir, search, deps, items, raw)
+  let partial =
+    match mode of
+      SemanticIndex(true) | EmitNative(_, _, GraphNative) => true
+      _ => false
+  let (env, snapshots) = candidates(dir, search, deps, items, (raw, partial))
   let graph = "{dir}/{env}.graph"
   let selected = concat_map(\(snap) -> snap.entries, snapshots)
   let trial =
@@ -268,13 +324,13 @@ fn compile_entry(file, search, mode, dir) =
     eprintln("checked import bypass")
   else
     let (_, rows) = map_accum(
-        \(acc, snap) -> publish_module(acc, snap, scopes),
+        \(acc, snap) -> publish_module(acc, snap, scopes, not(partial)),
         outcomes,
         snapshots,
       )
     let status = publish_graph(dir, graph, env, decision)
     record_reuse(dir, file, text, rows, status)
-  render_output(mode, report)
+  render_output(mode, located(mode, items, deps, report))
 
 fn changed(result : Outcome) =
   match result of
@@ -296,7 +352,8 @@ fn update_slot(pair : (Trial, Outcome)) =
 fn publish_module(
   outcomes : List(Outcome),
   snap : Snapshot,
-  scopes : Map(String, OpenedNames)
+  scopes : Map(String, OpenedNames),
+  verbose : Bool
 ) : (List(Outcome), Json) ! {IO} =
   let (here, later) = split_at(length(snap.entries), outcomes)
   let pairs = zip(snap.entries, here)
@@ -314,7 +371,19 @@ fn publish_module(
         )
     else
       Ok(())
-  let _reported = map(\(p) -> announce(fst(p).name, snd(p), written), pairs)
+  match (dirty, written, snap.partial) of
+    (true, Ok(_), Some((locator, stamps))) =>
+      let _saved = publish(
+          snap.dir,
+          "{snap.dir}/{locator}.slots",
+          locator,
+          str_join("\n", stamps),
+        )
+      ()
+    _ => ()
+  if verbose then
+    let _reported = map(\(p) -> announce(fst(p).name, snd(p), written), pairs)
+    ()
   let status =
     match written of
       Err(_) => "unavailable"

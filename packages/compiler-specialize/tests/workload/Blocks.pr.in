@@ -1,0 +1,21 @@
+import Engine (initial, add_block, prepare_analysis, finish)
+import Data.String (split)
+import Data.List (foldl)
+
+fn number(s : String) =
+  let Some(n) = parse_int(s) else exit(1)
+  n
+
+fn add(xs, line) =
+  let [a, b, c, d] = split(ord(' '), line) else exit(1)
+  add_block(number(a), number(b), number(c), number(d), xs)
+
+fn main() =
+  let path :: options = args() else exit(1)
+  let raw = read_file(path)
+  let xs = if raw == "" then initial else foldl(add, initial, split(ord('\n'), raw))
+  let req = prepare_analysis(options)
+  let start = prim_mono_now()
+  let answer = finish(req, xs)
+  let elapsed = prim_mono_now() - start
+  println("{answer} {elapsed}")

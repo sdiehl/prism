@@ -1,7 +1,7 @@
 -- | Specialize non-suspending callbacks at a known argument position. Keep the original
 -- callee for all other sites. Follow only proven dictionary edges into workers.
 import Core (..)
-import Control.Fresh (Fresh, fresh)
+import Control.Fresh (Fresh)
 import Control.State (State, get, put, run_state)
 import Data.Foldable (elem, all, any, length)
 import Data.List (..)
@@ -93,8 +93,13 @@ fn loop_allowance(ds : List(Definition)) =
 fn can_afford(copies : Copies, cost : Int) =
   cost <= copies.budget || cost <= copies.loop_budget
 
-fn unused(p : Plan) : String ! {Fresh} =
-  let name = "$callback.{fresh()}"
+-- Rewriting a worker still needs globally fresh Core binders. Its symbol
+-- depends only on its owner and the callback sites within that definition.
+effect WorkerNames
+  next_worker() : String
+
+fn unused(p : Plan) : String ! {WorkerNames} =
+  let name = next_worker()
   if map_member(name, p.index) then
     unused(p)
   else
@@ -161,7 +166,7 @@ fn attempt(
   key : Instance,
   slot : Int,
   candidate : Candidate
-) : Option(String) ! {Fresh, State(Copies)} =
+) : Option(String) ! {Fresh, State(Copies), WorkerNames} =
   let cb = candidate.callback
   let captures = candidate.captures
   let cost = candidate.cost
@@ -281,7 +286,7 @@ fn specialize(
   x : Local,
   c : Comp,
   candidate : Candidate
-) : Option(Comp) ! {Fresh, State(Copies)} =
+) : Option(Comp) ! {Fresh, State(Copies), WorkerNames} =
   let id = bound_name(x.binder)
   let saved = get()
   let cb = candidate.callback
@@ -346,7 +351,7 @@ fn site(
   binding : (Local, Comp, Int),
   call : Comp,
   owner : Definition
-) : Option(Comp) ! {Fresh, State(Copies)} =
+) : Option(Comp) ! {Fresh, State(Copies), WorkerNames} =
   let (x, lam, count) = binding
   let Lam([], ps, body) = lam.node else None
   let TFunction([], _, _, row) = lam.result else None
@@ -435,7 +440,7 @@ fn ordered_call(
   p : Plan,
   order : Comparator,
   c : Comp
-) : Comp ! {Fresh, State(Copies)} =
+) : Comp ! {Fresh, State(Copies), WorkerNames} =
   let Direct(name, ts, [], _ :: rest, row) = c.node else c
   match ordering(p, name, order) of
     Some(w) if nth(w.key_slot, ts) == Some(order_type(order)) =>
@@ -457,7 +462,7 @@ fn forward_order(
   formal : Local,
   owner : String,
   c : Comp
-) : Comp ! {Fresh, State(Copies)} =
+) : Comp ! {Fresh, State(Copies), WorkerNames} =
   match c.node of
     Direct(name, _, [], Var(k, _, []) :: _, _) if name /= owner && k == bound_name(formal.binder) =>
       ordered_call(p, order, c)
@@ -470,7 +475,7 @@ fn order_worker(
   slot : Int,
   id : Int,
   order : Comparator
-) : Option(Ordering) ! {Fresh, State(Copies)} =
+) : Option(Ordering) ! {Fresh, State(Copies), WorkerNames} =
   let f = d.fn_body
   let env = scope(Simplify, d, map_empty, [])
   let inner = { env | types = [(id, order_type(order))] }
@@ -527,7 +532,7 @@ fn discover_order(
   name : String,
   copies : Copies,
   order : Comparator
-) : Option(Ordering) ! {Fresh, State(Copies)} =
+) : Option(Ordering) ! {Fresh, State(Copies), WorkerNames} =
   let Some(d) = map_lookup(name, p.index) else None
   let f = d.fn_body
   let formal :: _ = f.params else None
@@ -570,7 +575,7 @@ fn ordering(
   p : Plan,
   name : String,
   order : Comparator
-) : Option(Ordering) ! {Fresh, State(Copies)} =
+) : Option(Ordering) ! {Fresh, State(Copies), WorkerNames} =
   let copies = get()
   let entries =
     match map_lookup(name, copies.orders) of
@@ -663,7 +668,7 @@ fn visit(
   d : Definition,
   visible : List(Local),
   c : Comp
-) : Comp ! {Fresh, State(Copies)} =
+) : Comp ! {Fresh, State(Copies), WorkerNames} =
   match c.node of
     Bind(a, x, b) =>
       let found =
@@ -703,6 +708,18 @@ fn visit(
       ordered_call(p, order, c)
     _ => c
 
+fn specialize_definition(plan, d : Definition) =
+  let f = d.fn_body
+  var next := 0
+  let body =
+    handle visit(plan, d, f.params, f.body) with
+      next_worker() resume k =>
+        let name = "$callback.{next}.{f.name}"
+        next := next + 1
+        k(name)
+      return result => result
+  ({ f | body = body }, d.span)
+
 -- | Return the checked-program candidate and workers requiring step calls.
 pub fn callbacks(entries : List((CoreFn, Span))) : (List((CoreFn, Span)), List(String)) ! {Fresh} =
   callbacks_with(entries, true)
@@ -734,8 +751,6 @@ pub fn callbacks_with(
           loop_budget = loop_allowance(ds),
           budget = growth_limit
         }
-      let (out, copies) = run_state(
-          start,
-          \() -> map(\(d) -> ({ d.fn_body | body = visit(plan, d, d.fn_body.params, d.fn_body.body) }, d.span), ds),
-        )
+      let (out, copies) =
+        run_state(start, \() -> map(\(d) -> specialize_definition(plan, d), ds))
       (append(out, reverse(copies.added)), copies.stepped)

@@ -1,0 +1,126 @@
+-- | A checked traversal is reusable across dynamic inputs. Bind the
+-- environment and the entire static request separately from its result.
+import Compiler.Specialize (
+  Op, Trace, Literal, Dynamic, Lookup, Reference, Fold, Keep, Select, Branch,
+  Substitute, Share
+)
+import Data.List (concat_map, foldl, reverse)
+import Data.Set (set_empty, set_insert, set_member)
+import Compiler.Specialize.Spine (Request, Module, verify_spine)
+import Json (ToJson, FromJson, to_json_string, decode)
+
+-- | Digests of the immutable build environment plus the target triple.
+pub type World = World {
+  target: String,
+  toolchain: String,
+  library: String,
+  specializer: String
+} deriving (Eq, Show, ToJson, FromJson)
+
+-- | Digests retain distinct reasons to invalidate a reusable traversal.
+pub type Inputs = Inputs {
+  world: World,
+  definition: String,
+  fixed: String,
+  limits: String
+} deriving (Eq, Show, ToJson, FromJson)
+
+-- | A serializable checked module with its derivation and assumptions.
+pub type Projection = Projection {
+  inputs: Inputs,
+  request: Request,
+  generated: Module
+} deriving (Eq, Show, ToJson, FromJson)
+
+-- | Dynamic rows belong to a run, never to the reusable artifact.
+pub fn inputs(world : World, req : Request) =
+  let definition = blake3(to_json_string(req.program))
+  let fixed = blake3(to_json_string((req.facts, req.prefix)))
+  let limits = blake3(to_json_string((req.unfold, req.budget)))
+  Inputs(world, definition, fixed, limits)
+
+-- | Identity for finding an artifact before generating any source.
+pub fn input_key(p : Inputs) = blake3("specialize/inputs/1 {to_json_string(p)}")
+
+-- | Identity of the exact artifact including the reduction traces.
+pub fn content_key(p : Projection) =
+  blake3("specialize/projection/1 {to_json_string(p)}")
+
+-- | First stale premise in dependency order.
+pub fn invalidation(a : Inputs, b : Inputs) =
+  if a.world.target /= b.world.target then
+    Some("target")
+  elif a.world.toolchain /= b.world.toolchain then
+    Some("toolchain")
+  elif a.world.library /= b.world.library then
+    Some("library")
+  elif a.world.specializer /= b.world.specializer then
+    Some("specializer")
+  else
+    changed_request(a, b)
+
+fn changed_request(a : Inputs, b : Inputs) =
+  if a.definition /= b.definition then
+    Some("definition")
+  elif a.fixed /= b.fixed then
+    Some("fixed inputs")
+  elif a.limits /= b.limits then
+    Some("limits")
+  else
+    None
+
+-- | Check the requested world and replay all evidence before use.
+pub fn validate(world, req, p : Projection) =
+  match invalidation(p.inputs, inputs(world, req)) of
+    Some(reason) => Err(reason)
+    None =>
+      if p.request /= req then
+        Err("request changed")
+      else
+        verify_spine(req, p.generated)
+
+-- | Reject malformed and noncanonical data before trusting the receipt.
+pub fn restore(
+  world,
+  req,
+  key : String,
+  raw : String
+) : Result(Projection, String) =
+  let Ok(tree) = decode(raw) else Err("malformed receipt")
+  let Some(p) = optional(\() -> from_json(tree)) else Err("invalid schema")
+  if content_key(p) /= key || to_json_string(p) /= raw then
+    Err("content changed")
+  else
+    let _ = validate(world, req, p)?
+    Ok(p)
+
+-- | A fold or removed branch carries the proofs of its two operands.
+pub type Decision
+  = Computed(Op, Trace, Trace, Int)
+  | Selected(Trace, Trace, Bool)
+  deriving (Eq, Show, ToJson)
+
+fn collect(t : Trace, acc : List(Decision)) : List(Decision) =
+  match t of
+    Fold(op, l, r, n) => collect(l, collect(r, Computed(op, l, r, n) :: acc))
+    Select(l, r, yes, arm) =>
+      collect(l, collect(r, Selected(l, r, yes) :: collect(arm, acc)))
+    Keep(_, l, r) | Share(_, l, r) | Substitute(_, l, r) =>
+      collect(l, collect(r, acc))
+    Branch(l, r, a, b) => collect(l, collect(r, collect(a, collect(b, acc))))
+    Literal(_) | Dynamic | Lookup(_, _) | Reference(_) => acc
+
+fn remember(acc, decision : Decision) =
+  let (seen, out) = acc
+  let key = to_json_string(decision)
+  if set_member(key, seen) then
+    acc
+  else
+    (set_insert(key, seen), decision :: out)
+
+-- | Summarize the evidence of a validated artifact in dependency order.
+pub fn decisions(p : Projection) =
+  let rows =
+    concat_map(\(proof) -> collect(proof.trace, []), p.generated.proofs)
+  let (_, found) = foldl(remember, (set_empty, []), rows)
+  reverse(found)

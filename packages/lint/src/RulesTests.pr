@@ -104,7 +104,7 @@ fn lt_unit_body() : Sp(Expr) = lt_e(EUnit)
 
 -- The registry.
 
-test fn registry_has_every_rule() = guard(length(fd_rules()) == 13)
+test fn registry_has_every_rule() = guard(length(fd_rules()) == 14)
 
 test fn registry_titles_resolve() =
   guard(fd_known(fd_l0101) && not(fd_title(fd_l0204) == ""))
@@ -380,13 +380,15 @@ test fn allow_suppresses_and_counts() =
   let lo = index_of("fn wide", text)
   let base = lt_decl("wide", lt_params(lm_max_params + 1), lt_unit_body())
   let decl = { base | span = Span { lo = lo, hi = lo + 1 } }
-  let report = lint_report(Nil, lt_doc(text, [lt_fn(decl)]))
+  let report =
+    lint_report(Nil, lm_max_module_lines, lt_doc(text, [lt_fn(decl)]))
   guard(report.suppressed == 1 && not(lt_fires(fd_l0103, report.findings)))
 
 test fn allow_file_suppresses_everywhere() =
   let text = "-- lint: allow-file(L0108)\nfn salted() = f(42)\n"
   let salted = lt_decl("salted", [], lt_call("f", [lt_int("42")]))
-  let report = lint_report(Nil, lt_doc(text, [lt_fn(salted)]))
+  let report =
+    lint_report(Nil, lm_max_module_lines, lt_doc(text, [lt_fn(salted)]))
   guard(report.suppressed == 1 && not(lt_fires(fd_l0108, report.findings)))
 
 test fn allow_does_not_leak_to_other_codes() =
@@ -394,5 +396,22 @@ test fn allow_does_not_leak_to_other_codes() =
   let lo = index_of("fn wide", text)
   let base = lt_decl("wide", lt_params(lm_max_params + 1), lt_unit_body())
   let decl = { base | span = Span { lo = lo, hi = lo + 1 } }
-  let report = lint_report(Nil, lt_doc(text, [lt_fn(decl)]))
+  let report =
+    lint_report(Nil, lm_max_module_lines, lt_doc(text, [lt_fn(decl)]))
   guard(lt_fires(fd_l0103, report.findings))
+
+fn lt_sized(max_lines : Int, text : String) : LintReport =
+  lint_report(Nil, max_lines, lt_doc(text, Nil))
+
+test fn module_length_counts_lines_not_newlines() =
+  let fires = \(text) -> lt_fires(fd_l0110, lt_sized(2, text).findings)
+  expect_equal([false, false, true, true], map(fires, [
+      "a\nb",
+      "a\nb\n",
+      "a\nb\nc",
+      "a\nb\n\n",
+    ]))
+
+test fn allow_file_exempts_a_long_module() =
+  let report = lt_sized(1, "-- lint: allow-file(L0110)\na\n")
+  guard(report.suppressed == 1 && not(lt_fires(fd_l0110, report.findings)))

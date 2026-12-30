@@ -1,3 +1,5 @@
 fn twice(f, x) = f(f(x))
 
-fn main() : Int = twice(\(n) -> n + 1, 5)
+fn oracle_value() : Int = twice(\(n) -> n + 1, 5)
+
+fn main() = println(oracle_value())

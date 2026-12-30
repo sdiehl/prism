@@ -6,36 +6,54 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import time
 from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
+
+from watch_client import replace_file, watch
 
 
 def watch_edits(cli, work, env):
     source = work / "Watch.pr"
-    log = work / "watch.log"
-    source.write_text("fn main() = println(1)\n")
-    with log.open("wb") as err:
-        proc = subprocess.Popen([cli, "check", "--watch", source.name], env=env, cwd=work,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
-        try:
-            def iteration(n):
-                deadline = time.monotonic() + 45
-                while time.monotonic() < deadline:
-                    data = log.read_text()
-                    assert proc.poll() is None, data
-                    if data.count("for changes") == n:
-                        return data
-                    time.sleep(0.1)
-                raise AssertionError(log.read_text())
-            iteration(1)
-            source.write_text('fn main() = 1 + "oops"\n')
-            assert "E1022" in iteration(2)
-            source.write_text("fn main() = println(2)\n")
-            assert "E1022" not in iteration(3).rsplit("change detected", 1)[1]
-        finally:
-            proc.terminate()
-            proc.wait(timeout=10)
+    module = work / "Factor.pr"
+    module.write_text("pub fn factor() = 1\n")
+    initial = "import Factor (factor)\nfn main() = println(factor() + 1)\n"
+    source.write_text(initial)
+    with watch(cli, source, env, "--stats") as step:
+        assert "check watch cold " in step()
+        replace_file(source, initial.replace("+ 1", '+ "oops"'))
+        assert "E1022" in step()
+        replace_file(source, initial.replace("+ 1", "+ 2"))
+        assert "check watch specialized " in step()
+        replace_file(source, initial)
+        assert "check watch answer " in step()
+        replace_file(module, 'pub fn factor() = "wrong"\n')
+        assert "E3012" in step()
+        replace_file(module, "pub fn factor() = 2\n")
+        assert "check watch dependency " in step()
+        shadow = "fn main() = let map = 3 in map\n"
+        replace_file(source, shadow)
+        assert "W0001" in step()
+        replace_file(source, shadow + "\n")
+        assert "W0001" in step()
+        replace_file(source, shadow)
+        replay = step()
+        assert "check watch answer" in replay and "W0001" in replay, replay
+    with watch(cli, source, env, "--no-warn-shadowing") as step:
+        assert "W0001" not in step()
+    replace_file(source, initial)
+    with watch(cli, source, env, "--no-cache", "--stats") as step:
+        assert "check uncached" in step()
+    worker = work / "watch-worker"
+    worker.write_text("#!/bin/sh\necho 'override called' >&2\nexit 1\n")
+    worker.chmod(0o755)
+    with watch(cli, source, dict(env, PRISM_FRONTEND=str(worker))) as step:
+        assert "override called" in step()
+    with watch(cli, source, env, "--json") as step:
+        assert "[]" in step()
+        replace_file(source, "fn main() = unknown_watch_name\n")
+        assert "unknown_watch_name" in step()
+        replace_file(source, initial)
+        assert "[]" in step()
 
 
 def direct_compilation(run, work):
@@ -220,7 +238,7 @@ def exercise(image, work):
     assert ET.parse(work / "tests.xml").getroot().attrib["tests"] == "1"
 
     (work / "prism.pr").write_text('''import Project (..)
-fn config() : Project = { project("sample", "0.1.0") | authors = ["Prism"], maintainers = ["Prism"], license = "MIT", entry = "Main.pr" }
+fn config() : Project = { project("sample", "0.1.0") | authors = ["Prism"], maintainers = ["Prism"], license = MIT, entry = "Main.pr" }
 ''')
     assert "(none)" in run("check", "--licenses")
     run("pkg", "accept-usage", ".")

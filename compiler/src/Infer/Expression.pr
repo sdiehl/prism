@@ -1,5 +1,8 @@
 -- | Bidirectional checking of expressions, patterns and handler clauses.
 
+-- lint: allow-file(L0110)
+
+import Infer.Scoped (check_once)
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Control.Writer (Writer, run_writer, tell, tells)
 import Control.Solve (Solve)
@@ -287,7 +290,7 @@ fn bound_value(
   scope : InferScope
 ) : (VTy, List(VTy)) ! {Infer} =
   match value.node of
-    ELam(_, _) =>
+    ELam(_, _) | ETuple(_) | EUnboxedTuple(_) | EList(_) | EAnn(_, _) =>
       let (ty, log) = run_writer(\() -> synth_expr(value, ambient, scope))
       tells(log)
       (ty, concat_map(goal_types, log))
@@ -806,7 +809,8 @@ fn infer_for(
   ambient : Solve.Row,
   scope : InferScope
 ) : VTy ! {Infer} =
-  let run = generated(ECall(seq, [generated(EUnit)]))
+  let run =
+    Sp { node = ECall(seq, [generated(EUnit)]), span = seq.span, synth = true }
   let binder = fresh_binder("a")
   let elem = VVar(bound_name(binder))
   let emit = gensym("@")
@@ -1209,6 +1213,7 @@ fn infer_lambda(
     row_names_of_params(unique_strings(concat_map(param_rowvars, params)))
   let (param_tys, local) =
     infer_annot_params(params, scope.env, scope.names, seeds)
+  check_once(params, body, local)
   match expected of
     Some(VThunk(CFun(domains, CRet(ret, effects)))) =>
       unify_arg_vectors(domains, param_tys)
@@ -1877,6 +1882,15 @@ fn infer_install(
         _ => ()
       infer_install(rest, frame, ambient, scope)
 
+-- A stored resumption can close a local tail without closing the
+-- surrounding computation. Delay absorption until its clauses are checked.
+-- A tail supplied by a callback already links the action to the caller.
+fn local_residual(row : Solve.Row, inputs : Inputs) : Bool ! {Solve(Sol)} =
+  match row.tail of
+    TailMeta(key) =>
+      not(int_member(key, free_row_metas_v(zonk_v(VTuple(inputs.params)))))
+    _ => false
+
 -- An exhaustive handler can supply missing labels to an input action.
 -- A locally created open tail alone does not imply that the action uses them.
 fn open_input_tail(
@@ -2008,7 +2022,10 @@ fn infer_handle(
     )
   if not(partial) && (not(forwards) || nested) then
     open_input_tail(used, discharged, frame, scope.inputs)
-  row_absorb(ambient, discharge_layer(zonk_row(inner), discharged))
+  let residual = discharge_layer(zonk_row(inner), discharged)
+  let local_tail = local_residual(residual, scope.inputs)
+  if not(local_tail) then
+    row_absorb(ambient, residual)
   let result = fresh_ty_meta()
   -- Without a return clause the handled body's own result is the answer.
   if has_return_arm(arms) then
@@ -2021,10 +2038,13 @@ fn infer_handle(
         handled = body_ty,
         result = result,
         ambient = ambient,
+        residual = residual,
         frame = frame
       },
       scope,
     )
+  if local_tail then
+    row_absorb(ambient, residual)
   if forwards && not(nested) then
     link_call_row(inner, env_put_frame(frame, scope.env))
   result
@@ -2051,7 +2071,10 @@ fn infer_named_handle(
       inner,
       with_bindings(scope, env_put_instance(instance_name, info, scope.env)),
     )
-  row_absorb(ambient, discharge_layer(zonk_row(inner), [info.private_effect]))
+  let residual = discharge_layer(zonk_row(inner), [info.private_effect])
+  let local_tail = local_residual(residual, scope.inputs)
+  if not(local_tail) then
+    row_absorb(ambient, residual)
   let result = fresh_ty_meta()
   if has_return_arm(arms) then
     ()
@@ -2063,10 +2086,13 @@ fn infer_named_handle(
         handled = body_ty,
         result = result,
         ambient = ambient,
+        residual = residual,
         frame = frame
       },
       scope,
     )
+  if local_tail then
+    row_absorb(ambient, residual)
   if scope.record_types then
     tells(map(\(p) -> private_alias(fst(p), info), info.ops))
     let private = map(\(a) -> private_arm(a, info), arms)
@@ -2176,6 +2202,7 @@ type HandleSite = HandleSite {
   handled: VTy,
   result: VTy,
   ambient: Solve.Row,
+  residual: Solve.Row,
   frame: List((String, List(VTy)))
 }
 
@@ -2233,13 +2260,9 @@ fn infer_handler_arm(
           let bound = arm_params(params, param_tys, scope.env, body.span)
           -- The resumption takes what the operation answers with and finishes
           -- the handled body, so it lands at the handle's own type.
-          -- Keep enclosing capabilities in stored resumptions. The current
-          -- handler discharges its own layer before the continuation returns.
-          let outside = discharge_layer(ambient, map(fst, frame))
-          let k = v_fun(
-              [ret],
-              c_ret(result, row_open(outside.labels, fresh_row_meta())),
-            )
+          -- Storage must preserve the continuation's residual row, including
+          -- effects discovered later through a shared tail.
+          let k = v_fun([ret], c_ret(result, site.residual))
           let local = local_put(resume, mono(k), bound)
           check_clause(body, result, ids, local, (site, scope))
     HOnce(op, params, body) =>

@@ -6,13 +6,13 @@
 -- parameter count, closure chains, magic literals, import hygiene); the
 -- name-set tier judges the flat namespace (prelude capture, missing docs,
 -- underived basics, family-prefix drift) and needs only the caller-supplied
--- known-name list, never the resolver. Layout is never judged: `prism fmt`
--- owns it, so every threshold here is expressed in nodes and depths, and
--- linting a formatted tree equals linting the tree it was formatted from.
+-- known-name list, never the resolver. Layout is not judged: `prism fmt`
+-- owns it, so every other threshold is expressed in nodes and depths. The one
+-- exception is module length, which counts the lines a reader scrolls through.
 
 import Data.Foldable (elem, length)
 import Data.List (append, concat_map, filter, map)
-import Data.String (index_of, starts_with, str_join)
+import Data.String (ends_with, index_of, split, starts_with, str_join)
 import Findings (..)
 import Limits (..)
 import Pragma (pg_allows, pg_file_allows, pg_has_doc)
@@ -26,23 +26,58 @@ import Syntax.Walk (expr_children)
 -- known set silences the capture rule and nothing else, so a caller without
 -- the prelude index still gets the structural tier.
 pub fn lint_doc(known : List(String), d : SurfaceDoc) : List(Finding) =
-  lint_report(known, d).findings
+  lint_report(known, lm_max_module_lines, d).findings
 
 -- | Lint one document and keep the suppression count, so a deny gate can
--- report how many findings allow pragmas absorbed.
-pub fn lint_report(known : List(String), d : SurfaceDoc) : LintReport =
+-- report how many findings allow pragmas absorbed. `max_lines` is the longest
+-- module the package accepts.
+pub fn lint_report(
+  known : List(String),
+  max_lines : Int,
+  d : SurfaceDoc
+) : LintReport =
   let text = d.source.text
   let file_allows = pg_file_allows(text)
   let used = rl_used_names(d.items)
   let prefix = rl_family_prefix(d.items)
-  let tagged = concat_map(
-      \(it) -> rl_item(known, text, file_allows, used, prefix, it),
-      d.items,
+  let whole = map(
+      \(f) -> (f, not(elem(f.code, file_allows))),
+      rl_module_size(max_lines, text),
+    )
+  let tagged = append(
+      whole,
+      concat_map(
+          \(it) -> rl_item(known, text, file_allows, used, prefix, it),
+          d.items,
+        ),
     )
   LintReport {
     findings = map(rl_tag_finding, filter(rl_tag_kept, tagged)),
     suppressed = length(filter(rl_tag_dropped, tagged))
   }
+
+-- The finding belongs to the file rather than a declaration, so it points at
+-- the first byte and only an `allow-file` pragma suppresses it.
+fn rl_module_size(max_lines : Int, text : String) : List(Finding) =
+  let lines = rl_line_count(text)
+  if lines > max_lines then
+    [
+        Finding {
+          code = fd_l0110,
+          span = Span { lo = 0, hi = 0 },
+          message = "module has {lines} lines (limit {max_lines}); split it, or set `max_module_lines` in the manifest"
+        },
+      ]
+  else
+    []
+
+-- A final newline ends the last line rather than starting another.
+fn rl_line_count(text : String) : Int =
+  let pieces = length(split(ord('\n'), text))
+  if ends_with("\n", text) then
+    pieces - 1
+  else
+    pieces
 
 fn rl_tag_finding(t : (Finding, Bool)) : Finding = fst(t)
 

@@ -1,0 +1,112 @@
+import Cli (Command, Tree, arg_str, opt_str, switch, build2, build4)
+import Commands.Contracts (contract_module)
+import Commands.Arguments (leaf)
+import Compiler.Lean (generate)
+import Data.List (map, append)
+import Driver.Policy (Raw)
+import Driver.Request (At, CoreOutput, ReportRequest, ContractsOutput)
+import Driver.Source (frontend)
+import Json (JObj, JStr, JArr, JBool, encode)
+import Stage0 (compiler_version)
+import Tool.Atomic (publish_text)
+import Data.String (split, ends_with)
+
+fn with_file(make, f) = \(ns) -> \(o) -> \(j) -> make(f, ns, o, j)
+
+-- | Select roots in one checked entry file. The CLI has fixed arity.
+pub fn extract_command(lift, make) =
+  let file = arg_str("FILE", "Prism entry file")
+  let names = arg_str("NAMES", "Comma-separated Core definition names")
+  let out = opt_str("out", "o", "FILE", "Write the module to a .lean file", "")
+  let json =
+    switch("json", "", "Print the generation report and module as JSON")
+  let contracts = switch(
+      "contracts",
+      "",
+      "Generate open requires/ensures goals for the selected functions",
+    )
+  let flags = build2(\(j) -> \(c) -> (j, c), json, contracts)
+  let parser = build4(\(f) -> with_file(make, f), file, names, out, flags)
+  Command {
+    name = "extract",
+    about = "Translate selected definitions",
+    body = Tree([
+        leaf(
+            lift,
+            "lean",
+            "Generate a Lean module from raw typed Core",
+            parser,
+          ),
+      ])
+  }
+
+-- The digest covers the standalone module, including the final newline.
+fn report(core, body, definitions, goals) =
+  let extra =
+    match goals of
+      [] => []
+      _ =>
+        [
+            ("contractStatus", JStr("open")),
+            (
+                "contractLogic",
+                JStr("Prism linear Int/Bool clauses, prism.contract-core/1"),
+              ),
+            ("contractsBlake3", JStr(blake3(encode(JArr(goals))))),
+          ]
+  JObj(append(extra, [
+      ("schema", JStr("prism.lean-extract/1")),
+      ("translator", JStr("compiler-lean/1")),
+      ("definitions", JArr(map(JStr, definitions))),
+      ("compiler", JStr(compiler_version)),
+      ("coreBlake3", JStr(blake3(core))),
+      ("bodyBlake3", JStr(blake3(body))),
+      ("target", JStr("Lean 4.31.0 / Init")),
+      (
+          "trusted",
+          JArr([
+              JStr("Prism typed Core at opt 0"),
+              JStr("compiler-lean translation and pure comparison parameters"),
+              JStr("mathematical Int, Bool, Unit, products, List and Option"),
+            ]),
+        ),
+      ("axiomReplacements", JArr([])),
+      ("leanChecked", JBool(false)),
+    ]))
+
+fn translate(file, roots, contracts) =
+  if contracts then
+    let packet = frontend(file, ReportRequest(ContractsOutput))?
+    contract_module(packet, roots)
+  else
+    let core = frontend(file, At(CoreOutput, Raw, false))?
+    let (code, definitions) = generate(core, roots)?
+    Ok((core, code, definitions, []))
+
+-- | Publish only after the entire selected dependency closure translates.
+pub fn extract_lean(file, names, out, flags) =
+  let (json, contracts) = flags
+  if out /= "" && not(ends_with(".lean", out)) then
+    Err("extract lean: --out must name a .lean file")
+  else
+    let (core, code, definitions, goals) = translate(file, split(ord(','), names), contracts)?
+    let body = "{code}\n"
+    let info = report(core, body, definitions, goals)
+    let source = "-- {encode(info)}\n{body}"
+    let written =
+      if out == "" then
+        Ok(())
+      else
+        publish_text(out, source)
+    match written of
+      Err(reason) => Err(reason)
+      Ok(_) =>
+        if json then
+          println(encode(JObj([
+              ("report", info),
+              ("module", JStr(source)),
+              ("contracts", JArr(goals)),
+            ])))
+        elif out == "" then
+          print(source)
+        Ok(())

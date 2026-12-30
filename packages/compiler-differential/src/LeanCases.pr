@@ -1,0 +1,110 @@
+-- | Seeded closed computations for the independent CEK oracle. The native
+-- wrapper makes the very same result visible without relying on a REPL.
+import Data.Maybe (unwrap_or)
+import Quickcheck (run_seeded, gen_one_of, gen_run)
+import Json (encode, JArr, JStr)
+import Proc (run_proc, exec, Exited)
+import Test.Reduce (Strategy, reduce_case_by)
+import Test.Differential (Agree, Different, Inconclusive)
+import Shrink (shrink_source)
+
+-- Match the seed of the original differential campaign. Each index can
+-- be replayed without advancing the generator through earlier programs.
+let first_seed = 7810756255418840442u64
+
+let depth = 4
+
+let slots = 4
+
+let pure_slots = 2
+
+let invalid = 2
+
+let mismatch = 10
+
+let reduction_budget = 96
+
+fn pick(x, xs) = gen_run(gen_one_of(x, xs), 0)
+
+fn literal() = pick("0", ["1", "2", "5", "9", "(-1)", "(-3)", "(-7)"])
+
+type Form
+  = Binary
+  | Division
+  | Branch
+  | Binding
+
+fn expression(n : Int, names : List(String)) : String ! {Random} =
+  if n == 0 then
+    pick(literal(), names)
+  else
+    let a = expression(n - 1, names)
+    match pick(Binary, [Binary, Division, Branch, Binding]) of
+      Binary =>
+        let op = pick("+", ["-", "*"])
+        let b = expression(n - 1, names)
+        "({a} {op} {b})"
+      Division =>
+        let op = pick("/", ["%"])
+        let divisor = pick("2", ["3", "(-2)", "(-5)"])
+        "({a} {op} {divisor})"
+      Branch =>
+        let b = expression(n - 1, names)
+        let comparison = pick("<", ["==", ">", "<="])
+        let yes = expression(n - 1, names)
+        "(if {a} {comparison} {b} then {yes} else {literal()})"
+      Binding =>
+        let x = "x{n}"
+        let body = expression(n - 1, Cons(x, names))
+        "(let {x} = {a} in ({x} + {body}))"
+
+fn arm(op : String) =
+  let call = "k(x + {literal()})"
+  let body = pick(call, ["let y = {call} in y + {literal()}", "{call} + k(x)"])
+  "{op}(x) resume k => {body}"
+
+fn handled(forward) =
+  let decl = "effect Probe\n  a(Int) : Int\n  b(Int) : Int\n\n"
+  let work = "fn work() : Int ! \{Probe\} =\n  let u = a({literal()})\n  let v = b(u + {literal()})\n"
+  let result = expression(depth - 1, ["u", "v"])
+  let action =
+    if forward then
+      let inner = arm("a")
+      "(handle work() with partial \{ {inner}, return r => r \})"
+    else
+      "work()"
+  let first = arm("a")
+  let second = arm("b")
+  let body = "handle {action} with\n    {first}\n    {second}\n    return r => r + {literal()}"
+  "{decl}{work}  (u + v) + {result}\n\nfn oracle_value() : Int =\n  {body}"
+
+fn sample(i) =
+  let slot = i % slots
+  if slot < pure_slots then
+    ("pure", "fn oracle_value() : Int = {expression(depth, [])}")
+  elif slot == pure_slots then
+    ("full", handled(false))
+  else
+    ("partial", handled(true))
+
+fn emit(i, count) =
+  if i < count then
+    let seed = first_seed + to_u64(i)
+    let (family, body) = run_seeded(seed, \() -> sample(i))
+    println(encode(JArr([JStr(family), JStr("{seed}"), JStr(body)])))
+    emit(i + 1, count)
+
+-- Only a completed value disagreement may replace the current witness.
+fn shrink(python, script, source) =
+  let trial = \(s) -> match exec(python, [script, "--trial", s]).status of { Exited(0) => Agree, Exited(n) if n == mismatch => Different("value"), _ => Inconclusive("refused") }
+  let strategy =
+    Strategy { key = \(s) -> s, size = byte_len, child = shrink_source }
+  let result =
+    reduce_case_by(source, "value", reduction_budget, strategy, trial)
+  print(result.value)
+
+fn main() =
+  match args() of
+    [count] => emit(0, unwrap_or(0, parse_int(count)))
+    [python, script, source] => run_proc(\() -> shrink(python, script, source))
+    _ => exit(invalid)

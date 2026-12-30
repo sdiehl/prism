@@ -1,0 +1,621 @@
+-- | Prepare module headers, imports and lexical scopes before solving.
+
+import Infer.Coverage (
+  Verdict, Rejected, Located, Skipped, MissingBinding, ReportMode, CheckCoverage
+)
+import Elaborate.Effects (failure_operation, exit_operations)
+import Core (Operation)
+import Infer.CheckedEvidence as Evidence
+import Infer.CheckedGraph (Plan)
+import Common.Refusal (Refusal, refuse)
+import Reports.Problem (Problem, located, problem)
+import Frontend.Desugar (desugar_decl)
+import Frontend.Deriving (derive_unknown)
+import Frontend.Resolve (
+  ModuleSource, Names, module_scope, resolve_one, parameter_problem,
+  body_faults, unknown_types, missing_signature_names, import_key
+)
+import Control.Fresh (Fresh, fresh)
+import Data.Map (
+  map_to_list, map_lookup_default, map_member, map_from_list, map_lookup
+)
+import Data.Maybe (unwrap_or)
+import Data.Set (set_from_list, set_size, set_member, set_insert)
+import Data.Graph (graph_from_edges, graph_reachable)
+import Data.Foldable (length, all, any, elem)
+import Data.List (..)
+import Data.String (str_join, contains)
+import Syntax.Ast (..)
+import Runtime.Primitives (primitive_names)
+import Solve (..)
+import Infer.Environment (
+  CtorInfo, Constructors, extend_ctors, EnvEntry, Global, BValue,
+  BDeferredHoles, scope_items, string_member, global_pair, indexed_globals
+)
+import Infer.Annotation (item_decls, unique_strings)
+import Infer.Eligibility (refusal)
+import Infer.Written (derive_problem, header_problem)
+import Infer.Kinds (kind_problems)
+import Infer.Wellformed (declaration_faults, alias_problem)
+import Infer.Scoped (scoped_faults)
+import Infer.Declared (Program, shared_faults)
+import Infer.Instance (project)
+import Infer.Declaration (SourceDecl)
+import Infer.Module (
+  Export, forwarded, nominal_names, public_value, import_spellings,
+  exported_ctors, exported_operations, method_exports, instance_issues,
+  MethodScope, ModuleContext, ModuleIndex, prepare_indexed, indexed_imports,
+  source_item, import_errors, canonical_import, carried, prelude_values
+)
+import Infer.ProjectTypes (FilePlan, Project)
+
+-- Headers for data and operations do not depend on inferred function
+-- bodies. Value imports are bound to declarations before solving any SCC.
+-- | Collect exported constructors, operations and methods.
+pub fn source_headers(
+  m : ModuleSource,
+  modules : List(ModuleSource),
+  wired : List(CtorInfo),
+  base : List(EnvEntry),
+  index : ModuleIndex
+) : List(Export) ! {Fresh} =
+  let ctx = prepare_indexed(m, modules, wired, base, index)
+  let methods =
+    concat_map(\(i) -> method_exports(m.path, ctx.names, i), m.items)
+  append(
+      methods,
+      append(exported_ctors(m, ctx.local), exported_operations(m, ctx.scope)),
+    )
+
+-- The symbol index has already collapsed equal names. Locate the second
+-- declaration in source order only on the error path.
+fn duplicate_function(
+  members : List((Decl, Result(SourceDecl, Verdict))),
+  seen
+) : Option(Problem) =
+  match members of
+    [] => None
+    (d, _) :: rest =>
+      match parameter_problem(d) of
+        Some(fault) => Some(fault)
+        None if set_member(d.name, seen) =>
+          Some(located("E6000", "duplicate declaration {d.name}", "", d.span))
+        None => duplicate_function(rest, set_insert(d.name, seen))
+
+fn first_issue(plan : FilePlan) : Option(Problem) =
+  match (plan.issues, plan.problems) of
+    (msg :: _, _) =>
+      match kind_problems(plan.source.items) of
+        first :: _ => Some(first)
+        [] =>
+          match alias_problem(plan.source.items) of
+            Some(p) => Some(p)
+            None =>
+              Some(
+                  unwrap_or(
+                      problem("check", msg),
+                      duplicate_function(plan.members, set_from_list([])),
+                    ),
+                )
+    (_, fault :: _) => Some(fault)
+    _ =>
+      -- The reference validates declaration headers before resolving any
+      -- body. Only rescan on failure so successful modules stay single-pass.
+      match member_issue(plan.members) of
+        None => None
+        Some(fault) =>
+          Some(
+              unwrap_or(
+                  fault,
+                  duplicate_function(plan.members, set_from_list([])),
+                ),
+            )
+
+fn member_issue(members : List((Decl, Result(SourceDecl, Verdict)))) : Option(Problem) =
+  match members of
+    [] => None
+    (_, Err(Located(fault))) :: _ => Some(fault)
+    (_, Err(MissingBinding(name))) :: _ =>
+      Some(problem("check", "missing binding {name}"))
+    (_, Err(Rejected(msg))) :: _ => Some(problem("check", msg))
+    (d, Err(Skipped(_, msg))) :: _ =>
+      Some(problem("check", "unsupported declaration {d.name}: {msg}"))
+    _ :: rest => member_issue(rest)
+
+-- Only pull library definitions used by the project into executable Core.
+-- Resolve before collecting references, including private helper calls.
+-- | Identify implicit imports in the prelude.
+pub fn is_import(i : Item) : Bool = not(is_nil(import_key(i)))
+
+-- A type the language provides stands among the prelude's items, though
+-- no library file declares it and no report should count it.
+-- | Keep user declarations in the library audit.
+pub fn written_item(i : Item) : Bool =
+  match i of
+    IData { name = n, .. } => not(string_member(n, primitive_names()))
+    _ => true
+
+-- The declarations a file can call besides its own: the prelude's and
+-- those of the modules it imports.
+fn visible_items(m : ModuleSource, project : Project) : List(Item) =
+  let wanted = concat_map(import_key, m.items)
+  let reached = filter(
+      \(x : ModuleSource) -> elem(x.path, wanted),
+      append(project.files, project.modules),
+    )
+  append(
+      scope_items(project.base),
+      concat_map(\(x : ModuleSource) -> x.items, reached),
+    )
+
+-- The entry file sees what the prelude imports, below its own imports
+-- and below the prelude's own declarations. No other module does.
+fn entry_module(m : ModuleSource, project : Project) : ModuleSource =
+  { m | path = "", items = append(m.items, project.implicit) }
+
+fn implicit_imports(
+  m : ModuleSource,
+  project : Project
+) : List((String, String)) =
+  if m.path == project.entry then
+    let declared = set_from_list(
+        map(fst, concat_map(global_pair, prelude_values(project.base))),
+      )
+    filter(
+        \(p) -> not(set_member(fst(p), declared)),
+        map(canonical_import, indexed_imports(project.implicit, project.index)),
+      )
+  else
+    []
+
+-- Every module the entry file reaches through its imports, the prelude's
+-- included.
+-- | Select modules used by the prelude.
+pub fn library_modules(prelude : List(Item), project : Project) =
+  let opened =
+    map(\(key) -> (project.entry, key), concat_map(import_key, prelude))
+  let graph = graph_from_edges(
+      append(
+          opened,
+          concat_map(
+              \(m) -> map(\(key) -> (m.path, key), concat_map(import_key, m.items)),
+              project.modules,
+            ),
+        ),
+    )
+  let reachable = set_from_list(graph_reachable(graph, project.entry))
+  let own = set_from_list(map(\(m) -> m.path, project.files))
+  filter(
+      \(m) -> set_member(m.path, reachable) && not(set_member(m.path, own)),
+      project.modules,
+    )
+
+fn reuse_member(
+  pair : (Decl, Result(SourceDecl, Verdict)),
+  resolved : Map(String, SourceDecl)
+) =
+  match snd(pair) of
+    Ok(input) =>
+      match map_lookup(input.decl.name, resolved) of
+        Some(saved) => (fst(pair), Ok(saved))
+        None => pair
+    Err(_) => pair
+
+-- | Prepare the indexed scope for a source module.
+pub fn module_context(m : ModuleSource, project : Project) =
+  prepare_indexed(
+      if m.path == project.entry then entry_module(m, project) else m,
+      project.modules,
+      project.wired,
+      project.base,
+      project.index,
+    )
+
+-- | Resolve a file against its project and session scopes.
+pub fn plan_file(
+  m : ModuleSource,
+  project : Project,
+  mode : ReportMode
+) : FilePlan ! {Fresh, Refusal} =
+  let slots =
+    match project.live of
+      Some(live) if m.path == project.entry =>
+        map(
+            \(p) -> BValue(fst(p), snd(p).scheme, Global(fst(p)), []),
+            map_to_list(live.slots),
+          )
+      _ => []
+  let initial =
+    match project.session of
+      Some(saved) if m.path == project.entry => saved.entry
+      _ => module_context(m, project)
+  let context = { initial | scope = append(slots, initial.scope) }
+  let raw = resolve_file(m, context, project, slots)
+  -- The inferred term and its source must share the same fresh binder IDs.
+  let plan =
+    match project.session of
+      Some(saved) if not(project.deferred) =>
+        { raw
+        | members = map(\(p) -> reuse_member(p, saved.resolved), raw.members)
+        }
+      _ => raw
+  let issue = first_issue(plan)
+  match issue of
+    Some(initial) if not(mode == CheckCoverage) =>
+      let absent = unknown_types(
+          filter(is_header, m.items),
+          append(primitive_names(), nominal_names(scope_items(context.scope))),
+        )
+      let fault =
+        match derive_problem(m.items, absent) of
+          Some(p) => p
+          None =>
+            match header_problem(m.items, project.prelude, absent) of
+              Some(p) if p.code == "E3017" => { p | message = initial.message }
+              other => unwrap_or(initial, other)
+      let primary =
+        match fault.primary of
+          Some(site) => Some({ site | owner = m.path })
+          None => None
+      refuse(
+          { fault | message = "{m.path}: {fault.message}", primary = primary },
+        )
+    _ => plan
+
+fn local_symbols(i : Item, owner : String) : List((String, String)) =
+  match i of
+    IEffect { ops = ops, .. } => map(\(o) -> (o.name, o.name), ops)
+    IData { ctors = cs, .. } => map(\(c) -> (c.name, c.name), cs)
+    IDecl { decl = d, .. } => [(d.name, "{owner}.{d.name}")]
+    _ => []
+
+-- Value declarations in project files do not have solved schemes yet.
+-- Follow public imports to their defining symbols before grouping SCCs.
+fn project_exports(
+  key : String,
+  files : List(ModuleSource)
+) : List((String, String)) =
+  let (selected, others) = partition(\(m) -> m.path == key, files)
+  let items = concat_map(\(m) -> m.items, selected)
+  let own = map(\(n) -> (n, "{key}.{n}"), concat_map(public_value, items))
+  let forwarded = concat_map(
+      \(i) -> match i of { IImport { reexport = true, .. } => project_imports(i, others), _ => [] },
+      items,
+    )
+  append(own, filter(\(pair) -> not(contains(".", fst(pair))), forwarded))
+
+fn project_imports(
+  i : Item,
+  files : List(ModuleSource)
+) : List((String, String)) =
+  match i of
+    IImport { path = parts, .. } =>
+      let key = str_join(".", parts)
+      concat_map(
+          \((n, symbol)) -> map(\(nickname) -> (nickname, symbol), import_spellings(i, key, n, n)),
+          project_exports(key, files),
+        )
+    _ => []
+
+-- | Collect names visible to the current file.
+pub fn file_names(
+  m : ModuleSource,
+  context : ModuleContext,
+  project : Project,
+  own
+) =
+  let globals = map(fst, concat_map(global_pair, context.scope))
+  match map_lookup(m.path, project.openings) of
+    Some(saved) if m.path /= project.entry =>
+      let names = module_scope(own, [], globals)
+      { names | opened = saved.bindings }
+    _ => fresh_names(m, context, project, own, globals)
+
+fn fresh_names(
+  m : ModuleSource,
+  context : ModuleContext,
+  project : Project,
+  own,
+  globals
+) =
+  let values = concat_map(\(i) -> project_imports(i, project.files), m.items)
+  -- A function imported by name hides a method that came with its class.
+  let (methods, named) = partition(
+      carried,
+      if m.path == project.entry then indexed_imports(m.items, project.index) else context.opened,
+    )
+  let opened = append(values, map(canonical_import, named))
+  module_scope(
+      own,
+      [opened, map(canonical_import, methods), implicit_imports(m, project)],
+      globals,
+    )
+
+-- Session preparation fixes imports and declarations. Only the synthetic
+-- entry points and the current live bindings vary between submissions.
+fn file_indexes(
+  m : ModuleSource,
+  context : ModuleContext,
+  project : Project,
+  own,
+  slots
+) =
+  match project.session of
+    Some(saved) if m.path == project.entry =>
+      let base = saved.names
+      let available = foldl(
+          \(seen, pair) -> set_insert(fst(pair), seen),
+          base.available,
+          concat_map(global_pair, slots),
+        )
+      let names =
+        { base | own = map_from_list(reverse(own)), available = available }
+      (names, append(slots, saved.globals), saved.constructors)
+    _ =>
+      (
+          file_names(m, context, project, own),
+          indexed_globals(context.scope),
+          extend_ctors(context.prefix, project.constructors),
+        )
+
+fn file_scope(
+  m : ModuleSource,
+  context : ModuleContext,
+  project : Project,
+  slots : List(EnvEntry)
+) =
+  let decls = item_decls(append(m.items, context.synonyms))
+  let own = concat_map(\(i) -> local_symbols(i, m.path), m.items)
+  let known = append(
+      primitive_names(),
+      append(
+          map(fst, context.names),
+          nominal_names(scope_items(context.scope)),
+        ),
+    )
+  let duplicate = set_size(set_from_list(map(fst, own))) < length(own)
+  let (scope, env, indexed) = file_indexes(m, context, project, own, slots)
+  let bindings =
+    MemberScope {
+      scope = scope,
+      env = if project.deferred then Cons(BDeferredHoles, env) else env,
+      ctors = indexed,
+      entry = m.path == project.entry,
+      duplicate = duplicate,
+      known = known
+    }
+  (decls, bindings, env)
+
+-- A graph hit pins both the library sources and the resolved root edges.
+-- Walk modules in their current order. The full library audit still runs
+-- in prepare_library. Here we only need the reachable linker inputs.
+-- | Replay library plans in module order.
+pub fn checked_library(prelude, project : Project, previous : Option(Plan)) =
+  let modules =
+    match previous of
+      Some(saved) =>
+        filter(\(m) -> map_member(m.path, saved.library), project.modules)
+      None => library_modules(prelude, project)
+  let rows = map(\(m) -> library_file(m, project, previous), modules)
+  (map(fst, rows), map_from_list(map(snd, rows)))
+
+fn library_file(m : ModuleSource, project, previous : Option(Plan)) =
+  let context = module_context(m, project)
+  let (decls, bindings, env) = file_scope(m, context, project, [])
+  let counts =
+    match previous of
+      Some(saved) => map_lookup(m.path, saved.library)
+      None => None
+  let (members, draws) =
+    match (previous, counts) of
+      (Some(saved), Some(ns)) if length(ns) == length(decls) =>
+        let kept = concat_map(
+            \((pair, n)) -> replay_member(m.path, pair, n, bindings, saved.used),
+            zip(decls, ns),
+          )
+        (kept, ns)
+      _ =>
+        let rows = map(\(pair) -> measure_member(pair, bindings), decls)
+        (map(fst, rows), map(snd, rows))
+  let plan = file_plan(m, context, project, (bindings.scope, env), members)
+  (plan, (m.path, draws))
+
+fn measure_member(pair, bindings) =
+  let (result, _, draws) =
+    Evidence.measured(\() -> resolve_member(pair, bindings))
+  ((fst(pair), result), draws)
+
+-- A skipped definition still owns its share of the fresh supply. Reserve
+-- exactly those names so the next selected body sees the clean-build IDs.
+fn replay_member(
+  path : String,
+  pair : (Decl, Bool),
+  draws : Int,
+  bindings : MemberScope,
+  used : Map(String, Unit)
+) =
+  let d = fst(pair)
+  if (set_member("{path}.{d.name}", used) || draws > d.span.hi - d.span.lo) then
+    [(d, resolve_member(pair, bindings))]
+  else
+    let _reserved = map(\(_) -> fresh(), range(0, draws))
+    []
+
+fn project_import_errors(i : Item, project : Project) =
+  match i of
+    IImport { path = parts, names = Some(_), .. } =>
+      let owner = str_join(".", parts)
+      let exports = map_lookup_default(owner, [], project.index.owners)
+      import_errors(i, project.modules, exports, project.files)
+    _ => []
+
+fn resolve_file(
+  m : ModuleSource,
+  context : ModuleContext,
+  project : Project,
+  slots : List(EnvEntry)
+) : FilePlan ! {Fresh} =
+  let (decls, bindings, env) = file_scope(m, context, project, slots)
+  let known = bindings.known
+  let duplicate = bindings.duplicate
+  let scope = bindings.scope
+  let members = map(\(p) -> (fst(p), resolve_member(p, bindings)), decls)
+  let absent = unknown_types(filter(is_header, m.items), known)
+  let underived = derive_unknown(m.items, absent)
+  let missing = filter(\(n) -> not(string_member(n, underived)), absent)
+  let errors = concat_map(\(i) -> project_import_errors(i, project), m.items)
+  let clashes =
+    if m.path == project.entry then
+      shared_faults(
+          Program {
+            prelude = project.prelude,
+            native = map(
+                \(op : Operation) -> (op.owner, op.name),
+                Cons(failure_operation(), exit_operations()),
+              ),
+            modules = project.modules,
+            entry = m.path,
+            functions = unique_strings(map(\(pair) -> fst(pair).name, decls))
+          },
+        )
+    else
+      []
+  let issues = append(
+      append(
+          append(errors, context.faults),
+          map(\(c) -> "unknown class in deriving: {c}", underived),
+        ),
+      append(
+          file_issues(m.items, missing, duplicate),
+          instance_issues(
+              m.items,
+              context.local,
+              context.scope,
+              project.modules,
+            ),
+        ),
+    )
+  let problems = flatten([
+      clashes,
+      concat_map(\(i) -> body_faults(i, known), m.items),
+      scoped_faults(m.items, visible_items(m, project)),
+    ])
+  let plan = file_plan(m, context, project, (scope, env), members)
+  { plan | issues = issues, problems = problems }
+
+fn file_plan(
+  m : ModuleSource,
+  context : ModuleContext,
+  project : Project,
+  bindings,
+  members
+) =
+  let (scope, env) = bindings
+  FilePlan {
+    local = if m.path == project.entry
+      then context.local
+      else map(\(c) -> { c | symbol = "{m.path}.{c.name}" }, context.local),
+    source = m,
+    members = members,
+    issues = [],
+    problems = [],
+    methods = MethodScope {
+      env = env,
+      ctors = context.ctors,
+      globals = Some(scope),
+      dependencies = project.modules
+    }
+  }
+
+fn is_header(i : Item) : Bool @ noalloc =
+  match i of
+    IDecl { .. } => false
+    _ => true
+
+fn file_issues(
+  items : List(Item),
+  missing : List(String),
+  duplicate : Bool
+) : List(String) =
+  let names = str_join(", ", missing)
+  let types =
+    if is_nil(missing) then
+      []
+    else
+      ["unknown type or effect {names}"]
+  let unsupported =
+    if all(source_item, items) then
+      []
+    else
+      ["unsupported module item"]
+  let duplicates =
+    if duplicate then
+      ["duplicate declaration"]
+    else
+      []
+  append(
+      types,
+      append(unsupported, append(duplicates, declaration_faults(items))),
+    )
+
+type MemberScope = MemberScope {
+  scope: Names,
+  env: List(EnvEntry),
+  ctors: Constructors,
+  entry: Bool,
+  duplicate: Bool,
+  known: List(String)
+}
+
+fn resolve_member(
+  p : (Decl, Bool),
+  bindings : MemberScope
+) : Result(SourceDecl, Verdict) ! {Fresh} =
+  let scope = bindings.scope
+  let env = bindings.env
+  let ctors = bindings.ctors
+  let entry = bindings.entry
+  let duplicate = bindings.duplicate
+  let known = bindings.known
+  let d = fst(p)
+  let missing = missing_signature_names(d, known)
+  if not(is_nil(missing)) then
+    let names = str_join(", ", missing)
+    let effect_missing =
+      match d.eff of
+        Some(row) => any(\(l) -> elem(l.name, missing), row.labels)
+        None => false
+    Err(
+        Located(
+            located(
+                if effect_missing then "E5001" else "E1001",
+                "unknown type or effect {names}",
+                "",
+                d.span,
+              ),
+          ),
+      )
+  elif duplicate then
+    Err(Skipped("duplicate", "duplicate declaration in module"))
+  else
+    match refusal(d) of
+      Some((kind, span, _)) if kind == "default-parameter" =>
+        Err(Located(located("E7100", "unexpected default parameter", "", span)))
+      Some((kind, _, reason)) if kind == "impredicative" =>
+        Err(Located(located("E1004", reason, "", d.span)))
+      Some((kind, _, reason)) if kind == "reserved-usage-fact" =>
+        Err(Located(located("E6052", reason, "", d.span)))
+      Some((kind, _, reason)) => Err(Skipped(kind, reason))
+      None =>
+        match resolve_one(p, scope) of
+          Err(fault) => Err(Located(fault))
+          Ok((resolved, constant)) =>
+            Ok(
+                SourceDecl {
+                  decl = desugar_decl(resolved),
+                  constant = constant,
+                  scope = env,
+                  ctors = ctors,
+                  display = if entry then Some(d.name) else None
+                },
+              )

@@ -59,7 +59,8 @@ What each row counts:
   `src/tc/infer/defaulting.rs`, `src/tc/infer/diagnostics.rs`,
   `src/tc/infer/numeric.rs`, `src/tc/infer/paths.rs`, `src/tc/infer/records.rs`,
   `src/tc/infer/rule.rs`, `src/tc/infer/synthesis.rs`; Prism
-  `packages/tc/src/Tc.pr`, `packages/tc/src/Bootstrap.pr`.
+  `packages/tc/src/Tc.pr`, `packages/tc/src/Bootstrap.pr` (removed in 0.42.0, so
+  this row is historical).
 
 ## Verdicts
 

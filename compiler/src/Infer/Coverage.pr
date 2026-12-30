@@ -11,6 +11,14 @@ import Data.Map (map_from_list, map_insert, map_lookup, map_to_list)
 import Driver.Policy (Level, Route)
 import Syntax.Ast (..)
 
+-- | Extra record to carry alongside lowered code.
+pub type NativeDetail
+  = LowerOnly
+  | SaveCore
+  | DebugLines
+  | GraphNative
+  deriving (Eq)
+
 -- | A live CEK value has both an inference scheme and a checked Core signature.
 pub type LiveBinding = LiveBinding { scheme: Scheme, signature: CoreSignature }
 
@@ -46,6 +54,7 @@ pub type ReportMode
   | Interfaces
   | Reference
   | CheckProofs
+  | EmitContracts
   | EmitCore
   | SessionCore(Bool)
   | SessionValue
@@ -59,7 +68,7 @@ pub type ReportMode
   | EmitSelected(Level)
   | EmitReadable(Level)
   | AllocationSites(Level, Route, Option(SourceSnapshot))
-  | EmitNative(Level, Route, Bool)
+  | EmitNative(Level, Route, NativeDetail)
   | EmitMachine(Level, Route, Bool)
   | CoreCoverage
   | ObserveEntry

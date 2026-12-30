@@ -1,0 +1,153 @@
+-- | The control decisions recorded by the recursive specializer.
+import Compiler.Specialize (
+  Artifact, Budget, Num, fits, InvalidPrefix, NumberLimit, StepLimit,
+  UnsupportedHandler
+)
+import Compiler.Specialize.Check (verify_fields)
+import Data.Foldable (any)
+import Json (ToJson, FromJson)
+
+-- | A fixed answer discharges a private read. None is a known miss, distinct
+-- from a key outside the fixed handler, which must reach the caller.
+pub type Action
+  = Continue
+  | Stop
+  | Output
+  | RequestKey
+  | Fixed(Int, Option(Int))
+  deriving (Eq, Show, ToJson, FromJson)
+
+let max_keys = 64
+
+-- | Require an unambiguous immutable handler and account for its entries.
+pub fn admit(keys : List((Int, Option(Int))), fuel : Int) =
+  validate(keys, fuel, max_keys)
+
+fn validate(keys : List((Int, Option(Int))), fuel : Int, left : Int) =
+  match keys of
+    [] => Ok(fuel)
+    (key, value) :: rest =>
+      if left == 0 || fuel <= 0 then
+        Err(StepLimit)
+      elif not(fits(key)) then
+        Err(NumberLimit)
+      elif any(\(p) -> fst(p) == key, rest) then
+        Err(InvalidPrefix)
+      else
+        match value of
+          Some(v) if not(fits(v)) => Err(NumberLimit)
+          _ => validate(rest, fuel - 1, left - 1)
+
+-- | Outer None means the caller supplies the answer.
+pub fn lookup_key(
+  keys : List((Int, Option(Int))),
+  key : Int
+) : Option(Option(Int)) =
+  match keys of
+    [] => None
+    (k, v) :: rest =>
+      if k == key then
+        Some(v)
+      else
+        lookup_key(rest, key)
+
+-- | Frames between the operation and the observation boundary. A second
+-- handler can intercept a forwarded request even when both are immutable.
+pub type HandlerFrame
+  = ImmutableReads(List((Int, Option(Int))))
+  | Cleanup
+  | MutableState
+  | MultiShot
+  deriving (Eq, Show)
+
+-- | Keep the original program when the handler stack is outside the model.
+pub fn private_keys(frames : List(HandlerFrame)) =
+  match frames of
+    [] => Ok([])
+    [ImmutableReads(keys)] => Ok(keys)
+    _ => Err(UnsupportedHandler)
+
+-- | The call site supplies the bindings, remaining limits and dynamic arity.
+pub type KeyScope = KeyScope {
+  facts: List((Int, Int)),
+  limit: Budget,
+  width: Int
+} deriving (Eq, Show)
+
+-- | Removing the key evaluation requires a finite derivation of its value.
+-- Replay against the original body and lexical scope even during production.
+-- A mere literal in an untrusted residual cannot authorize the removal.
+pub fn decide(keys, original, scope : KeyScope, proof : Artifact) =
+  match proof.residual of
+    Num(key) =>
+      match lookup_key(keys, key) of
+        Some(answer) =>
+          match (verify_fields(
+                original,
+                scope.facts,
+                scope.limit,
+                proof,
+                scope.width,
+              )) of
+            Ok(_) => Ok(Fixed(key, answer))
+            Err(_) => Err(InvalidPrefix)
+        None => Ok(RequestKey)
+    _ => Ok(RequestKey)
+
+-- | A signed integer suitable for an expression in generated code.
+pub fn literal(n : Int) =
+  if n < 0 then
+    "({n})"
+  else
+    show(n)
+
+-- | Render a recorded or fixed response.
+pub fn option(value) =
+  match value of
+    None => "None"
+    Some(n) => "Some({literal(n)})"
+
+fn overlay(keys : List((Int, Option(Int)))) : String =
+  match keys of
+    [] => "read_key(key)"
+    (key, value) :: rest =>
+      "if key == {literal(key)} then {option(value)} else {overlay(rest)}"
+
+-- | Emit only the capabilities needed by the residual function.
+pub fn interface(actions : List(Action), keys) =
+  let forwards = any(\(a) -> a == RequestKey, actions)
+  let writes = any(\(a) -> a == Output, actions)
+  let row =
+    if forwards && writes then
+      " ! \{Config, IO\}"
+    elif forwards then
+      " ! \{Config\}"
+    elif writes then
+      " ! \{IO\}"
+    else
+      ""
+  let resolver =
+    if forwards then
+      "pub effect Config\n  read_key(key : Int) : Option(Int)\n\nfn resolve(key : Int) : Option(Int) ! \{Config\} = {overlay(keys)}\n\n"
+    else
+      ""
+  (row, resolver)
+
+-- | Wrap only programs containing lookups. A miss short-circuits the tail.
+pub fn wrap_value(code : String, may_miss : Bool) =
+  if may_miss then
+    "Some({code})"
+  else
+    code
+
+-- | Emit the action after evaluating its payload exactly once.
+pub fn clause(action : Action, code : String, may_miss : Bool) =
+  match action of
+    Continue => "walk(rest, {code})"
+    Stop => wrap_value(code, may_miss)
+    Fixed(_, None) => "None"
+    Fixed(_, Some(n)) => "walk(rest, {literal(n)})"
+    RequestKey =>
+      "match resolve({code}) of \{ Some(v) => walk(rest, v), None => None \}"
+    Output =>
+      "\n      let v = {code}\n      println(show(v))\n      walk(rest, v)"

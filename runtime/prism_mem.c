@@ -453,8 +453,7 @@ long prism_box(long payload) {
 /* Optional in-binary structural backstop. A compiled program's memory safety
  * otherwise rests entirely on codegen emitting correct tags, refcounts, and
  * field indices: a tagging or rc bug is plain UB with no trap in a shipped
- * binary. Building the runtime with -DPRISM_RT_DEBUG (the canonical PRISM_RT_CHECKS
- * knob adds it to the cc invocation; PRISM_CC_FLAGS=-DPRISM_RT_DEBUG also works)
+ * binary. Building the runtime with -DPRISM_RT_DEBUG
  * inserts a cheap validity check at every cell
  * dereference: the value must be a non-null, 8-byte-aligned heap pointer (low
  * tag bit clear) carrying a positive refcount, and a constructor field read must

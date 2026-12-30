@@ -1,4 +1,5 @@
 import Cli (arg_str, opt_str, opt_int, switch, build4, ap_p)
+import Tool.Execution (launch)
 import Tool.World (licenses)
 import Json (JStr, JArr, decode)
 import Data.Foldable (all)
@@ -7,7 +8,7 @@ import Reports.Render (render_problem)
 import Tool.Search (type_search)
 import Tool.Holes (query_holes)
 import Tool.Verify (verify_file)
-import Driver.Source (frontend, frontend_check, with_target)
+import Driver.Source (frontend, frontend_check, watched_checker, with_target)
 import Driver.Request (InterfacesOutput, ProofsOutput, DiagnosticsRequest)
 import Data.String (str_slice, starts_with, trim, split, str_join)
 import Data.List (partition, map)
@@ -16,7 +17,7 @@ import Commands.Context (
   newline_byte, package_query, warning_diagnostic, bundle_for
 )
 import Commands.Diagnostic (diagnostic_text)
-import Commands.Watch (watchable)
+import Commands.Watch (watchable, repeat_command, repeat_check)
 
 -- | Arguments for check commands.
 pub type CheckRequest
@@ -129,10 +130,13 @@ fn check_text(source, cold, stats, quiet) =
       \(line) -> starts_with("warning: ", line),
       split(newline_byte, result),
     )
+  display_check(warnings, trim(str_join("\n", status)), stats, quiet)
+  Ok(())
+
+fn display_check(warnings, detail, stats, quiet) =
   if not(quiet) && getenv("PRISM_WARN_SHADOWING") /= "0" then
     let _shown = map(show_warning, warnings)
     ()
-  let detail = trim(str_join("\n", status))
   if stats then
     let message =
       if detail == "" then
@@ -140,7 +144,50 @@ fn check_text(source, cold, stats, quiet) =
       else
         detail
     eprintln("check {message}")
-  Ok(())
+
+fn edit(check, stats, quiet, previous) =
+  let start = prim_mono_now()
+  let (session, reason, report) = check(previous)?
+  let elapsed = prim_mono_now() - start
+  let (warnings, _) = partition(
+      \(line) -> starts_with("warning: ", line),
+      split(newline_byte, report),
+    )
+  display_check(
+      warnings,
+      concat("watch ", concat(reason, " {elapsed} ns")),
+      stats,
+      quiet,
+    )
+  Ok(Some(session))
+
+-- A clean child flushes JSON to redirected streams before the next save.
+fn json_save(source, quiet) =
+  let options =
+    if quiet then
+      ["--no-warn-shadowing"]
+    else
+      []
+  let flags =
+    if source == "" then
+      options
+    else
+      Cons(source, options)
+  let code = launch("{getenv("PRISM_HOME")}/bin/compiler", "check" :: "--json" :: flags)?
+  if code == 0 || code == 1 then
+    Ok(())
+  else
+    Err("check exited {code}")
+
+-- | Only ordinary text checks can reuse an in-process inference session.
+pub fn watch_check(source, cold, stats, json, quiet) =
+  if json then
+    repeat_command(source, \() -> json_save(source, quiet))
+  elif cold || getenv("PRISM_FRONTEND") /= "" then
+    repeat_command(source, \() -> check_text(source, cold, stats, quiet))
+  else
+    let check = watched_checker(source)
+    repeat_check(source, \(previous) -> edit(check, stats, quiet, previous))
 
 -- | Parse check command.
 pub fn check_command(lift, file) =

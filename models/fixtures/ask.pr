@@ -5,7 +5,9 @@ fn use() : Int ! {Ask} =
   let x = ask()
   x + 1
 
-fn main() : Int =
+fn oracle_value() : Int =
   handle use() with
     ask() resume k => k(5)
     return x => x
+
+fn main() = println(oracle_value())

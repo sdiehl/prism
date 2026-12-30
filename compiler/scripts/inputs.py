@@ -35,9 +35,9 @@ def check_formatter(std):
     """The compiler vendors the closed formatter imports until the seed catches up."""
     if not (std / "Syntax/Format/Inferred.pr").exists():
         return  # The published predecessor predates the corrected formatter.
-    for name in ("Format", "Format/Decl", "Format/Expr", "Format/Pat", "Format/Inferred"):
-        module = Path("Syntax") / (name + ".pr")
-        if (std / module).read_bytes() != (seed.ROOT / "src" / module).read_bytes():
+    for path in sorted((seed.ROOT / "src/Syntax").rglob("*.pr")):
+        module = path.relative_to(seed.ROOT / "src")
+        if not (std / module).is_file() or (std / module).read_bytes() != path.read_bytes():
             raise ValueError(f"refresh compiler formatter from {std / module}")
 
 

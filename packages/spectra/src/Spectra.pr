@@ -42,7 +42,8 @@ import Layout (
 import Theme (Theme)
 import Data.List (map, reverse, foldl, append)
 import Data.Foldable (length)
-import Data.String (str_join)
+import Data.String (str_join, contains)
+import Test (expect_equal)
 import Json (JObj, JArr, JStr, JInt, encode)
 
 -- The type sizes and gaps the built-in slide shapes lay out with. A theme
@@ -317,9 +318,22 @@ pub fn envelope(d : Deck) : String =
       ("theme", JStr(d.theme.name)),
       ("title", JStr(d.metadata.title)),
       ("author", JStr(d.metadata.author)),
+      ("subject", JStr(d.metadata.subject)),
+      ("notes", JArr(map(\(s : Slide) -> JArr(map(JStr, s.notes)), d.slides))),
       ("assets", JArr(map(\(asset) -> JStr(asset), doc.assets))),
     ]))
 
 -- | Emit exactly one framed envelope. The host rejects any extra output, so a
 -- stray debug print can never be interpreted as Typst source.
 pub fn emit_deck(d : Deck) : Unit = println(concat("SPECTRA/1 ", envelope(d)))
+
+test fn presenter_notes_follow_logical_slides() =
+  let first = titled_slide("First", text("Hello"))
+  let second = titled_slide("Second", text("World"))
+  let meta = metadata("Talk", "Author")
+  let slides = [{ first | notes = ["private"] }, second]
+  let talk = make_deck({ meta | subject = "Topic" }, prism_theme, slides)
+  let json = envelope(talk)
+  expect_equal(true, contains("\"subject\":\"Topic\"", json))
+  expect_equal(true, contains("\"notes\":[[\"private\"],[]]", json))
+  expect_equal(false, contains("private", render_typst(talk).source))

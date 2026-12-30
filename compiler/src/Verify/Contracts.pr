@@ -2,10 +2,12 @@
 -- A pending function cannot hide a refutation in another declaration.
 import Syntax.Ast (..)
 import Verify.Logic (
-  Scope, definitions, sort_of, parameters, bind_term, checked, predicates
+  Scope, Term, lean_parameters, definitions, sort_of, parameters, bind_term,
+  checked, predicates
 )
 import Verify.Calls (Context, Goal, needs_calls, calls)
-import Data.List (append, concat_map, reverse, map)
+import Data.List (append, concat_map, reverse, map, zip)
+import Json (JStr, JArr, encode)
 import Data.Map (map_empty)
 import Data.Index (index_by)
 import Data.Foldable (length, any)
@@ -140,3 +142,47 @@ pub fn obligations(decls : List(Decl), runtime : List(Decl), methods : List(Decl
   let bodies = append(runtime, methods)
   let batches = concat_map(\(d) -> one(functions, defs, d), bodies)
   Ok(encode_queries(batches))
+
+fn lean_clauses(d : Decl, defs) =
+  let (scope, binders) = lean_parameters(d.params, defs)?
+  let hypotheses = predicates(d.reqs, scope)?
+  let sort = sort_of(d.ret)?
+  let result = Term { sort = sort, code = "_result" }
+  let goals = postconditions(d.enss, d.name, scope, result, 1)?
+  Ok((binders, hypotheses, goals))
+
+-- Keep the solver query paired with its quantified Lean clause. The solver
+-- inlines the checked body. Lean binds result to the extracted function.
+fn contract_row(d : Decl, defs) =
+  let [] = d.wheres else Err("unsupported local declarations")
+  let (smt, declarations) = parameters(d.params, defs)?
+  let assumptions = contract_assumptions(d, smt)?
+  let checks = ensure_goals(d, smt)?
+  let (binders, hypotheses, goals) = lean_clauses(d, defs)?
+  let pairs =
+    map(\(pair) ->
+        let (check, goal) = pair in
+        let q = query(declarations, assumptions, check) in
+        JArr([JStr(q.label), JStr(q.script), JStr(goal.claim)]), zip(checks, goals))
+  Ok(JArr([JArr(map(JStr, binders)), JArr(map(JStr, hypotheses)), JArr(pairs)]))
+
+fn contract_rows(d : Decl, defs, symbol) =
+  match d.enss of
+    [] => []
+    _ =>
+      let row =
+        match contract_row(d, defs) of
+          Err(why) => JStr(why)
+          Ok(value) => value
+      [JArr([JStr(symbol(d.name)), row])]
+
+-- | Keep pending clauses local to their declaration. Selecting an unsupported
+-- root must fail even when unrelated functions have usable goals.
+pub fn contract_packet(logical, runtime, core, symbol) =
+  let by_name = \(d : Decl) -> d.name
+  let Ok(_) = index_by(by_name, append(logical, runtime))
+  else
+    Err("duplicate logical or runtime name")
+  let defs = definitions(logical, map_empty)?
+  let rows = concat_map(\(d) -> contract_rows(d, defs, symbol), runtime)
+  Ok(encode(JArr([JStr("prism.contract-core/1"), JStr(core), JArr(rows)])))

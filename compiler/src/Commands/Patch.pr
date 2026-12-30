@@ -1,4 +1,9 @@
 import Cli (Command, Tree, arg_str, opt_str, build2, build3, build4, map_p)
+import Tool.GraphImport (graph_import)
+import Tool.GraphGit (graph_diff, graph_commit, graph_verify)
+import Store.Edit (
+  graph_build, propose, stage, publish, list_bindings, refactor, rollback
+)
 import Store.Native (native_store)
 import Tool.Semantic (author)
 import Tool.PatchSession (PatchContext, patch_session)
@@ -10,7 +15,18 @@ import Commands.Context (bundle, bundle_for)
 
 -- | Arguments for patch commands.
 pub type PatchRequest
-  = CreateNative(String, String, String)
+  = ProposeEdit(String, String, String)
+  | StageEdits(String, String)
+  | PublishEdits(String, String, String)
+  | ListBindings(String)
+  | GraphBuild(String, String, String)
+  | Refactor(String, String)
+  | Rollback(String, String)
+  | GitDiff(String, String)
+  | GitImport(String, String)
+  | GitVerify(String, String, String)
+  | GitCommit(String, String, String, String)
+  | CreateNative(String, String, String)
   | PatchRun(String, String, String, (String, String))
 
 fn patch_subject(verb, root) =
@@ -18,6 +34,42 @@ fn patch_subject(verb, root) =
 
 fn patch_source(verb, root, file) =
   \(operand) -> \(extra) -> PatchRun(verb, root, file, (operand, extra))
+
+fn git_request(base, candidate) =
+  \(branch) -> \(message) -> GitCommit(base, candidate, branch, message)
+
+fn prime_command(lift, base) =
+  leaf(
+      lift,
+      "prime",
+      "Build a graph baseline and seed incremental reuse",
+      build2(
+          \(b) -> \(out) -> GraphBuild(b, "", out),
+          base,
+          arg_str("OUTPUT", "Native executable"),
+        ),
+    )
+
+fn build_command(lift, base, edits) =
+  leaf(
+      lift,
+      "build",
+      "Check a graph transaction and link its native candidate",
+      build3(
+          \(b) -> \(f) -> \(out) -> GraphBuild(b, f, out),
+          base,
+          edits,
+          arg_str("OUTPUT", "Native executable"),
+        ),
+    )
+
+fn bindings_command(lift, base) =
+  leaf(
+      lift,
+      "bindings",
+      "List definition identities and linked addresses",
+      map_p(ListBindings, base),
+    )
 
 -- | Parse patch commands.
 pub fn patch_commands(lift) =
@@ -29,10 +81,103 @@ pub fn patch_commands(lift) =
   let simple = \(verb) -> build2(\(r) -> \(f) -> PatchRun(verb, r, f, ("", "")), root, file)
   let single = \(verb, operand) -> build3(\(r) -> patch_subject(verb, r), root, file, operand)
   let create = \(verb, operand) -> build4(\(r) -> \(f) -> patch_source(verb, r, f), root, file, operand, replacement)
+  let base = arg_str("BASE", "Project generation directory")
+  let candidate = arg_str("CANDIDATE", "Reviewed generation directory")
+  let edits = arg_str("EDITS", "One sealed project proposal per line")
   Command {
     name = "patch",
-    about = "Stage, commit or discard one definition patch in a store",
+    about = "Review and publish semantic patches and project transactions",
     body = Tree([
+        prime_command(lift, base),
+        build_command(lift, base, edits),
+        bindings_command(lift, base),
+        leaf(
+            lift,
+            "refactor",
+            "Seal an ordered JSON plan of definition edits",
+            build2(
+                \(b) -> \(f) -> Refactor(b, f),
+                base,
+                arg_str("PLAN", "Edit array"),
+              ),
+          ),
+        leaf(
+            lift,
+            "rollback",
+            "Restore the immediate predecessor of HEAD",
+            build2(
+                \(b) -> \(c) -> Rollback(b, c),
+                candidate,
+                arg_str("PREVIOUS", "Previous generation"),
+              ),
+          ),
+        leaf(
+            lift,
+            "git-import",
+            "Convert a Git diff against a generation to a sealed edit batch",
+            build2(
+                \(b) -> \(f) -> GitImport(b, f),
+                base,
+                arg_str("PATCH", "Git diff file"),
+              ),
+          ),
+        leaf(
+            lift,
+            "git-verify",
+            "Reimport a Git commit and its parent and verify both project generations",
+            build3(
+                \(b) -> \(c) -> GitVerify(b, c),
+                base,
+                candidate,
+                arg_str("REVISION", "Git commit or branch"),
+              ),
+          ),
+        leaf(
+            lift,
+            "git-diff",
+            "Print the projected Git patch",
+            build2(\(b) -> \(c) -> GitDiff(b, c), base, candidate),
+          ),
+        leaf(
+            lift,
+            "git-commit",
+            "Commit the published transition on a new local branch",
+            build4(
+                \(b) -> \(c) -> git_request(b, c),
+                base,
+                candidate,
+                opt_str("branch", "", "BRANCH", "New local branch", ""),
+                opt_str("message", "m", "MESSAGE", "Commit message", ""),
+              ),
+          ),
+        leaf(
+            lift,
+            "propose",
+            "Pin a definition replacement to a project generation",
+            build3(
+                \(b) -> \(n) -> \(f) -> ProposeEdit(b, n, f),
+                base,
+                name,
+                replacement,
+              ),
+          ),
+        leaf(
+            lift,
+            "stage",
+            "Check a batch and write an immutable candidate",
+            build2(\(b) -> \(f) -> StageEdits(b, f), base, edits),
+          ),
+        leaf(
+            lift,
+            "publish",
+            "Recheck a candidate and atomically advance the project head",
+            build3(
+                \(b) -> \(f) -> \(c) -> PublishEdits(b, f, c),
+                base,
+                edits,
+                candidate,
+              ),
+          ),
         leaf(
             lift,
             "behavior",
@@ -105,9 +250,29 @@ fn patch_command(verb, root, file, values) =
   println(output)
   Ok(())
 
+fn emit(result : Result(String, String)) =
+  let text = result?
+  println(text)
+  Ok(())
+
 -- | Run a parsed patch command.
 pub fn execute_patch(request : PatchRequest) =
   match request of
+    GraphBuild(b, f, out) => emit(graph_build(b, f, out))
+    ListBindings(b) => emit(list_bindings(b))
+    Refactor(b, f) => emit(refactor(b, f))
+    Rollback(c, b) => emit(rollback(c, b))
+    GitImport(b, file) => emit(graph_import(b, file))
+    GitVerify(b, c, rev) => emit(graph_verify(b, c, rev))
+    GitDiff(b, c) =>
+      let text = graph_diff(b, c)?
+      print(text)
+      Ok(())
+    GitCommit(b, c, branch, message) =>
+      emit(graph_commit(b, c, branch, message))
+    ProposeEdit(b, n, f) => emit(propose(b, n, f))
+    StageEdits(b, f) => emit(stage(b, f, ""))
+    PublishEdits(b, f, c) => emit(publish(b, f, c))
     CreateNative(file, name, replacement) =>
       if not(file_exists(replacement)) then
         Err("missing replacement")

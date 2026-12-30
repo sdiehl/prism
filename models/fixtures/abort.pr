@@ -5,7 +5,9 @@ fn prog() : Int ! {Abort} =
   let x = abort(99)
   x + 1
 
-fn main() : Int =
+fn oracle_value() : Int =
   handle prog() with
     never abort(code) => code
     return r => r
+
+fn main() = println(oracle_value())

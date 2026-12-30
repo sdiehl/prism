@@ -42,6 +42,8 @@ fn main() =
 
 Both commands shell out to `prism`. Pass `--prism target/release/prism` to pin the compiler you just built; otherwise whichever `prism` is first on `PATH` builds the deck.
 
+Image paths are relative to the deck project. The JSON envelope includes the subject and one list of presenter notes per logical slide. Notes stay out of the PDF.
+
 Build outputs live under the deck's `target/spectra/` directory:
 
 - `deck.deck.json`: canonical versioned envelope;

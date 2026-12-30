@@ -41,6 +41,7 @@ class EditLoop(unittest.TestCase):
                 (cache / "std/item.core").write_bytes(b"checked")
                 (folder / "build.err").write_text(f"checked import {event} Leaf.answer\n")
             if "--reuse-groups" in command:
+                assert "--compiler-stats" in command
                 cache = command[command.index("--reuse-groups") + 1]
                 hits = int(cache.exists())
                 cache.mkdir(exist_ok=True)

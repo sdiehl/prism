@@ -1229,6 +1229,10 @@ Try `prism run --backend native Main.pr`. This route writes an object file direc
 
 `native` and `native-scan` use linear scan. `native-stack` gives values stack slots. The stack version is particularly useful when an optimizer appears to have made a perfectly good integer disappear. If the stack version gets it right, take a look at the intervals, spills and calls before rewriting the type checker.
 
+To follow a call in a debugger, try `prism build --backend native -O0 --save-temps Main.pr -o app`. Open `app` in LLDB on macOS or GDB on Linux. Keep `app.o` beside it on macOS. That's where LLDB looks up the source lines.
+
+Native builds always include unwind tables. With `--save-temps` you also get the first line of each surviving function body. A breakpoint there works across imports. You can't step through individual expressions yet. A tail call reuses the caller's frame, so don't be surprised if the caller is missing from the backtrace.
+
 ### 12.6 WebAssembly {#webassembly}
 
 The [playground](https://sdiehl.github.io/prism/play/) runs the compiler in a browser worker. There are two quite different WebAssembly modules involved. One knows how to compile Prism. The other is the program you just wrote. Editing your program replaces the latter. The browser's WebAssembly engine runs it.
@@ -1532,6 +1536,10 @@ For a term in the common fragment we can evaluate it in the model and compare th
 
 Ordinary checking makes sure a [contract](spec.md#function-contracts) is well formed. `prism verify FILE` asks an external solver to look for a counterexample. If it finds one, inspect the inputs. If it reports `unsat`, the conclusion depends on both the translation and the solver. `--solvers` and `--require-agreement` let you require agreement from more than one solver.
 
+If the solver runs out of time, you can take a contract to Lean. Say `inc` has a precondition and two postconditions. Run `prism extract lean Main.pr inc --contracts --out Goals.lean` and import `Goals` in your proof file. You get `PrismContracts.inc.ensures1` and `PrismContracts.inc.ensures2`. Both take the precondition as a hypothesis and use the extracted definition of `inc`. You still have to prove them.
+
+This works for the linear integer and Boolean fragment shared by the verifier and the extractor. Add `--json` to see the solver query beside each open goal.
+
 ### 15.4 Totality {#totality-checking}
 
 A recursive call on a smaller piece of the input can give a structural termination argument. For an integer measure, check that it stays non-negative and decreases at each recursive call under the conditions that reach it. If we can't establish the claim it stays pending. A programmer's explicit assumption stays visible as an assumption.
@@ -1623,6 +1631,20 @@ prism build Main.pr -O2 --backend-opt 2 -o fast
 
 Each pass hands its result back to the verifier. A program can be impeccably well typed and still compute the wrong answer, so there's a second check. `--verify-opt` compares bounded observations of the intermediate programs. `--opt-stats` helps tell whether the pass you're investigating actually did anything.
 
+`prism lint` judges source rather than Core. Rule `L0110` rejects a module longer than 1000 lines. A package can choose its own limit in `prism.pr`:
+
+```prism,ignore
+fn config() : Project =
+  { project("demo", "0.1.0")
+  | authors = ["Ada Lovelace"]
+  , maintainers = ["Ada Lovelace"]
+  , license = MIT
+  , max_module_lines = 1500
+  }
+```
+
+`prism.toml` spells the same setting `max-module-lines` under `[lints]`. A file that has to stay long can opt out with `-- lint: allow-file(L0110)`.
+
 ## 17. The Interactive Shell {#the-interactive-shell}
 
 Run `prism` without arguments. Try giving a function a free variable and then calling it a few lines later.
@@ -1689,6 +1711,8 @@ Run `prism check --stats Main.pr` twice. Now edit the body of an imported functi
 ### The prepared prelude {#the-prepared-prelude}
 
 The prelude is one of the inputs to checking a module. A warm interactive session can keep its environment around. A fresh command doesn't get a snapshot of that environment from a check receipt.
+
+Run `prism check --watch --stats Main.pr` while editing a file. After the first check, `specialized` means the checker reused the prepared library and checked the new body. Undo a recent edit and `answer` means it reused one of the last four successful checks. Changing an import or dependency can force a fresh environment. Errors leave the watcher running. The time excludes waiting for the next save. Use `--no-cache` for fresh checks or `--json` for a fresh diagnostic array on each save.
 
 ### 21.5 The Kont Envelope {#the-kont-envelope}
 

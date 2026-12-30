@@ -1,0 +1,251 @@
+-- | Assemble reachable methods and checked bodies for elaboration.
+
+import Infer.Coverage (
+  LiveContext, Rejected, Located, Finding, ReportMode, SessionValue, Audit
+)
+import Elaborate.Effects (
+  operations_of, cell_operations, failure_operation, exit_operations,
+  alias_operation
+)
+import Elaborate (elaborate_module)
+import Core (Operation, CoreFn)
+import Core.Template (Receipt)
+import Control.Writer (Writer)
+import Infer.HIR (ModuleInput)
+import Common.Refusal (Refusal, reject)
+import Frontend.Resolve (intercepts_output)
+import Control.Fresh (Fresh)
+import Data.Map (map_to_list, map_member, map_from_list, map_lookup, map_empty)
+import Data.Set (set_from_list, set_member)
+import Data.Foldable (length, any)
+import Data.List (..)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (
+  EnvEntry, loop_break_op, loop_continue_op, with_publications
+)
+import Syntax.Walk (expr_children)
+import Infer.Eligibility (variable_names)
+import Infer.Handler (handler_ops)
+import Infer.Instance (Inferred, project)
+import Infer.Declaration (infer_group_nodes, SourceDecl)
+import Infer.Module (diagnostic, MethodScope, Implementation, method_bodies)
+import Infer.ProjectTypes (
+  FilePlan, Kept, Observation, Observed, Project, Run, SessionLibrary, inputs_of
+)
+import Infer.MethodPlan (
+  constructor_classes, inherited_calls, lifted_method, standard_method
+)
+import Infer.Library (method_names, prelude_inputs)
+
+-- Equality, ordering and rendering of the common scalars are built
+-- directly in Core. Every other prelude instance of a first-order class
+-- uses the implementation and helper functions from the prelude.
+-- The operations the loop control keywords of a body perform.
+fn exit_names(e : Sp(Expr)) : List(String) =
+  match e.node of
+    EBreak => [loop_break_op]
+    EContinue => [loop_continue_op]
+    EHandle(_, arms, _) | ENamedHandle(_, _, arms) =>
+      append(handler_ops(arms), concat_map(exit_names, expr_children(e)))
+    _ => concat_map(exit_names, expr_children(e))
+
+fn qualify_method(owner : String, m : Implementation) =
+  let input = m.input
+  { m | input = { input | display = Some("{owner}.{input.decl.name}") } }
+
+fn methods_for(
+  p : FilePlan,
+  solved : List(EnvEntry)
+) : List(Implementation) ! {Fresh, Refusal} =
+  method_bodies(
+      p.source.items,
+      { p.methods | env = with_publications(solved, p.methods.env) },
+    )
+
+-- | Collect helper definitions for selected methods.
+pub fn method_helpers(
+  ms : List(Implementation),
+  prelude : List(Item),
+  scope : MethodScope
+) : List((SourceDecl, Inferred)) ! {Fresh, Refusal} =
+  let roots = map(\(m) -> m.input, ms)
+  let inputs = map(\(d) -> { d | display = Some("$prelude.{d.decl.name}") }, prelude_inputs(roots, [], prelude, scope, (
+      None,
+      None,
+    )))
+  match run_tc(\() -> infer_group_nodes(inputs, true)) of
+    Err(e) => reject(diagnostic(e))
+    Ok(done) => zip(inputs, map(snd, done))
+
+-- What a project file declares, under the path its importers use.
+fn sited_items(entry : String, p : FilePlan) : List((String, Item)) =
+  let path =
+    if p.source.path == entry then
+      ""
+    else
+      p.source.path
+  map(\(i) -> (path, i), p.source.items)
+
+fn class_items(entry : String, p : FilePlan) : List((String, Item)) =
+  filter(
+      \(site) -> match snd(site) of { IClass { .. } => true, _ => false },
+      sited_items(entry, p),
+    )
+
+-- Every name the program's bodies and instance methods mention.
+fn called_names(plans : List(FilePlan), run : Run) : Map(String, Unit) =
+  set_from_list(
+      append(
+          concat_map(
+              \(p) -> variable_names(p.decl.body),
+              append(run.extra, concat_map(inputs_of, plans)),
+            ),
+          concat_map(\(p) -> method_names(p), plans),
+        ),
+    )
+
+-- The operations a file declares, spelled with its module in front unless
+-- the file is the entry.
+fn file_operations(entry : String, p : FilePlan) : List(Operation) =
+  let prefix =
+    if p.source.path == entry then
+      ""
+    else
+      "{p.source.path}."
+  concat_map(\(i) -> operations_of(prefix, p.methods.env, i), p.source.items)
+
+fn project_methods(project : Project, prelude, called, prelude_scope) =
+  let lifted = constructor_classes(prelude)
+  let extra =
+    \(i) -> lifted_method(lifted, called, i) && not(standard_method(i))
+  match project.session of
+    Some(saved) if not(any(extra, prelude)) => (saved.standard, saved.helpers)
+    _ =>
+      let bodies = method_bodies(
+          filter(\(i) -> standard_method(i) || extra(i), prelude),
+          prelude_scope,
+        )
+      (bodies, method_helpers(bodies, prelude, prelude_scope))
+
+-- A template lives and dies with the inference packet that justified it.
+-- Never use it on a coverage hit, a new contract or a partial group.
+fn body_trial(pair : (String, Observation)) =
+  match snd(pair) of
+    Observed(_, _, _) => Some((fst(pair), None))
+    Kept(Some(text)) => Some((fst(pair), Some(text)))
+    _ => None
+
+-- | Elaborate reachable functions and their dictionaries.
+pub fn emit_project(
+  project : Project,
+  mode : ReportMode,
+  solved : (List(FilePlan), Run),
+  prelude : List(Item),
+  prelude_scope : MethodScope
+) : (String, List(CoreFn)) ! {Fresh, Refusal, Writer((String, Receipt))} =
+  let (plans, run) = solved
+  let (sources, library) = split_at(length(project.files), plans)
+  let called = inherited_calls(prelude, called_names(plans, run))
+  let (standard, helpers) =
+    project_methods(project, prelude, called, prelude_scope)
+  let imported = concat_map(
+      \(p) -> map(\(m) -> qualify_method(p.source.path, m), methods_for(p, run.solved)),
+      library,
+    )
+  let methods = concat_map(\(p) -> methods_for(p, run.solved), sources)
+  let ops = concat_map(\(p) -> file_operations(project.entry, p), plans)
+  let world = Cons(
+      failure_operation(),
+      append(
+          exit_operations(),
+          concat_map(\(i) -> operations_of("", prelude_scope.env, i), prelude),
+        ),
+    )
+  -- A handled name the program declares itself is not the world's.
+  let own = set_from_list(map(\(op) -> op.name, ops))
+  let used = set_from_list(
+      concat_map(
+          \(p) -> append(variable_names(p.decl.body), filter(\(n) -> not(set_member(n, own)), exit_names(p.decl.body))),
+          append(run.extra, concat_map(inputs_of, plans)),
+        ),
+    )
+  let world_handler = any(\(d) -> d.decl.name == "run_io", run.extra)
+  let reached =
+    \(n : String) -> set_member(n, called) && not(set_member(n, own))
+  let wanted = \(op : Operation) -> not(set_member(op.name, own)) && (set_member(op.name, used) || reached(op.name))
+  let printing = intercepts_output(project.modules)
+  let operations = append(
+      ops,
+      filter(
+          \(op) -> world_handler || wanted(op) || printing && op.owner == "Output",
+          world,
+        ),
+    )
+  let cells =
+    concat_map(\(p) -> concat_map(cell_operations, snd(p).cells), run.checked)
+  let declared = append(ops, world)
+  let aliases = concat_map(
+      \(p) -> map(\(a) -> alias_operation(declared, a), snd(p).aliases),
+      run.checked,
+    )
+  let input =
+    ModuleInput {
+      capture = run.capture,
+      templates = map_from_list(filter_map(body_trial, map_to_list(run.records))),
+      restored = run.restored,
+      ops = append(operations, append(cells, aliases)),
+      wired = append(project.wired, concat_map(\(p) -> p.local, library)),
+      items = concat_map(\(p) -> sited_items(project.entry, p), sources),
+      inputs = concat_map(inputs_of, sources),
+      library = append(concat_map(inputs_of, library), run.extra),
+      checked = run.checked,
+      owned = concat_map(\(p) -> p.local, sources),
+      implementations = methods,
+      helpers = helpers,
+      methods = append(map(\(m) -> qualify_method("$prelude", m), standard), imported),
+      declarations = append(
+          map(\(i) -> ("", i), prelude),
+          append(
+              concat_map(
+                  \(p) -> map(\(i) -> (p.source.path, i), p.source.items),
+                  library,
+                ),
+              concat_map(\(p) -> class_items(project.entry, p), sources),
+            ),
+        )
+    }
+  -- Only the declarations whose resolved binders and inferred schemes
+  -- survived this submission may reuse a verified body. In particular,
+  -- never reuse main, session_result or a value-dependent definition.
+  let live =
+    match (project.live, project.session) of
+      (Some(state), Some(saved)) if mode == SessionValue && not(project.deferred) =>
+        let entries = filter_map(
+            \(d : SourceDecl) -> retained_body(d, saved, state),
+            input.inputs,
+          )
+        Some({ state | retained = map_from_list(entries) })
+      (Some(state), _) => Some({ state | retained = map_empty })
+      _ => None
+  elaborate_module(input, mode, live)
+
+fn retained_body(d : SourceDecl, saved : SessionLibrary, state : LiveContext) =
+  match d.display of
+    Some(name) if map_member(d.decl.name, saved.known) =>
+      match map_lookup(name, state.retained) of
+        Some(f) => Some((name, f))
+        None => None
+    _ => None
+
+-- | Collect failed library checks.
+pub fn audit_errors(report : Audit) : List(String) =
+  let errors = append(report.issues, concat_map(body_error, report.findings))
+  map(\(msg) -> "{report.owner}: {msg}", errors)
+
+-- | Extract the diagnostic of a rejected body.
+pub fn body_error(f : Finding) : List(String) =
+  match f.verdict of
+    Rejected(msg) => ["{f.name}: {msg}"]
+    Located(fault) => ["{f.name}: {fault.message}"]
+    _ => []

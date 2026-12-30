@@ -2,8 +2,8 @@
 -- reference-compatible index lock across judgment and publication.
 import Path (Path, path, join, relative, path_str, parent)
 import Filesystem (
-  Fs, FsError, inspect, read_at, make_dir, remove_all, move_over, fresh_dir,
-  read_text, explain
+  Fs, FsError, IsDirectory, inspect, read_at, make_dir, remove_all, move_over,
+  fresh_dir, read_text, explain
 )
 import Tool.Host (utility)
 import Tool.Atomic (write_whole)
@@ -270,12 +270,12 @@ fn write_snapshot(stage, dest, contents : Generation, objects) =
   sure(write_whole(at(index, ["names"]), buf_of_string(contents.names)))
   sure(write_whole(at(index, ["deps"]), buf_of_string(contents.deps)))
   sure(write_whole(at(index, ["canonical"]), buf_of_string(contents.seal)))
-  match inspect(dest) of
-    None =>
-      flush_generation(path_str(stage))
-      sure(move_over(stage, dest))
-      host(["sync-parent", path_str(dest)])
-    Some(_) =>
+  -- The directory rename is exclusive. A competing writer may have won
+  -- since staging began. Verify its complete generation before accepting it.
+  flush_generation(path_str(stage))
+  match move_over(stage, dest) of
+    Ok(_) => ()
+    Err(IsDirectory(_)) =>
       let checks = map(\((h, _)) -> object_path_parts(h), objects)
       let files = [
           ["VERSION"],
@@ -288,6 +288,8 @@ fn write_snapshot(stage, dest, contents : Generation, objects) =
           append(files, checks),
         )
       ()
+    Err(e) => reject(explain(e))
+  host(["sync-parent", path_str(dest)])
 
 fn compare_snapshot(stage, dest, parts) =
   if (not(buf_eq(sure(read_at(at(stage, parts))), sure(read_at(at(dest, parts)))))) then

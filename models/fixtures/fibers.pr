@@ -25,4 +25,6 @@ fn scene() : Int ! {Async(Int)} =
   fork(\() -> producer(c, 3))
   await(a) + await(b) + consumer(c, 3, 0)
 
-fn main() : Int = run_async(scene)
+fn oracle_value() : Int = run_async(scene)
+
+fn main() = println(oracle_value())

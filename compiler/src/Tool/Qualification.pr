@@ -8,7 +8,8 @@ import Data.Foldable (all)
 import Tool.Atomic (publish_text)
 import Tool.Package (physical, folder)
 import Driver.Worker (artifact_within)
-import Json (encode, JObj, JStr, JBool)
+import Json (Json, decode, encode, JObj, JStr, JBool, JInt, JArr)
+import Data.List (map, append)
 import Tool.Package (Target)
 import Tool.Host (ensure_dir)
 
@@ -39,6 +40,41 @@ pub fn attest(dir : String, root : String, compile) =
   else
     Ok(println("attested: {root} identical across LLVM, native"))
 
+-- Fresh IDs are local to a frontend. Compare the binding positions in
+-- each wire_scheme, keeping type and row quantifiers in separate lists.
+fn bound_id(keys : List(Json), binder : Int, index : Int) : Json =
+  match keys of
+    JInt(key) :: _ if key == binder => JObj([("Bound", JInt(index))])
+    _ :: rest => bound_id(rest, binder, index + 1)
+    [] => JInt(binder)
+
+-- The only integer literal in a wire type is Nat. Other integers name
+-- type variables and row tails, including those under nested quantifiers.
+fn normalize_ids(keys : List(Json), node : Json) : Json =
+  match node of
+    JInt(binder) => bound_id(keys, binder, 0)
+    JArr(xs) => JArr(map(\(x) -> normalize_ids(keys, x), xs))
+    JObj([(tag, _)]) if tag == "Nat" => node
+    JObj([(tag, JArr([JInt(binder), body]))]) if tag == "Forall" || tag == "ForallRow" =>
+      JObj([
+          (
+              tag,
+              normalize_ids(JInt(binder) :: keys, JArr([JInt(binder), body])),
+            ),
+        ])
+    JObj(fields) =>
+      JObj(map(\(pair) -> (fst(pair), normalize_ids(keys, snd(pair))), fields))
+    _ => node
+
+fn normalized(line : String) =
+  let [name, packet] = split(ord('\t'), line) else line
+  let Ok(JArr([JArr(types), JArr(rows), body])) = decode(packet) else line
+  let keys = append(types, rows)
+  let result = normalize_ids(keys, JArr([JArr(types), JArr(rows), body]))
+  "{name}\t{encode(result)}"
+
+fn declarations(text : String) = map(normalized, split(ord('\n'), text))
+
 -- | Keep a Core verification pass separate from optional seed comparison.
 fn compare(aim : Target, lib, current, previous : String) =
   let other = "{previous}/bin/frontend"
@@ -51,7 +87,8 @@ fn compare(aim : Target, lib, current, previous : String) =
       -- Compare the same structural scheme packets as the parity suite.
       let left = artifact_within(current, SchemesOutput, aim.entry, lib, aim.roots)?
       let right = artifact_within(other, SchemesOutput, aim.entry, lib, aim.roots)?
-      if left /= "" && left == right then
+      if (left /= ""
+          && (left == right || declarations(left) == declarations(right))) then
         Ok(())
       else
         Err("bootstrap: inferred declarations disagree")

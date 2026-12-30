@@ -1,0 +1,16 @@
+import Compiler.Specialize.Blocks (Layout, blocks)
+import Compiler.Specialize.Spine (End, Cell, execute)
+
+pub let initial = End
+
+pub fn add_block(a, b, c, d, rest) = Cell(0, [a, b, c, d], rest)
+
+pub fn prepare_analysis(options) =
+  let [h, w, mode] = options else exit(1)
+  let Some(header) = parse_int(h) else exit(1)
+  let Some(width) = parse_int(w) else exit(1)
+  blocks(Layout(header, width, mode == "fresh"))
+
+pub fn finish(req, xs) =
+  let Ok(answer) = execute(req, xs, 0) else exit(1)
+  answer

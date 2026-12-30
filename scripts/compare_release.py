@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import subprocess
 
-from bootstrap_check import TARGET
 from lexperf import ROOT
 
 MANIFEST = ROOT / "tests/cost_manifest.txt"
@@ -29,7 +28,7 @@ def dump(binary, phase, source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, default=TARGET / "release/prism")
+    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, default=ROOT / "target/release/prism")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()

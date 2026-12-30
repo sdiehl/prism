@@ -4,10 +4,14 @@ import Tool.Package (on_disk, with_manifests, target)
 import Tool.Check (check_cache, check_cached)
 import Driver.Request (Operation, ReportRequest, CheckOutput)
 import Driver.Worker (request_within)
+import Driver.CheckSession (check_edit)
+import Driver.Frontend (wired_types)
+import Frontend.Resolve (Search)
+import Stage0 (compiler_version)
 
 type Resolution = FreshRequest(Operation) | UseReceipt
 
-fn resolved(source, resolution) =
+fn resolve_input(source, cache_for) =
   let home = getenv("PRISM_HOME")
   let lib = setting("PRISM_LIB", "{home}/lib")
   if source /= "" && not(file_exists(source)) then
@@ -19,18 +23,39 @@ fn resolved(source, resolution) =
     if not(file_exists(worker)) then
       Err("missing frontend {worker}")
     else
-      let cache =
-        match resolution of
-          UseReceipt => check_cache(lib)
-          FreshRequest(_) => None
+      let cache = cache_for(lib)
       let aim = with_manifests(cache, worker, lib, \() -> target(source))?
       if not(file_exists(aim.entry)) then
         Err("{aim.entry}: file not found")
       else
-        match resolution of
-          UseReceipt => check_cached(cache, worker, aim.entry, lib, aim.roots)
-          FreshRequest(op) =>
-            request_within(worker, op, aim.entry, lib, aim.roots)
+        Ok((worker, lib, cache, aim))
+
+fn resolved(source, resolution) =
+  let use_cache = \(lib) -> match resolution of { UseReceipt => check_cache(lib), FreshRequest(_) => None }
+  let (worker, lib, cache, aim) = resolve_input(source, use_cache)?
+  match resolution of
+    UseReceipt => check_cached(cache, worker, aim.entry, lib, aim.roots)
+    FreshRequest(op) => request_within(worker, op, aim.entry, lib, aim.roots)
+
+-- | Resolve manifests and package roots on every save. Only the running
+-- compiler owns this session. Never pass it to an override worker.
+pub fn watched_checker(source) =
+  let home = getenv("PRISM_HOME")
+  let cache = check_cache(setting("PRISM_LIB", "{home}/lib"))
+  \(previous) -> check_save(source, previous, cache)
+
+fn check_save(source, previous, cache) =
+  let (_, lib, _, aim) = resolve_input(source, \(_) -> cache)?
+  let result = check_edit(
+      previous,
+      aim.entry,
+      Search(lib, aim.roots),
+      compiler_version,
+      wired_types,
+    )
+  match result of
+    Ok(response) => Ok(response)
+    Err(msg) => Err("{aim.entry}: {msg}")
 
 -- | Resolve the entry and its dependencies before invoking the worker.
 pub fn frontend(source, op) = resolved(source, FreshRequest(op))

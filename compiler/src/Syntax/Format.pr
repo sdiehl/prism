@@ -8,8 +8,10 @@
 import Data.List (filter, map, reverse)
 import Data.String (..)
 import Syntax.Ast (..)
+import Syntax.Format.Comments (reflow, preserve)
 import Syntax.Format.Context (
-  Cx, Layout, make_cx, verbatim, has_comments, leading_trivia, trailing_trivia
+  Cx, Layout, make_cx, verbatim, has_comments, trailing_comment, leading_trivia,
+  trailing_trivia
 )
 import Syntax.Format.Decl (
   fmt_import, fmt_effect, fmt_class, fmt_data, fmt_fn, fmt_instance,
@@ -45,11 +47,11 @@ fn trim_end(s : String, n : Int) : String =
   else
     str_slice(s, 0, n)
 
--- A declaration with comments inside it is kept as written.
+-- Keep the declaration printer’s spacing around interior comments.
 fn declaration(cx : Cx, span : Span, formatted : String) : String =
   if has_comments(cx, span.lo, span.hi) then
     let raw = verbatim(cx, span.lo, span.hi)
-    trim_end(raw, byte_len(raw))
+    reflow(trim_end(raw, byte_len(raw)), formatted, 0)
   else
     formatted
 
@@ -235,8 +237,13 @@ fn assemble_go(
           [] => true
           _ => false
       let lead = leading_trivia(cx, prev_end, p.lo, not(first))
-      let chunk = "{gap(lead, first, prev_import && p.is_import)}{p.text}\n"
-      assemble_go(cx, rest, p.hi, p.is_import, Cons(chunk, acc))
+      let (suffix, end) =
+        match trailing_comment(cx, p.hi) of
+          Some((comment, hi)) => (" {comment}", hi)
+          None => ("", p.hi)
+      let chunk =
+        "{gap(lead, first, prev_import && p.is_import)}{p.text}{suffix}\n"
+      assemble_go(cx, rest, end, p.is_import, Cons(chunk, acc))
 
 fn assemble(cx : Cx, pieces : List(Piece)) : String =
   str_join("", reverse(assemble_go(cx, pieces, 0, false, [])))
@@ -451,9 +458,18 @@ fn source_cx(text : String) : Cx =
     Ok(raw) => make_cx(text, raw.trivia)
     Err(_) => make_cx(text, [])
 
+fn source_item(cx : Cx, it : Item) : Piece =
+  let p = fmt_item(cx, it)
+  if has_comments(cx, p.lo, p.hi) then
+    let src = verbatim(cx, p.lo, p.hi)
+    let clean = \() -> fmt_item(make_cx(cx.src, []), it).text
+    { p | text = preserve(src, p.text, clean) }
+  else
+    p
+
 fn print_items(text : String, items : List(Item)) : String =
   let cx = source_cx(text)
-  assemble(cx, map(\(it) -> fmt_item(cx, it), items))
+  assemble(cx, map(\(it) -> source_item(cx, it), items))
 
 -- | Format a source file. Formatting is idempotent, keeps every comment, and
 -- moves imports written below the first declaration up to the leading ones.
@@ -480,7 +496,7 @@ fn bare_cx() : Cx = make_cx("", [])
 -- `format(unparse(items))` returns it unchanged.
 pub fn unparse(items : List(Item)) : String =
   let cx = bare_cx()
-  let raw = assemble(cx, map(\(it) -> fmt_item(cx, it), items))
+  let raw = assemble(cx, map(\(it) -> source_item(cx, it), items))
   match format(raw) of
     Ok(text) => text
     Err(_) => raw

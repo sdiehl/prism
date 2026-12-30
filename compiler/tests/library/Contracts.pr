@@ -1,7 +1,7 @@
-import Data.List (take, drop)
+import Data.List (take, drop, split_at)
 import Data.Tensor (from_list, at_tensor)
-import Json (JFloat, JInt, encode, decode)
-import Time (parse_rfc3339)
+import Json (JObj, JFloat, JInt, encode, decode)
+import Time (parse_rfc3339, format_rfc3339, wall_of_nanos)
 
 fn main() =
   println(take(-1, [1, 2]) == [])
@@ -16,3 +16,13 @@ fn main() =
   println(parse_rfc3339("2026-12-25T01:02:03.2+23:59") /= None)
   println(at_tensor(from_list([1], [7.0, 8.0]), [0]) == 7.0)
   println(at_tensor(from_list([2], [7.0]), [1]) == 0.0)
+  println(split_at(-1, [1, 2]) == ([], [1, 2]))
+  println(format_rfc3339(wall_of_nanos(-1)) == "1969-12-31T23:59:59.999999999Z")
+  let dup = JObj([("k", JInt(1)), ("k", JInt(2)), ("k", JInt(3))])
+  println(
+      match decode(encode(dup)) of { Ok(x) => encode(x) == encode(dup), _ => false },
+    )
+  println(
+      show_float_prec(1.0e100, 2)
+        == "10000000000000000159028911097599180468360808563945281389781327557747838772170381060813469985856815104.00",
+    )

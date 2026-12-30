@@ -1,0 +1,44 @@
+name = "extraction"
+defaultTargets = ["Laws", "Append", "Pure", "MapLaws", "observe", "HandlerLaws", "observeHandlers"]
+
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+
+[[lean_lib]]
+name = "Lists"
+
+[[lean_lib]]
+name = "Structures"
+
+[[lean_lib]]
+name = "Laws"
+
+[[lean_lib]]
+name = "Append"
+
+[[lean_lib]]
+name = "Pure"
+
+[[lean_lib]]
+name = "Subject"
+
+[[lean_exe]]
+name = "observe"
+root = "Observe"
+
+[[lean_lib]]
+name = "Maps"
+
+[[lean_lib]]
+name = "MapLaws"
+
+[[lean_lib]]
+name = "Handlers"
+
+[[lean_lib]]
+name = "HandlerLaws"
+
+[[lean_exe]]
+name = "observeHandlers"
+root = "ObserveHandlers"

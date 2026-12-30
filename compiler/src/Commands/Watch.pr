@@ -1,4 +1,4 @@
-import Tool.Watch (initial_watch, next_edit)
+import Tool.Watch (initial_watch, next_edit, next_check_edit)
 import Commands.Diagnostic (diagnostic_text)
 import Cli (switch, build2)
 
@@ -10,16 +10,29 @@ pub fn watchable(parser) =
       switch("watch", "", "Repeat when project sources change"),
     )
 
-fn watch_loop(run, state : (String, String)) =
-  match run() of
-    Err(msg) => eprintln(diagnostic_text(msg, false))
-    Ok(_) => ()
+fn watch_loop(run, state : (String, String), saved, quick) =
+  let updated =
+    match run(saved) of
+      Err(msg) =>
+        eprintln(diagnostic_text(msg, false))
+        saved
+      Ok(value) => value
   eprintln("watching {fst(state)} for changes")
-  let next = next_edit(state)?
+  let pending =
+    if quick then
+      next_check_edit(state)
+    else
+      next_edit(state)
+  let next = pending?
   eprintln("change detected")
-  watch_loop(run, next)
+  watch_loop(run, next, updated, quick)
+
+-- | Retain the last good checker through failed edits.
+pub fn repeat_check(path, run) =
+  let state = initial_watch(path)?
+  watch_loop(run, state, None, true)
 
 -- | Keep watching after command failures, stopping only on a watch error.
 pub fn repeat_command(path, run) =
   let state = initial_watch(path)?
-  watch_loop(run, state)
+  watch_loop(\(_) -> run(), state, (), false)

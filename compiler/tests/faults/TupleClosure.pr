@@ -1,0 +1,4 @@
+fn main() =
+  let p = (\(x) -> x, 0)
+  let (f, _) = p
+  println(f(2))

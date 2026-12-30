@@ -1,0 +1,281 @@
+-- | Edit the smallest possible byte ranges. Reparse changed members between
+-- steps so subsequent edits always see current coordinates.
+import Refactor.Bindings (Binding, declarations)
+import Refactor.Sites (tokens, spelling, references)
+import Semantic.Project (Member)
+import Store.Tree (parsed)
+import Common.Refusal (reject)
+import Syntax.Source (Span)
+import Syntax.Edit (ed_apply, ed_replace, ed_message, ed_insert_at)
+import Syntax.Token (Token, TFixed)
+import Syntax.Ast (Item, IImport)
+import Data.List (map, filter, concat_map, append, last, is_nil)
+import Data.Foldable (elem, any, length)
+import Data.String (str_join, trim, str_slice, contains)
+
+-- | A missing module never creates a new file implicitly.
+pub fn unit(units, name : String) =
+  let [u] = filter(\(m : Member) -> m.name == name, units)
+  else
+    reject("unknown module {name}")
+  u
+
+-- | Apply disjoint edits in the original coordinates of one member.
+pub fn rewrite(u : Member, edits) =
+  if is_nil(edits) then
+    u
+  else
+    match ed_apply(u.raw, edits) of
+      Ok(text) => parsed(u.name, u.file, text)
+      Err(e) => reject(ed_message(e))
+
+let newline = 10
+
+fn line_start(raw, i) =
+  if i == 0 || byte_at(raw, i - 1) == newline then
+    i
+  else
+    line_start(raw, i - 1)
+
+-- | Visibility can precede a declaration's parser span.
+pub fn whole(raw, s : Span) =
+  let start = line_start(raw, s.lo)
+  let prefix = trim(str_slice(raw, start, s.lo))
+  if prefix == "pub" || prefix == "opaque" then
+    { s | lo = start }
+  else
+    s
+
+fn inside(s : Span, t : Span) = s.lo <= t.lo && t.hi <= s.hi
+
+fn sources(u : Member, owner) =
+  filter(
+      \(item : Item) -> match item of { IImport { path = parts, .. } => str_join(".", parts) == owner, _ => false },
+      u.items,
+    )
+
+fn imported(item : Item, b : Binding) =
+  let (parts, nickname, selected, glob) =
+    match item of
+      IImport {
+        path = parts,
+        mod_alias = nickname,
+        names = selected,
+        glob = glob,
+        ..
+      } =>
+        (parts, nickname, selected, glob)
+      _ => reject("invalid import")
+  let Some(short) = last(parts) else reject("invalid import")
+  let qualifier =
+    match nickname of
+      Some(n) => n
+      None => short
+  let opened =
+    match selected of
+      Some(ns) => elem(b.name, ns)
+      None => glob
+  let qualified = ["{qualifier}.{b.name}", "{b.owner}.{b.name}"]
+  if opened then
+    b.name :: qualified
+  else
+    qualified
+
+fn import_span(item : Item) =
+  let s =
+    match item of
+      IImport { span = s, .. } => s
+      _ => reject("invalid import")
+  s
+
+fn selects_name(item : Item, name) =
+  match item of
+    IImport { names = Some(ns), .. } => elem(name, ns)
+    _ => false
+
+fn sites(u : Member, b : Binding, imports, ts) =
+  let own = b.owner == u.name
+  let names =
+    if own then
+      [b.name]
+    else
+      concat_map(\(item) -> imported(item, b), imports)
+  let candidates = filter(\(t) -> elem(spelling(t), names), ts)
+  let headers =
+    map(import_span, filter(\(i) -> selects_name(i, b.name), imports))
+  let in_import = \(t : Token) -> any(\(s) -> inside(s, t.span), headers)
+  let import_ranges = map(
+      import_span,
+      filter(
+          \(item : Item) -> match item of { IImport { .. } => true, _ => false },
+          u.items,
+        ),
+    )
+  let body = filter(
+      \(t) -> not(any(\(s) -> inside(s, t.span), import_ranges)),
+      candidates,
+    )
+  let uses =
+    if b.kind /= "def" then
+      body
+    else
+      let refs = references(u, names)
+      let header =
+        if own then
+          let t :: _ = filter(\(t : Token) -> inside(b.span, t.span), body)
+          else
+            reject("missing definition header {b.name}")
+          [t.span]
+        else
+          []
+      filter(
+          \(t : Token) -> elem(t.span, header) || any(\(s) -> inside(s, t.span), refs),
+          body,
+        )
+  (filter(in_import, candidates), uses)
+
+fn substitute(t : Token, b : Binding, name : String) =
+  let old = spelling(t)
+  let prefix = str_slice(old, 0, byte_len(old) - byte_len(b.name))
+  ed_replace(t.span, "{prefix}{name}")
+
+-- | Only rewrite references visible through this module's imports or locals.
+pub fn rename_member(u : Member, b : Binding, name : String) =
+  let imports = sources(u, b.owner)
+  if (u.name /= b.owner && (not(b.exported) || is_nil(imports))
+      || not(contains(b.name, u.raw))) then
+    u
+  else
+    let (headers, uses) = sites(u, b, imports, tokens(u.raw))
+    let updated =
+      rewrite(u, map(\(t) -> substitute(t, b, name), append(headers, uses)))
+    if b.kind == "def" then
+      let next = { b | name = name }
+      let bindings = filter(
+          \(a : Binding) -> a.kind == "def" && a.name == name,
+          declarations(updated),
+        )
+      let target =
+        match bindings of
+          [a] if u.name == b.owner => a
+          _ => next
+      let (_, after) =
+        sites(updated, target, sources(updated, b.owner), tokens(updated.raw))
+      if length(after) /= length(uses) then
+        reject("rename would capture a reference to {name}")
+    updated
+
+fn deselect(item : Item, ts, name) =
+  let (ns, s) =
+    match item of
+      IImport { names = Some(ns), span = s, .. } => (ns, s)
+      _ => reject("missing selection")
+  let inner = filter(\(t : Token) -> inside(s, t.span), ts)
+  let open :: _ = filter(\(t : Token) -> t.kind == TFixed("("), inner)
+  else
+    reject("missing import list")
+  let Some(close) = last(inner) else reject("missing end of import")
+  let rest = filter(\(n) -> n /= name, ns)
+  let text =
+    if is_nil(rest) then
+      ""
+    else
+      "({str_join(", ", rest)})"
+  ed_replace(Span { lo = open.span.lo, hi = close.span.hi }, text)
+
+-- | A delete drops explicit imports only when no surviving use needs them.
+-- Moves transfer the selection and redirect qualified uses to the new module.
+pub fn redirect(u : Member, b : Binding, destination : Option(String)) =
+  let imports = sources(u, b.owner)
+  if (u.name /= b.owner && (not(b.exported) || is_nil(imports))
+      || not(contains(b.name, u.raw))) then
+    u
+  else
+    let ts = tokens(u.raw)
+    let (_, uses) = sites(u, b, imports, ts)
+    let clients = filter(
+        \(t : Token) -> b.kind == "ctor" || u.name /= b.owner || not(inside(b.span, t.span)),
+        uses,
+      )
+    let selected_here = filter(\(item) -> selects_name(item, b.name), imports)
+    let drops = map(\(item) -> deselect(item, ts, b.name), selected_here)
+    let changes =
+      match destination of
+        None =>
+          if not(is_nil(clients)) then
+            reject("dependent reference to {b.name} in {u.file}")
+          []
+        Some(dest) =>
+          let needs = not(is_nil(clients) && is_nil(selected_here))
+          let extra =
+            if needs && dest /= u.name then
+              [ed_insert_at(0, "import {dest} ({b.name})\n")]
+            else
+              []
+          let qualified = filter(\(t) -> spelling(t) /= b.name, clients)
+          let next =
+            if dest == u.name then
+              b.name
+            else
+              "{dest}.{b.name}"
+          append(
+              extra,
+              map(\(t : Token) -> ed_replace(t.span, next), qualified),
+            )
+    let remove =
+      if u.name == b.owner && b.kind /= "ctor" then
+        [ed_replace(whole(u.raw, b.span), "")]
+      else
+        []
+    rewrite(u, append(remove, append(drops, changes)))
+
+fn needed(fragment : Member, words : List(String), b : Binding) =
+  if not(elem(b.name, words)) then
+    false
+  elif b.kind == "def" then
+    not(is_nil(references(fragment, [b.name])))
+  else
+    true
+
+fn opens(u : Member, owner, name) =
+  any(
+      \(item : Item) -> match item of { IImport { glob = true, .. } => true, _ => selects_name(item, name) },
+      sources(u, owner),
+    )
+
+fn bring(dest : Member, owner : String, names) =
+  let missing = filter(\(n) -> not(opens(dest, owner, n)), names)
+  if is_nil(missing) || dest.name == owner then
+    ""
+  elif owner == "" then
+    reject("cannot import an entry module dependency")
+  else
+    "import {owner} ({str_join(", ", missing)})\n"
+
+fn carry(dest, words : List(String), item : Item) =
+  match item of
+    IImport { path = parts, names = Some(ns), .. } =>
+      bring(
+          dest,
+          str_join(".", parts),
+          filter(\(name) -> elem(name, words), ns),
+        )
+    _ => ""
+
+-- | Bring selected imports and public siblings along when the destination
+-- lacks them. The combined checker rejects cycles and inaccessible names.
+pub fn insert_moved(origin : Member, dest : Member, b : Binding, text : String) =
+  let fragment = parsed(origin.name, origin.file, text)
+  let words = map(spelling, tokens(text))
+  let siblings = filter(
+      \(a : Binding) -> a.exported && a.name /= b.name && a.parent /= b.name && needed(fragment, words, a),
+      declarations(origin),
+    )
+  let own = bring(dest, origin.name, map(\(a : Binding) -> a.name, siblings))
+  let other = str_join("", map(\(i) -> carry(dest, words, i), origin.items))
+  let imports = concat(own, other)
+  let updated = rewrite(dest, [ed_insert_at(byte_len(dest.raw), "\n{text}\n")])
+  if imports == "" then
+    updated
+  else
+    rewrite(updated, [ed_insert_at(0, imports)])

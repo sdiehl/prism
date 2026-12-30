@@ -1,0 +1,132 @@
+-- | Never paste source identifiers as Lean syntax. Quoted components keep
+-- keyword names and module paths distinct from the generated local names.
+import Compiler.Lean.Model (
+  Ty, Scalar, Param, Named, Product, Comparator, Layout, Refusal, reject
+)
+import Data.Char (is_alnum)
+import Data.Foldable (length)
+import Data.List (append, map, range, reverse, zip)
+import Data.String (str_join, split)
+
+let underscore = 95
+
+let apostrophe = 39
+
+let dot = 46
+
+let minimum_tuple = 2
+
+fn valid(s : String, i : Int) : Bool =
+  if i == byte_len(s) then
+    true
+  else
+    let c = byte_at(s, i)
+    (is_alnum(c) || c == underscore || c == apostrophe) && valid(s, i + 1)
+
+fn component(s) =
+  if s == "" || s == "_root_" || not(valid(s, 0)) then
+    reject("unsupported identifier {s}")
+  "«{s}»"
+
+-- | Escape each component of a qualified Prism symbol.
+pub fn qualified(s) = str_join(".", map(component, split(dot, s)))
+
+fn short_name(s) =
+  let x :: _ = reverse(split(dot, s)) else reject("missing name")
+  component(x)
+
+-- | Render a parenthesized application or a bare constant.
+pub fn application(name : String, items : List(String)) =
+  match items of
+    [] => name
+    _ => "({name} {str_join(" ", items)})"
+
+-- | Deterministic positions for generated binders.
+pub fn indices(xs : List(a)) = range(0, length(xs))
+
+fn type_params(vs) = zip(vs, map(\(i) -> "a{i}", indices(vs)))
+
+-- | Print the type parameters in declaration order.
+pub fn variables(vs) =
+  match vs of
+    [] => ""
+    _ => str_join(" ", map(snd, type_params(vs)))
+
+fn type_name(name) =
+  if name == "List" || name == "Option" then
+    "_root_.{name}"
+  else
+    "PrismExtract.{qualified(name)}"
+
+-- | Translate a first-order type in its parameter scope.
+pub fn type_text(vs : List(String), t : Ty) : String ! {Refusal} =
+  let render = \(x) -> type_text(vs, x)
+  match t of
+    Scalar(k) if k == "Int" || k == "Unit" || k == "Bool" => "_root_.{k}"
+    Scalar(k) => reject("unsupported scalar {k}")
+    Param(k) =>
+      let Some(x) = assoc_get(type_params(vs), k)
+      else
+        reject("unbound type parameter {k}")
+      x
+    Named(k, ts) => application(type_name(k), map(render, ts))
+    Comparator(input, result) =>
+      "({render(input)} → {render(input)} → {render(result)})"
+    Product(ts) =>
+      if length(ts) < minimum_tuple then
+        reject("tuple requires at least two fields")
+      "({str_join(" × ", map(render, ts))})"
+
+-- | Resolve a constructor under its Lean datatype.
+pub fn ctor_name(owner, key) =
+  if owner == "List" then
+    if key == "Nil" then
+      "_root_.List.nil"
+    elif key == "Cons" then
+      "_root_.List.cons"
+    else
+      reject("unknown List constructor {key}")
+  elif owner == "Option" then
+    if key == "None" then
+      "_root_.Option.none"
+    elif key == "Some" then
+      "_root_.Option.some"
+    else
+      reject("unknown Option constructor {key}")
+  else
+    "PrismExtract.{qualified(owner)}.{short_name(key)}"
+
+fn check_builtin(d : Layout) =
+  let [v] = d.variables else reject("unexpected parameter count")
+  let x = Param(v)
+  let expected =
+    if d.name == "List" then
+      [("Nil", []), ("Cons", [x, Named("List", [x])])]
+    else
+      [("None", []), ("Some", [x])]
+  if d.variants /= expected then
+    reject("incompatible built-in layout")
+
+fn variant_line(d : Layout, pair) =
+  let (key, fields) = pair
+  let parts = map(\(ty) -> type_text(d.variables, ty), fields)
+  let result =
+    application(qualified(d.name), map(snd, type_params(d.variables)))
+  let arrows = str_join(" → ", append(parts, [result]))
+  "  | {short_name(key)} : {arrows}"
+
+-- | Validate built-ins or generate a fresh inductive declaration.
+pub fn inductive_text(d : Layout) : List(String) ! {Refusal} =
+  if d.rows then
+    reject("row-polymorphic datatype")
+  if d.name == "List" || d.name == "Option" then
+    check_builtin(d)
+    []
+  else
+    let params =
+      if d.variables == [] then
+        ""
+      else
+        " ({variables(d.variables)} : Type)"
+    let lines = map(\(v) -> variant_line(d, v), d.variants)
+    ["inductive {qualified(d.name)}{params} where\n{str_join("\n", lines)}"]

@@ -1,0 +1,289 @@
+-- | Report source, contract and method failures in declaration order.
+
+import Infer.Coverage (
+  Verdict, Checked, Located, Skipped, Finding, ReportMode, CheckJson,
+  ShowSchemes, Interfaces, Reference, DocCheck, Audit, Report, finding, audit
+)
+import Json (JArr, JObj, JInt, JStr, encode)
+import Infer.Validation (validate_body)
+import Verify.Contracts (obligations, contract_packet)
+import Verify.Logic (definitions, validate_clauses)
+import Infer.Eligibility (variable_names)
+import Common.Refusal (refuse, or_reject, capture_problem)
+import Reports.Problem (Problem, problem, located, owner_of)
+import Reports.Render (render_problem)
+import Frontend.Resolve (Sources)
+import Control.Fresh (Fresh)
+import Data.Maybe (unwrap_or)
+import Data.Map (map_lookup, map_empty, map_from_list)
+import Data.Set (set_from_list, set_member)
+import Data.Foldable (elem)
+import Data.List (..)
+import Data.String (str_join)
+import Syntax.Ast (..)
+import Solve (..)
+import Frontend.Parser (parse_written)
+import Infer.Written (written_problem, derive_problem)
+import Infer.Instance (Inferred)
+import Infer.Declaration (SourceDecl)
+import Infer.Module (resolve_method)
+import Infer.ProjectTypes (FilePlan, Run, accepted, inputs_of)
+import Infer.Emission (audit_errors, body_error)
+
+fn logic_name(item : Item) =
+  match item of
+    IDecl { decl = d, declkind = k, .. } if k == "logic-fn" => [d.name]
+    _ => []
+
+fn logical_members(plan : FilePlan) =
+  let names = concat_map(logic_name, plan.source.items)
+  if is_nil(names) then
+    []
+  else
+    let selected = filter(\(p) -> elem(fst(p).name, names), plan.members)
+    map(\(s) -> s.decl, concat_map(\(p) -> accepted(snd(p)), selected))
+
+fn instance_bodies(item : Item) =
+  match item of
+    IInstance { decls = ds, .. } => ds
+    _ => []
+
+fn verification_inputs(plans : List(FilePlan)) =
+  let logical = concat_map(logical_members, plans)
+  let keys = set_from_list(map(\(d) -> d.name, logical))
+  let ds = map(\(s) -> s.decl, concat_map(inputs_of, plans))
+  let runtime = filter(\(d) -> not(set_member(d.name, keys)), ds)
+  (logical, runtime)
+
+-- | Use the same inferred declarations for contracts and the raw Core export.
+pub fn contract_report(plans, core) =
+  let (logical, runtime) = verification_inputs(plans)
+  let entry_name =
+    \(s : SourceDecl) -> (s.decl.name, unwrap_or(s.decl.name, s.display))
+  let symbols = map_from_list(map(entry_name, concat_map(inputs_of, plans)))
+  let symbol = \(key) -> unwrap_or(key, map_lookup(key, symbols))
+  let text = contract_packet(needed_logic(logical, runtime), runtime, core, symbol)?
+  Ok(Report { scheme = None, functions = [], text = text, complete = true })
+
+-- | Collect verification obligations across modules.
+pub fn verification_report(plans : List(FilePlan)) : Result(Report, String) ! {Fresh} =
+  let (logical, runtime) = verification_inputs(plans)
+  let methods = concat_map(\(plan) -> proof_methods(plan), plans)
+  let bodies = resolved_methods(methods)?
+  let text = obligations(logical, runtime, bodies)?
+  Ok(Report { scheme = None, functions = [], text = text, complete = true })
+
+fn proof_methods(plan : FilePlan) =
+  let ds = concat_map(instance_bodies, plan.source.items)
+  map(\(d) -> resolve_method(d, plan.methods.globals), ds)
+
+fn resolved_methods(results : List(Result(Decl, String))) =
+  match results of
+    [] => Ok([])
+    Err(why) :: _ => Err(why)
+    Ok(d) :: rest =>
+      let more = resolved_methods(rest)?
+      Ok(d :: more)
+
+-- The ordinary inference environment deliberately excludes all globals
+-- from contracts. Check named logic in its own scope and keep the original
+-- declarations in the file plans for verification.
+fn logical_input(input : SourceDecl, defs) =
+  let d = input.decl
+  if is_nil(d.reqs) && is_nil(d.enss) then
+    input
+  else
+    or_reject(validate_clauses(d, defs))
+    { input | decl = { d | reqs = [], enss = [] } }
+
+-- Extraction consumes just the contract vocabulary. Logic definitions may
+-- call only earlier definitions, so one backwards walk closes the set.
+fn include_logic(d : Decl, pair) =
+  let (names, selected) = pair
+  if elem(d.name, names) then
+    (append(variable_names(d.body), names), Cons(d, selected))
+  else
+    pair
+
+fn needed_logic(logical : List(Decl), runtime : List(Decl)) =
+  let clauses =
+    \(d : Decl) -> append(d.reqs, map(\(post : Ensure) -> post.expr, d.enss))
+  let roots = concat_map(variable_names, concat_map(clauses, runtime))
+  snd(foldr(include_logic, (roots, []), logical))
+
+fn checked_logic(logical : List(Decl), defs) =
+  match logical of
+    [] => defs
+    d :: rest =>
+      match definitions([d], defs) of
+        Ok(more) => checked_logic(rest, more)
+        Err(why) =>
+          refuse(
+              located(
+                  "E8000",
+                  "logic function {d.name}: {why}",
+                  owner_of(d),
+                  d.span,
+                ),
+            )
+
+-- | Validate the complete logic namespace for checking and verification.
+pub fn checked_inputs(plans, inputs, extracting : Bool) =
+  match concat_map(logical_members, plans) of
+    [] => inputs
+    logical =>
+      let selected =
+        if extracting then
+          needed_logic(logical, map(\(s : SourceDecl) -> s.decl, inputs))
+        else
+          logical
+      let defs = checked_logic(selected, map_empty)
+      map(\(s) -> logical_input(s, defs), inputs)
+
+-- | Find the first project validation failure.
+pub fn project_problem(support, plans, methods) =
+  match concat_map(method_problems, zip(plans, methods)) of
+    fault :: _ => Some(fault)
+    [] =>
+      let failures = append(
+          concat_map(audit_errors, support),
+          concat_map(body_error, foldr(append, [], methods)),
+        )
+      if is_nil(failures) then
+        None
+      else
+        Some(problem("check", str_join("\n", failures)))
+
+-- | Validate an inferred instance method.
+pub fn validate_method(source, info) =
+  match capture_problem(\() -> validate_body(source, info, "")) of
+    Err(fault) => Located(fault)
+    Ok(_) => Checked
+
+fn method_problems(pair : (FilePlan, List(Finding))) =
+  let (plan, methods) = pair
+  concat_map(
+      \(f) -> match f.verdict of { Located(p) => [in_module({ p | message = "{f.name}: {p.message}" }, plan.source.path)], _ => [] },
+      methods,
+    )
+
+-- | Attach the owning module to a problem.
+pub fn in_module(p : Problem, owner) =
+  match p.primary of
+    Some(site) => { p | primary = Some({ site | owner = owner }) }
+    None => p
+
+fn written_fault(fault : Problem, deps : Sources) =
+  let owner =
+    match fault.primary of
+      Some(site) => site.owner
+      None => deps.entry
+  if (owner /= deps.entry
+      || not(elem(fault.code, ["check", "E1017", "E1022", "E2000", "E6000"]))) then
+    fault
+  else
+    match parse_written(snd(deps.origin)) of
+      Err(_) => fault
+      Ok(items) =>
+        match derive_problem(items, []) of
+          Some(p) if fault.code == "check" => in_module(p, owner)
+          _ =>
+            match written_problem(items) of
+              Some(p) =>
+                if (fault.code == "check"
+                    || fault.code == "E1017" && p.code == "E8000"
+                    || fault.code == "E6000" && p.code == "E8005"
+                    || fault.code == "E1022" && elem(p.code, ["E6089", "E8000"])
+                    || fault.code == "E2000" && p.code == "E6030") then
+                  in_module(p, owner)
+                else
+                  fault
+              None => fault
+
+-- | Present a failure at its original source position.
+pub fn report_fault(original : Problem, deps : Sources, mode) =
+  let fault = written_fault(original, deps)
+  let files = Cons((deps.entry, fst(deps.origin), snd(deps.origin)), deps.files)
+  if mode == CheckJson || mode == DocCheck then
+    Ok(
+        Report {
+          scheme = None,
+          functions = [],
+          complete = false,
+          text = render_problem(fault, files, true)
+        },
+      )
+  else
+    Err(render_problem(fault, files, false))
+
+-- Entry coordinates never include imported files, even if spans overlap.
+fn doc_nodes(info : Inferred) =
+  map(
+      \(node) -> let span = fst(node).span in JObj([("start", JInt(span.lo)), ("end", JInt(span.hi)), ("type", JStr(show_vty(snd(node))))]),
+      info.nodes,
+    )
+
+-- | Render a documentation test result.
+pub fn doc_report(plans : List(FilePlan), run : Run, output : String) =
+  let inputs = concat_map(inputs_of, plans)
+  let names = set_from_list(
+      filter_map(
+          \(d) -> if d.display == None then None else Some(d.decl.name),
+          inputs,
+        ),
+    )
+  let spans = concat_map(
+      \(pair) -> if set_member(fst(pair), names) then doc_nodes(snd(pair)) else [],
+      run.checked,
+    )
+  Report {
+    scheme = None,
+    functions = [],
+    complete = true,
+    text = encode(JObj([("output", JStr(output)), ("spans", JArr(spans))]))
+  }
+
+-- | Render the requested report from checked declarations.
+pub fn render_lines(mode : ReportMode, support : List(Audit), run : Run) =
+  let lines = reverse(run.lines)
+  let output =
+    if mode == Reference then
+      concat_map(\(m) -> m.schemes, support)
+    elif mode == ShowSchemes || mode == Interfaces then
+      append(concat_map(\(m) -> m.schemes, support), lines)
+    else
+      lines
+  let text =
+    if mode == CheckJson then
+      "[{str_join(",", run.lines)}]"
+    else
+      str_join("\n", output)
+  Report { scheme = None, functions = [], text = text, complete = true }
+
+-- | Gather diagnostics for the resolved file.
+pub fn file_report(
+  plan : FilePlan,
+  index : Map(String, Verdict),
+  methods : List(Finding)
+) : Audit =
+  let findings =
+    map(\(p) -> source_finding(fst(p), snd(p), index), plan.members)
+  audit(
+      plan.source.path,
+      plan.source.items,
+      append(findings, methods),
+      append(plan.issues, map(\(p) -> "{p.code} {p.message}", plan.problems)),
+    )
+
+fn source_finding(
+  d : Decl,
+  result : Result(SourceDecl, Verdict),
+  index : Map(String, Verdict)
+) : Finding =
+  match result of
+    Err(status) => finding(d, status)
+    Ok(input) =>
+      match map_lookup(input.decl.name, index) of
+        Some(status) => finding(d, status)
+        None =>
+          finding(d, Skipped("missing-result", "solver returned no result"))

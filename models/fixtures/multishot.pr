@@ -8,7 +8,9 @@ fn prog() : Int ! {Coin} =
   else
     0
 
-fn main() : Int =
+fn oracle_value() : Int =
   handle prog() with
     coin() resume k => k(true) + k(false)
     return r => r
+
+fn main() = println(oracle_value())

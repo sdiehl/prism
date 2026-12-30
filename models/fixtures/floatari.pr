@@ -1,1 +1,3 @@
-fn main() : Float = 1.5 + 2.25
+fn oracle_value() : Float = 1.5 + 2.25
+
+fn main() = println(oracle_value())

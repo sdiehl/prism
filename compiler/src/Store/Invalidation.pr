@@ -1,0 +1,79 @@
+-- | Reconcile exact implementation changes with the checked dependency
+-- graph. A changed linked address alone is evidence of a propagated edit.
+import Store.Delta (Change)
+import Semantic.Graph (Subject)
+import Data.Map (
+  map_from_list, map_to_list, map_lookup, map_keys, map_member,
+  map_lookup_default
+)
+import Data.List (map, filter, append)
+import Data.String (starts_with, contains)
+import Store.Impact (invalidated_by)
+import Json (JArr, JObj, JStr, JNull)
+
+type Node = Node { body: String, address: String, links: List(String) }
+
+fn nodes(linked : List((Subject, String))) =
+  map_from_list(
+      map(
+          \((s, h)) -> (s.key, Node { body = s.body, address = h, links = s.links }),
+          linked,
+        ),
+    )
+
+fn direct(name, old : Map(String, Node), new : Map(String, Node)) =
+  match (map_lookup(name, old), map_lookup(name, new)) of
+    (None, _) => "added"
+    (_, None) => "deleted"
+    (Some(a), Some(b)) =>
+      if a.body == b.body && a.links == b.links then
+        ""
+      elif starts_with("data ", name) then
+        "layout"
+      elif starts_with("op ", name) then
+        "effect"
+      elif contains("$instance.", name) then
+        "dictionary"
+      elif a.body == b.body then
+        "references"
+      else
+        "implementation"
+
+fn address(table : Map(String, Node), name) =
+  match map_lookup(name, table) of
+    Some(n) => n.address
+    None => ""
+
+fn row(before, after, seen, reasons, name) =
+  let why = map_lookup_default(name, direct(name, before, after), reasons)
+  let via = map_lookup_default(name, "", seen)
+  JObj([
+      ("definition", JStr(name)),
+      (
+          "reason",
+          JStr(
+              if why /= "" then why elif via /= "" then "optimization dependency" else "recursive group",
+            ),
+        ),
+      ("via", if via == "" then JNull else JStr(via)),
+      ("before", JStr(address(before, name))),
+      ("after", JStr(address(after, name))),
+    ])
+
+-- | Enumerate changed definitions, including removed nodes and generated code.
+pub fn changes(base, core, edits) =
+  let reasons = map_from_list(map(\(c : Change) -> (c.key, c.reason), edits))
+  let before = nodes(base)
+  let after = nodes(core)
+  let names = append(
+      map_keys(after),
+      filter(\(k) -> not(map_member(k, after)), map_keys(before)),
+    )
+  let dirty = filter(
+      \(k) -> address(before, k) /= address(after, k) || direct(k, before, after) /= "",
+      names,
+    )
+  let roots = filter(\(k) -> direct(k, before, after) /= "", dirty)
+  let links = map_from_list(map(\((k, n)) -> (k, n.links), map_to_list(after)))
+  let seen = invalidated_by(links, roots, dirty)
+  JArr(map(\(name) -> row(before, after, seen, reasons, name), dirty))

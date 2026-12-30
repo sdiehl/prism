@@ -572,6 +572,9 @@ fn remove(x : Int, xs : List(Int)) : List(Int) =
       else
         Cons(y, remove(x, rest))
 
+fn unwind(me : Int, stop : () -> Cmd(a, _e) ! {| _e}, s : Sched(a, _e)) : a =
+  run_next(Sched { ..s, queue = (s.enq)(s.queue, Ready(me, stop, stop)) })
+
 -- Interpret the command produced by fiber `me`, threading the scheduler `s`. The
 -- main fiber has id 0; when it finishes, the whole run returns its result.
 -- One arm per scheduler command, and each arm has to see the whole scheduler
@@ -607,6 +610,12 @@ fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
             queue = (s.enq)(s.queue, Ready(me, \() -> k(Go), \() -> k(Stop)))
           },
         )
+    -- The running fiber may have cancelled itself through an ancestor.
+    -- Deliver through its continuation before it can park or consume a value.
+    Awaited(_, k) | Recving(_, k) if is_member(me, s.cancelled) =>
+      unwind(me, \() -> k(Halt), s)
+    Parked(_, k) if is_member(me, s.cancelled) => unwind(me, \() -> k(Halt), s)
+    Sent(_, _, k) if is_member(me, s.cancelled) => unwind(me, \() -> k(Stop), s)
     Awaited(fid, k) =>
       match lookup_result(fid, s.results) of
         Some(v) => drive(me, k(Arrived(v)), s)

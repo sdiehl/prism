@@ -1,0 +1,144 @@
+-- | DWARF v4 source tables for retained native objects. Each surviving
+-- source function owns a separate sequence. Never extend a row through a
+-- synthetic dispatcher or a lifted closure.
+-- lint: allow-file(L0108)
+import Machine.Object (Object, put32, put64, copy)
+import Machine.Unwind (Extent, Table, ranges, uleb)
+import Backend.Mangle (native_symbol)
+import Json (decode, JArr, JStr, JInt)
+import Data.List (foldl, map, filter_map, reverse)
+import Data.Map (map_lookup, map_insert, map_empty, map_from_list)
+import Data.Set (set_from_list, set_to_list)
+
+-- | Source name, path and first line of the body by linkage name.
+alias Locations = Map(String, (String, String, Int))
+
+fn collect(rows, acc) =
+  match rows of
+    [] => Ok(acc)
+    JArr([JStr(name), JStr(path), JInt(line)]) :: rest if line > 0 =>
+      let symbol =
+        if name == "main" then
+          "$lower.main"
+        else
+          name
+      collect(rest, map_insert(native_symbol(symbol), (name, path, line), acc))
+    _ => Err("invalid native source position")
+
+-- | Decode the worker's separate source record.
+pub fn locations(header : String) : Result(Locations, String) =
+  match decode(header) of
+    Ok(JArr(rows)) => collect(rows, map_empty)
+    _ => Err("invalid native source table")
+
+-- | All three sections travel together. Only absolute text references
+-- appear in the two tables. ELF also relocates the two section offsets.
+pub type Debug = Debug { abbrev: Buf, info: Table, lines: Table }
+
+type Row = Row { code: Extent, name: String, path: String, line: Int }
+
+fn lookup(sources : Locations, f : Extent) =
+  let Some((name, path, line)) = map_lookup(f.name, sources) else None
+  Some(Row { code = f, name = name, path = path, line = line })
+
+fn emit(out, bytes) = foldl(buf_push, out, bytes)
+
+fn string(out, text) = buf_push(buf_append_str(out, text), 0)
+
+fn abbreviations() =
+  -- compile_unit(stmt_list, name, comp_dir, low_pc, high_pc) with children
+  -- subprogram(name, decl_file, decl_line, low_pc, high_pc)
+  let unit = emit(buf_empty(), [1, 17, 1, 16, 23, 3, 8, 27, 8])
+  let bounds = [17, 1, 18, 6, 0, 0]
+  let child = emit(emit(unit, bounds), [2, 46, 0, 3, 8, 58, 15, 59, 15])
+  buf_push(emit(child, bounds), 0)
+
+fn index_files(paths, i, acc) =
+  match paths of
+    [] => acc
+    path :: rest => index_files(rest, i + 1, (path, i) :: acc)
+
+fn file_number(files, path : String) =
+  match map_lookup(path, files) of
+    Some(n) => n
+    None => 0
+
+-- DW_LNS_advance_line takes a signed LEB even for a positive delta.
+fn positive(out, n) =
+  if n < 64 then
+    buf_push(out, n)
+  else
+    positive(buf_push(out, 128 + n % 128), n / 128)
+
+fn finish(out, refs) =
+  Table {
+    bytes = copy(put32(buf_empty(), buf_len(out)), out, 0),
+    refs = reverse(refs)
+  }
+
+fn line_rows(rows : List(Row), files, apple, out, refs) =
+  match rows of
+    [] => finish(out, refs)
+    r :: rest =>
+      -- set_address, set_file, advance_line, copy, advance_pc, end_sequence
+      let offset = buf_len(out) + 7
+      let field = emit(out, [0, 9, 2])
+      let pc = put64(field, if apple then r.code.start else 0)
+      let file = uleb(buf_push(pc, 4), file_number(files, r.path))
+      let line = positive(buf_push(file, 3), r.line - 1)
+      let end = uleb(emit(line, [1, 2]), r.code.end - r.code.start)
+      line_rows(
+          rest,
+          files,
+          apple,
+          emit(end, [0, 1, 1]),
+          (offset, r.code.name) :: refs,
+        )
+
+fn line_table(paths, rows, files, apple) =
+  -- Single byte instruction granularity, line base -5, range 14.
+  let parameters = emit(buf_empty(), [1, 1, 1, 251, 14, 13])
+  -- Standard opcode operand counts followed by the empty directory table.
+  let head = emit(parameters, [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0])
+  let names = foldl(\(b, path) -> emit(string(b, path), [0, 0, 0]), head, paths)
+  let prefix = put32(emit(buf_empty(), [4, 0]), buf_len(names) + 1)
+  line_rows(rows, files, apple, buf_push(copy(prefix, names, 0), 0), [])
+
+fn children(rows : List(Row), files, apple, out, refs) =
+  match rows of
+    [] => finish(buf_push(out, 0), refs)
+    r :: rest =>
+      let name = string(buf_push(out, 2), r.name)
+      let field = uleb(uleb(name, file_number(files, r.path)), r.line)
+      let ref = (buf_len(field) + 4, r.code.name)
+      let pc = put64(field, if apple then r.code.start else 0)
+      children(
+          rest,
+          files,
+          apple,
+          put32(pc, r.code.end - r.code.start),
+          ref :: refs,
+        )
+
+-- | Mach-O section relocations carry their addends in the object. ELF uses
+-- explicit addends and references function symbols directly.
+pub fn debug(o : Object, sources : Locations, apple : Bool) =
+  let fs = ranges(o)
+  let first :: _ = fs else None
+  let rows = filter_map(\(f) -> lookup(sources, f), fs)
+  let entry :: _ = rows else None
+  let paths = set_to_list(set_from_list(map(\(r) -> r.path, rows)))
+  let files = map_from_list(index_files(paths, 1, []))
+  let header = emit(buf_empty(), [4, 0, 0, 0, 0, 0, 8, 1, 0, 0, 0, 0])
+  -- A relative compilation directory keeps build roots out of the object.
+  -- Darwin needs this attribute to retain the debug map in the executable.
+  let name = string(string(header, entry.path), ".")
+  let ref = (buf_len(name) + 4, first.name)
+  let unit = put32(put64(name, 0), buf_len(o.text))
+  Some(
+      Debug {
+        abbrev = abbreviations(),
+        info = children(rows, files, apple, unit, [ref]),
+        lines = line_table(paths, rows, files, apple)
+      },
+    )

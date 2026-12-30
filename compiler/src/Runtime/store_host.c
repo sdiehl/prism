@@ -71,9 +71,7 @@ static void replace_file(char *stage, char *dest) {
 }
 
 /* Open relative to a pinned directory. Never follow a sidecar's links. */
-static int beneath(const char *base, char *path, int *parent_fd, char **leaf) {
-    int dir = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    if (dir < 0) fail(base);
+static int beneath_fd(int dir, char *path, int *parent_fd, char **leaf) {
     for (;;) {
         char *sep = strchr(path, '/');
         if (sep) *sep = '\0';
@@ -94,6 +92,12 @@ static int beneath(const char *base, char *path, int *parent_fd, char **leaf) {
     *parent_fd = dir;
     *leaf = path;
     return fd;
+}
+
+static int beneath(const char *base, char *path, int *parent_fd, char **leaf) {
+    int dir = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir < 0) fail(base);
+    return beneath_fd(dir, path, parent_fd, leaf);
 }
 
 /* Report file identity alongside age. A replacement made between the
@@ -152,7 +156,138 @@ void prism_lock_store(const char *index_path, int inherit) {
     if (setenv("PRISM_LOCKED_INDEX", index_path, 1)) fail("store writer");
 }
 
+/* Walk an output path relative to pinned directories. Missing components
+ * are harmless during preflight. The write pass opens them again and never
+ * truncates, replaces or follows an existing entry. */
+static int checkout_dir(int parent, const char *path, int create) {
+    int dir;
+    if (parent >= 0) dir = dup(parent);
+    else {
+#if defined(__APPLE__)
+        /* The system aliases /tmp and /var point into /private. */
+        if (!strncmp(path, "/tmp/", 5) || !strncmp(path, "/var/", 5)) {
+            dir = open("/private", O_RDONLY | O_DIRECTORY);
+            ++path;
+        } else
+#endif
+        dir = open(*path == '/' ? "/" : ".", O_RDONLY | O_DIRECTORY);
+    }
+    if (dir < 0) fail(path);
+    char *parts = strdup(path), *save = NULL;
+    if (!parts) fail(path);
+    for (char *part = strtok_r(parts, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(part, ".")) continue;
+        if (parent >= 0 && !strcmp(part, "..")) {
+            errno = EINVAL;
+            fail("invalid source path");
+        }
+        if (create && mkdirat(dir, part, 0755) && errno != EEXIST) fail(path);
+        int child = openat(dir, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (child < 0 && (create || errno != ENOENT)) fail(path);
+        close(dir);
+        dir = child;
+        if (dir < 0) break;
+    }
+    free(parts);
+    return dir;
+}
+
+static void checkout_member(int root, const char *stage, const char *name, int create) {
+    char *path = strdup(name);
+    if (!path) fail(name);
+    char *slash = strrchr(path, '/');
+    if (slash) *slash = 0;
+    const char *leaf = slash ? slash + 1 : path;
+    int dir = checkout_dir(root, slash ? path : ".", create);
+    if (dir >= 0 && !create) {
+        struct stat st;
+        if (!fstatat(dir, leaf, &st, AT_SYMLINK_NOFOLLOW)) {
+            errno = EEXIST;
+            fail(name);
+        }
+        if (errno != ENOENT) fail(name);
+    } else if (create) {
+        int srcdir;
+        char *srcname = strdup(name), *srcleaf;
+        if (!srcname) fail(name);
+        int in = beneath(stage, srcname, &srcdir, &srcleaf);
+        int out = openat(dir, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+        if (out < 0) fail(name);
+        char buf[16384];
+        ssize_t n;
+        while ((n = read(in, buf, sizeof buf)) > 0) {
+            ssize_t pos = 0;
+            while (pos < n) {
+                ssize_t sent = write(out, buf + pos, (size_t)(n - pos));
+                if (sent <= 0) fail(name);
+                pos += sent;
+            }
+        }
+        if (n < 0 || close(in) || close(out) || close(srcdir)) fail(name);
+        free(srcname);
+    }
+    if (dir >= 0) close(dir);
+    free(path);
+}
+
+static int checkout_files(const char *stage, const char *dest, int count, char **names) {
+    if (!*dest) return 2;
+    for (int create = 0; create <= 1; ++create) {
+        int root = checkout_dir(-1, dest, create);
+        if (root < 0) continue;
+        for (int i = 0; i < count; ++i) checkout_member(root, stage, names[i], create);
+        close(root);
+    }
+    return 0;
+}
+
+/* A project ref is a pair of generation IDs. Verify and replace it under
+ * the same writer lock. Only the ref changes, never a generation. */
+static int advance_project(const char *store, const char *base, const char *next) {
+    enum { width = 64, pair = width * 2 + 2 };
+    const char *hex = "0123456789abcdef";
+    if (strlen(base) != width || strlen(next) != width ||
+        strspn(base, hex) != width || strspn(next, hex) != width) return 2;
+    prism_lock_store(store, 0);
+    int dir = open(store, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir < 0) fail(store);
+    char record[pair + 1];
+    int fd = openat(dir, "HEAD", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        ssize_t n = read(fd, record, sizeof record);
+        if (n < 0 || close(fd)) fail("read project head");
+        if (n != pair || record[width] != ' ' || record[pair - 1] != '\n' ||
+            memcmp(record + width + 1, base, width)) {
+            fputs("stale project head\n", stderr);
+            close(dir);
+            return 1;
+        }
+    } else if (errno != ENOENT) fail("project head");
+    char stage[64];
+    snprintf(stage, sizeof stage, ".next-head-%ld", (long)getpid());
+    fd = openat(dir, stage, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0 || snprintf(record, sizeof record, "%s %s\n", base, next) != pair ||
+        write(fd, record, pair) != pair || fsync(fd) || close(fd)) fail("stage project head");
+    if (renameat(dir, stage, dir, "HEAD")) fail("publish project head");
+    sync_parent(dir, "project published, durability uncertain");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "witness")) {
+        int root = checkout_dir(-1, argv[2], 0);
+        if (root < 0) fail(argv[2]);
+        int dir;
+        char *leaf;
+        int fd = beneath_fd(root, argv[3], &dir, &leaf);
+        close(fd);
+        close(dir);
+        return 0;
+    }
+    if (argc >= 5 && !strcmp(argv[1], "checkout"))
+        return checkout_files(argv[2], argv[3], argc - 4, argv + 4);
+    if (argc == 5 && !strcmp(argv[1], "advance"))
+        return advance_project(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "inventory")) {
         census(argv[2], argv[3]);
         return fflush(stdout) != 0;

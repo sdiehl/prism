@@ -75,6 +75,18 @@ fn probes() =
         ]),
       concat_map(method, ["grow", "srand", "str_len"]),
       stack(eq_, comparisons),
+      stack(eq_, ["eq(a, b)", "[a] == [b]"]),
+      stack("type Branch = Tip | Fork(Branch, Branch) deriving (Eq)\nfn subject(a : Branch, b : Branch) : Bool", [
+          "a == b",
+        ]),
+      [
+          Probe {
+            prefix = "type Key = Key(Int)\ninstance keyEq : Eq(Key)\n  fn eq(a, b) : Bool",
+            claim = " @ bounded_stack",
+            body = " = not(eq(a, b))",
+            code = "E6084"
+          },
+        ],
       allocations(eq_, comparisons),
       allocations(shadow, ["srand(x)", "let k = srand\n  k(x)"]),
       variants(

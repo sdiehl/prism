@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.42.0 - Hooloovoo
+
+- Prism implements the first Futamura projection with Lean-checked reductions.
+- Specialization made an interpreted allocation analysis 659× faster.
+- Analyzing 27 compiler builds took 26% less time, including specialization.
+- In a frontend benchmark, checking edits to a compiler module got 12× faster.
+- After one optimizer edit, the frontend reused 99.9% of its function groups.
+- The incremental build matched the clean frontend binary byte for byte.
+- The compiler round-trips its own source through the store.
+- Add, delete, rename or move definitions in the graph and export edits to Git.
+- `prism diff` compares snapshots or shows what changed since Git HEAD.
+- `prism extract lean` translates Prism functions and their contracts to Lean.
+- Lean proved three scheduling properties that timed out in both SMT solvers.
+- Native builds now include source lines and unwind tables for debuggers.
+- The compiler's own checker replaces the `tc` package.
+- In `prism.pr`, write licenses as constructors like `MIT` instead of `"MIT"`.
+
 ## 0.41.0 - Sugarplum
 
 - Prism now uses its own compiler analysis packages to optimize itself.

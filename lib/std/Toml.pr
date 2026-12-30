@@ -15,7 +15,7 @@
 -- The reader works on raw bytes and compares against ASCII codes, digit widths
 -- and radix bounds directly; naming each one would obscure the grammar it is
 -- transcribing.
--- lint: allow-file(L0108)
+-- lint: allow-file(L0108, L0110)
 
 import Data.Bytes (
   Bytes, bytes_concat, bytes_index, bytes_length, bytes_slice, bytes_to_string,

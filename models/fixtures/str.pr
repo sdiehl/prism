@@ -1,1 +1,3 @@
-fn main() : String = "hello"
+fn oracle_value() : String = "hello"
+
+fn main() = println(oracle_value())

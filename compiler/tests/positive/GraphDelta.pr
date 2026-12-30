@@ -1,0 +1,34 @@
+import Frontend.Parser (parse_file_items)
+import Semantic.Project (Member)
+import Store.Delta (classify, Change)
+import Data.List (is_nil)
+
+fn unit_source(raw : String) =
+  let Ok(items) = parse_file_items("A.pr", raw, false) else fail()
+  Member { name = "A", file = "A.pr", raw = raw, items = items }
+
+fn delta(a, b) = classify([(unit_source(a), unit_source(b))])
+
+fn expect_change(a, b, reason : String) =
+  let (false, [Change { reason = actual, .. }]) = delta(a, b) else fail()
+  if actual /= reason then
+    fail()
+
+test fn comments_and_spacing_preserve_the_projection_inputs() =
+  let (same, changes) = delta("fn f() = 1", "-- docs\nfn f()  =  1\n")
+  if not(same && is_nil(changes)) then
+    fail()
+
+test fn distinguish_body_contract_and_effect_edits() =
+  let original = "fn f(x : Int) : Int = x"
+  expect_change(original, "fn f(x : Int) : Int = x + 1", "implementation")
+  expect_change(original, "fn f(x : Bool) : Bool = x", "signature")
+  expect_change(original, "fn f(x : Int) : Int ! \{IO\} = x", "effect")
+
+test fn distinguish_representation_and_dispatch_edits() =
+  expect_change("type T = A", "type T = A | B(Int)", "layout")
+  expect_change(
+      "instance a : C(Int)\n  fn f(x) = x",
+      "instance a : C(Int)\n  fn f(x) = x + 1",
+      "dictionary",
+    )

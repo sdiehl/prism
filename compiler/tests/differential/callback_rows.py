@@ -9,14 +9,17 @@ from tempfile import TemporaryDirectory
 MAIN = r"""import BenchProbe (sample, paired)
 import Concurrent (Clock, sleep, run_clock)
 import Control.Layer (Layer)
+import Incr
 import Control.Rewrite (rw_then, rw_top_down)
+import Syntax.Flow
+import Control.Scope
 
 fn ticks() : (List(Int), (List(Int), List(Int))) ! {Clock} =
   let first = sample(3, \() -> sleep(5))
   let sides = paired(2, \() -> sleep(2), \() -> sleep(7))
   (first, sides)
 
-fn visit(x : Int) : Option(Int) ! {IO} =
+fn visit(x : Int) : Option(Int) =
   println(x)
   Some(x)
 
@@ -70,20 +73,16 @@ def check(image, reference):
         root = Path(tmp)
         prepare(root, image / "lib/std")
         for order in ("forward", "reverse"):
-            for mode in ("machine", "machine-general"):
-                ir = root / "out.ll"
-                with ir.open("wb") as out:
-                    subprocess.run([image / "bin/frontend", mode, "--opt", "2", "--lib",
-                                    image / "lib", "--root", root, root / f"{order}Run.pr"],
-                                   stdout=out, check=True, timeout=180)
-                exe = root / "out"
-                subprocess.run(["clang", "-O0", ir, image / "runtime/libprism_rt.a",
-                                image / "runtime/libprism_libm.a", "-lm", "-pthread",
-                                "-o", exe], check=True, timeout=60)
-                run = subprocess.run([exe], capture_output=True, timeout=10, check=True)
-                if (run.stdout, run.stderr) != (EXPECTED, b""):
-                    raise ValueError((order, mode, run.stdout, run.stderr))
-                print(order, mode, "ok", flush=True)
+            for level in ("-O0", "-O2"):
+                for flags in ([], ["--general"]):
+                    exe = root / "out"
+                    subprocess.run([image / "bin/prism", "build", root / f"{order}Run.pr",
+                                    level, *flags, "--backend-opt", "0", "-o", exe],
+                                   check=True, timeout=180)
+                    run = subprocess.run([exe], capture_output=True, timeout=10, check=True)
+                    if (run.stdout, run.stderr) != (EXPECTED, b""):
+                        raise ValueError((order, level, flags, run.stdout, run.stderr))
+                    print(order, level, flags, "ok", flush=True)
         if reference:
             failures = []
             for order in ("forward", "reverse"):

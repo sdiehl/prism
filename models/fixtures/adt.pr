@@ -5,4 +5,6 @@ fn unwrap(b : Box) : Int =
     Full(n) => n
     Empty => 0
 
-fn main() : Int = unwrap(Full(42))
+fn oracle_value() : Int = unwrap(Full(42))
+
+fn main() = println(oracle_value())

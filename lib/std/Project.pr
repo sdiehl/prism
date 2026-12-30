@@ -9,9 +9,10 @@
 --   project("demo", "0.1.0")
 --   | authors = ["A. Developer <dev@example.com>"]
 --   , maintainers = ["dev@example.com"]
---   , license = "MIT"
+--   , license = MIT
 --   , dependencies = [path_dependency("llvm", "../llvm")]
 --   , lints = [lint_allow("L0203")]
+--   , max_module_lines = 1500
 -- }
 --
 -- fn main() =
@@ -21,7 +22,7 @@
 -- []
 -- ```
 
-import Data.Foldable (any, elem)
+import Data.Foldable (any, elem, find)
 import Data.List (append, concat_map, flatten, map)
 import Data.String (starts_with, trim)
 import Json (FromJson, ToJson)
@@ -69,16 +70,141 @@ pub type Flag = Flag {
   setting: Setting
 } deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
 
+-- | A license a manifest may name: one SPDX license, never an expression, so a
+-- license audit stays finite. A constructor is the SPDX identifier with `_` for
+-- each `-`, `.` and space. `show` and JSON use the identifier itself.
+-- `NoLicense` is where `project` starts, and `project_problems` rejects it.
+--
+-- ```prism
+-- println("{MIT}, {Apache_2_0}")
+-- ```
+-- ```output
+-- MIT, Apache-2.0
+-- ```
+pub type License
+  = NoLicense
+  | MIT
+  | MIT_0
+  | Apache_2_0
+  | Apache_2_0_WITH_LLVM_exception
+  | BSD_2_Clause
+  | BSD_3_Clause
+  | GPL_2_0_only
+  | GPL_2_0_or_later
+  | GPL_3_0_only
+  | GPL_3_0_or_later
+  | LGPL_2_1_only
+  | LGPL_2_1_or_later
+  | LGPL_3_0_only
+  | LGPL_3_0_or_later
+  | AGPL_3_0_only
+  | AGPL_3_0_or_later
+  | MPL_2_0
+  | EPL_2_0
+  | CDDL_1_0
+  | ISC
+  | Zlib
+  | BSL_1_0
+  | CC0_1_0
+  | Unlicense
+  deriving (Eq, Serialize, Stable)
+
+instance showLicense : Show(License)
+  fn show(license) =
+    match license of
+      NoLicense => ""
+      MIT => "MIT"
+      MIT_0 => "MIT-0"
+      Apache_2_0 => "Apache-2.0"
+      Apache_2_0_WITH_LLVM_exception => "Apache-2.0 WITH LLVM-exception"
+      BSD_2_Clause => "BSD-2-Clause"
+      BSD_3_Clause => "BSD-3-Clause"
+      GPL_2_0_only => "GPL-2.0-only"
+      GPL_2_0_or_later => "GPL-2.0-or-later"
+      GPL_3_0_only => "GPL-3.0-only"
+      GPL_3_0_or_later => "GPL-3.0-or-later"
+      LGPL_2_1_only => "LGPL-2.1-only"
+      LGPL_2_1_or_later => "LGPL-2.1-or-later"
+      LGPL_3_0_only => "LGPL-3.0-only"
+      LGPL_3_0_or_later => "LGPL-3.0-or-later"
+      AGPL_3_0_only => "AGPL-3.0-only"
+      AGPL_3_0_or_later => "AGPL-3.0-or-later"
+      MPL_2_0 => "MPL-2.0"
+      EPL_2_0 => "EPL-2.0"
+      CDDL_1_0 => "CDDL-1.0"
+      ISC => "ISC"
+      Zlib => "Zlib"
+      BSL_1_0 => "BSL-1.0"
+      CC0_1_0 => "CC0-1.0"
+      Unlicense => "Unlicense"
+
+instance toJsonLicense : ToJson(License)
+  fn to_json(license) = J.JStr(show(license))
+
+instance fromJsonLicense : FromJson(License)
+  fn from_json(json) =
+    match json of
+      J.JStr(id) if id == "" => NoLicense
+      J.JStr(id) =>
+        match license_of(id) of
+          Some(license) => license
+          None => fail()
+      _ => fail()
+
+let licenses =
+  [
+      MIT,
+      MIT_0,
+      Apache_2_0,
+      Apache_2_0_WITH_LLVM_exception,
+      BSD_2_Clause,
+      BSD_3_Clause,
+      GPL_2_0_only,
+      GPL_2_0_or_later,
+      GPL_3_0_only,
+      GPL_3_0_or_later,
+      LGPL_2_1_only,
+      LGPL_2_1_or_later,
+      LGPL_3_0_only,
+      LGPL_3_0_or_later,
+      AGPL_3_0_only,
+      AGPL_3_0_or_later,
+      MPL_2_0,
+      EPL_2_0,
+      CDDL_1_0,
+      ISC,
+      Zlib,
+      BSL_1_0,
+      CC0_1_0,
+      Unlicense,
+    ]
+
+-- | The SPDX identifiers of the licenses a manifest may name.
+pub fn project_licenses() : List(String) = map(show, licenses)
+
+-- | The license with an SPDX identifier.
+--
+-- ```prism
+-- println(show(license_of("BSD-3-Clause")))
+-- println(show(license_of("MIT OR ISC")))
+-- ```
+-- ```output
+-- Some(BSD-3-Clause)
+-- None
+-- ```
+pub fn license_of(id : String) : Option(License) =
+  find(\(license) -> show(license) == id, licenses)
+
 -- | A project manifest. `schema` is the version of this record's layout, which
 -- `project` fills in. Paths are relative to the package directory and use
--- forward slashes.
+-- forward slashes. `max_module_lines` is the longest module `prism lint` accepts.
 pub type Project = Project {
   schema: Int,
   name: String,
   version: String,
   authors: List(String),
   maintainers: List(String),
-  license: String,
+  license: License,
   description: Option(String),
   homepage: Option(String),
   issues: Option(String),
@@ -92,15 +218,19 @@ pub type Project = Project {
   prelude: Option(String),
   dependencies: List(Dependency),
   lints: List(Lint),
+  max_module_lines: Int,
   flags: List(Flag)
 } deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
 
 -- | The layout version `project` writes and this module validates.
 pub fn project_schema() : Int @ {bounded_stack, noalloc} = 1
 
+-- | The longest module `prism lint` accepts unless the manifest says otherwise.
+pub fn project_module_lines() : Int @ {bounded_stack, noalloc} = 1000
+
 -- | A project with the conventional layout: modules under `src` and the entry
 -- point at `src/main.pr`. Set the remaining fields with a record update.
--- `authors`, `maintainers` and `license` are required and start empty.
+-- `authors`, `maintainers` and `license` are required and start unset.
 pub fn project(name : String, version : String) : Project @ bounded_stack =
   Project {
     schema = project_schema(),
@@ -108,7 +238,7 @@ pub fn project(name : String, version : String) : Project @ bounded_stack =
     version = version,
     authors = [],
     maintainers = [],
-    license = "",
+    license = NoLicense,
     description = None,
     homepage = None,
     issues = None,
@@ -122,6 +252,7 @@ pub fn project(name : String, version : String) : Project @ bounded_stack =
     prelude = None,
     dependencies = [],
     lints = [],
+    max_module_lines = project_module_lines(),
     flags = []
   }
 
@@ -173,36 +304,6 @@ pub fn flag_count(name : String, n : Int) : Flag @ bounded_stack =
 -- | Set a compiler flag that takes one of several named values.
 pub fn flag_choice(name : String, choice : String) : Flag @ bounded_stack =
   Flag { flag = name, setting = Choice(choice) }
-
--- | The SPDX license identifiers a manifest may name. One identifier, never an
--- expression, so a license audit stays finite.
-pub fn project_licenses() : List(String) @ bounded_stack =
-  [
-      "MIT",
-      "MIT-0",
-      "Apache-2.0",
-      "Apache-2.0 WITH LLVM-exception",
-      "BSD-2-Clause",
-      "BSD-3-Clause",
-      "GPL-2.0-only",
-      "GPL-2.0-or-later",
-      "GPL-3.0-only",
-      "GPL-3.0-or-later",
-      "LGPL-2.1-only",
-      "LGPL-2.1-or-later",
-      "LGPL-3.0-only",
-      "LGPL-3.0-or-later",
-      "AGPL-3.0-only",
-      "AGPL-3.0-or-later",
-      "MPL-2.0",
-      "EPL-2.0",
-      "CDDL-1.0",
-      "ISC",
-      "Zlib",
-      "BSL-1.0",
-      "CC0-1.0",
-      "Unlicense",
-    ]
 
 -- | The scheme a content pin is written under.
 pub fn pin_scheme() : String @ bounded_stack = wire_scheme_tag
@@ -264,15 +365,6 @@ fn people(field : String, values : List(String)) : List(String) =
 fn files(field : String, values : List(String)) : List(String) =
   when(any(blank, values), "{field} must be an array of non-empty strings")
 
-fn license_problems(license : String) : List(String) =
-  if blank(license) then
-    ["license must be a non-empty string"]
-  else
-    when(
-        not(elem(license, project_licenses())),
-        "license: unsupported SPDX license identifier `{license}`",
-      )
-
 fn source_problems(name : String, source : Source) : List(String) =
   match source of
     Local { path = path } =>
@@ -325,7 +417,7 @@ fn flag_name(entry : Flag) : String @ {bounded_stack, noalloc} =
 -- println(show(project_problems(project("demo", ""))))
 -- ```
 -- ```output
--- ["version must be a non-empty string", "authors must be a non-empty array of strings", "maintainers must be a non-empty array of strings", "license must be a non-empty string"]
+-- ["version must be a non-empty string", "authors must be a non-empty array of strings", "maintainers must be a non-empty array of strings", "license must name a license"]
 -- ```
 pub fn project_problems(p : Project) : List(String) =
   flatten([
@@ -337,7 +429,7 @@ pub fn project_problems(p : Project) : List(String) =
       required("version", p.version),
       people("authors", p.authors),
       people("maintainers", p.maintainers),
-      license_problems(p.license),
+      when(p.license == NoLicense, "license must name a license"),
       present("description", p.description),
       present("homepage", p.homepage),
       present("issues", p.issues),
@@ -352,6 +444,7 @@ pub fn project_problems(p : Project) : List(String) =
       concat_map(dependency_problems, p.dependencies),
       repeats("dependency", map(dependency_name, p.dependencies)),
       repeats("lint rule", map(lint_rule, p.lints)),
+      when(p.max_module_lines < 1, "max_module_lines must be positive"),
       repeats("flag", map(flag_name, p.flags)),
     ])
 

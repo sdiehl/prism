@@ -9,6 +9,7 @@ import Store.Index (open_index, lookup_entry, describe, instance_address)
 import Tool.Execution (scratch)
 import Tool.Package (target)
 import Store.Native (produce, native_store, read_native)
+import Store.Tree (project_tree, publish_tree, checkout_tree, project_query)
 import Tool.Semantic (store_action)
 import Driver.Build (build)
 import Driver.Request (IndexOutput)
@@ -24,21 +25,30 @@ pub type StoreRequest
   | AttestStore(String)
   | WireStore(String, Bool)
   | Semantic(String, String, String, String)
+  | GraphRead(String, String, String, Bool)
   | StoreRead(String, String, String, Bool)
 
 let retention_days = 30
 
 fn store_request(r) = \(n) -> \(c) -> \(j) -> StoreRead(r, n, c, j)
 
+fn graph_request(verb, r) = \(n) -> \(j) -> GraphRead(verb, r, n, j)
+
 -- | Parse store commands.
 pub fn store_commands(lift) =
   let file = arg_str("FILE", "Source file")
   let root = arg_str("ROOT", "Store directory")
   let name = arg_str("NAME", "Definition or instance type")
+  let graph = \(verb) -> \(about) -> leaf(lift, verb, about, build3(\(r) -> graph_request(verb, r), arg_str("GENERATION", "Project snapshot directory"), name, switch("json", "", "Emit JSON")))
   Command {
     name = "store",
     about = "Maintain and query the semantic store",
     body = Tree([
+        graph("show")("Show a stored Core body and its ordered references"),
+        graph(
+            "dependencies",
+          )("List direct references from a stored definition"),
+        graph("dependents")("List direct users of a stored definition"),
         leaf(
             lift,
             "attest",
@@ -106,6 +116,22 @@ pub fn store_commands(lift) =
           ),
         leaf(
             lift,
+            "snapshot",
+            "Publish the project root and its source projection",
+            build2(\(r) -> \(f) -> Semantic("snapshot", r, "", f), root, file),
+          ),
+        leaf(
+            lift,
+            "checkout",
+            "Write the source tree of a project generation",
+            build2(
+                \(r) -> \(d) -> Semantic("checkout", r, "", d),
+                root,
+                arg_str("DIR", "Destination directory"),
+              ),
+          ),
+        leaf(
+            lift,
             "refresh",
             "Publish a namespace",
             build2(\(r) -> \(f) -> Semantic("refresh", r, "", f), root, file),
@@ -153,11 +179,25 @@ fn semantic_command(verb, operand, name, file) =
     let dir = produce(operand, objects)?
     println(dir)
     Ok(())
+  elif verb == "snapshot" then
+    let core = bundle_for(file, IndexOutput(true))?
+    let answer = package_action(\() -> snapshot(operand, core, file))?
+    println(answer)
+    Ok(())
+  elif verb == "checkout" then
+    let answer = checkout_tree(operand, file)?
+    println(answer)
+    Ok(())
   else
     let text = bundle(file)?
     let answer = store_action(text, verb, operand, name)?
     print(answer)
     Ok(())
+
+fn snapshot(container, core, file) =
+  let aim = target(file)?
+  let tree = project_tree(aim.entry, read_file(aim.entry), aim.roots)?
+  publish_tree(container, core, tree)
 
 fn lock_source(file, accept) =
   let aim = package_action(\() -> target(file))?
@@ -180,4 +220,9 @@ pub fn execute_store(request : StoreRequest) =
     LockStore(file, accept) => lock_source(file, accept)
     Semantic(verb, operand, name, file) =>
       semantic_command(verb, operand, name, file)
+    GraphRead(verb, dir, name, json) =>
+      let answer = project_query(dir, name, verb, json)?
+      if answer /= "" then
+        println(answer)
+      Ok(())
     StoreRead(root, name, cls, json) => store_lookup(root, name, cls, json)

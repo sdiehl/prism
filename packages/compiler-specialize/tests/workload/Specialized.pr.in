@@ -1,0 +1,9 @@
+import Generated (Empty, C0, residual)
+
+pub let initial = Empty
+
+pub fn add_block(a, b, c, d, rest) = C0(a, b, c, d, rest)
+
+pub fn prepare_analysis(_options) = ()
+
+pub fn finish(_req, xs) = residual(xs, 0)

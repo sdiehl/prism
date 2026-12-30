@@ -1,0 +1,20 @@
+effect Ask
+  ask() : Int
+
+type Saved = Saved((Int) -> Int ! {IO})
+
+fn go() : Int ! {Ask, IO} =
+  handle ask() + 1 with
+    return x => x
+    finally => println("cleanup")
+
+let second_answer = 2
+
+fn main() =
+  let total =
+    handle go() with
+      ask() resume k =>
+        let Saved(f) = Saved(k)
+        f(1) + f(second_answer)
+      return r => r
+  println(total)

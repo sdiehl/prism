@@ -1846,6 +1846,8 @@ The declaration syntax and its interaction with `replayable` are under [declarat
 
 The affine closure contract: a parameter marked `@ once` admits a value used at most once[^trust-me], and only directly. Using it twice, aliasing it through a `let`, or capturing it under a lambda all count as further use, since each makes a second call possible (E6059). The contract belongs to the receiving function and is what its callers rely on: a callback passed to a `@ once` slot will not be duplicated or retained for a second call.
 
+A handler can resume the rest of a computation more than once. A direct call to the parameter in that continuation could therefore run twice. The checker rejects such a call after a potentially suspending operation on the same path (E6059). This check runs before effect inference. It can establish purity from a known pure signature, but conservatively treats unknown calls, loops and effect-polymorphic calls as potentially suspending. That includes a call to `map` with a pure lambda. Printing and the conversion calls introduced by string interpolation can also trigger this restriction. An operation after the last use cannot repeat that use.
+
 ```prism
 fn apply_once(f : ((Int) -> Int) @ once, x : Int) : Int = f(x)
 
@@ -2798,7 +2800,7 @@ fn config() : Project =
   { project("myapp", "0.1.0")
   | authors = ["A. Developer <dev@example.com>"]
   , maintainers = ["dev@example.com"]
-  , license = "MIT"
+  , license = MIT
   }
 ```
 
@@ -2826,7 +2828,7 @@ The table gives the TOML keys. The `Project` record carries the same fields unde
 | `version`                                        | `[package]` | yes                | release label; package identity remains its content hash                  |
 | `authors`                                        | `[package]` | yes                | non-empty list of package authors                                         |
 | `maintainers`                                    | `[package]` | yes                | non-empty list of current maintainer contacts                             |
-| `license`                                        | `[package]` | yes                | one supported SPDX license identifier                                     |
+| `license`                                        | `[package]` | yes                | one supported SPDX license identifier; a `License` constructor in Prism   |
 | `description`                                    | `[package]` | no                 | package summary shown atop generated API documentation                    |
 | `homepage`, `issues`, `online-doc`, `repo`       | `[package]` | no                 | project, support, documentation, and source-repository URLs               |
 | `changes-files`, `license-files`, `readme-files` | `[package]` | no                 | lists of package-relative metadata files                                  |
@@ -2834,6 +2836,7 @@ The table gives the TOML keys. The `Project` record carries the same fields unde
 | `src`                                            | `[package]` | no (default `src`) | the module root that dotted `import` paths resolve from                   |
 | `prelude`                                        | `[package]` | no                 | a `.pr` file whose contents replace the built-in prelude for this project |
 | `[dependencies]`                                 | table       | no                 | path, hash, or git-package dependencies                                   |
+| `max-module-lines`                               | `[lints]`   | no (default 1000)  | the longest module, in lines, that `prism lint` accepts                   |
 
 A dependency's modules import under their own dotted paths, so a `geometry = { path = "../geometry" }` entry makes that project's `Geometry` module reachable as `import Geometry`. The table accepts every dependency source form the package manager understands:
 

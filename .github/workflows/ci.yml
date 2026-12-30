@@ -228,6 +228,14 @@ jobs:
           cp target/standalone/bin/frontend target/prism-in-prism
           python3 scripts/successor.py stamp src/Stage0.pr
 
+      - name: Exercise native stack traces
+        working-directory: compiler
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]] && ! command -v gdb; then
+            sudo apt-get install -y gdb
+          fi
+          python3 tests/native_debug.py target/standalone
+
       - name: Relocate and exercise the installed compiler
         working-directory: compiler
         run: |
@@ -289,6 +297,9 @@ jobs:
           python3 tests/cache_safety.py target/release-image/image
           python3 tests/diagnostics.py target/release-image/image
           python3 tests/store.py target/release-image/image
+          python3 tests/project_roundtrip.py target/release-image/image --library target/llvm-o2/image/lib --pack target/project-graph.tar
+          python3 tests/project_rebuild.py target/release-image/image target/project-graph.tar
+          zstd -q -19 --long=27 -f target/project-graph.tar
           python3 tests/maintenance.py target/release-image/image
           python3 tests/library_cases.py target/release-image/image
           python3 tests/differential/recovery.py target/release-image/image target/standalone
@@ -301,6 +312,14 @@ jobs:
           python3 scripts/archive.py target/release-image/image target/release-image/dist
           cp target/release-image/image/build.json target/release-image/dist/
           python3 scripts/verify_archive.py target/release-image/dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          name: project-graph-${{ matrix.runner }}
+          path: compiler/target/project-graph.tar.zst
+          compression-level: 0
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -325,6 +344,76 @@ jobs:
             compiler/target/llvm-o2/qualification.json
             compiler/target/release-image/image/build.json
 
+  sanitizers:
+    name: Runtime checks on ${{ matrix.backend }}
+    needs: image
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04]
+        backend: [llvm, native]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *llvm-linux
+      - run: sudo apt-get install -y libclang-rt-22-dev
+      - *download
+      - *restore
+      - name: Replay arena inputs and compare checked runtimes
+        run: python3 compiler/tests/sanitizers.py compiler/target/standalone/bin/prism ${{ matrix.backend }}
+
+  lean:
+    name: Lean Core oracle
+    needs: image
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1
+        with:
+          lake-package-directory: models
+          auto-config: "false"
+          build: "true"
+          build-args: --wfail
+      - *llvm-linux
+      - *download
+      - *restore
+      - name: Check extracted list and map proofs and compare both backends
+        run: bash packages/compiler-lean/tests/check.sh "$PWD/compiler/target/standalone/bin/prism" --installed
+      - name: Check contract proofs against the pinned solver results
+        run: |
+          python3 -m venv "$RUNNER_TEMP/contract-solvers"
+          python="$RUNNER_TEMP/contract-solvers/bin/python"
+          "$python" -m pip install --only-binary=:all: -r models/contract-solvers.txt
+          "$python" models/verify_contracts.py compiler/target/standalone/bin/prism --solvers --report contract-proofs.json
+      - name: Bind production rewrites to kernel proofs
+        run: |
+          python3 models/verify_rewrites.py compiler/target/standalone/bin/prism --report core-rewrites.json
+          python3 models/verify_rewrites.py compiler/target/standalone/bin/prism --recheck core-rewrites.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-rewrites-${{ matrix.runner }}
+          path: |
+            core-rewrites.json
+            contract-proofs.json
+          if-no-files-found: error
+      - name: Check specialization receipts with the Lean kernel
+        run: python3 packages/compiler-specialize/tests/certificates.py compiler/target/standalone/bin/prism
+      - name: Compare fixtures and generated programs with the Lean machine
+        run: python3 models/compare.py --prism compiler/target/standalone/bin/prism --cases 256
+
   faults:
     name: Compiler regressions on ${{ matrix.runner }}
     needs: image
@@ -348,13 +437,23 @@ jobs:
         working-directory: compiler
         run: |
           python3 tests/faults.py target/standalone
+          python3 tests/differential/callback_rows.py target/standalone
           python3 tests/library_cases.py target/standalone
 
-      - name: Check dataflow and liveness laws
+      - name: Check compiler package laws and generated code
         if: matrix.runner == 'macos-15'
         run: |
           compiler/target/standalone/bin/prism test packages/compiler-dataflow/tests/Laws.pr
           compiler/target/standalone/bin/prism test packages/compiler-liveness/tests/Laws.pr
+          compiler/target/standalone/bin/prism test packages/compiler-specialize/tests/Laws.pr
+          compiler/target/standalone/bin/prism test packages/compiler-specialize/tests/SpineLaws.pr
+          python3 packages/compiler-specialize/tests/projection.py compiler/target/standalone/bin/prism
+          python3 packages/compiler-specialize/tests/spines.py compiler/target/standalone/bin/prism
+          python3 packages/compiler-specialize/tests/block_checks.py compiler/target/standalone/bin/prism
+
+      - name: Compare specialized frontend edits with cold checks
+        if: matrix.runner == 'macos-15' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: python3 compiler/benches/check_edits.py compiler/target/standalone/bin/prism
 
       - name: Check allocation growth and replay cost regressions
         if: matrix.runner == 'macos-15'

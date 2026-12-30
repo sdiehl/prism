@@ -1,0 +1,19 @@
+import Incr (..)
+
+fn chain(a, n) =
+  if n == 0 then
+    a
+  else
+    chain(memo(\() -> get(a) + get(a)), n - 1)
+
+fn app() =
+  let a = input(1)
+  let z = chain(a, 24)
+  let first = get(z)
+  set(a, 2)
+  first + get(z)
+
+fn main() =
+  println(run_incr(app))
+  println(run_incr_store("memo-store", "first", app))
+  println(run_incr_store_replay("memo-store", "second", app))

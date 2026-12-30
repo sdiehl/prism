@@ -1,0 +1,4 @@
+fn main() =
+  println(byte_at("a", -1))
+  println(byte_at("a", 1))
+  println(byte_at("a", 0))

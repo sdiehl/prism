@@ -1,4 +1,6 @@
 -- | Write the instances a deriving clause asks for as ordinary declarations.
+
+-- lint: allow-file(L0110)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
 import Data.List (map, filter, append, concat_map, foldr, zip, range)

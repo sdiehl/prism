@@ -200,6 +200,10 @@ fn compare_fields(
         pure_bool(true)
       else
         pure_int(0)
+    -- The final field determines equality directly. In particular the
+    -- recursive field of a list must not retain a caller frame.
+    [(x, y)] if m == EqualTo =>
+      invoke(env, Need(m, x.ty), [use_local(x), use_local(y)])
     (x, y) :: rest =>
       let first = invoke(env, Need(m, x.ty), [use_local(x), use_local(y)])
       let next = compare_fields(env, m, rest)

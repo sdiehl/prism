@@ -1,0 +1,30 @@
+-- | Breadth-first causes for a checked definition graph.
+import Data.Map (map_insert, map_member, map_from_list)
+import Data.List (map, foldl)
+import Data.Graph (graph_reverse, graph_successors)
+import Data.Worklist (Worklist, work_extend, work_pop, work_empty, work_push)
+
+fn schedule(state, source : String, name : String, dirty) =
+  let (queue, seen) = state
+  if map_member(name, seen) || not(map_member(name, dirty)) then
+    state
+  else
+    (work_push(queue, name), map_insert(name, source, seen))
+
+fn propagate(edges, queue : Worklist(String), seen, dirty) =
+  match work_pop(queue) of
+    None => seen
+    Some((name, rest)) =>
+      let (more, visited) = foldl(
+          \(state, k) -> schedule(state, name, k, dirty),
+          (rest, seen),
+          graph_successors(edges, name),
+        )
+      propagate(edges, more, visited, dirty)
+
+-- | Stop at a stable linked address even for a caller with several dirty inputs.
+pub fn invalidated_by(links, roots, dirty) =
+  let edges = graph_reverse(links)
+  let seen = map_from_list(map(\(k) -> (k, ""), roots))
+  let changed = map_from_list(map(\(k) -> (k, ()), dirty))
+  propagate(edges, work_extend(work_empty(), roots), seen, changed)

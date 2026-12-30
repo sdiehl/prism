@@ -8,6 +8,8 @@
 -- Instance methods are parsed here as complete function declarations so this
 -- module does not depend on private helpers in `Syntax.Parse.Decl`.
 
+-- lint: allow-file(L0110)
+
 import Data.List (..)
 import Syntax.Source (..)
 import Syntax.Token (..)

@@ -1,0 +1,74 @@
+-- | Turn the frontend's checked, paired clauses into named propositions.
+-- Only the frontend builds clause syntax. No user-supplied Lean is read.
+import Compiler.Lean (generate)
+import Compiler.Lean.Model (Refusal, reject, attempt)
+import Compiler.Lean.Types (qualified, application, indices)
+import Data.Foldable (elem)
+import Data.List (map, filter, zip, concat_map)
+import Data.String (str_join)
+import Json (Json, JStr, JArr, JObj, decode)
+
+fn string_of(j : Json) : String ! {Refusal} =
+  let JStr(s) = j else reject("invalid contract binder or hypothesis")
+  s
+
+fn row(rows : List(Json), name : String) : Json ! {Refusal} =
+  match rows of
+    [] => reject("{name}: no postconditions to extract")
+    JArr([JStr(k), value]) :: rest =>
+      if k == name then
+        value
+      else
+        row(rest, name)
+    _ => reject("invalid contract row")
+
+fn goal(name : String, prefix : String, i : Int, clause : Json) =
+  let JArr([JStr(label), JStr(script), JStr(claim)]) = clause
+  else
+    reject("invalid contract clause")
+  let id = "{name}.ensures{i + 1}"
+  let text = "def {id} : Prop :=\n  {prefix}\n  {claim} = true"
+  let info = JObj([
+      ("goal", JStr("PrismContracts.{id}")),
+      ("label", JStr(label)),
+      ("smt", JStr(script)),
+      ("status", JStr("open")),
+    ])
+  (text, info)
+
+fn statements(rows, name : String) =
+  let item = row(rows, name)
+  let JArr([JArr(params), JArr(pre), JArr(clauses)]) = item
+  else
+    match item of
+      JStr(why) => reject("{name}: {why}")
+      _ => reject("invalid contract group")
+  let _ :: _ = clauses else reject("missing contract clause")
+  let key = qualified(name)
+  let args = map(\(i) -> "x{i}", indices(params))
+  let call = application("_root_.PrismExtract.{key}", args)
+  let binders = str_join(" ", map(string_of, params))
+  let intro =
+    if binders == "" then
+      ""
+    else
+      "∀ {binders},\n  "
+  let hypotheses = str_join("", map(\(p) -> "{string_of(p)} = true →\n  ", pre))
+  let prefix = "{intro}{hypotheses}let _result := {call}"
+  map(\(p) -> goal(key, prefix, fst(p), snd(p)), zip(indices(clauses), clauses))
+
+-- | Generate only requested postconditions. Dependencies retain their bodies.
+pub fn contract_module(packet, roots) =
+  let Ok(JArr([JStr(schema), JStr(core), JArr(rows)])) = decode(packet)
+  else
+    Err("invalid contract Core packet")
+  if schema /= "prism.contract-core/1" then
+    Err("unknown contract Core schema")
+  else
+    let (code, definitions) = generate(core, roots)?
+    let selected = filter(\(name) -> elem(name, roots), definitions)
+    let goals = attempt(\() -> concat_map(\(name) -> statements(rows, name), selected))?
+    let body = str_join("\n\n", map(fst, goals))
+    let source =
+      "{code}\n\nnamespace PrismContracts\n\n{body}\n\nend PrismContracts"
+    Ok((core, source, definitions, map(snd, goals)))

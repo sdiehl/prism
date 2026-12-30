@@ -6,10 +6,11 @@ import Data.Map (
   map_lookup_default
 )
 import Data.List (
-  map, append, filter, filter_map, concat_map, foldl, is_nil, reverse
+  map, append, filter, filter_map, concat_map, foldl, is_nil, reverse, take,
+  drop
 )
 import Data.Foldable (length, all)
-import Data.String (str_join, split)
+import Data.String (str_join, split, str_slice)
 import Common.Refusal (Refusal, attempt, reject, or_reject)
 import Stage0 (compiler_version)
 
@@ -155,18 +156,31 @@ pub fn merge_indexes(files, title, hide) =
   attempt(\() -> joined(title, map(read_index, files), hide))
 
 fn side(doc) =
-  JObj([
+  let projection =
+    match field(envelope(doc), "projection") of
+      JStr(h) => [("projection", JStr(h))]
+      _ => []
+  JObj(append(projection, [
       ("title", field(envelope(doc), "title")),
       ("contract", field(envelope(doc), "contract")),
       ("token_classes", field(doc, "token_classes")),
       ("type_table", field(doc, "type_table")),
-    ])
+    ]))
 
 fn status(old, new) =
   let same = \(k) -> encode(field(old, k)) == encode(field(new, k))
   let metadata = all(same, ["claims", "vis", "doc", "deprecated"])
   if not(metadata) then
     "changed"
+  elif encode(field(old, "body")) /= "null" then
+    let same_links = same("refs")
+      || encode(field(old, "binding_refs")) /= "null" && same("binding_refs")
+    if not(same("body") && same_links) then
+      "changed"
+    elif same("hash") then
+      "unchanged"
+    else
+      "cone"
   elif (encode(field(old, "hash")) == "null" || encode(field(new, "hash")) == "null") then
     if same("hash") && same("source") then
       "unchanged"
@@ -186,8 +200,15 @@ fn delta(xs, ys) =
   let known = map_from_list(map(\(e) -> (encode(e), true), ys))
   filter(\(e) -> map_lookup(encode(e), known) == None, xs)
 
-fn keyed(ps : List((String, Json))) =
-  map(\(p) -> (encode(field(snd(p), "hash")), p), ps)
+-- Equal implementations can belong to different bindings. A managed
+-- transaction supplies the disambiguator even for a pair of identical bodies.
+fn move_key(row) =
+  let h = encode(field(row, "hash"))
+  match field(row, "binding") of
+    JStr(uid) => "{uid}/{h}"
+    _ => h
+
+fn keyed(ps : List((String, Json))) = map(\(p) -> (move_key(snd(p)), p), ps)
 
 fn frequencies(rows : List((String, (String, Json)))) =
   map_from_list_with(\(a, b) -> a + b, map(\(p) -> (fst(p), 1), rows))
@@ -202,7 +223,7 @@ fn classify(old, moves, left, right, p : (String, Json)) =
   match map_lookup(name, old) of
     Some(prior) => (status(prior, row), name, [("old", prior), ("new", row)])
     None =>
-      let h = encode(field(row, "hash"))
+      let h = move_key(row)
       match map_lookup(h, moves) of
         Some((old_name, prior)) if unique_move(left, right, h) =>
           (
@@ -233,7 +254,94 @@ fn summary_line(row) =
       _ => ""
   "  {label}  {string(row, "id")}{prior}"
 
-fn compared(before, after, summary) =
+let short_width = 16
+
+let preview_lines = 4
+
+let newline = 10
+
+fn short(row) =
+  match field(row, "hash") of
+    JStr(h) if byte_len(h) >= short_width => str_slice(h, 0, short_width)
+    _ => "?"
+
+fn skip_common(
+  a : List(String),
+  b : List(String)
+) : (List(String), List(String)) =
+  match (a, b) of
+    (x :: xs, y :: ys) if x == y => skip_common(xs, ys)
+    _ => (a, b)
+
+fn preview(marker : String, lines : List(String)) =
+  let shown =
+    map(\(line : String) -> "    {marker} {line}", take(preview_lines, lines))
+  if is_nil(drop(preview_lines, lines)) then
+    shown
+  else
+    append(shown, ["    ..."])
+
+fn patch(old, new) =
+  match (field(old, "source"), field(new, "source")) of
+    (JStr(a), JStr(b)) =>
+      let (x, y) = skip_common(split(newline, a), split(newline, b))
+      let (u, v) = skip_common(reverse(x), reverse(y))
+      append(preview("-", reverse(u)), preview("+", reverse(v)))
+    _ => []
+
+fn detail(row) =
+  let id = string(row, "id")
+  let old = field(row, "old")
+  let new = field(row, "new")
+  match string(row, "status") of
+    k if k == "changed" =>
+      "  ~ {id}  {short(old)} -> {short(new)}" :: patch(old, new)
+    k if k == "added" => ["  + {id}  {short(new)}"]
+    k if k == "removed" => ["  - {id}  {short(old)}"]
+    k if k == "moved" => ["  > {string(row, "old_id")} -> {id}"]
+    _ => []
+
+fn readable(before, after, counts, entries) =
+  let count = \(k) -> encode(field(counts, k))
+  let line = "diff: {count("changed")} changed, {count("added")} added, {count("removed")} removed, {count("moved")} moved, {count("unchanged")} unchanged"
+  let affected = filter_map(
+      \(r) -> if string(r, "status") == "cone" then Some(string(r, "id")) else None,
+      entries,
+    )
+  let cone =
+    if is_nil(affected) then
+      []
+    else
+      ["cone: {length(affected)} affected ({str_join(", ", affected)})"]
+  let roots =
+    match ((
+          field(envelope(before), "projection"),
+          field(envelope(after), "projection"),
+        )) of
+      (JStr(a), JStr(b)) =>
+        let semantic =
+          if (string(envelope(before), "contract")
+              == string(envelope(after), "contract")) then
+            "unchanged"
+          else
+            "changed"
+        let source =
+          if a == b then
+            "unchanged"
+          else
+            "changed"
+        ["project: {semantic}, source projection: {source}"]
+      _ => []
+  str_join("\n", concat_map(\(xs) -> xs, [
+      [line],
+      roots,
+      concat_map(detail, entries),
+      cone,
+    ]))
+
+type View = Summary | Report | Review deriving (Eq, Show)
+
+fn compared(before, after, view) =
   if (string(envelope(before), "scheme") /= string(envelope(after), "scheme")) then
     reject("cannot compare different index schemes")
   let old = unique(array(before, "defs"), "id")
@@ -276,7 +384,9 @@ fn compared(before, after, summary) =
       ("removed", delta(a, b)),
       ("added", delta(b, a)),
     ])
-  if summary then
+  if view == Review then
+    readable(before, after, JObj(counts), entries)
+  elif view == Summary then
     let count = \(k) -> length(group(k))
     let line = "{count("changed")} changed, {count("added")} added, {count("removed")} removed, {count("moved")} moved, {count("cone")} in the cone, {count("cosmetic")} cosmetic, {count("unchanged")} unchanged"
     str_join("\n", line :: map(summary_line, entries))
@@ -291,10 +401,12 @@ fn compared(before, after, summary) =
 pub fn diff_indexes(files, summary) =
   attempt() fn
     let [before, after] = files else reject("--diff requires OLD NEW")
-    compared(read_index(before), read_index(after), summary)
+    compared(
+        read_index(before),
+        read_index(after),
+        if summary then Summary else Report,
+      )
 
 -- | Source comparisons and comparisons of saved indexes share one classifier.
-pub fn source_impact(before, after) =
-  let a = packet(before)?
-  let b = packet(after)?
-  attempt(\() -> compared(a, b, false))
+pub fn compare_documents(before, after, json) =
+  compared(before, after, if json then Report else Review)

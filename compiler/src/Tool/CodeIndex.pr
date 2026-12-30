@@ -19,8 +19,6 @@ import Tool.Host (ensure_dir)
 import Tool.Atomic (publish_text)
 import Stage0 (compiler_version)
 
-let short_width = 16
-
 let comma = 44
 
 let dot = 46
@@ -267,28 +265,3 @@ pub fn write_index(files : List(String), contents, output : String, check) =
         Ok(())
     ready?
     publish_text(output, contents)
-
-fn short(h) = str_slice(h, 0, short_width)
-
-fn unmatched(xs, other, marker : String) =
-  let missing = \(a : Artifact) -> match map_lookup(a.name, other) of { None => Some("  {marker} {a.name}  {short(a.address)}"), _ => None }
-  filter_map(missing, xs)
-
--- | Whole definition identities include the dependency closure.
-pub fn source_diff(before, after) =
-  let old = attempt(\() -> artifacts(before))?
-  let new = attempt(\() -> artifacts(after))?
-  let entries = \(p : Project) -> map_from_list(map(\(a : Artifact) -> (a.name, a.address), p.definitions))
-  let prior = entries(old)
-  let added = unmatched(new.definitions, prior, "+")
-  let removed = unmatched(old.definitions, entries(new), "-")
-  let change = \(a : Artifact) -> match map_lookup(a.name, prior) of { Some(h) if h /= a.address => Some("  ~ {a.name}  {short(h)} -> {short(a.address)}"), _ => None }
-  let changed = filter_map(change, new.definitions)
-  let same = length(new.definitions) - length(added) - length(changed)
-  println(
-      "diff: {length(changed)} changed, {length(added)} added, {length(removed)} removed, {same} unchanged",
-    )
-  let lines = append(changed, append(added, removed))
-  if length(lines) > 0 then
-    println(str_join("\n", lines))
-  Ok(())

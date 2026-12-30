@@ -1,0 +1,141 @@
+-- | Use Git's patch parser against an isolated object database. A clean
+-- context match alone cannot prove that the author saw the same file.
+import Store.Edit (Member, revision, members, check_source)
+import Store.Tree (write_member)
+import Store.Index (store_text)
+import Semantic.Patch (source_proposal)
+import Tool.GraphGit (relative_project)
+import Tool.Execution (scratch)
+import Tool.Host (utility, search_tool, run)
+import Common.Content (digest)
+import Common.Refusal (attempt, reject, or_reject)
+import Proc (command, Feed, UnsetVar)
+import Data.List (map, append, filter, is_nil, zip_with)
+import Data.Map (map_lookup, map_from_list)
+import Data.String (trim, split, starts_with)
+import Data.Foldable (length)
+
+let tab = 9
+
+let space = 32
+
+let newline = 10
+
+type Repository = Repository { git: String, dir: String }
+
+type Entry = Entry { file: String, mode: String, oid: String }
+
+fn invoke(repo : Repository, arguments, input) =
+  let cmd = command(repo.git, append(["-C", repo.dir], arguments))
+  let inherited = [
+      "GIT_DIR",
+      "GIT_WORK_TREE",
+      "GIT_INDEX_FILE",
+      "GIT_COMMON_DIR",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ]
+  run(
+      { cmd | input = Feed(buf_of_string(input)), env_edits = map(UnsetVar, inherited) },
+    )
+
+fn row(text : String) =
+  let [meta, file] = split(tab, text) else reject("invalid Git index entry")
+  let [mode, oid, stage] = split(space, meta)
+  else
+    reject("invalid Git index metadata")
+  if stage /= "0" || mode /= "100644" && mode /= "100755" then
+    reject("expected a regular source file {file}")
+  Entry { file = file, mode = mode, oid = oid }
+
+fn entries(repo) =
+  let listing = or_reject(invoke(repo, ["ls-files", "--stage", "-z"], ""))
+  map(row, filter(\(s) -> s /= "", split(0, listing)))
+
+fn seed(repo : Repository, prefix : String, files) =
+  let modules = filter(\(m : Member) -> starts_with("file\t", m.row), files)
+  let names = map(
+      \(m : Member) -> write_member("{repo.dir}/inputs", m.file, m.text),
+      modules,
+    )
+  let input = map(\(name : String) -> "inputs/{name}", names)
+  let output = or_reject(
+      invoke(
+          repo,
+          append(["hash-object", "-w", "--no-filters", "--"], input),
+          "",
+        ),
+    )
+  let hashes = split(newline, trim(output))
+  if length(hashes) /= length(modules) then
+    reject("incomplete Git object inventory")
+  map_from_list(
+      zip_with(
+          \(m : Member, h) -> ("{prefix}{m.file}", (m, h)),
+          modules,
+          hashes,
+        ),
+    )
+
+fn original(index, entry : Entry) =
+  let Some((m, h)) = map_lookup(entry.file, index)
+  else
+    reject("unowned path {entry.file}")
+  if entry.oid /= h then
+    reject("Git base conflict in {entry.file}")
+  m
+
+fn replacement(repo, m : Member, old : Entry, new : Entry) =
+  if old.file /= new.file || old.mode /= new.mode then
+    reject("Git import cannot rename files or change modes")
+  let raw = or_reject(invoke(repo, ["cat-file", "blob", new.oid], ""))
+  if raw == m.text then
+    reject("unchanged Git input {m.file}")
+  check_source(m.file, m.text, raw)
+  (m.file, digest(m.text), raw)
+
+fn changes(repo : Repository, index, patch) =
+  -- Ask Git to resolve each old index line using only the snapshot's
+  -- blobs. This catches stale edits outside the visible hunk context.
+  match (invoke(
+        repo,
+        ["apply", "--build-fake-ancestor={repo.dir}/index", "-"],
+        patch,
+      )) of
+    Err(e) => reject("Git base conflict or missing blob identity: {e}")
+    Ok(_) => ()
+  let before = entries(repo)
+  let inputs = map(\(entry) -> original(index, entry), before)
+  match (invoke(repo, ["apply", "--cached", "--whitespace=nowarn", "-"], patch)) of
+    Err(e) => reject("Git patch conflict: {e}")
+    Ok(_) => ()
+  let after = entries(repo)
+  if is_nil(before) || length(before) /= length(after) then
+    reject("expected modifications to existing source files")
+  let pairs = zip_with(\(a, b) -> (a, b), before, after)
+  zip_with(
+      \(m, pair) -> replacement(repo, m, fst(pair), snd(pair)),
+      inputs,
+      pairs,
+    )
+
+-- | Return one sealed transaction. Staging and publication share the
+-- ordinary project checker, including the stale generation check.
+pub fn graph_import(base, file) =
+  let git = search_tool("git")?
+  let prefix =
+    match relative_project(git) of
+      Ok(p) => p
+      Err(_) => ""
+  let format =
+    match utility(git, ["rev-parse", "--show-object-format"]) of
+      Ok(s) => trim(s)
+      Err(_) => "sha1"
+  let r = attempt(\() -> revision(base))?
+  let patch = attempt(\() -> store_text(file))?
+  scratch() fn(work)
+    let repo = Repository { git = git, dir = work }
+    invoke(repo, ["init", "--quiet", "--bare", "--object-format={format}"], "")?
+    attempt() fn
+      let index = seed(repo, prefix, members(r))
+      source_proposal(r.id, changes(repo, index, patch))

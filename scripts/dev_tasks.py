@@ -23,7 +23,6 @@ COMPILER_PACKAGES = ("-p", "prism", "-p", "prism-compiler", "-p", "prism-cli")
 JUSTFILES = (ROOT / "justfile", *sorted((ROOT / "just").glob("*.just")))
 DIAGNOSTICS = re.compile(r"error|warning")
 TEST_RESULTS = re.compile(r"test result:|FAILED|error\[|error:|panicked")
-SNAPSHOT_RESULTS = re.compile(r"test result:|error\[|error:")
 
 
 def run(command: Sequence[str], *, env: dict[str, str] | None = None) -> int:
@@ -76,24 +75,6 @@ def filtered_test(filter_text: str) -> int:
     )
 
 
-def update_snapshots(filter_text: str) -> int:
-    env = cache_disabled()
-    env["INSTA_UPDATE"] = "always"
-    # `always` rewrites a drifted snapshot and lets the assertion pass, so a
-    # non-zero status here is a genuine failure rather than the drift this task
-    # exists to absorb, and reporting it is what keeps a red suite visible.
-    # Without `--no-fail-fast` the first such failure also stops cargo before the
-    # later targets run, leaving their snapshots stale while the task looks done.
-    status = run_filtered(
-        ["cargo", "test", "--no-fail-fast", *shlex.split(filter_text)],
-        SNAPSHOT_RESULTS,
-        env=env,
-    )
-    # Snapshot review is the point of this task, so show the drift either way.
-    run(["git", "status", "--short", "tests/snapshots"])
-    return status
-
-
 def smoke(source: str) -> int:
     with tempfile.TemporaryDirectory(prefix="prism-smoke-") as directory:
         binary = Path(directory) / "program"
@@ -101,27 +82,6 @@ def smoke(source: str) -> int:
             ["cargo", "run", "--quiet", "--", source, "-o", str(binary)]
         )
         return status or run([str(binary)])
-
-
-def lean_fuzz() -> int:
-    status = subprocess.run(
-        ["lake", "build"], cwd=ROOT / "models", check=False
-    ).returncode
-    if status:
-        return status
-    return run(
-        [
-            "cargo",
-            "test",
-            "--test",
-            "differential",
-            "lean_fuzz::generated_programs_match_lean_final_values",
-            "--",
-            "--ignored",
-            "--exact",
-            "--nocapture",
-        ]
-    )
 
 
 def format_justfiles(*, check: bool) -> int:
@@ -151,13 +111,8 @@ def parser() -> argparse.ArgumentParser:
     test = subcommands.add_parser("test", help="run one filtered cargo test")
     test.add_argument("filter")
 
-    snapshots = subcommands.add_parser("snapshots", help="regenerate snapshots")
-    snapshots.add_argument("filter", nargs="?", default="")
-
     smoke_parser = subcommands.add_parser("smoke", help="compile and run one file")
     smoke_parser.add_argument("source")
-
-    subcommands.add_parser("lean-fuzz", help="run the Lean differential oracle")
 
     justfiles = subcommands.add_parser(
         "format-justfiles", help="format every justfile fragment"
@@ -179,12 +134,8 @@ def main() -> int:
         return cargo_filtered(scopes[arguments.scope], "check clean")
     if arguments.task == "test":
         return filtered_test(arguments.filter)
-    if arguments.task == "snapshots":
-        return update_snapshots(arguments.filter)
     if arguments.task == "smoke":
         return smoke(arguments.source)
-    if arguments.task == "lean-fuzz":
-        return lean_fuzz()
     if arguments.task == "format-justfiles":
         return format_justfiles(check=arguments.check)
     raise AssertionError(f"unhandled task: {arguments.task}")

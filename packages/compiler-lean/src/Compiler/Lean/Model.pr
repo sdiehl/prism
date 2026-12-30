@@ -1,0 +1,70 @@
+-- | A first-order view of the checked Core wire format. Only the exporter
+-- owns the original verification judgment.
+pub type Ty
+  = Scalar(String)
+  | Param(String)
+  | Named(String, List(Ty))
+  | Product(List(Ty))
+  | Comparator(Ty, Ty)
+  deriving (Eq, Show)
+
+-- | One nominal datatype in constructor tag order.
+pub type Layout = Layout {
+  name: String,
+  rows: Bool,
+  variables: List(String),
+  variants: List((String, List(Ty)))
+} deriving (Eq, Show)
+
+-- | A typed lexical binding before renaming.
+pub type Local = Local { key: String, ty: Ty } deriving (Eq, Show)
+
+-- | A Core case arm binds whole values or individual fields.
+pub type Pattern
+  = Wild
+  | Whole(Local)
+  | Split(List(Option(Local)))
+  | Unpack(String, List(Option(Local)))
+  deriving (Eq, Show)
+
+-- | The pure first-order expression fragment used by the emitter.
+pub type Expr
+  = Ref(String)
+  | Number(Int)
+  | Truth(Bool)
+  | UnitLit
+  | Pack(List(Expr))
+  | Construct(String, String, Int, List(Ty), List(Expr))
+  | Invoke(String, List(Ty), List(Expr))
+  | Compare(Expr, Expr, Expr)
+  | Binary(String, Expr, Expr)
+  | Negative(Expr)
+  | Bind(Local, Expr, Expr)
+  | Choose(Expr, Expr, Expr)
+  | Inspect(Ty, Expr, List((Pattern, Expr)))
+  deriving (Eq, Show)
+
+-- | A selected body and its checked signature.
+pub type Definition = Definition {
+  name: String,
+  variables: List(String),
+  params: List(Local),
+  result: Ty,
+  body: Expr
+} deriving (Eq, Show)
+
+-- | Stop extraction at the first unsupported construct.
+pub effect Refusal
+  never reject(String) : a
+
+-- | Keep failures separate from generated source.
+pub fn attempt(action : () -> a ! {Refusal | e}) : Result(a, String) ! { | e} =
+  handle action() with
+    never reject(reason) => Err(reason)
+    return value => Ok(value)
+
+-- | Attach the dependent definition to a refusal.
+pub fn within(owner : String, action : () -> a ! {Refusal}) : a ! {Refusal} =
+  match attempt(action) of
+    Ok(v) => v
+    Err(reason) => reject("{owner}: {reason}")

@@ -1,0 +1,427 @@
+-- | A recursive sum of products. Each constructor carries zero or more
+-- integer fields and a tail. The matching function may return immediately
+-- or tail-call itself on the strictly smaller tail with a new accumulator.
+import Compiler.Specialize (
+  Expr, Budget, Artifact, Refusal, InvalidArity, InvalidPrefix, InvalidTag,
+  StepLimit, SizeLimit, NumberLimit, fits, prepare, max_fields,
+  specialize_fields, expression
+)
+import Compiler.Specialize.Check (verify_fields)
+import Compiler.Specialize.Interpret (interpret)
+import Data.List (nth, tabulate, append, map, reverse)
+import Data.Foldable (length, any)
+import Json (ToJson, FromJson)
+import Compiler.Specialize.Control (
+  Action, Continue, Stop, Output, Fixed, admit, decide, lookup_key, interface,
+  clause, wrap_value, ImmutableReads, private_keys, KeyScope
+)
+import Data.String (str_join)
+
+-- | Positional tag is the arm index. In an arm, Input is the accumulator
+-- and Slot(i) reads field i. Use higher slots for fixed configuration.
+pub type Arm
+  = Recur(Int, Expr)
+  | Finish(Int, Expr)
+  | WriteValue(Int, Expr)
+  | LookupKey(Int, Expr)
+  deriving (Eq, Show, ToJson, FromJson)
+
+-- | Exactly one arm per constructor and an explicit empty case.
+pub type Function = Function {
+  empty: Expr,
+  arms: List(Arm)
+} deriving (Eq, Show, ToJson, FromJson)
+
+-- | The interpreter representation of a dynamic, recursive input.
+pub type Spine = End | Cell(Int, List(Int), Spine) deriving (Eq, Show)
+
+-- | A fixed prefix precedes the unknown input. Limit only static unfolding.
+pub type Request = Request {
+  program: Function,
+  facts: List((Int, Int)),
+  prefix: List((Int, List(Int))),
+  unfold: Int,
+  budget: Budget
+} deriving (Eq, Show, ToJson, FromJson)
+
+-- | Proofs in order: empty, dynamic arms, then statically selected arms.
+pub type Module = Module {
+  original: String,
+  source: String,
+  digest: String,
+  proofs: List(Artifact),
+  actions: List(Action),
+  peeled: List(Action),
+  unfolded: Int,
+  steps: Int
+} deriving (Eq, Show, ToJson, FromJson)
+
+let max_cases = 64
+
+let max_prefix = 64
+
+fn arity(arm) =
+  match arm of
+    Recur(n, _) | Finish(n, _) | WriteValue(n, _) | LookupKey(n, _) => n
+
+fn body(arm) =
+  match arm of
+    Recur(_, e) | Finish(_, e) | WriteValue(_, e) | LookupKey(_, e) => e
+
+fn fields(xs : List(Int), i : Int) : List((Int, Int)) =
+  match xs of
+    [] => []
+    v :: vs => (i, v) :: fields(vs, i + 1)
+
+-- | Unhandled configuration reads are forwarded in guest execution order.
+pub effect Config
+  read_key(Int) : Option(Int)
+
+fn select_arm(arms, tag, values : List(Int)) =
+  let Some(arm) = nth(tag, arms) else Err("unknown constructor")
+  if tag < 0 || arity(arm) /= length(values) then
+    Err("bad constructor")
+  else
+    Ok(arm)
+
+fn evaluate(
+  f : Function,
+  facts,
+  xs : Spine,
+  acc : Int,
+  op : (Arm, Int) -> Result(Option(Int), String) ! {| e}
+) : Result(Option(Int), String) ! { | e} =
+  match xs of
+    End =>
+      let final_value = interpret(f.empty, facts, acc)?
+      Ok(Some(final_value))
+    Cell(tag, values, rest) =>
+      let arm = select_arm(f.arms, tag, values)?
+      let inputs = append(fields(values, 0), facts)
+      let value = interpret(body(arm), inputs, acc)?
+      match arm of
+        Finish(_, _) => Ok(Some(value))
+        Recur(_, _) => evaluate(f, facts, rest, value, op)
+        WriteValue(_, _) | LookupKey(_, _) =>
+          let reply = op(arm, value)?
+          let Some(next) = reply else Ok(None)
+          evaluate(f, facts, rest, next, op)
+
+fn prepend(rows : List((Int, List(Int))), xs : Spine) : Spine =
+  match rows of
+    [] => xs
+    (tag, values) :: rest => Cell(tag, values, prepend(rest, xs))
+
+-- | Original semantics. No specialization budget applies to runtime calls.
+pub fn execute(req : Request, xs : Spine, x : Int) =
+  require_value(
+      evaluate(
+          req.program,
+          req.facts,
+          prepend(req.prefix, xs),
+          x,
+          require_handler,
+        ),
+    )
+
+fn require_value(answer) =
+  match answer of
+    Ok(Some(n)) => Ok(n)
+    Ok(None) => Err("missing")
+    Err(reason) => Err(reason)
+
+fn require_handler(_arm, _value) = Err("handler required")
+
+-- | Interpret under an immutable overlay, without using residual decisions.
+pub fn execute_with(
+  req : Request,
+  keys,
+  xs : Spine,
+  x : Int
+) : Result(Int, String) ! {Config, IO} =
+  require_value(execute_optional(req, keys, xs, x))
+
+-- | Distinguish a missing answer from malformed guest input.
+pub fn execute_optional(
+  req : Request,
+  keys,
+  xs : Spine,
+  x : Int
+) : Result(Option(Int), String) ! {Config, IO} =
+  evaluate(req.program, req.facts, prepend(req.prefix, xs), x) fn(arm, value)
+    effect_step(keys, arm, value)
+
+fn effect_step(keys, arm, value) =
+  match arm of
+    WriteValue(_, _) =>
+      println(show(value))
+      Ok(Some(value))
+    LookupKey(_, _) =>
+      let answer =
+        match lookup_key(keys, value) of
+          Some(v) => v
+          None => read_key(value)
+      Ok(answer)
+    _ => Err("unexpected action")
+
+fn declarations(arms : List(Arm), i : Int) : Result(String, Refusal) =
+  match arms of
+    [] => Ok("")
+    arm :: rest =>
+      let n = arity(arm)
+      if i >= max_cases || n < 0 || n > max_fields then
+        Err(InvalidArity(n))
+      else
+        let params = str_join("", tabulate(n, \(_) -> "Int, "))
+        let more = declarations(rest, i + 1)?
+        Ok("  | C{i}({params}Guest)\n{more}")
+
+-- Source and proof budgets are shared across every block, including copies.
+type State = State {
+  keys: List((Int, Option(Int))),
+  may_miss: Bool,
+  actions: List(Action),
+  peeled: List(Action),
+  left: Int,
+  produced: List(Artifact),
+  pending: Option(List(Artifact))
+}
+
+fn block(e, facts, n, bytes, s : State) : Result((State, String), Refusal) =
+  let limit = Budget { steps = s.left, bytes = bytes }
+  let pair =
+    match s.pending of
+      None =>
+        let a = specialize_fields(e, facts, limit, n)?
+        Ok((a, None))
+      Some(a :: rest) =>
+        match verify_fields(e, facts, limit, a, n) of
+          Ok(_) => Ok((a, Some(rest)))
+          Err(_) => Err(InvalidPrefix)
+      Some([]) => Err(InvalidPrefix)
+  let (proof, pending) = pair?
+  let code = expression(proof.residual, n)?
+  Ok((
+      { s | left = s.left - proof.steps, produced = proof :: s.produced, pending = pending },
+      code,
+    ))
+
+fn branches(
+  req : Request,
+  arms : List(Arm),
+  tag : Int,
+  s : State
+) : Result((State, String), Refusal) =
+  match arms of
+    [] => Ok((s, ""))
+    arm :: rest =>
+      let n = arity(arm)
+      let (next, code) = block(body(arm), req.facts, n, req.budget.bytes, s)?
+      let params = str_join("", tabulate(n, \(i) -> "v{i}, "))
+      let proof :: _ = next.produced else Err(InvalidPrefix)
+      let choice =
+        match arm of
+          Recur(_, _) => Ok(Continue)
+          Finish(_, _) => Ok(Stop)
+          WriteValue(_, _) => Ok(Output)
+          LookupKey(_, e) =>
+            let scope = KeyScope(req.facts, Budget(s.left, req.budget.bytes), n)
+            decide(s.keys, e, scope, proof)
+      let action = choice?
+      let tail =
+        match action of
+          Stop | Fixed(_, None) => "_"
+          _ => "rest"
+      let rhs = "C{tag}({params}{tail}) => {clause(action, code, s.may_miss)}"
+      let (after, more) = branches(req, rest, tag + 1, { next | actions = action :: s.actions })?
+      Ok((after, "    {rhs}\n{more}"))
+
+fn literal(n : Int) =
+  if n < 0 then
+    "({n})"
+  else
+    show(n)
+
+fn remaining(rows : List((Int, List(Int)))) : String =
+  match rows of
+    [] => "xs"
+    (tag, vs) :: rest =>
+      let values = str_join("", map(\(v) -> "{literal(v)}, ", vs))
+      "C{tag}({values}{remaining(rest)})"
+
+fn prefix_cost(
+  f : Function,
+  rows : List((Int, List(Int))),
+  i : Int,
+  fuel : Int
+) : Result(Int, Refusal) =
+  match rows of
+    [] => Ok(fuel)
+    (tag, vs) :: rest =>
+      if i >= max_prefix || fuel <= 0 then
+        Err(StepLimit)
+      elif tag < 0 then
+        Err(InvalidTag(tag))
+      else
+        let Some(arm) = nth(tag, f.arms) else Err(InvalidTag(tag))
+        if arity(arm) /= length(vs) then
+          Err(InvalidArity(length(vs)))
+        elif not(valid_values(vs)) then
+          Err(NumberLimit)
+        else
+          prefix_cost(f, rest, i + 1, fuel - 1 - arity(arm))
+
+fn valid_values(vs : List(Int)) : Bool =
+  match vs of
+    [] => true
+    x :: xs => fits(x) && valid_values(xs)
+
+type Cursor = Cursor { index: Int, state: State, accumulator: String }
+
+type Chain = Chain(State, Int, String, String)
+
+fn unfold(
+  req : Request,
+  rows : List((Int, List(Int))),
+  i : Int,
+  s : State,
+  acc : String
+) : Result(Chain, Refusal) =
+  match rows of
+    [] => Ok(Chain(s, i, "", "walk(xs, {acc})"))
+    _ if i >= req.unfold =>
+      Ok(Chain(s, i, "", "walk({remaining(rows)}, {acc})"))
+    (tag, vs) :: rest =>
+      let Some(arm) = nth(tag, req.program.arms) else Err(InvalidTag(tag))
+      match arm of
+        LookupKey(_, _) | WriteValue(_, _) =>
+          Ok(Chain(s, i, "", "walk({remaining(rows)}, {acc})"))
+        _ =>
+          let inputs = append(fields(vs, 0), req.facts)
+          let cap = Budget(s.left, req.budget.bytes)
+          match prepare(body(arm), inputs, cap) of
+            Err(StepLimit) =>
+              Ok(Chain(s, i, "", "walk({remaining(rows)}, {acc})"))
+            Err(reason) => Err(reason)
+            Ok(_) => expand(req, rest, Cursor(i, s, acc), arm, inputs)
+
+fn expand(
+  req : Request,
+  rest,
+  cursor : Cursor,
+  arm : Arm,
+  inputs
+) : Result(Chain, Refusal) =
+  let Cursor(i, s, acc) = cursor
+  let (next, code) = block(body(arm), inputs, 0, req.budget.bytes, s)?
+  let step = "fn step{i}(x : Int) : Int = {code}\n"
+  let call = "step{i}({acc})"
+  match arm of
+    Finish(_, _) =>
+      Ok(
+          Chain(
+              { next | peeled = Stop :: s.peeled },
+              i + 1,
+              step,
+              wrap_value(call, s.may_miss),
+            ),
+        )
+    LookupKey(_, _) | WriteValue(_, _) => Err(InvalidPrefix)
+    Recur(_, _) =>
+      let Chain(after, used, helpers, result) = unfold(req, rest, i + 1, { next | peeled = Continue :: s.peeled }, call)?
+      Ok(Chain(after, used, concat(step, helpers), result))
+
+fn finish_module(
+  req : Request,
+  chain : Chain,
+  variants : String,
+  base : String,
+  arms : String
+) =
+  let Chain(done, used, helpers, result) = chain
+  let decl = "pub type Guest\n  = Empty\n{variants}\n"
+  let actions = reverse(done.actions)
+  let (row, resolver) = interface(actions, done.keys)
+  let ret =
+    if done.may_miss then
+      "Option(Int)"
+    else
+      "Int"
+  let worker = "{resolver}fn walk(xs : Guest, x : Int) : {ret}{row} =\n  match xs of\n    Empty => {wrap_value(base, done.may_miss)}\n{arms}\n"
+  let entry = "pub fn residual(xs : Guest, x : Int) : {ret}{row} = {result}\n"
+  let source = concat(decl, concat(worker, concat(helpers, entry)))
+  if byte_len(source) > req.budget.bytes then
+    Err(SizeLimit)
+  else
+    match done.pending of
+      Some(_ :: _) => Err(InvalidPrefix)
+      _ =>
+        Ok(
+            Module(
+                blake3("spine/2 {show(req)} {show(done.keys)}"),
+                source,
+                blake3(source),
+                reverse(done.produced),
+                actions,
+                reverse(done.peeled),
+                used,
+                req.budget.steps - done.left,
+              ),
+          )
+
+fn assemble(
+  req : Request,
+  keys : List((Int, Option(Int))),
+  proofs : Option(List(Artifact))
+) : Result(Module, Refusal) =
+  let f = req.program
+  if req.unfold < 0 then
+    Err(InvalidPrefix)
+  else
+    let variants = declarations(f.arms, 0)?
+    let left = admit(keys, req.budget.steps)?
+    let fuel = prefix_cost(f, req.prefix, 0, left)?
+    let may_miss = any(is_lookup, f.arms)
+    let start = State(keys, may_miss, [], [], fuel, [], proofs)
+    compile_arms(req, variants, start)
+
+fn compile_arms(req : Request, variants, start) =
+  let f = req.program
+  let (s, base) = block(f.empty, req.facts, 0, req.budget.bytes, start)?
+  let (after, arms) = branches(req, f.arms, 0, s)?
+  let chain = unfold(req, req.prefix, 0, after, "x")?
+  finish_module(req, chain, variants, base, arms)
+
+fn is_lookup(arm) =
+  match arm of
+    LookupKey(_, _) => true
+    _ => false
+
+-- | Check the observation boundary before considering any private reads.
+pub fn specialize_under(req : Request, frames) =
+  let keys = private_keys(frames)?
+  assemble(req, keys, None)
+
+-- | Replay under the caller's handler stack, never one supplied by the candidate.
+pub fn verify_under(req : Request, frames, candidate : Module) =
+  match private_keys(frames) of
+    Err(_) => Err("unsupported handler stack")
+    Ok(keys) =>
+      match assemble(req, keys, Some(candidate.proofs)) of
+        Ok(m) if m == candidate => Ok(m.source)
+        _ => Err("invalid recursive specialization")
+
+-- | Specialize one immutable configuration handler.
+pub fn specialize_with(req : Request, keys) =
+  specialize_under(req, [ImmutableReads(keys)])
+
+-- | Replay integer evidence and reconstruct all control and handler decisions.
+pub fn verify_with(req : Request, keys, candidate : Module) =
+  verify_under(req, [ImmutableReads(keys)], candidate)
+
+-- | Specialize without a private handler.
+pub fn specialize_spine(req : Request) = specialize_with(req, [])
+
+-- | Check a receipt without a private handler.
+pub fn verify_spine(req : Request, candidate : Module) =
+  verify_with(req, [], candidate)

@@ -203,8 +203,8 @@ def delta : BinOp → Value → Value → Option Value
   | .mul, .int a, .int b => some (.int (a * b))
   | .div, .int _, .int 0 => none
   | .rem, .int _, .int 0 => none
-  | .div, .int a, .int b => some (.int (a / b))
-  | .rem, .int a, .int b => some (.int (a % b))
+  | .div, .int a, .int b => some (.int (a.tdiv b))
+  | .rem, .int a, .int b => some (.int (a.tmod b))
   | .eq, .int a, .int b => some (.bool (a == b))
   | .ne, .int a, .int b => some (.bool (a != b))
   | .lt, .int a, .int b => some (.bool (a < b))

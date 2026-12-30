@@ -1,0 +1,102 @@
+import Json (to_json_string)
+import Compiler.Specialize (Budget, Plus, Divide, Num, Slot, Input, Binary)
+import Compiler.Specialize.Spine (
+  read_key, Request, Function, WriteValue, Finish, LookupKey, Cell, End,
+  specialize_with, verify_with, execute_with
+)
+
+let known = 5
+
+let absent = 9
+
+let answer_value = 42
+
+let stop_tag = 2
+
+let write_tag = 3
+
+let read_tag = 4
+
+let fault_tag = 5
+
+let fault_case = 2
+
+let prefix_size = 2
+
+let usage_error = 2
+
+let nodes = 512
+
+let bytes = 4096
+
+let keys = [(known, Some(answer_value)), (absent, None)]
+
+let hit = LookupKey(0, Binary(Plus, Num(known - 1), Num(1)))
+
+let miss = LookupKey(0, Num(absent))
+
+let write_value = WriteValue(0, Input)
+
+let finish = Finish(0, Input)
+
+let dynamic = LookupKey(1, Slot(0))
+
+let fault = LookupKey(0, Binary(Divide, Num(1), Num(0)))
+
+let limit = Budget(nodes, bytes)
+
+fn example(mode) =
+  if mode == "fixed" then
+    Request(Function(Input, [hit, miss, finish]), [], [], 0, limit)
+  else
+    Request(
+        Function(Input, [hit, miss, finish, write_value, dynamic, fault]),
+        [],
+        [(0, []), (write_tag, [])],
+        prefix_size,
+        limit,
+      )
+
+fn sample(n) =
+  let dead = Cell(stop_tag, [], Cell(fault_tag, [], End))
+  if n == 0 then
+    dead
+  elif n == 1 then
+    Cell(1, [], dead)
+  elif n == fault_case then
+    Cell(fault_tag, [], End)
+  else
+    Cell(read_tag, [n], Cell(write_tag, [], Cell(read_tag, [n], dead)))
+
+fn run(req, mode, n) =
+  let xs =
+    if mode /= "fixed" then
+      sample(n)
+    elif n == 0 then
+      Cell(0, [], Cell(stop_tag, [], Cell(1, [], End)))
+    else
+      Cell(1, [], End)
+  let answer =
+    handle execute_with(req, keys, xs, 0) with
+      read_key(key) resume k =>
+        println("read {key}")
+        k(if key < 0 then None else Some(key + 1))
+      return v => v
+  match answer of
+    Err(_) => println("missing")
+    Ok(x) => println(show(x))
+
+fn main() =
+  let mode :: options = args() else exit(usage_error)
+  let req = example(mode)
+  match options of
+    [cmd, raw] if cmd == "run" =>
+      let Some(n) = parse_int(raw) else exit(usage_error)
+      run(req, mode, n)
+    _ =>
+      let Ok(m) = specialize_with(req, keys) else exit(1)
+      let Ok(code) = verify_with(req, keys, m) else exit(1)
+      if options == ["traversal"] then
+        println(to_json_string(((req, keys), m)))
+      else
+        print(code)

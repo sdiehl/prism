@@ -1,0 +1,17 @@
+import Project (..)
+
+fn config() : Project =
+  { project("compiler-lean", "0.1.0")
+  | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , maintainers = ["stephen.m.diehl@gmail.com"]
+  , license = MIT
+  , description = Some("Extract pure typed Core definitions into Lean.")
+  , homepage = Some("https://github.com/sdiehl/prism")
+  , issues = Some("https://github.com/sdiehl/prism/issues")
+  , online_doc = Some("https://sdiehl.github.io/prism/packages/compiler-lean/index.html")
+  , repo = Some("git+https://github.com/sdiehl/prism.git")
+  , changes_files = ["../../CHANGELOG.md"]
+  , license_files = ["../../LICENSE"]
+  , readme_files = ["README.md"]
+  , entry = "src/Extract.pr"
+  }

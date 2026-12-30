@@ -15,7 +15,7 @@ SOURCE = ROOT / "src/Runtime/wasm"
 CC = os.environ.get("PRISM_WASM_CC", "clang")
 LD = os.environ.get("PRISM_WASM_LD", "wasm-ld")
 # Units that need processes, sockets, a file system or a terminal.
-HOSTED = {"prism_fs", "prism_net", "prism_proc"}
+HOSTED = {"prism_fs", "prism_net", "prism_proc", "prism_store"}
 HEADERS = ("ctype errno fcntl features fenv math pthread stdio stdlib "
            "string sys/wait time unistd").split()
 STACK = 1 << 20

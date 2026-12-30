@@ -1,0 +1,9 @@
+fn probe_plus() = 7 + 4
+fn probe_minus() = 7 - 4
+fn probe_times() = 7 * 4
+fn probe_quotient() = (0 - 7) / 4
+fn probe_remainder() = (0 - 7) % 4
+fn probe_left() = if 2 < 3 then 7 + 4 else 1 / 0
+fn probe_right() = if 3 < 2 then 1 % 0 else 7 - 4
+fn probe_dynamic(x : Int) = if 2 < 3 then x else 1 / 0
+fn main() = println(probe_plus())

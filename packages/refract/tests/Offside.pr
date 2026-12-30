@@ -1,0 +1,75 @@
+-- Check the grammar adapter, including exact byte anchors. The parser gets
+-- no synthetic tokens for a comment-only line.
+import Refract.Layout (..)
+import Refract.Trivia (split_trivia)
+import Test (expect_equal)
+
+fn shape(s : String) =
+  if s == "=" then
+    opener
+  elif s == "fn" then
+    opener + carrier
+  elif s == "(" then
+    opening
+  elif s == ")" then
+    closing
+  elif s == "class" then
+    heading
+  else
+    0
+
+fn rules(eager, always) = Offside(eager, always, "open", "sep", "end", shape)
+
+test fn conditional_and_unconditional_openers() =
+  let ts = [(0, "=", 1), (2, "x", 3)]
+  expect_equal(ts, lay_out(rules(false, false), "= x", ts))
+  expect_equal(
+      [(0, "=", 1), (2, "open", 2), (2, "x", 3), (3, "end", 3)],
+      lay_out(rules(false, true), "= x", ts),
+    )
+  expect_equal([], lay_out(rules(true, true), "", []))
+
+test fn collect_comments_before_inserting_virtual_tokens() =
+  let s = "a\n#\nb"
+  let ts = [(0, "a", 1), (2, "#", 3), (4, "b", 5)]
+  let (real, notes) = split_trivia(\(t) -> t == "#", s, ts)
+  expect_equal(1, length(notes))
+  expect_equal(
+      [(0, "open", 0), (0, "a", 1), (1, "sep", 1), (4, "b", 5), (5, "end", 5)],
+      lay_out(rules(true, false), s, real),
+    )
+
+test fn unicode_columns_and_tabs() =
+  let s = "λx\n\ty"
+  expect_equal([(2, "open", 2), (2, "x", 3), (3, "sep", 3), (5, "y", 6), (6, "end", 6)], lay_out(rules(true, false), s, [
+      (2, "x", 3),
+      (5, "y", 6),
+    ]))
+
+test fn declaration_and_trailing_block() =
+  let s = "class C\n  fn(\nx)\n    y"
+  let raw = [
+      (0, "class", 5),
+      (6, "C", 7),
+      (10, "fn", 12),
+      (12, "(", 13),
+      (14, "x", 15),
+      (15, ")", 16),
+      (21, "y", 22),
+    ]
+  expect_equal(
+      [
+          (0, "class", 5),
+          (6, "C", 7),
+          (10, "open", 10),
+          (10, "fn", 12),
+          (12, "(", 13),
+          (14, "x", 15),
+          (15, ")", 16),
+          (21, "open", 21),
+          (21, "y", 22),
+          (22, "end", 22),
+          (22, "end", 22),
+        ],
+      lay_out(rules(false, false), s, raw),
+    )

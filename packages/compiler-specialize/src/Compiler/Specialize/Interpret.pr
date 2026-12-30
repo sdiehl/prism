@@ -1,0 +1,55 @@
+-- | Strict reference execution, with no folding and no trace dependency.
+import Compiler.Specialize (
+  Expr, Op, Plus, Minus, Times, Divide, Remainder, Num, Input, Slot, Binary,
+  IfLess, Bind
+)
+import Data.Map (map_insert, map_lookup, map_empty)
+
+fn apply_op(op : Op, x : Int, y : Int) =
+  match op of
+    Plus => x + y
+    Minus => x - y
+    Times => x * y
+    Divide => x / y
+    Remainder => x % y
+
+fn run(e : Expr, x : Int, env : Map(Int, Int)) : Result(Int, String) =
+  match e of
+    Num(n) => Ok(n)
+    Input => Ok(x)
+    Slot(k) =>
+      match map_lookup(k, env) of
+        Some(n) => Ok(n)
+        None => Err("unbound input")
+    Binary(op, a, b) =>
+      let l = run(a, x, env)?
+      let r = run(b, x, env)?
+      Ok(apply_op(op, l, r))
+    Bind(k, a, body) =>
+      let value = run(a, x, env)?
+      run(body, x, map_insert(k, value, env))
+    IfLess(a, b, yes, no) =>
+      let l = run(a, x, env)?
+      let r = run(b, x, env)?
+      run(if l < r then yes else no, x, env)
+
+fn load(
+  facts : List((Int, Int)),
+  env : Map(Int, Int)
+) : Result(Map(Int, Int), String) =
+  match facts of
+    [] => Ok(env)
+    (k, n) :: rest =>
+      match map_lookup(k, env) of
+        None => load(rest, map_insert(k, n, env))
+        Some(_) => Err("duplicate fact")
+
+-- | Run even when specialization refuses. Guest arithmetic faults remain faults.
+pub fn interpret(e : Expr, facts : List((Int, Int)), x : Int) =
+  let env = load(facts, map_empty)?
+  run(e, x, env)
+
+-- | Load fixed inputs once when interpreting the same program repeatedly.
+pub fn bind_inputs(e : Expr, facts : List((Int, Int))) =
+  let env = load(facts, map_empty)?
+  Ok(\(x) -> run(e, x, env))

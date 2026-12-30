@@ -6,8 +6,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 prism=${PRISM:-prism}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-"$prism" "$root/src/Main.pr" -o "$tmp/refract"
-for name in Grammar:Parser Example/Calc Example/Template Prism/Lexer; do
+"$prism" build "$root/src/Main.pr" -o "$tmp/refract"
+for name in Grammar:Parser Example/Calc Example/Template Example/Outline Prism/Lexer; do
     "$tmp/refract" "$root/src/Refract/${name%%:*}.lr" "$tmp/out.pr"
     "$prism" fmt "$tmp/out.pr"
     cmp "$tmp/out.pr" "$root/src/Refract/${name##*:}.pr"

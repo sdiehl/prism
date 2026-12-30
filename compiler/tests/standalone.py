@@ -15,7 +15,7 @@ fn config() : Project =
   { project("app", "0.1.0")
   | authors = ["A <a@example.com>"]
   , maintainers = ["a@example.com"]
-  , license = "MIT"
+  , license = MIT
   , dependencies = [%s]
   }
 """

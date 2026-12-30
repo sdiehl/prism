@@ -1,5 +1,5 @@
 import Prism
-import CEK
+import Observations
 import Dynamics
 import Meta
 import Json
@@ -270,22 +270,23 @@ def showRvs : List Rv → String
 
 end
 
-def showState : MState → String
-  | .ret w => showRv w
-  | .eval _ _ => "<stuck>"
+/-- A bounded run can also end with a pending continuation. -/
+def eval (Γ : Core) (fuel : Nat) (c : Comp) : String :=
+  match observeWithin fuel Γ (load c) with
+  | some (.returned v) => showRv v
+  | some (.fault _) => "<stuck>"
+  | none => "<fuel exhausted>"
 
-/-- Run a program for a fuel budget and render its final value. -/
-def eval (Γ : Core) (fuel : Nat) (c : Comp) : String := showState (run fuel Γ (load c)).1
-
-/- ===== JSON core-IR bridge endpoint =====
-   Decode a `prism dump core-json` program (via `Json.lean`) and run its `main`,
-   exactly as the interpreter does (`eval::run_io` evaluates the `main` function).
-   This is the differential endpoint: feed it the same core the Rust interpreter
-   runs and compare the rendered value. -/
-/-- Evaluate the `main` function of a decoded core program. -/
-def evalMain (Γ : Core) : String := eval Γ 100000 (.call "main" [])
-
-def evalCoreJson (src : String) : Except String String := Json.coreOfJson src |>.map evalMain
+/-- A stuck machine can still have a value and a nonempty continuation.
+Only a final value with an empty stack counts as a completed observation. -/
+def evalCoreJson (src entry : String) : Except String String := do
+  let Γ ← Json.coreOfJson src
+  let some fn := lookupFn Γ entry | throw s!"missing entry {entry}"
+  unless fn.params.isEmpty do throw "entry requires parameters"
+  match observeWithin 100000 Γ (load (.call entry [])) with
+  | some (.returned v) => return showRv v
+  | some (.fault _) => throw "stuck machine"
+  | none => throw "fuel exhausted"
 
 /- ===== Executable entry point ===== -/
 def cases : List (String × Core × Comp) :=
@@ -305,20 +306,23 @@ def demo : IO Unit := do
 
 end Prism
 
+def runFile (file entry : String) : IO UInt32 := do
+  let src ← if file = "-" then (← IO.getStdin).readToEnd else IO.FS.readFile file
+  match Prism.evalCoreJson src entry with
+  | .ok v =>
+    IO.println v
+    return 0
+  | .error e =>
+    IO.eprintln s!"oracle: {e}"
+    return 1
+
 def main (argv : List String) : IO UInt32 := do
   match argv with
-    | ["eval", file] =>
-      let src ← if file = "-" then (← IO.getStdin).readToEnd else IO.FS.readFile file
-      match Prism.evalCoreJson src with
-        | .ok v =>
-          IO.println v
-          return 0
-        | .error e =>
-          IO.eprintln s!"oracle: {e}"
-          return 1
-    | [] =>
-      Prism.demo
-      return 0
-    | _ =>
-      IO.eprintln "usage: oracle [eval <file.json|->]"
-      return 1
+  | ["eval", file, entry] => runFile file entry
+  | ["eval", file] => runFile file "main"
+  | [] =>
+    Prism.demo
+    return 0
+  | _ =>
+    IO.eprintln "usage: oracle [eval <file.json|-> [entry]]"
+    return 1

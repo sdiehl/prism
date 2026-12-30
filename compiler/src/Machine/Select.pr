@@ -13,6 +13,8 @@ pub let float_registers = 8
 
 let stack_alignment = 16
 
+let frame_record_words = 2
+
 -- | A stream of instructions and labels for the object assembler.
 pub effect Asm
   issue_item(Item) : Unit
@@ -28,6 +30,14 @@ pub fn collect(action : () -> Unit ! {Asm | e}) : List(Item) ! { | e} =
 
 -- | The outgoing area precedes spill slots and preserved registers.
 pub type Frame = Frame { outgoing: Int, incoming: Int, plan: Plan, frameless: Bool }
+
+-- | Distance in words from the caller stack pointer to a saved register.
+-- The frame record occupies two words and locals round up to a pair.
+pub fn saved_depth(frame : Frame, i : Int) =
+  let locals = frame.outgoing + frame.plan.spills
+  let slots = locals + frame.plan.saved
+  let alignment = stack_alignment / word_bytes
+  frame_record_words + slots + slots % alignment - locals - i
 
 fn stack_words(
   registers : Int,

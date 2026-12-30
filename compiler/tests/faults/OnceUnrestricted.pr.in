@@ -1,0 +1,3 @@
+fn accept(k : (() -> Int)) = k() + k()
+fn forward(k : (() -> Int) @ once) = accept(k)
+fn main() = println(forward(\() -> 42))

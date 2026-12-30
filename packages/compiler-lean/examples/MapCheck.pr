@@ -1,0 +1,6 @@
+import Data.Map (map_lookup, map_insert, map_empty)
+
+fn lookup_insert(key : Int, value : Int, m : Map(Int, Int)) =
+  map_lookup(key, map_insert(key, value, m))
+
+fn main() = println(lookup_insert(0, 1, map_empty))

@@ -15,6 +15,8 @@ import textwrap
 import time
 import tomllib
 
+PATH_DEPENDENCY = re.compile(r'path_dependency\(\s*"[^"]*",\s*"([^"]+)"')
+
 
 @dataclass(frozen=True)
 class Example:
@@ -212,6 +214,17 @@ def chapters(items):
         yield from examples(chapter["path"], chapter["content"])
 
 
+def local_dependencies(package):
+    """Dependency paths, read from either manifest without running a compiler."""
+    if (package / "prism.pr").is_file():
+        return PATH_DEPENDENCY.findall((package / "prism.pr").read_text())
+    if not (package / "prism.toml").is_file():
+        return []
+    config = tomllib.loads((package / "prism.toml").read_text())
+    return [dep["path"] for dep in config.get("dependencies", {}).values()
+            if isinstance(dep, dict) and "path" in dep]
+
+
 def package_roots(folder):
     """Use the same local package closure in native checks and browser edits."""
     boundary = folder.parent.resolve()
@@ -226,12 +239,7 @@ def package_roots(folder):
         if source in roots:
             continue
         roots.append(source)
-        manifest = package / "prism.toml"
-        if manifest.is_file():
-            config = tomllib.loads(manifest.read_text())
-            for dep in config.get("dependencies", {}).values():
-                if isinstance(dep, dict) and "path" in dep:
-                    pending.append((package / dep["path"]).resolve())
+        pending.extend((package / path).resolve() for path in local_dependencies(package))
     return roots
 
 

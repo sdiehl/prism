@@ -1,0 +1,41 @@
+-- | Each argument contains a signed cutoff followed by list elements.
+-- Return one line per input so a truncated batch cannot look like agreement.
+import Data.List (append, drop, take, map, foldl, reverse)
+import Data.String (split, str_join)
+import Lists (recombine)
+import Structures (
+  Leaf, Fork, singleton, size, first_leaf, classify, swap_pair, keep_left,
+  increment, box_leaf, Wrap
+)
+
+let space = 32
+
+fn number(s) =
+  let Some(n) = parse_int(s) else exit(1)
+  n
+
+fn observe(row) =
+  let n :: xs = map(number, split(space, row)) else exit(1)
+  let ys = reverse(xs)
+  let tree = foldl(\(t, x) -> Fork(singleton(x), t), Leaf(n), xs)
+  let Some(first) = first_leaf(tree) else exit(1)
+  let Wrap(Leaf(boxed)) = box_leaf(n) else exit(1)
+  let (a, b) = swap_pair((n, first))
+  str_join("|", [
+      show(append(xs, ys)),
+      show(take(n, xs)),
+      show(drop(n, xs)),
+      show(recombine(n, xs)),
+      show(size(tree)),
+      show(first),
+      show(classify(n)),
+      show(a),
+      show(b),
+      show(keep_left(n, first)),
+      show(increment(n)),
+      show(boxed),
+    ])
+
+fn main() =
+  let rows = map(observe, args())
+  println(str_join("\n", rows))

@@ -1,5 +1,6 @@
 -- | Semantic proposals can be authored from checked project identities.
 -- Apply and commit both require judgment against the live semantic namespace.
+import Semantic.Graph (schema)
 import Semantic.Namespace (Artifact, Project, artifacts, namespace_root)
 import Store.Project (refresh)
 import Tool.Candidate (candidate)
@@ -21,7 +22,7 @@ import Data.Blake3 (hash_bytes, digest_hex)
 import Semantic.Interface (framed_field, interface_digest, contract_parts)
 import Data.Bytes (string_to_bytes)
 import Data.Foldable (elem)
-import Data.List (map, filter, foldl, reverse, append)
+import Data.List (map, filter, foldl, reverse, append, is_nil)
 import Data.Map (
   map_empty, map_from_list, map_insert, map_lookup, map_lookup_default,
   map_to_list
@@ -838,3 +839,110 @@ pub fn preview(entry, artifact) =
   let original = read_source(entry)
   let judgment = semantic_judgment(original, patch, entry)
   (original, judgment.result, parsed_json(judgment.report.wire))
+
+-- The outer seal distinguishes two spellings of the same linked address.
+-- The inner wire is the ordinary semantic patch, including its term seal.
+let edit_tag = "prism.project-edit/1"
+
+let edit_domain = "prism.project-edit-v1"
+
+let generation_domain = "prism.project-generation/2"
+
+-- | Propose one replacement against a precise semantic and source revision.
+pub fn project_proposal(base, key, target, source) =
+  let term = term_of(source)
+  if text_at(term, "kind") /= "value" then
+    refuse("invalid-term", "expected a value definition")
+  let p =
+    patch_of(pin(generation_domain, base), pin(schema, target), term, JNull)
+  encode(sealed(edit_tag, edit_domain, [("subject", JStr(key)), ("patch", p)]))
+
+-- | A source edit preserves every byte, including the gaps between declarations.
+pub type ProjectEdit
+  = DefinitionEdit(String, String, String, String)
+  | SourceEdit(String, String, String)
+
+fn definition_edit(base : String, j) =
+  let doc = verified(edit_tag, edit_domain, j)
+  let p = checked_patch(member(doc, "patch"))
+  let target = member(p, "target")
+  if (pin_text(member(p, "base_namespace"))
+      /= pin_text(pin(generation_domain, base))) then
+    refuse("stale-generation", "project root or source projection changed")
+  if (text_at(target, "scheme") /= schema
+      || encode(member(p, "claimed_delta")) /= "null") then
+    refuse("invalid-artifact", "expected an unjudged project proposal")
+  let term = member(p, "replacement")
+  DefinitionEdit(
+      text_at(doc, "subject"),
+      text_at(target, "digest"),
+      text_at(term, "name"),
+      trim(render(term)),
+    )
+
+let source_tag = "prism.project-source/1"
+
+let project_source_domain = "prism.project-source-v1"
+
+-- | Seal all touched files together so a partial import cannot be replayed.
+pub fn source_proposal(base, changes) =
+  let files = map(
+      \((file, before, after)) -> JArr([JStr(file), JStr(before), JStr(after)]),
+      changes,
+    )
+  encode(sealed(source_tag, project_source_domain, [
+      ("generation", JStr(base)),
+      ("files", JArr(files)),
+    ]))
+
+fn source_edit(row) =
+  match row of
+    JArr([JStr(file), JStr(h), JStr(text)]) => SourceEdit(file, h, text)
+    _ => refuse("invalid-artifact", "invalid source edit")
+
+-- | Both wire formats are pinned to the exact base generation.
+pub fn project_edits(base : String, line : String) =
+  let j = parsed_json(line)
+  if text_at(j, "format") == source_tag then
+    let doc = verified(source_tag, project_source_domain, j)
+    if text_at(doc, "generation") /= base then
+      refuse("stale-generation", "project root or source projection changed")
+    match member(doc, "files") of
+      JArr(files) if not(is_nil(files)) => map(source_edit, files)
+      _ => refuse("invalid-artifact", "empty source transaction")
+  else
+    [definition_edit(base, j)]
+
+let refactor_tag = "prism.project-refactor/1"
+
+let refactor_domain = "prism.project-refactor-v1"
+
+-- | Pin a whole ordered edit plan to the reviewed source namespace.
+pub fn refactor_proposal(base, text) =
+  let j = parsed_json(text)
+  match j of
+    JArr(_ :: _) =>
+      encode(sealed(refactor_tag, refactor_domain, [
+          ("generation", JStr(base)),
+          ("edits", j),
+        ]))
+    _ => refuse("invalid-artifact", "expected a nonempty array of edits")
+
+-- | Structural plans are indivisible. Ordinary proposals still compose by line.
+pub fn structural_plan(base, lines) =
+  match lines of
+    [line] =>
+      let j = parsed_json(line)
+      if text_at(j, "format") /= refactor_tag then
+        None
+      else
+        let doc = verified(refactor_tag, refactor_domain, j)
+        if text_at(doc, "generation") /= base then
+          refuse(
+              "stale-generation",
+              "project root or source projection changed",
+            )
+        match member(doc, "edits") of
+          JArr(xs) if not(is_nil(xs)) => Some(xs)
+          _ => refuse("invalid-artifact", "empty refactor")
+    _ => None

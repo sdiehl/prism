@@ -1,6 +1,7 @@
 -- | The route from a lowered program to a linked executable that does not
 -- pass through LLVM.
 import Machine.IR (Module)
+import Machine.Fragments (fragments)
 import Machine.ObjectCache as Cache
 import Data.List (partition, is_nil, append)
 import Data.Foldable (length)
@@ -10,11 +11,14 @@ import Machine.Verify (verify)
 import Machine.Arm64.Select (select_functions)
 import Machine.X86.Select as X86
 import Machine.Object (assemble)
+import Machine.Debug (debug, locations)
+import Backend.Capture (unpack_report)
 import Machine.MachO as MachO
 import Machine.ELF as ELF
 import Machine.Wasm.Select (module_bytes)
 import Backend.Pipeline (analyzed_program, analyzed_groups)
-import Tool.Host (utility)
+import Tool.Host (utility, run)
+import Proc (command, SetVar)
 import Tool.Execution (scratch)
 import Common.Refusal (attempt)
 import Wire (bytes_of_buf)
@@ -45,6 +49,7 @@ pub fn machine_text(document : String) : Result(String, String) =
 fn object_bytes(
   format : Format,
   scan : Bool,
+  sources,
   m : Module
 ) : Result(Buf, String) =
   let selection =
@@ -53,15 +58,27 @@ fn object_bytes(
       _ => attempt(\() -> select_functions(m.functions, scan))
   let selected = selection?
   let o = attempt(\() -> assemble(selected, m.constants))?
+  pack_object(format, sources, o)
+
+fn pack_object(format, sources, o) =
+  let info =
+    match sources of
+      None => None
+      Some(rows) => debug(o, rows, is_apple(format))
   let bytes =
     match format of
-      Apple => MachO.object_file(o)
-      LinuxArm => ELF.object_file(ELF.AArch64, o)
-      LinuxX86 => ELF.object_file(ELF.X86_64, o)
+      Apple => MachO.with_debug(o, info)
+      LinuxArm => ELF.with_debug(ELF.AArch64, o, info)
+      LinuxX86 => ELF.with_debug(ELF.X86_64, o, info)
   Ok(bytes)
 
+fn is_apple(format) =
+  match format of
+    Apple => true
+    _ => false
+
 fn write_object(link : Link, m, path) =
-  let bytes = object_bytes(link.format, link.scan, m)?
+  let bytes = object_bytes(link.format, link.scan, link.sources, m)?
   write_bytes(path, bytes_of_buf(bytes))
 
 -- | Write a WebAssembly module for the lowered program. The loader calls its
@@ -87,7 +104,8 @@ pub type Options = Options {
   keep: Bool,
   scan: Bool,
   objects: String,
-  groups: String
+  groups: String,
+  report: Bool
 }
 
 type Link = Link {
@@ -95,7 +113,10 @@ type Link = Link {
   out: String,
   cc: String,
   format: Format,
-  scan: Bool
+  sources: Option(Map(String, (String, String, Int))),
+  scan: Bool,
+  reuse_code: Bool,
+  report: Bool
 }
 
 -- | Assemble the program and link it against the runtime archives. The
@@ -105,22 +126,33 @@ pub fn link_machine(
   out : String,
   cc : String,
   options : Options,
-  document : String
+  packet : String
 ) : Result(Unit, String) =
   let format = host_format()?
+  let input =
+    if options.keep then
+      let (header, text) = unpack_report(packet)?
+      let rows = locations(header)?
+      Ok((Some(rows), text))
+    else
+      Ok((None, packet))
+  let (sources, document) = input?
   let link =
     Link {
       runtime = runtime,
       out = out,
       cc = cc,
       format = format,
+      sources = sources,
+      reuse_code = options.groups /= "",
+      report = options.report,
       scan = options.scan
     }
   let analysis =
     if options.groups == "" then
       analyzed_program(ownership, document)
     else
-      analyzed_groups(options.groups, document)
+      analyzed_groups(options.groups, options.report, document)
   let m = verified_machine(analysis)?
   if options.keep then
     if options.objects /= "" then
@@ -167,12 +199,12 @@ fn link_split(
   let bytes =
     match saved of
       Some(hit) => Ok(hit)
-      None => object_bytes(link.format, link.scan, group)
+      None => object_bytes(link.format, link.scan, None, group)
   let data = bytes?
   let object = "{dir}/leaves.o"
   let path = "{dir}/program.o"
   write_bytes(object, bytes_of_buf(data))?
-  write_object(link, body, path)?
+  write_body(link, body, path, cache)?
   link_objects(link, [path, object])?
   let decision =
     match saved of
@@ -183,18 +215,41 @@ fn link_split(
     )
   Ok(())
 
+fn write_body(link : Link, body, path, cache) =
+  if link.reuse_code then
+    let target = "{show(link.format)}:{show(link.scan)}"
+    let code = fragments(
+        cache,
+        (target, link.report),
+        body,
+        \(fs) -> match link.format of { LinuxX86 => X86.select_functions(fs, link.scan), _ => select_functions(fs, link.scan) },
+      )
+    match code of
+      Ok(o) =>
+        let bytes = pack_object(link.format, None, o)?
+        write_bytes(path, bytes_of_buf(bytes))
+      Err(_) => write_object(link, body, path)
+  else
+    write_object(link, body, path)
+
 fn publish_object(cache, entry, data) =
   match Cache.store(cache, entry, data) of
     Ok(_) => "miss"
     Err(_) => "unavailable"
 
 fn link_objects(link : Link, objects) =
-  let _linked = utility(link.cc, append(objects, [
+  let cmd = command(link.cc, append(objects, [
       "{link.runtime}/libprism_rt.a",
       "{link.runtime}/libprism_libm.a",
       "-lm",
       "-pthread",
       "-o",
       link.out,
-    ]))?
+    ]))
+  -- Do not bake the retained object's modification time into the debug map.
+  let invocation =
+    match (link.format, link.sources) of
+      (Apple, Some(_)) => { cmd | env_edits = [SetVar("ZERO_AR_DATE", "1")] }
+      _ => cmd
+  let _linked = run(invocation)?
   Ok(())

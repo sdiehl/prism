@@ -1,0 +1,41 @@
+import Compiler.Specialize.Blocks (Layout, blocks)
+import Compiler.Specialize.Spine (specialize_spine)
+import Compiler.Specialize.Projection (
+  World, Projection, decisions, input_key, content_key, inputs, validate,
+  restore
+)
+import Json (to_json_string)
+
+let usage = 2
+
+fn main() =
+  let a :: b :: mode :: target :: tool :: library :: rules :: options = args()
+  else
+    exit(usage)
+  let Some(header) = parse_int(a) else exit(usage)
+  let Some(width) = parse_int(b) else exit(usage)
+  if header < 0 || width <= 0 || mode /= "fresh" && mode /= "reuse" then
+    exit(usage)
+  let req = blocks(Layout(header, width, mode == "fresh"))
+  let world = World(target, tool, library, rules)
+  let pins = inputs(world, req)
+  match options of
+    [] => print(input_key(pins))
+    [cmd] if cmd == "emit" =>
+      let Ok(m) = specialize_spine(req) else exit(1)
+      let p = Projection(pins, req, m)
+      let Ok(_) = validate(world, req, p) else exit(1)
+      println(input_key(pins))
+      println(content_key(p))
+      print(to_json_string(p))
+    [cmd, key, path] if cmd == "restore" || cmd == "why" =>
+      match restore(world, req, key, read_file(path)) of
+        Ok(p) =>
+          if cmd == "why" then
+            print(to_json_string(decisions(p)))
+          else
+            print(p.generated.source)
+        Err(reason) =>
+          println(reason)
+          exit(1)
+    _ => exit(usage)

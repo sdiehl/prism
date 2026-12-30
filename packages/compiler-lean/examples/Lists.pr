@@ -1,0 +1,6 @@
+import Data.List (append, take, drop)
+
+-- | Split a list at a signed cutoff and put the halves back together.
+pub fn recombine(n : Int, xs : List(a)) = append(take(n, xs), drop(n, xs))
+
+fn main() = println(recombine(1, [0, 1]))

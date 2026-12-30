@@ -1,0 +1,144 @@
+-- | Specialize the outer read handler. Only Config.read_key is recorded.
+-- Console output stays live and private map hits never consume a frame.
+import Compiler.Specialize (Refusal, StepLimit, SizeLimit, NumberLimit, fits)
+import Compiler.Specialize.Control (RequestKey, literal, option, wrap_value)
+import Compiler.Specialize.Spine (
+  Request, Module, Spine, LookupKey, read_key, execute_optional,
+  specialize_with, verify_with
+)
+import Data.Foldable (any)
+
+-- | A matched miss consumes its frame, just like a successful answer.
+pub type Frame = Read(Int, Option(Int)) deriving (Eq, Show)
+
+-- | Forwarding must be explicitly requested by the trace owner.
+pub type Tail = Closed | Forward deriving (Eq, Show)
+
+-- | Only externally visible reads occur on this tape, in execution order.
+pub type Recording = Recording(List(Frame), Tail) deriving (Eq, Show)
+
+-- | The first field is the number of consumed frames. Mismatch gives the
+-- expected key followed by the actual key. None is a guest lookup failure.
+pub type ReplayResult
+  = Completed(Int, Option(Int))
+  | Mismatch(Int, Int, Int)
+  | Exhausted(Int, Int)
+  deriving (Eq, Show)
+
+-- | The caller answers requests after an open prefix.
+pub effect Live
+  read_live(Int) : Option(Int)
+
+-- | The inner traversal receipt and the exact wrapper are checked together.
+pub type Receipt = Receipt {
+  guest: Module,
+  original: String,
+  source: String,
+  digest: String,
+  steps: Int
+} deriving (Eq, Show)
+
+let max_frames = 64
+
+fn outcome(i, answer) =
+  match answer of
+    Ok(n) => Ok(Completed(i, n))
+    Err(reason) => Err(reason)
+
+-- | Independent streaming interpreter. The residual uses indexed dispatch.
+pub fn execute_recorded(
+  req : Request,
+  keys,
+  recording : Recording,
+  xs : Spine,
+  x : Int
+) =
+  let Recording(frames, policy) = recording
+  var pending := frames
+  var cursor := 0
+  handle execute_optional(req, keys, xs, x) with
+    read_key(key) resume k =>
+      match pending of
+        [] =>
+          if policy == Closed then
+            Ok(Exhausted(cursor, key))
+          else
+            k(read_live(key))
+        Read(expected, answer) :: rest =>
+          if expected /= key then
+            Ok(Mismatch(cursor, expected, key))
+          else
+            pending := rest
+            cursor := cursor + 1
+            k(answer)
+    return v => outcome(cursor, v)
+
+fn charge(frames : List(Frame), i : Int, fuel : Int) : Result(Int, Refusal) =
+  match frames of
+    [] => Ok(i)
+    Read(key, answer) :: rest =>
+      if i >= max_frames || i >= fuel then
+        Err(StepLimit)
+      elif not(fits(key)) then
+        Err(NumberLimit)
+      else
+        match answer of
+          Some(n) if not(fits(n)) => Err(NumberLimit)
+          _ => charge(rest, i + 1, fuel)
+
+fn cases(frames : List(Frame), i : Int) : String =
+  match frames of
+    [] => ""
+    Read(key, answer) :: rest =>
+      "    {i} => Some(({literal(key)}, {option(answer)}))\n{cases(rest, i + 1)}"
+
+fn dispatch(frames, policy) =
+  let fallback =
+    if policy == Closed then
+      "Exhausted(cursor, key)"
+    else
+      "k(read_live(key))"
+  let live =
+    if policy == Closed then
+      ""
+    else
+      "pub effect Live\n  read_live(Int) : Option(Int)\n\n"
+  let table = "fn frame_at(i : Int) : Option((Int, Option(Int))) =\n  match i of\n{cases(frames, 0)}    _ => None\n\n"
+  let start = "pub fn replay(xs : Guest, x : Int) =\n  var cursor := 0\n  handle residual(xs, x) with\n"
+  let read = "    read_key(key) resume k =>\n      match frame_at(cursor) of\n        None => {fallback}\n        Some((expected, answer)) =>\n"
+  let resume = "          if expected /= key then\n            Mismatch(cursor, expected, key)\n          else\n            cursor := cursor + 1\n            k(answer)\n"
+  "{live}{table}{start}{read}{resume}    return v => Completed(cursor, v)\n"
+
+fn reads(arm) =
+  match arm of
+    LookupKey(_, _) => true
+    _ => false
+
+fn assemble(req : Request, recording : Recording, guest : Module) =
+  let Recording(frames, policy) = recording
+  let cost = charge(frames, 0, req.budget.steps - guest.steps)?
+  let decl = "\npub type ReplayResult = Completed(Int, Option(Int)) | Mismatch(Int, Int, Int) | Exhausted(Int, Int) deriving (Eq, Show)\n\n"
+  let entry =
+    if any(\(a) -> a == RequestKey, guest.actions) then
+      dispatch(frames, policy)
+    else
+      let value = wrap_value("residual(xs, x)", any(reads, req.program.arms))
+      "pub fn replay(xs : Guest, x : Int) = Completed(0, {value})\n"
+  let source = "{guest.source}{decl}{entry}"
+  if byte_len(source) > req.budget.bytes then
+    Err(SizeLimit)
+  else
+    let original = blake3("recording/1 {guest.original} {show(recording)}")
+    Ok(Receipt(guest, original, source, blake3(source), guest.steps + cost))
+
+-- | Compile a bounded read tape without executing guest code or live requests.
+pub fn specialize_recorded(req : Request, keys, recording : Recording) =
+  let guest = specialize_with(req, keys)?
+  assemble(req, recording, guest)
+
+-- | Recheck guest evidence and every emitted dispatch arm against the tape.
+pub fn verify_recorded(req, keys, recording, candidate : Receipt) =
+  let _ = verify_with(req, keys, candidate.guest)?
+  match assemble(req, recording, candidate.guest) of
+    Ok(m) if m == candidate => Ok(m.source)
+    _ => Err("invalid replay specialization")

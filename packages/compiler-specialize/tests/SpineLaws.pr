@@ -1,0 +1,306 @@
+import Compiler.Specialize (
+  Budget, Input, Slot, Num, Plus, Divide, Binary, StepLimit, SizeLimit,
+  InvalidTag, InvalidArity, DuplicateFact, MissingSlot, Dynamic, InvalidPrefix,
+  UnsupportedHandler, IfLess, Bind, specialize
+)
+import Compiler.Specialize.Spine (
+  End, Cell, Request, Function, Recur, Finish, execute, specialize_spine,
+  WriteValue, LookupKey, specialize_with, verify_with, verify_spine,
+  specialize_under, verify_under
+)
+import Compiler.Specialize.Control (
+  Fixed, Output, RequestKey, ImmutableReads, Cleanup, MutableState, MultiShot,
+  decide, KeyScope
+)
+import Compiler.Specialize.Replay (
+  Recording, Read, Closed, Forward, specialize_recorded, verify_recorded
+)
+import Compiler.Specialize.Blocks (Layout, blocks)
+import Compiler.Specialize.Projection (
+  World, Projection, inputs, input_key, content_key, validate, restore,
+  invalidation, decisions, Computed, Selected
+)
+import Json (to_json_string)
+import Test (expect, expect_equal)
+
+let steps = 100
+
+let bytes = 4096
+
+let depth = 3
+
+let add = Recur(1, Binary(Plus, Input, Slot(0)))
+
+let stop = Finish(0, Input)
+
+let fault = Finish(0, Binary(Divide, Num(1), Num(0)))
+
+let program = Function(Input, [add, stop, fault])
+
+let req =
+  Request(program, [], [(0, [1]), (0, [1])], depth, Budget(steps, bytes))
+
+test fn recursion_budget() =
+  let Ok(full) = specialize_spine(req) else fail()
+  expect_equal(2, full.unfolded)
+  let dynamic = { req | unfold = 0 }
+  let Ok(base) = specialize_spine(dynamic) else fail()
+  expect_equal(0, base.unfolded)
+  let tight = { req | budget = Budget(base.steps, bytes) }
+  let Ok(m) = specialize_spine(tight) else fail()
+  expect_equal(0, m.unfolded)
+  expect_equal(base.source, m.source)
+  expect_equal(Ok(m.source), verify_spine(tight, m))
+  expect_equal(
+      Err(StepLimit),
+      specialize_spine({ req | budget = Budget(base.steps - 1, bytes) }),
+    )
+  expect_equal(
+      Err(SizeLimit),
+      specialize_spine({ req | budget = Budget(steps, 1) }),
+    )
+
+test fn early_return() =
+  let xs = Cell(0, [4], Cell(1, [], Cell(2, [], End)))
+  expect_equal(Ok(9), execute(req, xs, 3))
+  let fixed = { req | prefix = [(1, []), (2, [])] }
+  let Ok(m) = specialize_spine(fixed) else fail()
+  expect_equal(1, m.unfolded)
+  expect_equal(Ok(m.source), verify_spine(fixed, m))
+  expect_equal(Ok(3), execute(fixed, xs, 3))
+
+test fn invalid_shape() =
+  expect_equal(
+      Err(InvalidTag(3)),
+      specialize_spine({ req | prefix = [(3, [])] }),
+    )
+  expect_equal(
+      Err(InvalidArity(0)),
+      specialize_spine({ req | prefix = [(0, [])] }),
+    )
+  expect_equal(
+      Err(DuplicateFact(0)),
+      specialize_spine({ req | facts = [(0, 2)] }),
+    )
+  let bad = Function(Input, [Recur(1, Slot(1))])
+  expect_equal(
+      Err(MissingSlot(1)),
+      specialize_spine({ req | program = bad, prefix = [] }),
+    )
+  expect(is_err(execute(req, Cell(0, [], End), 0)), "wrong arity")
+  expect(is_err(execute(req, Cell(-1, [], End), 0)), "negative tag")
+
+test fn replay_spine() =
+  let Ok(m) = specialize_spine(req) else fail()
+  let base :: arm :: rest = m.proofs else fail()
+  expect(is_err(verify_spine(req, { m | proofs = base :: rest })), "missing")
+  let forged = { arm | trace = Dynamic }
+  expect(
+      is_err(verify_spine(req, { m | proofs = base :: forged :: rest })),
+      "changed step",
+    )
+  expect(is_err(verify_spine(req, { m | source = "forged" })), "changed source")
+  expect(
+      is_err(verify_spine({ req | prefix = [(0, [7])] }, m)),
+      "changed prefix",
+    )
+
+test fn handler_receipt() =
+  let f = Function(Input, [
+      LookupKey(0, Num(1)),
+      WriteValue(0, Input),
+      LookupKey(1, Slot(0)),
+    ])
+  let r = { req | program = f, prefix = [(0, []), (1, [])] }
+  let keys = [(1, Some(42)), (2, None)]
+  let Ok(m) = specialize_with(r, keys) else fail()
+  expect_equal(0, m.unfolded)
+  expect_equal([Fixed(1, Some(42)), Output, RequestKey], m.actions)
+  expect_equal(Ok(m.source), verify_with(r, keys, m))
+  expect(
+      is_err(verify_with(r, [(1, Some(43)), (2, None)], m)),
+      "changed answer",
+    )
+  expect(is_err(verify_with(r, [(1, Some(42))], m)), "deleted miss")
+  expect(is_err(verify_with(r, keys, { m | actions = [] })), "missing actions")
+  expect(is_err(specialize_with(r, [(1, None), (1, Some(1))])), "ambiguous map")
+
+fn reject_stack(r, m, stack) =
+  expect_equal(Err(UnsupportedHandler), specialize_under(r, stack))
+  expect(
+      is_err(verify_under(r, stack, m)),
+      "reused a proof across a handler frame",
+    )
+
+test fn handler_boundaries() =
+  let keys = [(1, Some(1))]
+  let frame = ImmutableReads(keys)
+  let r =
+    { req | program = Function(Input, [LookupKey(0, Num(1))]), prefix = [] }
+  let Ok(m) = specialize_under(r, [frame]) else fail()
+  expect_equal([Fixed(1, Some(1))], m.actions)
+  expect_equal(Ok(m.source), verify_under(r, [frame], m))
+  reject_stack(r, m, [Cleanup, frame])
+  reject_stack(r, m, [frame, Cleanup])
+  reject_stack(r, m, [frame, frame])
+  reject_stack(r, m, [MutableState])
+  reject_stack(r, m, [MultiShot, frame])
+
+test fn safe_key_evaluation() =
+  let bad = Binary(Divide, Num(1), Num(0))
+  let safe = IfLess(Num(0), Num(1), Num(1), bad)
+  let uncertain = IfLess(Input, Num(1), Num(1), bad)
+  let strict = Bind(0, bad, Num(1))
+  let arms = [
+      LookupKey(0, safe),
+      LookupKey(0, uncertain),
+      LookupKey(0, strict),
+      LookupKey(0, bad),
+      WriteValue(0, Input),
+    ]
+  let r = { req | program = Function(Input, arms), prefix = [] }
+  let keys = [(1, None)]
+  let Ok(m) = specialize_with(r, keys) else fail()
+  expect_equal(
+      [Fixed(1, None), RequestKey, RequestKey, RequestKey, Output],
+      m.actions,
+    )
+  expect_equal(Ok(m.source), verify_with(r, keys, m))
+  let scope = KeyScope([], req.budget, 0)
+  let Ok(a) = specialize(safe, [], req.budget) else fail()
+  expect_equal(Ok(Fixed(1, None)), decide(keys, safe, scope, a))
+  expect_equal(Err(InvalidPrefix), decide(keys, strict, scope, a))
+  let forged = { a | trace = Dynamic }
+  expect_equal(Err(InvalidPrefix), decide(keys, safe, scope, forged))
+
+test fn unused_key_identity() =
+  let Ok(m) = specialize_with(req, [(1, None)]) else fail()
+  expect(is_err(verify_with(req, [(1, Some(1))], m)), "unused binding changed")
+  expect(is_err(verify_spine(req, m)), "lost handler")
+
+test fn replay_identity() =
+  let r =
+    { req | program = Function(Input, [LookupKey(0, Input)]), prefix = [] }
+  let first = Read(1, Some(3))
+  let second = Read(1, None)
+  let tape = Recording([first, second], Closed)
+  let Ok(m) = specialize_recorded(r, [], tape) else fail()
+  expect_equal(Ok(m.source), verify_recorded(r, [], tape, m))
+  expect(
+      is_err(verify_recorded(r, [], Recording([second, first], Closed), m)),
+      "reordered",
+    )
+  expect(
+      is_err(verify_recorded(r, [], Recording([first, second], Forward), m)),
+      "opened",
+    )
+  expect(
+      is_err(verify_recorded(r, [], Recording([first], Closed), m)),
+      "truncated",
+    )
+  expect(
+      is_err(verify_recorded(r, [], tape, { m | source = m.guest.source })),
+      "erased handler",
+    )
+  expect(
+      is_err(verify_recorded(r, [(1, None)], tape, m)),
+      "private map changed",
+    )
+  let short = { r | budget = Budget(m.steps - 1, bytes) }
+  expect_equal(Err(StepLimit), specialize_recorded(short, [], tape))
+  let small = { r | budget = Budget(steps, byte_len(m.source) - 1) }
+  expect_equal(Err(SizeLimit), specialize_recorded(small, [], tape))
+
+test fn replay_unused() =
+  let empty = Recording([], Closed)
+  let Ok(m) = specialize_recorded(req, [], empty) else fail()
+  expect_equal(Ok(m.source), verify_recorded(req, [], empty, m))
+  expect(
+      is_err(verify_recorded(req, [], Recording([Read(0, None)], Closed), m)),
+      "unused tape changed",
+    )
+
+let world = World("arm64", "tool", "library", "rules")
+
+let header_words = 3
+
+let word_bytes = 8
+
+let layout = Layout(header_words, word_bytes, true)
+
+test fn changed_world() =
+  let r = blocks(layout)
+  let pins = inputs(world, r)
+  expect_equal(
+      Some("target"),
+      invalidation(pins, inputs({ world | target = "x86" }, r)),
+    )
+  expect_equal(
+      Some("library"),
+      invalidation(pins, inputs({ world | library = "updated" }, r)),
+    )
+  expect_equal(
+      Some("toolchain"),
+      invalidation(pins, inputs({ world | toolchain = "next" }, r)),
+    )
+  expect_equal(
+      Some("specializer"),
+      invalidation(pins, inputs({ world | specializer = "next" }, r)),
+    )
+  let changed = blocks({ layout | charge_reuse = false })
+  expect_equal(Some("fixed inputs"), invalidation(pins, inputs(world, changed)))
+  expect_equal(
+      Some("limits"),
+      invalidation(pins, inputs(world, { r | unfold = 1 })),
+    )
+  expect_equal(Some("definition"), invalidation(pins, inputs(world, req)))
+  expect(
+      input_key(pins) /= input_key(inputs(world, changed)),
+      "policy was not pinned",
+    )
+
+fn example_projection() =
+  let r = blocks(layout)
+  let Ok(m) = specialize_spine(r) else fail()
+  Projection(inputs(world, r), r, m)
+
+test fn stored_projection() =
+  let p = example_projection()
+  let r = p.request
+  let key = content_key(p)
+  let raw = to_json_string(p)
+  expect_equal(Ok(p), restore(world, r, key, raw))
+  let [Computed(_, _, _, header), Selected(_, _, take_yes)] = decisions(p)
+  else
+    fail()
+  expect_equal(24, header)
+  expect_equal(false, take_yes)
+
+test fn reject_invalid_encoding() =
+  let p = example_projection()
+  let r = p.request
+  let key = content_key(p)
+  let raw = to_json_string(p)
+  expect(is_err(restore(world, r, key, concat(raw, " "))), "noncanonical")
+  expect(is_err(restore(world, r, "other", raw)), "wrong address")
+  expect(is_err(restore(world, r, key, "[]")), "missing fields")
+
+test fn reject_forged_projection() =
+  let p = example_projection()
+  let r = p.request
+  let m = p.generated
+  let stale = { p | request = req }
+  expect(is_err(validate(world, r, stale)), "wrong original")
+  let forged = { p | generated = { m | source = "forged" } }
+  expect(
+      is_err(restore(world, r, content_key(forged), to_json_string(forged))),
+      "invalid trace with fresh address",
+    )
+
+test fn changed_blocks() =
+  let xs = Cell(0, [1, 1, 2, 5], Cell(0, [2, 3, 0, 0], End))
+  expect_equal(Ok(120), execute(blocks(layout), xs, 0))
+  expect_equal(
+      Ok(72),
+      execute(blocks({ layout | charge_reuse = false }), xs, 0),
+    )

@@ -381,6 +381,7 @@ type Local = Term
 pub type Names = Names {
   own: Map(String, String),
   opened: Map(String, Option(String)),
+  partial_scope: Bool,
   available: Map(String, Unit)
 }
 
@@ -408,6 +409,7 @@ pub fn module_scope(
   Names {
     own = map_from_list(reverse(own)),
     opened = foldl(add_tier, map_empty, tiers),
+    partial_scope = false,
     available = set_from_list(available)
   }
 
@@ -455,7 +457,7 @@ fn global_reference(n : String, names : Names, at) : String ! {Refusal} =
       match map_lookup(n, names.opened) of
         Some(Some(key)) => key
         Some(None) => reject("ambiguous name {n}")
-        None if set_member(n, names.available) => n
+        None if names.partial_scope || set_member(n, names.available) => n
         None =>
           match at of
             Some(span) => refuse(located("E2000", "unbound name {n}", "", span))
@@ -631,6 +633,13 @@ fn resolve_expr(e : Sp(Expr), s : Environment) : Sp(Expr) ! {Fresh, Refusal} =
       _ =>
         expr_rebuild(e, map(\(x) -> resolve_expr(x, s), expr_children(e))).node
   { e | node = node }
+
+-- | Identify selected free names in an already checked declaration.
+-- Leave other globals alone, including implicit names introduced by syntax.
+-- Normal module resolution always checks the complete environment.
+pub fn resolve_selected(d : Decl, bindings_to_mark) =
+  let scope = module_scope(bindings_to_mark, [], [])
+  resolve_one((d, false), { scope | partial_scope = true })
 
 -- | Resolve a declaration with fresh identities for its lexical binders.
 pub fn resolve_one(

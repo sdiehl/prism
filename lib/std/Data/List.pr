@@ -149,7 +149,7 @@ pub fn drop_while(p, xs) =
 -- | `(take(n, xs), drop(n, xs))`, sharing one traversal of the prefix.
 -- Time complexity: O(min(l, n)), where `l` is the list length.
 pub fn split_at(n, xs) =
-  if n == 0 then
+  if n <= 0 then
     (Nil, xs)
   else
     match xs of

@@ -1,0 +1,116 @@
+-- | Attach source-ordered events to disjoint or nested half-open byte ranges.
+-- The outermost range wins when siblings share an edge.
+import Data.List (foldl, reverse, sort_by)
+import Data.Map (..)
+import Data.Maybe (..)
+import Syntax.Trivia (Event, Blank, Note)
+
+-- | Events indexed by their owner. Loose events follow the last root.
+pub type Attached(t) = Attached {
+  before: Map((Int, Int), List(Event(t))),
+  after: Map((Int, Int), List(Event(t))),
+  inside: Map((Int, Int), List(Event(t))),
+  loose: List(Event(t))
+}
+
+-- Enter parents before children. On leaving a parent it becomes the previous
+-- sibling, hiding its children from comments outside it.
+type Cursor = Cursor {
+  todo: List((Int, Int)),
+  parents: List((Int, Int)),
+  prev: Option((Int, Int))
+}
+
+fn order(a, b) =
+  if fst(a) == fst(b) then
+    snd(b) - snd(a)
+  else
+    fst(a) - fst(b)
+
+fn advance(c : Cursor, at : Int, nested : Bool) : Cursor =
+  let edge =
+    match c.todo of
+      r :: _ => min(at, fst(r))
+      [] => at
+  match c.parents of
+    r :: rest if snd(r) <= edge =>
+      advance(Cursor(c.todo, rest, Some(r)), at, nested)
+    _ =>
+      match c.todo of
+        r :: rest if fst(r) < at =>
+          advance(
+              Cursor(rest, r :: c.parents, if nested then None else c.prev),
+              at,
+              nested,
+            )
+        _ => c
+
+let lf : Int = 10
+
+fn beside(s : String, i : Int, at : Int) : Bool =
+  if i >= at then
+    true
+  elif byte_at(s, i) == lf then
+    false
+  else
+    beside(s, i + 1, at)
+
+fn push(k : (Int, Int), e : Event(t), m : Map((Int, Int), List(Event(t)))) =
+  map_insert(k, e :: unwrap_or([], map_lookup(k, m)), m)
+
+fn give(s, nested, c : Cursor, e : Event(t), acc : Attached(t)) : Attached(t) =
+  match (c.prev, e) of
+    (Some(k), Note(lo, _, _)) if beside(s, snd(k), lo) =>
+      { acc | after = push(k, e, acc.after) }
+    _ =>
+      match (c.todo, c.parents) of
+        (r :: _, p :: _) if nested && fst(r) >= snd(p) =>
+          { acc | inside = push(p, e, acc.inside) }
+        (r :: _, _) => { acc | before = push(r, e, acc.before) }
+        ([], p :: _) if nested => { acc | inside = push(p, e, acc.inside) }
+        _ => { acc | loose = e :: acc.loose }
+
+fn start_of(e) =
+  match e of
+    Note(lo, _, _) => lo
+    Blank(lo, _) => lo
+
+fn assign(s, nested, ranges, events) =
+  let start = Cursor(sort_by(order, ranges), [], None)
+  let step = \((c, acc), e) -> let next = advance(c, start_of(e), nested) in (next, give(s, nested, next, e, acc))
+  let (_, a) = foldl(step, (start, Attached(Tip, Tip, Tip, [])), events)
+  Attached(
+      map_map_values(reverse, a.before),
+      map_map_values(reverse, a.after),
+      map_map_values(reverse, a.inside),
+      reverse(a.loose),
+    )
+
+-- | Keep inline notes with their left sibling. Other events lead the next
+-- sibling or dangle inside the parent when no sibling follows.
+pub fn attach(
+  s : String,
+  ranges : List((Int, Int)),
+  events : List(Event(t))
+) : Attached(t) =
+  assign(s, true, ranges, events)
+
+-- | Legacy clients have no inside slot and pass unmatched events forward.
+pub fn attach_flat(
+  s : String,
+  ranges : List((Int, Int)),
+  events : List(Event(t))
+) : Attached(t) =
+  assign(s, false, ranges, events)
+
+-- | Events immediately before a node.
+pub fn leading(key : (Int, Int), a : Attached(t)) : List(Event(t)) =
+  unwrap_or([], map_lookup(key, a.before))
+
+-- | Notes on the same line as the preceding node.
+pub fn trailing(key : (Int, Int), a : Attached(t)) : List(Event(t)) =
+  unwrap_or([], map_lookup(key, a.after))
+
+-- | Events inside a node after its final child, if any.
+pub fn dangling(key : (Int, Int), a : Attached(t)) : List(Event(t)) =
+  unwrap_or([], map_lookup(key, a.inside))

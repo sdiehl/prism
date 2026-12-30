@@ -1,0 +1,148 @@
+-- | Stack bounds for the dictionary selected at a typed use site.
+import Control.Fresh (Fresh)
+import Control.Solve (Solve)
+import Data.List (..)
+import Data.Foldable (all, any, elem)
+import Syntax.Ast (..)
+import Solve (..)
+import Frontend.Deriving (ctor_field_types)
+import Infer.Environment (ClassScope, class_items, Goal)
+import Infer.Instance (Evidence, OperatorUse, Used, Use, chosen_instances)
+
+-- Derived equality tests fields left to right. Only the final comparison
+-- is in tail position. Reject nested and mutually recursive shapes until
+-- we can establish a bound for the entire dictionary component.
+fn bounded_fields(
+  fields : List(Ty),
+  self_ty : Ty,
+  params : List(String)
+) : Bool =
+  match fields of
+    [] => true
+    [field] if field == self_ty => true
+    field :: rest =>
+      let safe =
+        match field of
+          TyVar(p) => elem(p, params)
+          TyInt | TyBool | TyChar | TyStr => true
+          _ => false
+      safe && bounded_fields(rest, self_ty, params)
+
+fn derived(items : ClassScope, name : String, selected : String) =
+  let heads = filter(
+      \(item) -> match item of { IInstance { head = TyCon(n, _), .. } => n == name, _ => false },
+      class_items(items, "Eq"),
+    )
+  let types = filter(
+      \(item) -> match item of { IData { name = n, .. } => n == name, _ => false },
+      items.declarations,
+    )
+  match (heads, types) of
+    (
+      [IInstance { name = key, head = ty, decls = [], .. }],
+      [IData { params = ps, ctors = cs, derivs = ds, .. }]
+    ) =>
+      key == selected
+        && ty == TyCon(name, map(TyVar, ps))
+        && any(\(d) -> d.name == "Eq", ds)
+        && all(\(c) -> bounded_fields(ctor_field_types(c), ty, ps), cs)
+    _ => false
+
+-- | A constrained function is not necessarily a class method.
+pub fn is_method(items : ClassScope, cls : String, method : String) =
+  any(
+      \(i) -> match i of { IClass { methods = ms, .. } => any(\(m : Method) -> m.name == method, ms), _ => false },
+      class_items(items, cls),
+    )
+
+-- A handwritten promise alone is not evidence. Accept closed leaves
+-- with no dispatch or indirect calls, even when the method was imported.
+fn leaf(d : Decl) =
+  let params = map(\(p) -> p.name, d.params)
+  d.is_bounded_stack
+    && is_nil(d.wheres)
+    && (match d.body.node of { EVar(n) => elem(n, params), EBool(_) | EInt(_, _) | EUnit | EChar(_) | EStr(_) | EFloat(_) => true, _ => false })
+
+fn explicit_bound(
+  items : ClassScope,
+  goal : Goal,
+  method : String
+) : Bool ! {Fresh} =
+  match chosen_instances(items, goal) of
+    [(key, [])] =>
+      let declarations = filter(
+          \(i) -> match i of { IInstance { name = n, .. } => n == key, _ => false },
+          class_items(items, goal.cls),
+        )
+      match declarations of
+        [IInstance { decls = ds, .. }] =>
+          match filter(\(d) -> d.name == method, ds) of
+            [d] => leaf(d)
+            _ => false
+        _ => false
+    _ => false
+
+fn bounded(items : ClassScope, goal : Goal) : Bool ! {Fresh} =
+  match goal.arg of
+    VInt | VFloat | VBool | VString | VUnit => true
+    t if t == char_vty || t == long_vty || t == word_vty => true
+    VCon(name, args) if goal.cls == "Eq" =>
+      match chosen_instances(items, goal) of
+        [(key, needs)] =>
+          derived(items, name, key) && bounded_needs(items, args, needs)
+        _ => false
+    _ => false
+
+fn bounded_needs(
+  items : ClassScope,
+  args : List(VTy),
+  needs : List(Goal)
+) : Bool ! {Fresh} =
+  match needs of
+    [] => true
+    g :: rest =>
+      g.cls == "Eq"
+        && elem(g.arg, args)
+        && bounded(items, g)
+        && bounded_needs(items, args, rest)
+
+fn check_use(
+  d : Decl,
+  items : ClassScope,
+  u : Use,
+  operator : Bool
+) : Unit ! {Solve(Sol), TcFail, Fresh} =
+  match (u.goals, u.chosen) of
+    ([g], []) =>
+      let goal = { g | arg = zonk_v(g.arg) }
+      let method =
+        if goal.cls == "Eq" then
+          "eq"
+        else
+          u.name
+      let primitive = operator || goal.cls == "Eq"
+      if (not(
+            primitive && bounded(items, goal)
+              || explicit_bound(items, goal, method),
+          )) then
+        fail_at("E6084", d.span, "uncertified dictionary dispatch")
+    _ => fail_at("E6084", d.span, "unknown dictionary dispatch")
+
+-- | Default the complete recursive group before following class evidence.
+pub fn check_dispatch(
+  d : Decl,
+  items : ClassScope,
+  events : List(Evidence)
+) : Unit ! {Solve(Sol), TcFail, Fresh} =
+  match events of
+    [] => ()
+    event :: rest =>
+      match event of
+        OperatorUse(u) => check_use(d, items, u, true)
+        Used(u) if u.local == None =>
+          match u.goals of
+            [g] if is_method(items, g.cls, u.name) =>
+              check_use(d, items, u, false)
+            _ => ()
+        _ => ()
+      check_dispatch(d, items, rest)

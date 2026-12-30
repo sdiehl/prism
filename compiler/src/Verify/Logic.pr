@@ -13,6 +13,7 @@ pub type Term = Term { sort: String, code: String }
 pub type Scope = Scope {
   defs: Map(String, Decl),
   locals: Map(String, Term),
+  lean: Bool,
   depth: Int
 }
 
@@ -29,7 +30,16 @@ fn expect(t : Term, wanted : String) =
   else
     Err("expected {wanted}, found {t.sort}")
 
-fn binary(op : String, a : Term, b : Term) =
+-- Both backends consume the same checked operands. Lean uses Bool for
+-- expressions and converts only the outermost clauses to propositions.
+fn lean_binary(op, a : String, b : String) =
+  match op of
+    _ if op == "==" => "(decide ({a} = {b}))"
+    _ if op == "/=" => "(decide ({a} ≠ {b}))"
+    _ if elem(op, ["+", "-", "&&", "||"]) => "({a} {op} {b})"
+    _ => "(decide ({a} {op} {b}))"
+
+fn binary(op : String, a : Term, b : Term, lean) =
   let (symbol, operand, result) =
     match op of
       _ if op == "==" => ("=", a.sort, "Bool")
@@ -44,7 +54,12 @@ fn binary(op : String, a : Term, b : Term) =
   else
     let _left = expect(a, operand)?
     let _right = expect(b, operand)?
-    Ok(Term { sort = result, code = "({symbol} {a.code} {b.code})" })
+    let code =
+      if lean then
+        lean_binary(op, a.code, b.code)
+      else
+        "({symbol} {a.code} {b.code})"
+    Ok(Term { sort = result, code = code })
 
 -- | A typed formula, checked independently of runtime inference.
 pub fn checked(
@@ -63,7 +78,12 @@ pub fn term(e : Sp(Expr), scope : Scope) : Result(Term, String) =
       if n < 0 || show(n) /= s then
         Err("expected decimal integer")
       else
-        Ok(Term { sort = "Int", code = s })
+        Ok(
+            Term {
+              sort = "Int",
+              code = if scope.lean then "({s} : _root_.Int)" else s
+            },
+          )
     EBool(b) => Ok(Term { sort = "Bool", code = if b then "true" else "false" })
     EVar(x) =>
       match map_lookup(x, scope.locals) of
@@ -75,7 +95,7 @@ pub fn term(e : Sp(Expr), scope : Scope) : Result(Term, String) =
     EBin(op, a, b) =>
       let left = term(a, scope)?
       let right = term(b, scope)?
-      binary(op, left, right)
+      binary(op, left, right, scope.lean)
     EIf(c, a, b) =>
       let condition = checked(c, scope, "Bool")?
       let yes = term(a, scope)?
@@ -83,7 +103,9 @@ pub fn term(e : Sp(Expr), scope : Scope) : Result(Term, String) =
       Ok(
           Term {
             sort = yes.sort,
-            code = "(ite {condition.code} {yes.code} {no.code})"
+            code = if scope.lean
+              then "(if {condition.code} then {yes.code} else {no.code})"
+              else "(ite {condition.code} {yes.code} {no.code})"
           },
         )
     EAnn(inner, ty) =>
@@ -93,7 +115,7 @@ pub fn term(e : Sp(Expr), scope : Scope) : Result(Term, String) =
       let v = term(rhs, scope)?
       let (inner, binding) = share(scope, name, v)
       let result = term(body, inner)?
-      Ok({ result | code = enclose([binding], result.code) })
+      Ok({ result | code = close_term(scope, [binding], result.code) })
     ECall(Sp { node = EVar(name), .. }, operands) =>
       let Some(d) = map_lookup(name, scope.defs)
       else
@@ -104,7 +126,7 @@ pub fn term(e : Sp(Expr), scope : Scope) : Result(Term, String) =
         let (inner, bindings) = actuals(d.params, operands, scope)?
         let result = sort_of(d.ret)?
         let value = checked(d.body, inner, result)?
-        Ok({ value | code = enclose(bindings, value.code) })
+        Ok({ value | code = close_term(scope, bindings, value.code) })
     _ => Err("unsupported contract expression at byte {e.span.lo}")
 
 -- | Introduce a lexical binder without changing the outer scope.
@@ -114,9 +136,25 @@ pub fn bind_term(scope : Scope, name, value) =
 -- | These names are disjoint from xN parameters. Nested scopes inherit
 -- the depth even when a logic call clears the source name environment.
 pub fn share(scope : Scope, name, value : Term) =
-  let symbol = "v{scope.depth}"
+  let symbol =
+    if scope.lean then
+      "_v{scope.depth}"
+    else
+      "v{scope.depth}"
   let inner = bind_term(scope, name, { value | code = symbol })
-  ({ inner | depth = scope.depth + 1 }, "({symbol} {value.code})")
+  let binding =
+    if scope.lean then
+      "let {symbol} := {value.code};"
+    else
+      "({symbol} {value.code})"
+  ({ inner | depth = scope.depth + 1 }, binding)
+
+fn close_term(scope : Scope, bindings, code) =
+  if scope.lean && bindings /= [] then
+    let lets = str_join(" ", bindings)
+    "({lets} {code})"
+  else
+    enclose(bindings, code)
 
 -- | SMT lets bind simultaneously. Keep each actual in the caller's scope.
 pub fn enclose(bindings : List(String), code : String) =
@@ -150,14 +188,30 @@ fn introduce(ps : List(Param), scope : Scope, i : Int) =
       let None = p.dflt else Err("default parameter in contract")
       let domain = sort_of(p.ty)?
       let name = "x{i}"
-      let decl = "(declare-const {name} {domain})"
+      let decl =
+        if scope.lean then
+          "({name} : _root_.{domain})"
+        else
+          "(declare-const {name} {domain})"
       let inner = bind_term(scope, p.name, Term { sort = domain, code = name })
       let (final_scope, more) = introduce(rest, inner, i + 1)?
       Ok((final_scope, decl :: more))
 
 -- | Give parameters deterministic names independent of source spelling.
 pub fn parameters(ps, defs) =
-  introduce(ps, Scope { defs = defs, locals = map_empty, depth = 0 }, 0)
+  introduce(
+      ps,
+      Scope { defs = defs, locals = map_empty, depth = 0, lean = false },
+      0,
+    )
+
+-- | Render the checked logical language in a hygienic Lean scope.
+pub fn lean_parameters(ps, defs) =
+  introduce(
+      ps,
+      Scope { defs = defs, locals = map_empty, depth = 0, lean = true },
+      0,
+    )
 
 fn validate(d : Decl, defs) =
   let [] = d.wheres else Err("unsupported local logic declarations")

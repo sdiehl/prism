@@ -1,0 +1,93 @@
+-- | Source edits arrive before the new Core graph exists. Separate surface
+-- changes from the names whose type or representation needs checking.
+import Semantic.Project (Member)
+import Syntax.Ast (Item, IDecl, IData, IClass, IInstance, ISynonym, IEffect)
+import Syntax.Layout (layout)
+import Syntax.Token (Token)
+import Syntax.Format (unparse, unparse_item)
+import Data.List (map, filter_map, append, concat_map, filter)
+import Data.Foldable (all)
+import Data.Map (map_from_list, map_lookup, map_member, map_keys)
+import Json (JArr, JObj, JStr)
+
+-- | A source reason and the checked subjects that may be affected by it.
+pub type Change = Change { key: String, reason: String }
+
+fn shape(t : Token) = (t.kind, t.value)
+
+fn trivia(pair : (Member, Member)) =
+  let (a, b) = pair
+  match (layout(a.raw), layout(b.raw)) of
+    (Ok(xs), Ok(ys)) =>
+      map(shape, xs) == map(shape, ys) && unparse(a.items) == unparse(b.items)
+    _ => false
+
+fn label(owner : String, item : Item) =
+  let name = \(kind : String, n : String) -> if owner == "" then "{kind} {n}" else "{kind} {owner}.{n}"
+  match item of
+    IDecl { decl = d, .. } => Some(name("def", d.name))
+    IData { name = n, .. } => Some(name("data", n))
+    ISynonym { name = n, .. } => Some(name("alias", n))
+    IClass { name = n, .. } => Some(name("class", n))
+    IInstance { name = n, .. } => Some(name("instance", n))
+    IEffect { name = n, .. } => Some(name("effect", n))
+    _ => None
+
+fn named(u : Member) =
+  map_from_list(
+      filter_map(
+          \(item) -> match label(u.name, item) of { Some(k) => Some((k, item)), None => None },
+          u.items,
+        ),
+    )
+
+fn reason(old : Item, new : Item) =
+  match (old, new) of
+    (
+      IDecl { decl = a, .. },
+      IDecl { decl = b, vis = v, declkind = k, dep = dep }
+    ) =>
+      let header = \(d) -> unparse_item(IDecl { decl = d, vis = v, declkind = k, dep = dep })
+      if header({ b | body = a.body }) == unparse_item(old) then
+        "implementation"
+      elif (header({ b | body = a.body, eff = a.eff }) == unparse_item(old)) then
+        "effect"
+      else
+        "signature"
+    (_, IData { .. }) => "layout"
+    (_, IInstance { .. }) | (_, IClass { .. }) => "dictionary"
+    (_, IEffect { .. }) => "effect"
+    _ => "signature"
+
+fn difference(old, new, key) =
+  match (map_lookup(key, old), map_lookup(key, new)) of
+    (Some(a), Some(b)) =>
+      if unparse_item(a) == unparse_item(b) then
+        None
+      else
+        Some(Change { key = key, reason = reason(a, b) })
+    (None, _) => Some(Change { key = key, reason = "added" })
+    _ => Some(Change { key = key, reason = "deleted" })
+
+fn edits(pair) =
+  let (a, b) = pair
+  let old = named(a)
+  let new = named(b)
+  let names = append(
+      map_keys(old),
+      filter(\(k) -> not(map_member(k, old)), map_keys(new)),
+    )
+  filter_map(\(k) -> difference(old, new, k), names)
+
+-- | Layout tokens include virtual braces and separators. A comment alone
+-- may move spans but cannot silently change the parse.
+pub fn classify(pairs) = (all(trivia, pairs), concat_map(edits, pairs))
+
+-- | Source-level changes include declarations erased before code generation.
+pub fn describe(changes) =
+  JArr(
+      map(
+          \(c : Change) -> JObj([("definition", JStr(c.key)), ("reason", JStr(c.reason))]),
+          changes,
+        ),
+    )

@@ -1,0 +1,145 @@
+-- | One worker invocation produces both the checked graph and lowering.
+-- The cache directory is private to the caller. A fresh exclusive workspace
+-- keeps source paths stable across edits without trusting a previous tree.
+import Common.Content (digest)
+import Common.Refusal (attempt, reject)
+import Driver.Request (GraphOutput, CachedOutput, IndexOutput)
+import Driver.Worker (request_within, artifact_within)
+import Driver.Source (with_target)
+import Driver.Policy (Standard)
+import Driver.Build (runtime_path)
+import Driver.ReuseReport (reuse_report)
+import Store.Delta (Change, describe)
+import Store.Tree (reproject, project_tree, publish_checked, Review)
+import Semantic.Graph (Subject)
+import Store.Invalidation (changes)
+import Machine.Pipeline (Options, link_machine)
+import Tool.Host (setting, ensure_dir, remove_tree, utility, c_compiler)
+import Tool.Execution (scratch)
+import Tool.Atomic (publish_text)
+import Data.String (index_of, str_slice, starts_with, ends_with)
+import Json (JObj, JStr, encode)
+
+fn workspace(dir : String, action) =
+  let work = "{dir}/work"
+  match utility("/bin/mkdir", ["-m", "700", work]) of
+    Err(_) => scratch(action)
+    Ok(_) =>
+      let answer = action(work)
+      remove_tree(work)?
+      answer
+
+-- | An unavailable cache must never prevent ordinary staging.
+pub fn with_cache(store, action) =
+  let home = getenv("HOME")
+  let root = setting("PRISM_GRAPH_CACHE", "{home}/.cache/prism/graph")
+  let dir = "{root}/{digest(store)}"
+  if home == "" && getenv("PRISM_GRAPH_CACHE") == "" then
+    scratch(\(work) -> action(work, ""))
+  else
+    match ensure_dir(dir) of
+      Err(_) => scratch(\(work) -> action(work, ""))
+      Ok(_) => workspace(dir, \(work) -> action(work, dir))
+
+fn unpack(packet) =
+  let end = index_of("\n", packet)
+  if end <= 0 then
+    reject("missing graph build header")
+  let Some(n) = parse_int(str_slice(packet, 0, end))
+  else
+    reject("invalid graph build header")
+  let start = end + 1
+  if n <= 0 || n >= byte_len(packet) - start then
+    reject("truncated graph build")
+  (
+      str_slice(packet, start, start + n),
+      str_slice(packet, start + n, byte_len(packet)),
+    )
+
+fn link(cache : String, out, lowered) =
+  let cc = c_compiler()?
+  let opts =
+    Options {
+      keep = false,
+      scan = true,
+      objects = "{cache}/objects",
+      groups = "{cache}/groups",
+      report = true
+    }
+  link_machine(runtime_path(), out, cc, opts, lowered)
+
+-- | Anchor the cold build to its actual snapshot, and only issue a
+-- candidate after the checker has verified the proposed source projection.
+pub type TargetBuild = TargetBuild {
+  store: String,
+  origin: String,
+  delta: (Bool, List(Change)),
+  base: String,
+  linked: List((Subject, String)),
+  cache: String,
+  output: String
+}
+
+fn write_report(job : TargetBuild, source, report, linked) =
+  let rows = changes(job.linked, linked, snd(job.delta))
+  let path = "{job.output}.rebuild.json"
+  let text = encode(JObj([
+      ("schema", JStr("prism.graph-build/1")),
+      ("base", JStr(job.base)),
+      ("candidate", JStr(report)),
+      ("source_changes", describe(snd(job.delta))),
+      ("invalidated", rows),
+      ("checked", reuse_report("{job.cache}/checked", source)),
+    ]))
+  publish_text(path, text)?
+  Ok("{report}\nrebuild\t{path}")
+
+-- | Staging and publication use the same checked declarations as builds.
+pub fn check_graph(job : TargetBuild, entry, review : Review) =
+  if job.output == "" && fst(job.delta) then
+    with_target(entry) fn(_worker, _lib, source, roots)
+      let tree = project_tree(source, read_file(source), roots)?
+      reproject(job.store, job.origin, tree, review)
+  else
+    check_and_link(job, entry, review)
+
+fn check_and_link(job : TargetBuild, entry, review) =
+  let response =
+    with_target(entry) fn(worker, lib, source, roots)
+      let cache = job.cache
+      let out = job.output
+      let request =
+        if out == "" && cache == "" then
+          artifact_within(worker, IndexOutput(true), source, lib, roots)
+        elif (out /= ""
+            && (cache == "" || starts_with("-", out) || ends_with(".pr", out))) then
+          Err("invalid graph build output or cache")
+        else
+          let mode =
+            if out == "" then
+              IndexOutput(true)
+            else
+              GraphOutput
+          request_within(
+              worker,
+              CachedOutput(mode, Standard, "{cache}/checked"),
+              source,
+              lib,
+              roots,
+            )
+      let packet = request?
+      let parts =
+        if out == "" then
+          Ok((packet, ""))
+        else
+          attempt(\() -> unpack(packet))
+      let (stream, lowered) = parts?
+      let tree = project_tree(source, read_file(source), roots)?
+      let (report, linked) = publish_checked(job.store, stream, tree, Some(review))?
+      Ok((source, report, linked, lowered))
+  let (source, report, linked, lowered) = response?
+  if job.output == "" then
+    Ok(report)
+  else
+    link(job.cache, job.output, lowered)?
+    write_report(job, source, report, linked)

@@ -1,0 +1,201 @@
+-- | Render terms with lexical names. Core slot numbers never escape.
+import Compiler.Lean.Model (
+  Ty, Named, Product, Local, Pattern, Wild, Whole, Split, Unpack, Expr, Ref,
+  Number, Truth, UnitLit, Pack, Construct, Invoke, Compare, Binary, Negative,
+  Bind, Choose, Inspect, Definition, Refusal, reject, within
+)
+import Compiler.Lean.Plan (Plan, layout, structural, uses, simple)
+import Compiler.Lean.Types (
+  indices, ctor_name, type_text, application, qualified, variables,
+  inductive_text
+)
+import Data.Foldable (length, find)
+import Data.List (append, map, zip, concat_map)
+import Data.String (str_join)
+
+type Scope = Scope {
+  program: Plan,
+  vs: List(String),
+  locals: List((String, String)),
+  indent: String
+}
+
+fn resolve(s : Scope, k) =
+  let Some(name) = assoc_get(s.locals, k) else reject("out-of-scope local {k}")
+  name
+
+fn nested(s : Scope) = { s | indent = "{s.indent}  " }
+
+fn extend(s : Scope, key, label) =
+  if assoc_get(s.locals, key) /= None then
+    reject("duplicate local {key}")
+  { s | locals = (key, label) :: s.locals }
+
+fn primitive(op : String, a : String, b : String) =
+  let infix_ops = [
+      ("Add", "+"),
+      ("Sub", "-"),
+      ("Mul", "*"),
+      ("Eq", "=="),
+      ("Ne", "!="),
+      ("And", "&&"),
+      ("Or", "||"),
+    ]
+  let orders = [("Lt", "<"), ("Gt", ">"), ("Le", "≤"), ("Ge", "≥")]
+  match (assoc_get(infix_ops, op), assoc_get(orders, op)) of
+    (Some(symbol), _) => "({a} {symbol} {b})"
+    (_, Some(symbol)) => "(decide ({a} {symbol} {b}))"
+    _ if op == "Div" || op == "Rem" =>
+      reject("{op} can fault on zero, needs a nonzero proof")
+    _ => reject("unsupported primitive {op}")
+
+fn check_arity(name : String, actual : Int, expected : Int) =
+  if actual /= expected then
+    reject("{name} expects {expected} arguments, got {actual}")
+
+fn variant(s : Scope, owner, name, arity) =
+  let d = layout(s.program.data, owner)
+  let Some(pair) =
+    find(\(p) -> fst(snd(p)) == name, zip(indices(d.variants), d.variants))
+  else
+    reject("unknown constructor {name} of {owner}")
+  check_arity(name, arity, length(snd(snd(pair))))
+  fst(pair)
+
+fn bind_fields(
+  s : Scope,
+  body : Expr,
+  fields : List(Option(Local))
+) : (Scope, List(String)) ! {Refusal} =
+  match fields of
+    [] => (s, [])
+    field :: rest =>
+      let name = "p{length(s.locals)}"
+      let (inner, label) =
+        match field of
+          Some(x) if uses(body, x.key) == 0 => (s, "_")
+          Some(x) => (extend(s, x.key, name), name)
+          None => (s, "_")
+      let (outer, labels) = bind_fields(inner, body, rest)
+      (outer, label :: labels)
+
+fn pat(s : Scope, t, p, body) =
+  match p of
+    Wild => (s, "_")
+    Whole(x) if uses(body, x.key) == 0 => (s, "_")
+    Whole(x) =>
+      let name = "p{length(s.locals)}"
+      (extend(s, x.key, name), name)
+    Split(fields) =>
+      let Product(ts) = t else reject("tuple pattern requires a product")
+      check_arity("tuple", length(fields), length(ts))
+      let (inner, names) = bind_fields(s, body, fields)
+      (inner, "({str_join(", ", names)})")
+    Unpack(key, fields) =>
+      let Named(owner, _) = t else reject("constructor pattern requires an ADT")
+      variant(s, owner, key, length(fields))
+      let (inner, names) = bind_fields(s, body, fields)
+      let label =
+        match names of
+          [] if owner == "List" => "[]"
+          [h, t] if owner == "List" => "{h} :: {t}"
+          _ => str_join(" ", ctor_name(owner, key) :: names)
+      (inner, label)
+
+fn apply(s : Scope, name : String, ts, xs) =
+  let tys = map(\(t) -> type_text(s.vs, t), ts)
+  application(if ts == [] then name else "@{name}", append(tys, xs))
+
+fn term(s : Scope, e : Expr) : String ! {Refusal} =
+  let render = \(v) -> term(s, v)
+  match e of
+    Ref(k) => resolve(s, k)
+    UnitLit => "()"
+    Number(n) => "({n} : _root_.Int)"
+    Truth(b) =>
+      if b then
+        "true"
+      else
+        "false"
+    Pack(xs) => "({str_join(", ", map(render, xs))})"
+    Negative(x) => "(-{render(x)})"
+    Compare(c, a, b) => application(render(c), [render(a), render(b)])
+    Binary(op, a, b) => primitive(op, render(a), render(b))
+    Construct(owner, key, tag, ts, xs) =>
+      if variant(s, owner, key, length(xs)) /= tag then
+        reject("tag mismatch for {key}")
+      check_arity(
+          key,
+          length(ts),
+          length(layout(s.program.data, owner).variables),
+        )
+      match xs of
+        [h, t] if owner == "List" => "({render(h)} :: {render(t)})"
+        _ => apply(s, ctor_name(owner, key), ts, map(render, xs))
+    Invoke(key, ts, xs) =>
+      let Some(f) = find(\(d) -> d.name == key, s.program.functions)
+      else
+        reject("unknown callee {key}")
+      check_arity(key, length(ts), length(f.variables))
+      check_arity(key, length(xs), length(f.params))
+      apply(s, "PrismExtract.{qualified(key)}", ts, map(render, xs))
+    Bind(x, Ref(k), body) => term(extend(s, x.key, resolve(s, k)), body)
+    Bind(x, rhs, body) if uses(body, x.key) == 1 && simple(rhs) =>
+      term(extend(s, x.key, render(rhs)), body)
+    Bind(x, rhs, body) =>
+      let prefix =
+        if uses(body, x.key) == 0 then
+          "_v"
+        else
+          "v"
+      let key = "{prefix}{length(s.locals)}"
+      let a = term(nested(s), rhs)
+      let b = term(extend(s, x.key, key), body)
+      "let {key} :=\n{s.indent}  {a}\n{s.indent}{b}"
+    Choose(test, a, b) =>
+      let inner = nested(s)
+      "if {render(test)} then\n{inner.indent}{term(inner, a)}\n{s.indent}else\n{inner.indent}{term(inner, b)}"
+    Inspect(t, x, arms) =>
+      if length(arms) == 0 then
+        reject("empty case")
+      let cases = map(\(arm) -> branch(s, t, arm), arms)
+      "match {render(x)} with\n{str_join("\n", cases)}"
+
+fn branch(s : Scope, t : Ty, arm : (Pattern, Expr)) : String ! {Refusal} =
+  let (inner, label) = pat(nested(s), t, fst(arm), snd(arm))
+  "{s.indent}| {label} =>\n{inner.indent}{term(inner, snd(arm))}"
+
+fn definition(program : Plan, f : Definition) =
+  let vs = f.variables
+  let params =
+    if vs == [] then
+      ""
+    else
+      " \{{variables(vs)} : Type\}"
+  let labels = map(
+      \(p) -> if uses(f.body, snd(p).key) == 0 then "_x{fst(p)}" else "x{fst(p)}",
+      zip(indices(f.params), f.params),
+    )
+  let locals = zip(map(\(x) -> x.key, f.params), labels)
+  let bindings = map(
+      \(p) -> " ({fst(p)} : {type_text(vs, snd(p).ty)})",
+      zip(labels, f.params),
+    )
+  let s = Scope { program = program, vs = vs, locals = locals, indent = "  " }
+  let suffix =
+    match structural(f) of
+      None => ""
+      Some(i) => "\ntermination_by structural x{i}"
+  let header = "def {qualified(f.name)}{params}{str_join("", bindings)} : {type_text(vs, f.result)} :="
+  "{header}\n  {term(s, f.body)}{suffix}"
+
+-- | Emit one dependency-ordered module without private Core slot numbers.
+pub fn module_text(program : Plan) : String ! {Refusal} =
+  let declarations =
+    concat_map(\(d) -> within(d.name, \() -> inductive_text(d)), program.data)
+  let defs = map(
+      \(f) -> within(f.name, \() -> definition(program, f)),
+      program.functions,
+    )
+  let body = str_join("\n\n", append(declarations, defs))
+  "set_option autoImplicit false\n\nnamespace PrismExtract\n\n{body}\n\nend PrismExtract"

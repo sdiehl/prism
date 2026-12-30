@@ -5,79 +5,33 @@
 import LLVM.IR (..)
 import LLVM.Builder (..)
 import Lowered (..)
+import Backend.Walk (..)
 import Backend.ABI (
   Context, context, closure_tag, externals, words, word, invoke_name,
   invoke_mode, helper, parameters, cell_tag, cell_field, allocate, fill
 )
-import Backend.Mangle (
-  literal_name, arm_label, native_symbol, lambda_symbol, apply_symbol
-)
+import Backend.Mangle (literal_name, native_symbol, lambda_symbol, apply_symbol)
 import Backend.Runtime (
   binary_op, primitive, release, runtime_guards, builtin_call, math_declarations
 )
-import Data.List (append, map, range, zip, flatten)
-import Data.Index (group_by)
-import Data.Map (map_lookup_default)
+import Runtime.ABI (
+  alloc_symbol, closure_symbol, take_symbol, reuse_symbol, box_symbol,
+  match_error_symbol, apply_error_symbol
+)
+import Data.List (append, map, flatten)
+import Backend.WordABI (
+  dispatch_table, applicable, dispatch_cases, literal_header
+)
+import Data.Map (map_empty)
 import Data.String (str_of_char)
 import Data.Foldable (length)
-import Data.Set (set_to_list, set_from_list)
 import Common.Refusal (attempt, or_reject)
-
-fn lookup_word(env, name) =
-  match assoc_get(env, name) of
-    Some(x) => x
-    None => invalid_ir("unbound local {name}")
-
-fn operand(
-  c : Context,
-  env : List((String, Value)),
-  a : Atom
-) : Value ! {Build} =
-  match a of
-    NamedLocal(x) => lookup_word(env, x)
-    Immediate(n) => word(n)
-    BoxedWord(n) => invoke_name(c, "prism_box", [word(n)])
-    TextLiteral(id) => PtrAsInt(literal_name(id), i64)
-    Product(tag, _, xs) =>
-      allocate(c, "prism_alloc", [], tag, operands(c, env, xs))
-    Closure(id, names) =>
-      allocate(
-          c,
-          "prism_alloc_closure",
-          [],
-          closure_tag(c, id),
-          map(\(x) -> lookup_word(env, x), names),
-        )
-
-fn release_operand(input, value) =
-  match input of
-    Owned(_) => release(value)
-    Borrowed(_) => ()
-
-fn operands(c, env, xs) = map(\(x) -> operand(c, env, x), xs)
-
-fn bind_slots(c, env, x, slots, i) =
-  match slots of
-    [] => env
-    None :: rest => bind_slots(c, env, x, rest, i + 1)
-    Some(name) :: rest =>
-      let value = cell_field(c, x, i)
-      bind_slots(c, (name, value) :: env, x, rest, i + 1)
-
-type Destination = ContinueHere | ReturnToCaller(Int)
-
-fn deliver(dest, x) =
-  match dest of
-    ContinueHere => x
-    ReturnToCaller(_) =>
-      ret(x)
-      word(0)
 
 -- Returning branches are individually terminated. A merge would break musttail.
 fn split(dest, cond, yes : () -> Value ! {Build}, no : () -> Value ! {Build}) =
   match dest of
     ContinueHere => if_value(cond, yes, no)
-    ReturnToCaller(_) =>
+    ReturnToCaller(_, _) =>
       let a = fresh_block("then")
       let b = fresh_block("else")
       branch(cond, a, b)
@@ -86,107 +40,69 @@ fn split(dest, cond, yes : () -> Value ! {Build}, no : () -> Value ! {Build}) =
       start_block(b)
       no()
 
-fn inspect(c, env, x, arms, dest) : Value ! {Build} =
-  match arms of
-    [] =>
-      invoke_name(c, "prism_match_error", [])
-      deliver(dest, word(0))
-    (DefaultArm, body) :: _ => emit_term(c, env, body, dest)
-    (VariableArm(name), body) :: _ => emit_term(c, (name, x) :: env, body, dest)
-    (Nullable(present, slot), body) :: rest =>
-      let inner =
-        match slot of
-          Some(name) => (name, x) :: env
-          None => env
-      let matches = icmp(if present then INe else IEq, x, word(0))
-      split(dest, matches, \() -> emit_term(c, inner, body, dest)) fn
-        inspect(c, env, x, rest, dest)
-    (Fields(None, slots), body) :: _ =>
-      emit_term(c, bind_slots(c, env, x, slots, 0), body, dest)
-    (Fields(Some(tag), slots), body) :: rest =>
-      let matches = icmp(IEq, cell_tag(c, x), word(tag))
-      split(dest, matches, \() -> emit_term(c, bind_slots(c, env, x, slots, 0), body, dest)) fn
-        inspect(c, env, x, rest, dest)
-
 fn call_mode(dest, n) =
   match dest of
-    ReturnToCaller(m) if m == n => MustTail
-    ReturnToCaller(_) => TailCall
+    ReturnToCaller(_, m) if m == n => MustTail
+    ReturnToCaller(_, _) => TailCall
     ContinueHere => Normal
 
-fn emit_term(
-  c : Context,
-  env : List((String, Value)),
-  body : Action,
-  dest : Destination
-) : Value ! {Build} =
-  match body of
-    Yield(a) => deliver(dest, operand(c, env, a))
-    Bind(first, x, rest) =>
-      let value = emit_term(c, env, first, ContinueHere)
-      emit_term(c, (x, value) :: env, rest, dest)
-    Direct(name, xs) =>
-      let args = operands(c, env, xs)
-      deliver(
-          dest,
-          invoke_mode(
-              c,
-              native_symbol(name),
-              args,
-              call_mode(dest, length(args)),
-            ),
-        )
-    Apply(f, xs) =>
-      let closure = emit_term(c, env, f, ContinueHere)
-      let args = operands(c, env, xs)
-      let result = helper(apply_symbol(length(args)), closure :: args)
-      release(closure)
-      deliver(dest, result)
-    Choose(a, y, n) =>
-      let cond = icmp(IEq, operand(c, env, a), word(true_word))
-      split(dest, cond, \() -> emit_term(c, env, y, dest)) fn
-        emit_term(c, env, n, dest)
-    Inspect(a, arms) => inspect(c, env, operand(c, env, a), arms, dest)
-    BinaryOp(op, a, b) =>
-      let x = operand(c, env, operand_atom(a))
-      let y = operand(c, env, operand_atom(b))
-      let result = binary_op(c, op, x, y)
-      release_operand(a, x)
-      release_operand(b, y)
-      deliver(dest, result)
-    BuiltinCall(op, xs) =>
-      deliver(dest, builtin_call(c, op, operands(c, env, xs)))
-    Primitive(op, xs) => deliver(dest, primitive(c, op, operands(c, env, xs)))
-    Initialize(cell, Product(tag, _, xs)) =>
-      let p = build(Convert(IntToPtr, operand(c, env, cell), Ptr))
-      deliver(dest, fill(c, p, tag, operands(c, env, xs)))
-    Initialize(_, _) =>
-      invalid_ir("expected a product for arena initialization")
-    Recycle(x, a, rest) =>
-      let token = invoke_name(c, "prism_reuse_token", [operand(c, env, a)])
-      emit_term(c, (x, token) :: env, rest, dest)
-    Rebuild(x, Product(tag, _, xs)) =>
-      deliver(
-          dest,
-          allocate(
-              c,
-              "prism_reuse_alloc",
-              [lookup_word(env, x)],
-              tag,
-              operands(c, env, xs),
-            ),
-        )
-    Rebuild(_, _) => invalid_ir("expected a product for reuse")
+fn direct_call(c, name, xs, dest) =
+  let x = invoke_mode(c, name, xs, call_mode(dest, length(xs)))
+  match dest of
+    ContinueHere => x
+    ReturnToCaller(_, _) =>
+      ret(x)
+      word(0)
 
-fn emit_body(c, params, body) =
-  let n = length(params)
-  emit_term(c, zip(params, parameters(n)), body, ReturnToCaller(n))
-  ()
+fn visit(c : Context, action : Visit(Value)) : Value ! {Build} =
+  match action of
+    Invalid(msg) => invalid_ir(msg)
+    BoxWord(n) => invoke_name(c, box_symbol, [word(n)])
+    NewProduct(tag, xs) => allocate(c, alloc_symbol, [], tag, xs)
+    NewClosure(key, xs) =>
+      allocate(c, closure_symbol, [], closure_tag(c, key), xs)
+    ReadField(x, i) => cell_field(c, x, i)
+    TagMatches(x, n) => icmp(IEq, cell_tag(c, x), word(n))
+    NullableMatches(present, x) =>
+      icmp(if present then INe else IEq, x, word(0))
+    Truth(x) => icmp(IEq, x, word(true_word))
+    Finish(x) =>
+      ret(x)
+      word(0)
+    Unmatched => invoke_name(c, match_error_symbol, [])
+    DirectCall(name, xs, dest) => direct_call(c, name, xs, dest)
+    ApplyCall(name, xs) => helper(name, xs)
+    KnownCall(_, _, _) => invalid_ir("unexpected direct closure call")
+    ReleaseWord(x) =>
+      release(x)
+      word(0)
+    BinaryValue(op, x, y) => binary_op(c, op, x, y)
+    BuiltinValue(op, xs) => builtin_call(c, op, xs)
+    PrimitiveValue(op, xs) => primitive(c, op, xs)
+    ArenaAddress(x) => build(Convert(IntToPtr, x, Ptr))
+    FillCell(p, tag, xs) => fill(c, p, tag, xs)
+    TakeCell(x) => invoke_name(c, take_symbol, [x])
+    ReuseCell(token, tag, xs) => allocate(c, reuse_symbol, [token], tag, xs)
+
+fn emitter(c : Context) =
+  Emitter(
+      word,
+      \(name) -> PtrAsInt(name, i64),
+      \(op) -> visit(c, op),
+      split,
+      map_empty,
+    )
 
 fn emit_function(c, name, params, body) =
   let sig = words(length(params))
   or_reject(
-      define_with(name, External, sig, [], \() -> emit_body(c, params, body)),
+      define_with(
+          name,
+          External,
+          sig,
+          [],
+          \() -> emit_body(emitter(c), name, params, parameters(length(params)), body),
+        ),
     )
 
 fn direct(c, f : Entry) =
@@ -195,33 +111,25 @@ fn direct(c, f : Entry) =
 fn lifted(c, f : Lifted) =
   emit_function(c, lambda_symbol(f.id), append(f.captures, f.params), f.body)
 
-fn dispatch_arm(c, f : Lifted) =
-  start_block(arm_label(f))
-  let closure = param(0)
-  let captured =
-    map(\(i) -> cell_field(c, closure, i), range(0, length(f.captures)))
-  let args = map(\(i) -> param(i + 1), range(0, length(f.params)))
-  ret(helper(lambda_symbol(f.id), append(captured, args)))
-
 fn dispatch_body(c, fs : List(Lifted)) =
   let tag = cell_tag(c, param(0))
-  let cases =
-    map(\(f : Lifted) -> (word(closure_tag(c, f.id)), arm_label(f)), fs)
+  let cases = dispatch_cases(fs, \(key) -> word(closure_tag(c, key)))
   finish(Switch(tag, "invalid", cases))
-  map(\(f) -> dispatch_arm(c, f), fs)
+  dispatch_arms(fs, start_block, param, \(x, i) -> cell_field(c, x, i)) fn(name, xs)
+    ret(helper(name, xs))
   start_block("invalid")
-  invoke_name(c, "prism_apply_error", [])
+  invoke_name(c, apply_error_symbol, [])
   finish(Unreachable)
 
-fn dispatcher(c, groups, n) =
-  let applicable = map_lookup_default(n, [], groups)
+fn dispatcher(c, table, n) =
+  let fs = applicable(table, n)
   or_reject(
       define_with(
           apply_symbol(n),
           Internal,
           words(n + 1),
           [],
-          \() -> dispatch_body(c, applicable),
+          \() -> dispatch_body(c, fs),
         ),
     )
 
@@ -230,23 +138,17 @@ fn string_data(layout : Layout, pair) =
   let (s, id) = pair
   let text = Bytes(concat(s, str_of_char(chr(0))))
   let ty = Struct([i64, i64, i64, type_of(text)])
-  let cell = Aggregate(ty, [
-      word(layout.static_cell),
-      word(layout.string_tag),
-      word(byte_len(s)),
-      text,
-    ])
+  let cell = Aggregate(ty, append(map(word, literal_header(layout, s)), [text]))
   let placement = Placement { section = None, alignment = Some(layout.word) }
   PlacedData(literal_name(id), Private, Constant, cell, placement)
 
 fn generate(p : Program) =
-  let groups = group_by(\(f : Lifted) -> length(f.params), p.lambdas)
-  let c = context(p, groups)
+  let table = dispatch_table(p)
+  let c = context(p, table)
   let strings = map(\(pair) -> string_data(p.layout, pair), p.strings)
   let entries = map(\(f) -> direct(c, f), p.entries)
   let lambdas = map(\(f) -> lifted(c, f), p.lambdas)
-  let arities = set_to_list(set_from_list(p.applications))
-  let dispatchers = map(\(n) -> dispatcher(c, groups, n), arities)
+  let dispatchers = map(\(n) -> dispatcher(c, table, n), table.applications)
   ir_module("prism", flatten([
       externals(c),
       math_declarations(),

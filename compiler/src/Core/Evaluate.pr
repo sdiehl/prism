@@ -2,6 +2,8 @@
 -- explicit stack and every computation entered costs one step, so every run has a budget.
 -- Configuration rejects IO. Pinned execution accepts only trace-backed
 -- console operations. Neither policy gives the program access to the host.
+
+-- lint: allow-file(L0110)
 import Execution.Trace (
   ConsoleRequest, HostInput, HostRequest, host_label, Input, LineInput,
   IntegerInput, Event, Mismatch, NextLine, NextInteger, BreakLine, Stdout,
@@ -858,7 +860,7 @@ fn primitive(name : String, args : List(Datum)) : Datum ! {Halt} =
     [MText(s)] if name == "StrLen" => MInt(str_len(s))
     [MText(s)] if name == "ByteLen" => MInt(byte_len(s))
     [MText(s), MInt(i)] if name == "ByteAt" =>
-      MInt(byte_at(s, within(i, byte_len(s))))
+      MInt(if i < 0 || i >= byte_len(s) then -1 else byte_at(s, i))
     _ => text_range(name, args)
 
 fn text_range(name : String, args : List(Datum)) : Datum ! {Halt} =

@@ -10,9 +10,10 @@ import Driver.Request (At, PlanOutput, DiagnosticsRequest)
 import Driver.Policy (Policy, policy, Standard, uncached_build)
 import Commands.Arguments (settings)
 import Commands.Context (warning_diagnostic, bundle)
+import Commands.Extract (extract_command)
 import Commands.Build (
-  BuildRequest, Build, Dump, build_command, dump_command, clean_command,
-  execute_build
+  BuildRequest, Build, Dump, Extract, build_command, clean_command,
+  execute_build, dump_command
 )
 import Commands.Store (StoreRequest, store_commands, execute_store)
 import Commands.Patch (PatchRequest, patch_commands, execute_patch)
@@ -21,7 +22,7 @@ import Commands.Packages (
 )
 import Commands.Check (
   CheckRequest, Check, Holes, Licenses, verify_command, synthesis_command,
-  check_command, search_command, execute_check
+  check_command, search_command, execute_check, watch_check
 )
 import Commands.Tests (TestsRequest, TestFiles, test_command, execute_tests)
 import Commands.Bootstrap (
@@ -115,6 +116,7 @@ pub fn options(extra) =
         synthesis_command(CheckAction, file, json),
         check_command(watching(CheckAction), file),
         dump_command(BuildAction, file, selection),
+        extract_command(BuildAction, Extract),
       ])
   }
 
@@ -136,11 +138,12 @@ fn execute(request) =
 
 fn dispatch_request(request) =
   match request of
+    Watched(CheckAction(Check(file, cold, stats, json, quiet))) =>
+      watch_check(file, cold, stats, json, quiet)
     Watched(command) =>
       let path =
         match command of
           BuildAction(Build(file, _, _, _, _)) => file
-          CheckAction(Check(file, _, _, _, _)) => file
           TestsAction(TestFiles(file, _, _, _)) => file
           CheckAction(Holes(file, _, _)) => file
           CheckAction(Licenses(file)) => file
@@ -161,6 +164,7 @@ fn compilation(request) =
           file,
           Ok(Policy { level = Standard, general = false, backend = "0" }),
         ))
+    BuildAction(Extract(file, _, _, _)) => Some((file, policy("0", false, "0")))
     Watched(inner) => compilation(inner)
     _ => None
 
@@ -206,22 +210,27 @@ fn report_passes(source, opts : Policy, g : Globals) =
   else
     Ok(())
 
-fn without_cache(request : Request) : Request =
+fn cache_policy(request : Request, disabled, report) : Request =
   match request of
-    BuildAction(Build(source, out, opts, flags, _)) =>
-      BuildAction(Build(source, out, opts, flags, uncached_build))
-    TestsAction(TestFiles(file, limit, policy, flags)) =>
+    BuildAction(Build(source, out, opts, flags, cache)) =>
+      let reuse =
+        if disabled then
+          uncached_build
+        else
+          { cache | report = report }
+      BuildAction(Build(source, out, opts, flags, reuse))
+    TestsAction(TestFiles(file, limit, policy, flags)) if disabled =>
       TestsAction(TestFiles(file, limit, policy, { flags | reuse = "" }))
-    Watched(inner) => Watched(without_cache(inner))
+    Watched(inner) => Watched(cache_policy(inner, disabled, report))
     _ => request
 
 -- | Apply global reporting options around one command.
 pub fn measured(parsed, g : Globals) =
-  let request =
-    if elem("--no-compiler-cache", g.flags) then
-      without_cache(parsed)
-    else
-      parsed
+  let request = cache_policy(
+      parsed,
+      elem("--no-compiler-cache", g.flags),
+      elem("--compiler-stats", g.flags) || elem("--explain-cache", g.flags),
+    )
   let time = elem("--time-compile", g.flags)
   let before =
     if time then

@@ -1,0 +1,164 @@
+-- | Eliminate a finite, closed handler computation before Lean emission.
+-- The only functions here are local unary continuations and the state
+-- thread introduced by a private cell. Neither can escape into data.
+import Compiler.Lean.Model (
+  Expr, Ty, Local, Ref, Bind, Choose, Binary, Negative, Pack, Construct, Number,
+  Truth, UnitLit, Refusal, reject
+)
+import Control.State (State, get, put, eval_state)
+import Data.List (append, map, take_while, drop, zip)
+import Data.Foldable (elem, length, find, any)
+
+-- | A handler arm stores the operation, arguments, resume binder and body.
+-- lint: allow(L0203)
+pub type Action
+  = Value(Expr)
+  | Sequence(Action, String, Option(Ty), Action)
+  | Branch(Expr, Action, Action)
+  | Request(String, List(Expr))
+  | Install(Action, String, Action, List((String, List(String), String, Action)))
+  | Lambda(String, Action)
+  | Apply(String, Expr)
+  | Call(String, List(Expr))
+
+-- The environment contains data, closures and delimited continuations.
+-- The stack holds pending bindings and handler delimiters.
+type Item
+  = Data(Expr)
+  | Closure(String, Action, List((String, Item)))
+  | Continuation(Int, List(Item))
+  | Caller(String)
+  | Pending(String, Option(Ty), Action, List((String, Item)))
+  | Handler(String, Action, List((String, List(String), String, Action)), List((String, Item)))
+
+type Budget = Budget {
+  left: Int,
+  resumed: List(Int),
+  resolve: (String) -> (List(String), Action) ! {Refusal}
+}
+
+let limit = 4096
+
+fn step() : Int ! {State(Budget), Refusal} =
+  let b = get()
+  if b.left <= 0 then
+    reject("handler expansion exceeds the step limit")
+  put({ b | left = b.left - 1 })
+  b.left
+
+fn lookup(env, key : String) =
+  let Some(v) = assoc_get(env, key) else reject("unbound handler local {key}")
+  v
+
+-- Values in the environment have already been renamed into the output
+-- scope. Repeated invocations of a clause must not capture earlier results.
+fn rename(env : List((String, Item)), e : Expr) : Expr ! {Refusal} =
+  let rec = \(x) -> rename(env, x)
+  match e of
+    Ref(key) =>
+      let Data(v) = lookup(env, key)
+      else
+        reject("escaping handler continuation")
+      v
+    Number(_) | Truth(_) | UnitLit => e
+    Binary(op, x, y) => Binary(op, rec(x), rec(y))
+    Negative(x) => Negative(rec(x))
+    Pack(xs) => Pack(map(rec, xs))
+    Construct(k, name, tag, ts, xs) => Construct(k, name, tag, ts, map(rec, xs))
+    _ => reject("unsupported handler value")
+
+fn deliver(v : Item, stack : List(Item)) : Expr ! {State(Budget), Refusal} =
+  let id = step()
+  match stack of
+    [] =>
+      let Data(e) = v else reject("handler returned a function")
+      e
+    Caller(_) :: rest => deliver(v, rest)
+    Pending(k, ty, body, env) :: rest =>
+      match (v, ty) of
+        (Data(Ref(_)), Some(_)) | (Data(UnitLit), Some(_)) =>
+          run(body, (k, v) :: env, rest)
+        (Data(e), Some(t)) =>
+          let fresh = "h{id}"
+          let next = run(body, (k, Data(Ref(fresh))) :: env, rest)
+          Bind(Local(fresh, t), e, next)
+        (Closure(_, _, _), None) | (Continuation(_, _), None) =>
+          run(body, (k, v) :: env, rest)
+        _ => reject("handler binder type mismatch")
+    Handler(k, ret, _, env) :: rest => run(ret, (k, v) :: env, rest)
+    _ => reject("invalid handler frame")
+
+fn pending(frame) =
+  match frame of
+    Pending(_, _, _, _) | Caller(_) => true
+    _ => false
+
+-- A deep resumption reinstalls its delimiter. Its clause runs outside it.
+fn dispatch(op : String, args, stack) : Expr ! {State(Budget), Refusal} =
+  let id = step()
+  let prefix = take_while(pending, stack)
+  let Handler(x, ret, arms, env) :: rest = drop(length(prefix), stack)
+  else
+    reject("unhandled operation {op}")
+  let Some((_, params, resume, body)) =
+    find(\(arm) -> let (k, _, _, _) = arm in k == op, arms)
+  else
+    reject("unsupported forwarded operation {op}")
+  if length(args) /= length(params) then
+    reject("handler argument count")
+  let bound = append(zip(params, map(Data, args)), env)
+  let k = Continuation(id, append(prefix, [Handler(x, ret, arms, env)]))
+  run(body, (resume, k) :: bound, rest)
+
+fn invoke(name : String, args, stack) : Expr ! {State(Budget), Refusal} =
+  let active =
+    \(frame) -> match frame of { Caller(key) => key == name, _ => false }
+  if any(active, stack) then
+    reject("recursive handler call to {name}")
+  let b = get()
+  let resolve = b.resolve
+  let (params, body) = resolve(name)
+  if length(params) /= length(args) then
+    reject("handler call arity mismatch")
+  run(body, zip(params, map(Data, args)), Caller(name) :: stack)
+
+fn apply_local(f, arg, stack) : Expr ! {State(Budget), Refusal} =
+  match f of
+    Closure(x, body, env) => run(body, (x, Data(arg)) :: env, stack)
+    Continuation(id, saved) =>
+      let b = get()
+      if elem(id, b.resumed) then
+        reject("multishot resumption")
+      put({ b | resumed = id :: b.resumed })
+      deliver(Data(arg), append(saved, stack))
+    _ => reject("expected a local resumption")
+
+fn run(
+  a : Action,
+  env : List((String, Item)),
+  stack : List(Item)
+) : Expr ! {State(Budget), Refusal} =
+  step()
+  let sub = \(e) -> rename(env, e)
+  match a of
+    Value(Ref(x)) => deliver(lookup(env, x), stack)
+    Value(e) => deliver(Data(sub(e)), stack)
+    Sequence(rhs, k, t, body) =>
+      run(rhs, env, Pending(k, t, body, env) :: stack)
+    Branch(test, yes, no) =>
+      let before = get()
+      let left = run(yes, env, stack)
+      let after = get()
+      put({ after | resumed = before.resumed })
+      Choose(sub(test), left, run(no, env, stack))
+    Request(op, xs) => dispatch(op, map(sub, xs), stack)
+    Call(name, xs) => invoke(name, map(sub, xs), stack)
+    Install(body, k, ret, arms) =>
+      run(body, env, Handler(k, ret, arms, env) :: stack)
+    Lambda(k, body) => deliver(Closure(k, body, env), stack)
+    Apply(k, arg) => apply_local(lookup(env, k), sub(arg), stack)
+
+-- | Expand both sides of dynamic branches under one shared finite budget.
+pub fn eliminate(params : List(Local), action : Action, resolve) =
+  let locals = map(\(x) -> (x.key, Data(Ref(x.key))), params)
+  eval_state(Budget(limit, [], resolve), \() -> run(action, locals, []))

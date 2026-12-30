@@ -1,0 +1,61 @@
+-- | Source coordinates come from the parser and lexical resolver. In
+-- particular, a local binder can hide a module binding at any depth.
+import Common.Refusal (reject)
+import Control.Fresh (run_fresh)
+import Frontend.Resolve (resolve_selected)
+import Semantic.Project (Member)
+import Syntax.Ast (Item, IDecl, IInstance, Decl, Ensure, Expr, EVar, Sp)
+import Syntax.Lex (lex_raw)
+import Syntax.Token (Token, TIdent, TUid, TQual)
+import Syntax.Source (Span)
+import Syntax.Walk (expr_universe)
+import Data.List (map, concat_map, filter_map, append, filter)
+import Data.Foldable (any)
+import Data.String (str_slice, contains)
+
+-- | Lexical tokens exclude trivia and retain byte ranges.
+pub fn tokens(raw) =
+  let Ok(doc) = lex_raw(raw) else reject("could not tokenize module")
+  doc.tokens
+
+-- | Keep punctuation, records and strings out of name lookup.
+pub fn spelling(t : Token) =
+  match t.value of
+    Some(n) if t.kind == TIdent || t.kind == TUid || t.kind == TQual => n
+    _ => ""
+
+-- | Slice by the compiler's UTF-8 offsets.
+pub fn excerpt(raw, s : Span) = str_slice(raw, s.lo, s.hi)
+
+fn roots(d : Decl) =
+  let measure =
+    match d.measure of
+      None => []
+      Some(e) => [e]
+  d.body :: append(d.reqs, append(measure, map(\(c : Ensure) -> c.expr, d.enss)))
+
+fn variables(d) =
+  filter_map(
+      \(e : Sp(Expr)) -> match e.node of { EVar(n) => Some((n, e.span)), _ => None },
+      concat_map(expr_universe, roots(d)),
+    )
+
+fn uses(raw, names, d : Decl) =
+  let text = excerpt(raw, d.span)
+  if not(any(\(name) -> contains(name, text), names)) then
+    []
+  else
+    let markers = map(\(name) -> (name, "$target"), names)
+    let result = run_fresh(\() -> resolve_selected(d, markers))
+    match result of
+      Err(fault) =>
+        reject("cannot resolve references in {d.name}: {fault.message}")
+      Ok((resolved, _)) =>
+        map(snd, filter(\((n, _)) -> n == "$target", variables(resolved)))
+
+-- | Resolve uses in definitions, contracts and instance methods.
+pub fn references(u : Member, names) =
+  concat_map(
+      \(item : Item) -> match item of { IDecl { decl = d, .. } => uses(u.raw, names, d), IInstance { decls = ds, .. } => concat_map(\(d) -> uses(u.raw, names, d), ds), _ => [] },
+      u.items,
+    )

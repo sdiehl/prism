@@ -295,7 +295,7 @@ fn choice(cs : List(Int)) : (Regex, List(Int)) ! {Bad} =
     done => done
 
 fn whole(s : String) : Regex ! {Bad} =
-  match choice(map(ord, chars(s))) of
+  match choice(map(\(c) -> ord(c), chars(s))) of
     (r, []) => r
     _ => throw Bad("this ) has no matching (")
 

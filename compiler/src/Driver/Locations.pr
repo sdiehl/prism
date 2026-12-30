@@ -1,0 +1,53 @@
+-- | Pin function body locations to the same parsed inputs as the build.
+-- Walk offsets in declaration order, scanning each line only once.
+import Infer.Coverage (Report, EmitNative, DebugLines)
+import Frontend.Resolve (Sources, ModuleSource)
+import Syntax.Ast (IDecl)
+import Data.Map (map_from_list, map_lookup)
+import Data.List (map, concat_map, append)
+import Json (JArr, JInt, JStr, encode)
+
+let newline = 10
+
+fn advance(text, i, end, line) =
+  if i >= end then
+    line
+  else
+    advance(
+        text,
+        i + 1,
+        end,
+        if byte_at(text, i) == newline then line + 1 else line,
+      )
+
+fn rows(source, prefix : String, items, pos, line) =
+  match items of
+    [] => []
+    IDecl { decl = d, .. } :: rest =>
+      let (file, text) = source
+      let offset = d.body.span.lo
+      if offset < pos || offset >= byte_len(text) then
+        rows(source, prefix, rest, pos, line)
+      else
+        let at = advance(text, pos, offset, line)
+        let row = JArr([JStr("{prefix}{d.name}"), JStr(file), JInt(at)])
+        row :: rows(source, prefix, rest, offset, at)
+    _ :: rest => rows(source, prefix, rest, pos, line)
+
+fn imported(files, m : ModuleSource) =
+  match map_lookup(m.path, files) of
+    None => []
+    Some(source) => rows(source, "{m.path}.", m.items, 0, 1)
+
+-- | The first record describes source functions only. Generated functions
+-- and lifted closures have no reliable source position at this boundary.
+pub fn located(mode, items, deps : Sources, report : Report) =
+  match mode of
+    EmitNative(_, _, DebugLines) if report.complete =>
+      let files =
+        map_from_list(map(\((k, path, text)) -> (k, (path, text)), deps.files))
+      let local = rows(deps.origin, "", items, 0, 1)
+      let others = concat_map(\(m) -> imported(files, m), deps.modules)
+      let header = encode(JArr(append(local, others)))
+      { report | text = "{header}\n{report.text}" }
+    _ => report

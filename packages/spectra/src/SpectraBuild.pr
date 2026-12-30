@@ -211,7 +211,7 @@ fn build_steps(
   write_text(typst_path, envelope.source)?
   run(
       "Typst compilation (generated source retained at {typst_path})",
-      "typst compile {shell_quote(typst_path)} {shell_quote(pdf_path)}",
+      "typst compile --root {shell_quote(project)} {shell_quote(typst_path)} {shell_quote(pdf_path)}",
     )?
   Ok((envelope, pdf_path))
 

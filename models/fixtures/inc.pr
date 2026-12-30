@@ -1,3 +1,5 @@
 fn inc(n : Int) : Int = n + 1
 
-fn main() : Int = inc(41)
+fn oracle_value() : Int = inc(41)
+
+fn main() = println(oracle_value())

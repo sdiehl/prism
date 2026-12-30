@@ -1,7 +1,7 @@
 -- | Lift a local function whose every use is a complete call. The calls
 -- become direct, so sharing a body costs its callers neither a closure
 -- nor the stepped convention that an unknown callee requires.
-import Control.Fresh (Fresh, fresh)
+import Control.Fresh (Fresh, fresh, run_fresh)
 import Control.Layer (lay_plate_rebuild)
 import Control.State (State, get, put, run_state)
 import Core (..)
@@ -62,7 +62,7 @@ fn lifted(
     None
   else
     let f = home.owner
-    let name = "$join.{fresh()}"
+    let name = "$join.{fresh()}.{f.name}"
     let free = captured(home, params, body)
     let types = map(TParam, f.variables)
     let rows = map(\(r) -> [OpenTail(r)], f.rows)
@@ -101,5 +101,6 @@ fn definition(pair : (CoreFn, Span)) : List((CoreFn, Span)) ! {Fresh} =
 
 -- | Each worker inherits the variables of its definition and takes the
 -- locals it captures ahead of its own parameters.
-pub fn lift_joins(entries : List((CoreFn, Span))) : List((CoreFn, Span)) ! {Fresh} =
-  concat_map(definition, entries)
+-- Number joins within their owner, independently of unrelated Core binders.
+pub fn lift_joins(entries : List((CoreFn, Span))) : List((CoreFn, Span)) =
+  concat_map(\(pair) -> run_fresh(\() -> definition(pair)), entries)

@@ -1,0 +1,12 @@
+import Compiler.Lean (extract)
+
+fn main() =
+  let result =
+    match args() of
+      file :: name :: rest => extract(read_file(file), name :: rest)
+      _ => Err("usage: extract CORE.json NAME...")
+  match result of
+    Ok(text) => println(text)
+    Err(reason) =>
+      eprintln(reason)
+      exit(1)
