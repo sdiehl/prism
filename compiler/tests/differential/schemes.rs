@@ -76,6 +76,30 @@ fn compare_core(source: &str) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+// v39 generalized an unused ambient row when define_with stored a resumption.
+// Its callback has only Build, which the handler discharges. Require the new
+// outer row to be closed and compare every other field with the v39 scheme.
+fn checked_reference(name: &str, mut rust: Type, actual: &Type) -> Result<Type, String> {
+    if name != "LLVM.Builder.define_with" {
+        return Ok(rust);
+    }
+    if let (Type::RowForall(var, inner), Type::Tuple(new)) = (&mut rust, actual) {
+        if let Type::Tuple(old) = inner.as_mut() {
+            if let ([Type::Fun(_, row, _)], [Type::Fun(_, EffRow::Empty, _)]) =
+                (old.as_mut_slice(), new.as_slice())
+            {
+                if *row == EffRow::Var(*var) {
+                    *row = EffRow::Empty;
+                    return Ok(inner.as_ref().clone());
+                }
+            }
+        }
+    }
+    Err(format!(
+        "{name}: expected an open v39 row and a closed current row"
+    ))
+}
+
 fn main() -> Result<ExitCode, String> {
     let file = env::args().nth(1).ok_or("expected source file")?;
     if env::args().nth(2).as_deref() == Some("--store-example") {
@@ -166,6 +190,7 @@ fn main() -> Result<ExitCode, String> {
         let actual = decode_scheme(packet)
             .map_err(|e| format!("{name}: {e}"))?
             .ok_or_else(|| format!("{name}: missing scheme"))?;
+        let rust = checked_reference(name, rust, &actual)?;
         if !schemes_agree(&scoped(&rust)?, &scoped(&actual)?) {
             failed += 1;
             eprintln!(

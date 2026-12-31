@@ -129,8 +129,10 @@ class Qualification(unittest.TestCase):
             self.assertEqual(routes_for(("rust", "interp"), source), ("rust", "interp"))
             self.assertEqual(routes_for(("rust", "prism"), "edited"), ("rust", "prism"))
             row = {"rust-1": wrong, "cells-0": wrong, "prism-1": right, "scan-2": right}
-            self.assertEqual(classify({**row, "interp-1": wrong}, source), ["interp-1"])
-            self.assertEqual(classify({**row, "interp-1": right}, source), [])
+            interp = observed(errata["interp"])
+            other = wrong if interp == right else right
+            self.assertEqual(classify({**row, "interp-1": other}, source), ["interp-1"])
+            self.assertEqual(classify({**row, "interp-1": interp}, source), [])
             self.assertEqual(classify({**row, "prism-1": dict(right, stderr="ff")}, source), ["prism-1"])
             self.assertEqual(classify(row, source), [])
             self.assertEqual(classify(row), ["prism-1", "scan-2"])

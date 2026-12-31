@@ -20,13 +20,22 @@ TRACE = Path(__file__).resolve().parents[1] / "tests/differential/traces/ResumeO
 EXPECTED_EVENTS = b"enter\nleft\nbranch 2\nright\nbranch 1\ncleanup\n"
 ROUTES = ("rust", "cells", "prism", "general")
 
+# v39 truncated each result at 63 bytes in both the runtime and interpreter.
+# All six values in float_prec.pr are exactly representable.
+def precision_output(limit=None):
+    samples = [(1.5, 60), (1.5, 61), (1.5, 62), (1.5, 200), (1048576.5, 58), (3.25, 4)]
+    return "".join(f"{value:.{digits}f}"[:limit] + "\n" for value, digits in samples).encode()
+
+
 # v0.39 runtime/prism_mobility.c always returns Teleport.Unsupported.
 # This fixture ignores those results. Its interpreter actually lands the
 # closures. Pin both contracts to the exact input and run the interpreter
 # at every level alongside the compiled routes.
 REFERENCE_ERRATA = {
     "c07e125f8d36067d259f0e3c535dea16b3ee3dd9f49ed8b824129e52bdc18c3b":
-        {"expected": b"40\n11\n", "reference": b""},
+        {"expected": b"40\n11\n", "reference": b"", "interp": b"40\n11\n"},
+    "c6567c10ed59ae0493de1faf3d45e2fb6e4ec626f01fedc05657feb921d766c0":
+        {"expected": precision_output(), "reference": precision_output(63), "interp": precision_output(63)},
 }
 
 
@@ -213,7 +222,8 @@ def classify(observations, source=None):
         errata = REFERENCE_ERRATA[source]
 
         def expected(key):
-            side = "reference" if key.split("-")[0] in ("rust", "cells") else "expected"
+            route = key.split("-")[0]
+            side = {"rust": "reference", "cells": "reference", "interp": "interp"}.get(route, "expected")
             return dict(events=None, status=0, stdout=errata[side].hex(), stderr="", files={})
 
         return [key for key, value in observations.items() if value != expected(key)]

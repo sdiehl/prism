@@ -14,7 +14,7 @@ ROOT = native.ROOT
 RUST = native.RUST
 FRONTEND = ROOT / "target/prism-in-prism"
 # Core fixtures whose declarations carry operations, or row kinds as well.
-OPERATIONS = {"Grid": 4, "Rungs": 3, "WorldSpelling": 3, "ValueWorld": 3, "IdleHandler": 3}
+OPERATIONS = {"Grid": 4, "Rungs": 3, "WorldSpelling": 2, "ValueWorld": 3, "IdleHandler": 3}
 # A stable block composes the names of the steps written in it.
 COMPOSED = {"Rungs": ("upgrade_", "downgrade_")}
 # Generated declarations stand past the end of any source file.
@@ -342,8 +342,8 @@ def check_witnesses(name, module, bridge, out):
         tokens[index + 1] = "missing-local"
         reject(module)
     elif name == "WorldSpelling":
-        # A binder spelled like a capability wrapper asks for the world handler.
-        assert any(f["tokens"][0] == "run_io" for f in module["functions"]), name
+        # The pattern binds rand locally. Only a free capability needs the handler.
+        assert all(f["tokens"][0] != "run_io" for f in module["functions"]), name
 
 
 if __name__ == "__main__":

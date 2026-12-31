@@ -24,18 +24,19 @@ Commands:
   test                  Run native tests
   bootstrap             Check or rebuild the installed compiler
   index                 Index a project or compare index artifacts
-  diff                  Compare source identities or lineage receipts
+  diff                  Compare sources, project snapshots or lineage receipts. Defaults to Git HEAD and the working tree.
   build                 Build a native executable
   store                 Maintain and query the semantic store
   why-effect            Trace a checked effect through calls and handlers
   why-alloc             Explain reuse in verified ownership output
   why-slower            Compare profiles with matching runtime and output
-  patch                 Stage, commit or discard one definition patch in a store
+  patch                 Review and publish semantic patches and project transactions
   why-rebuild           Compare current sources with the last successful check
   search                Search checked interfaces by type
   synth                 Generate and check expressions for a typed hole
   check                 Check a module and its imports
   dump                  Print a compiler artifact
+  extract               Translate selected definitions
 
 Run 'prism <command> --help' for details.
 

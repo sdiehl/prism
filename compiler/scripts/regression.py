@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 PRISM = ROOT.parent / "prism"
@@ -72,7 +73,17 @@ def main():
         with ThreadPoolExecutor(3) as pool:
             relation = "run" if mode == "sweep" else mode
             options = args if mode == "routes" else ["0"]
-            results = list(pool.map(lambda p: trial(relation, p, *options), cases))
+
+            def compare(path):
+                # v39 truncated long decimals. The matrix checks the exact
+                # source digest and both versions' output, including stderr.
+                if mode == "sweep" and path == PRISM / "tests/cases/run/float_prec.pr":
+                    with TemporaryDirectory(dir=TARGET) as work:
+                        return subprocess.call([sys.executable, ROOT / "scripts/native_matrix.py",
+                                                left, right, Path(work) / "matrix", path.stem, "--pairs-only"])
+                return trial(relation, path, *options)
+
+            results = list(pool.map(compare, cases))
         if 1 in results:
             # A reduced source can end without a newline.
             print(file=sys.stderr)
