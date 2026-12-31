@@ -1,6 +1,7 @@
 """Run trusted compiler comparisons against a locally installed image."""
 from concurrent.futures import ThreadPoolExecutor
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -55,7 +56,18 @@ def main():
     if not PACKAGE.is_dir():
         sys.exit("The sibling Prism checkout must include compiler-differential.")
     if mode == "dogfood":
-        return subprocess.call(["sh", PACKAGE / "tests/dogfood.sh", left, right, ROOT / "src"])
+        # v39 project manifests use string licenses. Compile the same tool
+        # sources under both compilers without evaluating either manifest.
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for tool in ("compiler-differential", "compiler-clones"):
+                src = Path("packages") / tool / "src"
+                shutil.copytree(PRISM / src, work / src)
+            script = work / "packages/compiler-differential/tests/dogfood.sh"
+            script.parent.mkdir()
+            shutil.copyfile(PACKAGE / "tests/dogfood.sh", script)
+            (work / "tests").symlink_to(PRISM / "tests", target_is_directory=True)
+            return subprocess.call(["sh", script, left, right, ROOT / "src"])
     TARGET.mkdir(exist_ok=True)
     runner = TARGET / "compare"
     subprocess.run([left, PACKAGE / "src/Main.pr", "-o", runner], check=True, stdout=sys.stderr)
