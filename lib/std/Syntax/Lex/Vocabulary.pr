@@ -1,0 +1,218 @@
+import Data.List (..)
+import Data.Maybe (..)
+import Data.Result (..)
+import Syntax.Source (..)
+import Syntax.Token (..)
+import Syntax.Lex.Scan (
+  LxStep, LxTok, lx_at, lx_b, lx_seg_start, lx_scan_word, lx_scan_qual,
+  lx_run_eq
+)
+
+-- | The fixed spelling tables, built once per lex and threaded down the token
+-- path. Each table below is a list literal, and evaluating one allocates every
+-- string in it, so a table rebuilt per token costs more than the comparison it
+-- feeds. Each is held bucketed by first byte rather than flat, so a token
+-- compares itself only against the spellings that could possibly match it: an
+-- identifier beginning with a letter that starts no keyword meets an empty
+-- bucket instead of walking the whole table.
+pub type LxTabs = LxTabs {
+  lower: Array(List(String)),
+  upper: Array(List(String)),
+  ops: Array(List(String))
+}
+
+-- | Build the spelling tables once for a token stream.
+pub fn lx_tabs() : LxTabs =
+  LxTabs {
+    lower = lx_by_first(lx_lower_keywords()),
+    upper = lx_by_first(lx_upper_keywords()),
+    ops = lx_by_first(lx_operators())
+  }
+
+-- The number of distinct byte values, and so the width of a first-byte index.
+-- Every byte the classifier can hand to a lookup is a real byte of the input
+-- (`byte_at` only returns -1 past the end, and no classifier branch is reached
+-- there), so an index this wide is always in bounds.
+fn lx_byte_span() : Int @ {bounded_stack, noalloc} = 256
+
+-- A spelling table indexed by its entries' first byte. Buckets are derived from
+-- the table rather than written out beside it, so the table above stays the one
+-- place a spelling is named, and each bucket keeps the table's own order, so
+-- maximal munch still reaches the longer spelling before its prefix.
+fn lx_by_first(tbl : List(String)) : Array(List(String)) =
+  lx_by_first_go(reverse(tbl), array_new(lx_byte_span(), Nil))
+
+-- Entries are consumed back to front and pushed onto their bucket, which
+-- restores the table's order within each bucket.
+fn lx_by_first_go(
+  xs : List(String),
+  acc : Array(List(String))
+) : Array(List(String)) @ bounded_stack =
+  match xs of
+    [] => acc
+    s :: rest =>
+      let b = byte_at(s, 0)
+      lx_by_first_go(rest, array_set(acc, b, Cons(s, array_get(acc, b))))
+
+-- The first keyword spelling whose bytes equal the run [lo, hi), if any.
+fn lx_find_kw(
+  text : String,
+  lo : Int,
+  hi : Int,
+  kws : List(String)
+) : Option(String) =
+  match kws of
+    [] => None
+    k :: rest =>
+      if lx_run_eq(text, lo, hi, k) then
+        Some(k)
+      else
+        lx_find_kw(text, lo, hi, rest)
+
+-- The lowercase-led keyword spellings, matching the compiler's fixed-token set.
+fn lx_lower_keywords() : List(String) =
+  [
+      "fn",
+      "fip",
+      "fbip",
+      "replayable",
+      "logic",
+      "requires",
+      "ensures",
+      "pub",
+      "import",
+      "as",
+      "type",
+      "newtype",
+      "stable",
+      "opaque",
+      "effect",
+      "error",
+      "throw",
+      "try",
+      "catch",
+      "transact",
+      "probe",
+      "alias",
+      "class",
+      "instance",
+      "canonical",
+      "pattern",
+      "deriving",
+      "where",
+      "given",
+      "handle",
+      "with",
+      "handler",
+      "mask",
+      "val",
+      "return",
+      "let",
+      "var",
+      "borrow",
+      "in",
+      "for",
+      "while",
+      "loop",
+      "break",
+      "continue",
+      "do",
+      "if",
+      "then",
+      "else",
+      "elif",
+      "match",
+      "of",
+      "each",
+      "forall",
+      "true",
+      "false",
+      "using",
+    ]
+
+-- The uppercase-led type keywords, matching the compiler's fixed-token set.
+fn lx_upper_keywords() : List(String) @ bounded_stack =
+  ["Int", "Bool", "Unit", "Float", "Char", "String", "I64", "U64"]
+
+-- The operator and punctuation spellings, longest first so maximal munch tries
+-- the three-byte forms before their two-byte prefixes and those before their
+-- one-byte prefixes.
+fn lx_operators() : List(String) =
+  [
+      "</>",
+      "==.",
+      "/=.",
+      "<=.",
+      ">=.",
+      "->",
+      "<-",
+      "=>",
+      "<.",
+      ">.",
+      "==",
+      "/=",
+      "<=",
+      ">=",
+      "&&",
+      "||",
+      "|>",
+      ">>",
+      "<<",
+      "+.",
+      "-.",
+      "+=",
+      "-=",
+      "*=",
+      "%=",
+      "*.",
+      "/.",
+      ":=",
+      "::",
+      "..",
+      "??",
+      "?.",
+      "<",
+      ">",
+      "=",
+      "|",
+      "\\",
+      "+",
+      "-",
+      "*",
+      "/",
+      "%",
+      "^",
+      "~",
+      "(",
+      ")",
+      "\{",
+      "\}",
+      "[",
+      "]",
+      ",",
+      ":",
+      "!",
+      "@",
+      "#",
+      ".",
+      "?",
+    ]
+
+-- | Classify a lowercase-led word run as a keyword token or an identifier, given
+-- the keyword bucket for the byte the run starts with.
+pub fn lx_lower(text : String, i : Int, n : Int, kws : List(String)) : LxStep =
+  let j = lx_scan_word(text, i, n)
+  match lx_find_kw(text, i, j, kws) of
+    Some(kw) => LxTok(TFixed(kw), j)
+    None => LxTok(TIdent, j)
+
+-- | Classify an uppercase-led run: a qualified path if a dotted segment follows,
+-- else a type keyword, else an uppercase identifier.
+pub fn lx_upper(text : String, i : Int, n : Int, kws : List(String)) : LxStep =
+  let j = lx_scan_word(text, i, n)
+  if (lx_at(text, j) == lx_b(".") && lx_seg_start(lx_at(text, j + 1))) then
+    LxTok(TQual, lx_scan_qual(text, j, n))
+  else
+    match lx_find_kw(text, i, j, kws) of
+      Some(kw) => LxTok(TFixed(kw), j)
+      None => LxTok(TUid, j)

@@ -5,9 +5,8 @@ import Lowered.Collect (
   collect_program
 )
 import Common.Refusal (Refusal, reject, attempt)
-import Json (
-  Json, JObj, JStr, JInt, JBool, JArr, JNull, decode, json_error_message
-)
+import Json (Json, JObj, JStr, JInt, JBool, JArr, JNull)
+import Lowered.Document (decode_document)
 import Data.Map (map_from_list)
 import Data.List (map)
 import Data.Foldable (length)
@@ -57,27 +56,21 @@ fn read_pattern(cs, j) =
     JStr(kind) if kind == "Wild" => DefaultArm
     JObj([(kind, JStr(x))]) if kind == "Var" => VariableArm(x)
     JObj([(kind, JArr(xs))]) if kind == "Tuple" => Fields(None, map(slot, xs))
+    JObj([(kind, JArr([]))]) if kind == "Nullable" => Nullable(false, None)
+    JObj([(kind, JArr([x]))]) if kind == "Nullable" => Nullable(true, slot(x))
     JObj([(kind, JArr([JStr(name), JArr(xs)]))]) if kind == "Ctor" =>
-      match (name, xs) of
-        (n, []) if n == "Null" => Nullable(false, None)
-        (n, [x]) if n == "This" => Nullable(true, slot(x))
-        _ => Fields(Some(constructor(cs, name, length(xs))), map(slot, xs))
+      Fields(Some(constructor(cs, name, length(xs))), map(slot, xs))
     _ => reject("unsupported pattern")
 
 fn atom(cs, j : Json) : Atom ! {Collect, Refusal} =
   match j of
     JObj([(kind, JArr([JStr(owner), JInt(lo), JInt(hi), inner]))]) if kind == "Located" =>
       match inner of
-        JObj([(k, JArr([JStr(name), _, _]))]) if k == "Ctor" && lo >= 0 && hi > lo =>
-          let value = atom(cs, inner)
-          -- Nullable constructors have no allocation of their own.
-          if name == "Null" || name == "This" then
-            value
-          else
-            match value of
-              Product(tag, None, values) =>
-                Product(tag, Some((owner, lo, hi)), values)
-              _ => reject("invalid located product")
+        JObj([(k, JArr([JStr(_), _, _]))]) if k == "Ctor" && lo >= 0 && hi > lo =>
+          match atom(cs, inner) of
+            Product(tag, None, values) =>
+              Product(tag, Some((owner, lo, hi)), values)
+            _ => reject("invalid located product")
         _ => reject("invalid constructor origin")
     JStr(kind) if kind == "Unit" => Immediate(0)
     JObj([(kind, JStr(x))]) if kind == "Var" => NamedLocal(x)
@@ -95,14 +88,12 @@ fn compound_atom(cs, j : Json) : Atom ! {Collect, Refusal} =
       Product(0, None, atoms(cs, xs))
     JObj([(kind, JArr(xs))]) if kind == "UnboxedTuple" =>
       Product(0, None, atoms(cs, xs))
+    JObj([(kind, JArr([]))]) if kind == "Nullable" => Immediate(0)
+    JObj([(kind, JArr([x]))]) if kind == "Nullable" => atom(cs, x)
     JObj([(kind, JArr([JStr(name), JInt(tag), JArr(xs)]))]) if kind == "Ctor" =>
-      match (name, tag, xs) of
-        (n, 0, []) if n == "Null" => Immediate(0)
-        (n, 1, [x]) if n == "This" => atom(cs, x)
-        _ =>
-          if not(constructor(cs, name, length(xs)) == tag) then
-            reject("tag of {name}")
-          Product(tag, None, atoms(cs, xs))
+      if not(constructor(cs, name, length(xs)) == tag) then
+        reject("tag of {name}")
+      Product(tag, None, atoms(cs, xs))
     JObj([(kind, JObj([(inner, JArr([JArr(params), body]))]))]) if kind == "Thunk" && inner == "Lam" =>
       lift_body(map(string, params), action(cs, body))
     JObj([(kind, JArr([JObj(xs), body]))]) if kind == "Mobile" =>
@@ -257,9 +248,8 @@ pub fn lift_program(abi : Layout, j : Json) : Program ! {Refusal} =
 
 -- | Refuse unknown formats and unsupported constructs before emitting code.
 pub fn read_lowered(s : String) : Result(Program, String) =
-  match decode(s) of
-    Err(e) => Err(json_error_message(e))
-    Ok(j) => attempt(\() -> program(j, "prism-lowered-v1"))
+  let j = decode_document(s)?
+  attempt(\() -> program(j, "prism-lowered-v1"))
 
 fn raw_program(j) =
   let p = program(j, "prism-post-effect-v1")
@@ -267,6 +257,5 @@ fn raw_program(j) =
 
 -- | Only the ownership pass may consume this version.
 pub fn read_post_effect(s : String) =
-  match decode(s) of
-    Err(e) => Err(json_error_message(e))
-    Ok(j) => attempt(\() -> raw_program(j))
+  let j = decode_document(s)?
+  attempt(\() -> raw_program(j))

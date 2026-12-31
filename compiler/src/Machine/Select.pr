@@ -3,7 +3,9 @@
 import Machine.IR (..)
 import Machine.Object (Item)
 import Machine.Scan (Plan, Bank, allocate, stack)
-import Data.List (foldl, reverse)
+import Data.List (foldl, reverse, map, filter)
+import Data.Set (set_empty, set_member, set_insert)
+import Data.Map (map_empty, map_insert, map_lookup_default)
 import Data.Foldable (length, any)
 
 let word_bytes = 8
@@ -113,3 +115,110 @@ pub fn layout(f : Function, scan : Bool, registers : Int, bank : Bank) =
     / stack_alignment
     * stack_alignment
   (frame, bytes)
+
+let doubled_reads = 2
+
+-- | A value may be read in a successor, even if its definition is directly
+-- beside the branch. Only discard the materialization for a sole use.
+pub type Uses = Uses { reads: Int, guards: Int, defs: Int }
+
+let unused = Uses { reads = 0, guards = 0, defs = 0 }
+
+fn usage(counts, r : Int) = map_lookup_default(r, unused, counts)
+
+fn read_count(counts, v : Value) =
+  match v of
+    Reg(r) =>
+      let u = usage(counts, r)
+      map_insert(r, { u | reads = u.reads + 1 }, counts)
+    _ => counts
+
+fn define(counts, r) =
+  let u = usage(counts, r)
+  map_insert(r, { u | defs = u.defs + 1 }, counts)
+
+fn record(counts, i : Inst) =
+  match i of
+    Guard(_, Reg(r)) =>
+      let u = usage(counts, r)
+      map_insert(r, { u | guards = u.guards + 1 }, counts)
+    _ =>
+      let reads = foldl(read_count, counts, inputs(i))
+      match defined(i) of
+        Some(d) => define(reads, d)
+        None => reads
+
+fn uses(counts, b : Block) =
+  foldl(read_count, foldl(record, counts, b.body), term_inputs(b.term))
+
+-- | All reads belong to the candidate sequence and no guards need it.
+pub fn local_only(counts : Map(Int, Uses), r : Int, n : Int) =
+  let u = usage(counts, r)
+  u.defs == 1 && u.reads == n && u.guards == 0
+
+-- Lower turns a comparison into 2 * bit + 1, then tests it against 3.
+-- Only the odd tagged word may have extra RC guards. Those guards cannot
+-- call, so erase them together with their unique definition before scan.
+fn untag(counts, b : Block) =
+  match b.term of
+    Branch(Reg(r), _, _) =>
+      match reverse(b.body) of
+        Compare(
+          d,
+          Equal,
+          Reg(tag),
+          Imm(3)
+        ) :: Binary(
+          t,
+          Add,
+          Reg(twice),
+          Imm(1)
+        ) :: Binary(
+          x,
+          Add,
+          Reg(y),
+          Reg(z)
+        ) :: Compare(bit, op, left, right) :: rest =>
+          let u = usage(counts, tag)
+          if (d == r
+              && tag == t
+              && twice == x
+              && y == bit
+              && z == bit
+              && local_only(counts, bit, doubled_reads)
+              && local_only(counts, twice, 1)
+              && u.defs == 1
+              && u.reads == 1) then
+            let body = reverse(Compare(d, op, left, right) :: rest)
+            ({ b | body = body }, Some(tag))
+          else
+            (b, None)
+        _ => (b, None)
+    _ => (b, None)
+
+fn remember(acc, pair : (Block, Option(Int))) =
+  match snd(pair) of
+    Some(tag) => set_insert(tag, acc)
+    None => acc
+
+fn needed(removed, i : Inst) =
+  match i of
+    Guard(_, Reg(r)) => not(set_member(r, removed))
+    _ => true
+
+fn clean(removed, b : Block) =
+  { b | body = filter(\(i) -> needed(removed, i), b.body) }
+
+-- | Remove redundant boolean tagging before allocation on both ISAs.
+pub fn simplify(f : Function) =
+  let counts = foldl(uses, foldl(define, map_empty, f.params), f.blocks)
+  let pairs = map(\(b) -> untag(counts, b), f.blocks)
+  let removed = foldl(remember, set_empty, pairs)
+  let blocks = map(\(pair) -> clean(removed, fst(pair)), pairs)
+  ({ f | blocks = blocks }, counts)
+
+-- | Larger switches use a table or a balanced search.
+pub let linear_cases = 4
+
+-- | Split sparse cases at the median.
+pub let halves = 2

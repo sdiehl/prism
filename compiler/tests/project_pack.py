@@ -8,14 +8,14 @@ import sys
 import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import seed
-from semantic_prelude import require_library
 
 TOOLS = {"Main.pr": "frontend", "Compiler.pr": "compiler"}
 # Libraries without a main need a snapshot entry. Keep these separate from
 # production entry points so their imports never change a shipped program.
 PROBES = {
-    "SessionGraph.pr": ("Driver.Repl",),
+    # Incr enables intercepted output in the linked frontend. The ordinary
+    # Main root checks the same artifact reporters with direct console IO.
+    "SessionGraph.pr": ("Driver.Repl", "Incr"),
     "QueryGraph.pr": ("Execution.Protocol", "Optimize.Query"),
 }
 ENTRIES = (*TOOLS, "Browser.pr", "Driver.pr", "Emit.pr", *PROBES)
@@ -37,6 +37,8 @@ def external_files(generation):
 
 
 def vendor_files(project):
+    import seed
+
     # Follow the project lock, never arbitrary files in a developer's vendor directory.
     lock = seed.checked(project / "prism.lock", seed.LOCK).read().decode()
     for row in lock.splitlines()[2:]:
@@ -54,11 +56,16 @@ def vendor_files(project):
 
 
 def check_library(library):
+    import seed
+    from semantic_prelude import require_library
+
     require_library(library, release=True)
     seed.checked(library / "compiler.lock", seed.RELEASE["prism.lock"])
 
 
 def inputs(project, library, generations):
+    import seed
+
     for name, digest in vendor_files(project):
         yield "vendor/" + name, seed.checked(project / "vendor" / name, digest).read()
     for name in sorted({p for root in generations.values() for p in external_files(root)}):

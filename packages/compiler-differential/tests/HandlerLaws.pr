@@ -1,0 +1,31 @@
+import Semantic.Handlers (
+  Program, Abort, Tail, After, Twice, Stored, Masked, observation, smaller
+)
+import Test (expect_equal)
+
+let start = 5
+
+let request = 2
+
+let alternative = 3
+
+let sample =
+  Program {
+    initial = start,
+    requests = [1, request],
+    first = 1,
+    second = alternative,
+    policies = [Abort, Tail, After, Twice, Stored, Masked]
+  }
+
+test fn exits_and_finalizers() =
+  expect_equal(observation(sample, Abort), "1\n900\n3\n")
+  expect_equal(observation(sample, Tail), "1\n6\n2\n7\n900\n8\n")
+  expect_equal(observation(sample, After), "1\n6\n2\n7\n900\n100\n100\n208\n")
+  expect_equal(observation(sample, Masked), "13\n")
+
+test fn multishot_restores_each_snapshot() =
+  let trace = "1\n6\n2\n7\n900\n9\n900\n8\n2\n9\n900\n11\n900\n40\n"
+  expect_equal(observation(sample, Twice), trace)
+  expect_equal(observation(sample, Stored), trace)
+  expect_equal(smaller(sample, 0), Some(sample))

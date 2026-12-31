@@ -13,6 +13,7 @@ pub type WordValue
   | WLong(Int)
   | WUnsigned(Int)
   | WTuple(List(WordValue))
+  | WNullable(Option(WordValue))
   | WConstructor(String, Int, List(WordValue), Option((String, Int, Int)))
   | WLambda(List(String), Term)
   | WMobile(List((String, String)), Term)
@@ -48,6 +49,8 @@ pub type ArmPattern
   = IgnoreWord
   | BindWord(String)
   | SplitWords(List(String))
+  | MatchNull
+  | MatchPresent(Option(String))
   | MatchWords(String, List(Option(String)))
 
 -- | A closed set of computations. Reuse and ownership operations enter

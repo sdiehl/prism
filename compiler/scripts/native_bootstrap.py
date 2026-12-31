@@ -10,7 +10,7 @@ import sys
 from tempfile import mkdtemp
 from time import monotonic
 
-from build import DRIVER, FRONT, ROOT, OUT, build, stage
+from build import DRIVER, FRONT, ROOT, OUT, build, stage_reference
 import seed
 from runtime import CC, RUNTIME, libraries
 
@@ -101,7 +101,7 @@ def bootstrap(args, cc):
     print(run, flush=True)
     tools = link_tools(run)
     tree = run / "inputs"
-    stage(tree / "src")
+    stage_reference(tree / "src")
     seed.sources("lib", tree / "lib")
     shutil.copytree(RUNTIME, tree / "runtime")
     shutil.copyfile(ROOT / "tests/lowering/cases/BoxedChoice.pr", tree / "Choice.pr")

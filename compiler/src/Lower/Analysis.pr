@@ -3,7 +3,7 @@ import Core (..)
 import Optimize.Facts (Facts, inspect)
 import Optimize.Graph (Proof, Decision, Allowed, graph, solve_graph, decision)
 import Data.Graph (graph_from_edges, graph_scc)
-import Data.List (append, concat_map, filter, map, range, zip)
+import Data.List (append, concat_map, filter, is_nil, map, range, zip)
 import Data.Foldable (any, elem, length)
 import Data.Maybe (option_to_list)
 import Data.Map (map_from_list, map_lookup)
@@ -27,7 +27,36 @@ pub fn from_facts(rows : List((String, Facts))) =
 
 -- | Keep designated workers on the trampoline, including their callers.
 pub fn analyze_with(fs : List(CoreFn), stepped : List(String)) =
-  build(map(\(f) -> row(f.name, inspect(f.body), stepped), fs))
+  let rows = map(\(f) -> row(f.name, inspect(f.body), stepped), fs)
+  let wide = filter(\(f) -> length(f.params) > portable_arguments, fs)
+  if is_nil(wide) then
+    build(rows)
+  else
+    -- A sibling call that needs more stack arguments than were supplied
+    -- by its caller may become an ordinary call. Break such cycles on the
+    -- driver even when every source call is in tail position.
+    let edges =
+      concat_map(\(r) -> map(\(g) -> (fst(fst(r)), g), snd(fst(r)).calls), rows)
+    let groups = graph_scc(graph_from_edges(edges))
+    let widths = map_from_list(map(\(f) -> (f.name, length(f.params)), fs))
+    let unsafe =
+      set_from_list(concat_map(\(ns) -> wider_members(widths, ns), groups))
+    build(
+        map(
+            \(r) -> if set_member(fst(fst(r)), unsafe) then ((fst(fst(r)), { snd(fst(r)) | local = false }), snd(r)) else r,
+            rows,
+          ),
+      )
+
+-- Six integer arguments fit in registers on both supported native ABIs.
+let portable_arguments = 6
+
+fn wider_members(widths : Map(String, Int), names : List(String)) =
+  let size = \(n) -> match map_lookup(n, widths) of { None => 0, Some(k) => k }
+  filter(
+      \(n) -> size(n) > portable_arguments && any(\(m) -> size(m) < size(n), names),
+      names,
+    )
 
 -- | Prove direct execution over strict calls only.
 pub fn analyze(fs : List(CoreFn)) = analyze_with(fs, [])

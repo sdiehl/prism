@@ -35,6 +35,7 @@
 -- Bool
 -- ```
 
+-- Type and row unification share one recursive solver and metavariable state.
 -- lint: allow-file(L0110)
 
 import Syntax.Source (Span)

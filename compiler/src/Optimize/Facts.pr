@@ -41,13 +41,18 @@ fn destructures(arm : (Branch, Comp)) =
     Whole(_) => false
     _ => true
 
+fn operands(s : Facts, vs : List(Value)) : Facts =
+  match vs of
+    [] => s
+    v :: rest => operands(operand(s, v), rest)
+
 fn operand(f : Facts, v : Value) : Facts =
   let s = { f | cost = f.cost + 1 }
   match v of
     Var(k, _, _) => { s | uses = map_insert(k, uses(s, k) + 1, s.uses) }
     Thunk(body) => delayed(s, body)
     AsInt(x) | AsChar(x) => operand(s, x)
-    Product(_, xs) | Unboxed(_, xs) | Packed(_, _, xs) => foldl(operand, s, xs)
+    Product(_, xs) | Unboxed(_, xs) | Packed(_, _, xs) => operands(s, xs)
     IntVal(_) | BoolVal(_) | WordVal(_) | LongVal(_) | TextVal(_) | UnitVal => s
 
 -- | Strict primitives cannot yield an operation, even when they trap.
@@ -84,10 +89,10 @@ fn visit(f : Facts, c : Comp) : Facts =
       operand(s, v)
     Direct(name, ts, rs, vs, _) =>
       let key = Instance { target = name, types = ts, rows = rs }
-      foldl(operand, { s | calls = Cons(key, s.calls) }, vs)
-    BuiltinCall(_, vs) | Perform(_, vs) => foldl(operand, s, vs)
+      operands({ s | calls = Cons(key, s.calls) }, vs)
+    BuiltinCall(_, vs) | Perform(_, vs) => operands(s, vs)
     IntPrim(_, a, b) | FloatPrim(_, a, b) => operand(operand(s, a), b)
-    App(g, vs) => foldl(operand, visit(s, g), vs)
+    App(g, vs) => operands(visit(s, g), vs)
     Bind(a, _, b) => visit(visit(s, a), b)
     Lam(ids, _, b) =>
       delayed({ s | quantified = s.quantified || not(is_nil(ids)) }, b)

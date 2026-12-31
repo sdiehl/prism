@@ -25,6 +25,9 @@ pub let box_symbol = "prism_box"
 -- | Read the raw bits of a boxed word.
 pub let unbox_symbol = "prism_unbox"
 
+-- | Nonzero when reference count instrumentation is enabled.
+pub let stats_symbol = "prism_rc_stats"
+
 -- | Retain a counted word.
 pub let retain_name = "prism_rc_inc"
 

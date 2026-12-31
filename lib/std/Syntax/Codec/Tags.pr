@@ -1,0 +1,377 @@
+-- | Wire discriminants shared by readers and writers. Spellings can repeat
+-- across families, so each accessor identifies its own family.
+
+-- | Kind tag for type.
+pub fn kind_type() : String @ bounded_stack = "type"
+
+-- | Shape kind tag.
+pub fn shape() : String @ bounded_stack = "shape"
+
+-- | Kind tag for row.
+pub fn kind_row() : String @ bounded_stack = "row"
+
+-- | Kind tag for nat.
+pub fn kind_nat() : String @ bounded_stack = "nat"
+
+-- | Type tag for int.
+pub fn ty_int() : String @ bounded_stack = "int"
+
+-- | Type tag for i64.
+pub fn ty_i64() : String @ bounded_stack = "i64"
+
+-- | Type tag for u64.
+pub fn ty_u64() : String @ bounded_stack = "u64"
+
+-- | Type tag for bool.
+pub fn ty_bool() : String @ bounded_stack = "bool"
+
+-- | Type tag for unit.
+pub fn ty_unit() : String @ bounded_stack = "unit"
+
+-- | Type tag for float.
+pub fn ty_float() : String @ bounded_stack = "float"
+
+-- | Type tag for char.
+pub fn ty_char() : String @ bounded_stack = "char"
+
+-- | Type tag for str.
+pub fn ty_str() : String @ bounded_stack = "str"
+
+-- | Type tag for var.
+pub fn ty_var() : String @ bounded_stack = "var"
+
+-- | Type tag for app.
+pub fn ty_app() : String @ bounded_stack = "app"
+
+-- | Type tag for state.
+pub fn ty_state() : String @ bounded_stack = "state"
+
+-- | Type tag for forall.
+pub fn ty_forall() : String @ bounded_stack = "forall"
+
+-- | Type tag for fun.
+pub fn ty_fun() : String @ bounded_stack = "fun"
+
+-- | Type tag for con.
+pub fn ty_con() : String @ bounded_stack = "con"
+
+-- | Type tag for tuple.
+pub fn ty_tuple() : String @ bounded_stack = "tuple"
+
+-- | Type tag for unboxed tuple.
+pub fn ty_unboxed_tuple() : String @ bounded_stack = "unboxed-tuple"
+
+-- | Type tag for unboxed record.
+pub fn ty_unboxed_record() : String @ bounded_stack = "unboxed-record"
+
+-- | Type tag for row.
+pub fn ty_row() : String @ bounded_stack = "row"
+
+-- | Type tag for nat.
+pub fn ty_nat() : String @ bounded_stack = "nat"
+
+-- | Type tag for usage.
+pub fn ty_usage() : String @ bounded_stack = "usage"
+
+-- | Numeric suffix tag for i64.
+pub fn suffix_i64() : String @ bounded_stack = "i64"
+
+-- | Numeric suffix tag for u64.
+pub fn suffix_u64() : String @ bounded_stack = "u64"
+
+-- | Expression tag for int.
+pub fn expr_int() : String @ bounded_stack = "int"
+
+-- | Expression tag for float.
+pub fn expr_float() : String @ bounded_stack = "float"
+
+-- | Expression tag for char.
+pub fn expr_char() : String @ bounded_stack = "char"
+
+-- | Expression tag for bool.
+pub fn expr_bool() : String @ bounded_stack = "bool"
+
+-- | Expression tag for unit.
+pub fn expr_unit() : String @ bounded_stack = "unit"
+
+-- | Expression tag for str.
+pub fn expr_str() : String @ bounded_stack = "str"
+
+-- | Expression tag for var.
+pub fn expr_var() : String @ bounded_stack = "var"
+
+-- | Expression tag for hole.
+pub fn expr_hole() : String @ bounded_stack = "hole"
+
+-- | Expression tag for bin.
+pub fn expr_bin() : String @ bounded_stack = "bin"
+
+-- | Expression tag for neg.
+pub fn expr_neg() : String @ bounded_stack = "neg"
+
+-- | Expression tag for if.
+pub fn expr_if() : String @ bounded_stack = "if"
+
+-- | Expression tag for let.
+pub fn expr_let() : String @ bounded_stack = "let"
+
+-- | Expression tag for lam.
+pub fn expr_lam() : String @ bounded_stack = "lam"
+
+-- | Expression tag for call.
+pub fn expr_call() : String @ bounded_stack = "call"
+
+-- | Expression tag for pipe.
+pub fn expr_pipe() : String @ bounded_stack = "pipe"
+
+-- | Expression tag for match.
+pub fn expr_match() : String @ bounded_stack = "match"
+
+-- | Expression tag for list.
+pub fn expr_list() : String @ bounded_stack = "list"
+
+-- | Expression tag for tuple.
+pub fn expr_tuple() : String @ bounded_stack = "tuple"
+
+-- | Expression tag for field.
+pub fn expr_field() : String @ bounded_stack = "field"
+
+-- | Expression tag for unboxed tuple.
+pub fn expr_unboxed_tuple() : String @ bounded_stack = "unboxed-tuple"
+
+-- | Expression tag for unboxed record.
+pub fn expr_unboxed_record() : String @ bounded_stack = "unboxed-record"
+
+-- | Expression tag for unboxed field.
+pub fn expr_unboxed_field() : String @ bounded_stack = "unboxed-field"
+
+-- | Expression tag for record.
+pub fn expr_record() : String @ bounded_stack = "record"
+
+-- | Expression tag for record update.
+pub fn expr_record_update() : String @ bounded_stack = "record-update"
+
+-- | Expression tag for path update.
+pub fn expr_path_update() : String @ bounded_stack = "path-update"
+
+-- | Expression tag for handle.
+pub fn expr_handle() : String = "handle"
+
+-- | Expression tag for mask.
+pub fn expr_mask() : String @ bounded_stack = "mask"
+
+-- | Definition tag for scope.
+pub fn definition_scope() : String @ bounded_stack = "definition_scope"
+
+-- | Expression tag for inst.
+pub fn expr_inst() : String @ bounded_stack = "inst"
+
+-- | Expression tag for index.
+pub fn expr_index() : String @ bounded_stack = "index"
+
+-- | Expression tag for index set.
+pub fn expr_index_set() : String @ bounded_stack = "index-set"
+
+-- | Expression tag for ann.
+pub fn expr_ann() : String @ bounded_stack = "ann"
+
+-- | Expression tag for marker.
+pub fn expr_marker() : String @ bounded_stack = "marker"
+
+-- | Expression tag for named handle.
+pub fn expr_named_handle() : String = "named-handle"
+
+-- | Expression tag for var decl.
+pub fn expr_var_decl() : String @ bounded_stack = "var-decl"
+
+-- | Expression tag for assign.
+pub fn expr_assign() : String @ bounded_stack = "assign"
+
+-- | Expression tag for index assign.
+pub fn expr_index_assign() : String @ bounded_stack = "index-assign"
+
+-- | Expression tag for throw.
+pub fn expr_throw() : String @ bounded_stack = "throw"
+
+-- | Expression tag for try catch.
+pub fn expr_try_catch() : String @ bounded_stack = "try-catch"
+
+-- | Expression tag for for.
+pub fn expr_for() : String @ bounded_stack = "for"
+
+-- | Expression tag for while.
+pub fn expr_while() : String @ bounded_stack = "while"
+
+-- | Expression tag for loop.
+pub fn expr_loop() : String @ bounded_stack = "loop"
+
+-- | Expression tag for break.
+pub fn expr_break() : String @ bounded_stack = "break"
+
+-- | Expression tag for continue.
+pub fn expr_continue() : String @ bounded_stack = "continue"
+
+-- | Expression tag for return.
+pub fn expr_return() : String @ bounded_stack = "return"
+
+-- | Expression tag for comprehension.
+pub fn expr_comprehension() : String @ bounded_stack = "comprehension"
+
+-- | Expression tag for default.
+pub fn expr_default() : String @ bounded_stack = "default"
+
+-- | Expression tag for cons.
+pub fn expr_cons() : String @ bounded_stack = "cons"
+
+-- | Expression tag for path join.
+pub fn expr_path_join() : String @ bounded_stack = "path_join"
+
+-- | Expression tag for transact.
+pub fn expr_transact() : String @ bounded_stack = "transact"
+
+-- | Expression tag for probe.
+pub fn expr_probe() : String @ bounded_stack = "probe"
+
+-- | Expression tag for reflect.
+pub fn expr_reflect() : String @ bounded_stack = "reflect"
+
+-- | Expression tag for opt chain.
+pub fn expr_opt_chain() : String @ bounded_stack = "opt-chain"
+
+-- | Expression tag for range.
+pub fn expr_range() : String @ bounded_stack = "range"
+
+-- | Expression tag for compose.
+pub fn expr_compose() : String @ bounded_stack = "compose"
+
+-- | Expression tag for read path.
+pub fn expr_read_path() : String @ bounded_stack = "read-path"
+
+-- | Handler arm tag for return.
+pub fn harm_return() : String @ bounded_stack = "return"
+
+-- | Handler arm tag for op.
+pub fn harm_op() : String @ bounded_stack = "op"
+
+-- | Handler arm tag for once.
+pub fn harm_once() : String @ bounded_stack = "once"
+
+-- | Handler arm tag for val.
+pub fn harm_val() : String @ bounded_stack = "val"
+
+-- | Handler arm tag for never.
+pub fn harm_never() : String @ bounded_stack = "never"
+
+-- | Handler arm tag for finally.
+pub fn harm_finally() : String @ bounded_stack = "finally"
+
+-- | Qualifier tag for guard.
+pub fn qual_guard() : String @ bounded_stack = "guard"
+
+-- | Qualifier tag for bind.
+pub fn qual_bind() : String @ bounded_stack = "bind"
+
+-- | Path step tag for field.
+pub fn pstep_field() : String @ bounded_stack = "field"
+
+-- | Path step tag for each.
+pub fn pstep_each() : String @ bounded_stack = "each"
+
+-- | Path step tag for case.
+pub fn pstep_case() : String @ bounded_stack = "case"
+
+-- | Path step tag for index.
+pub fn pstep_index() : String @ bounded_stack = "index"
+
+-- | Path step tag for where.
+pub fn pstep_where() : String @ bounded_stack = "where"
+
+-- | Path operation tag for set.
+pub fn pop_set() : String @ bounded_stack = "set"
+
+-- | Path operation tag for modify.
+pub fn pop_modify() : String @ bounded_stack = "modify"
+
+-- | Pattern tag for wild.
+pub fn pat_wild() : String @ bounded_stack = "wild"
+
+-- | Pattern tag for var.
+pub fn pat_var() : String @ bounded_stack = "var"
+
+-- | Pattern tag for int.
+pub fn pat_int() : String @ bounded_stack = "int"
+
+-- | Pattern tag for float.
+pub fn pat_float() : String @ bounded_stack = "float"
+
+-- | Pattern tag for char.
+pub fn pat_char() : String @ bounded_stack = "char"
+
+-- | Pattern tag for bool.
+pub fn pat_bool() : String @ bounded_stack = "bool"
+
+-- | Pattern tag for ctor.
+pub fn pat_ctor() : String @ bounded_stack = "ctor"
+
+-- | Pattern tag for tuple.
+pub fn pat_tuple() : String @ bounded_stack = "tuple"
+
+-- | Pattern tag for record.
+pub fn pat_record() : String @ bounded_stack = "record"
+
+-- | Pattern tag for or.
+pub fn pat_or() : String @ bounded_stack = "or"
+
+-- | Declaration tag for import.
+pub fn item_import() : String @ bounded_stack = "import"
+
+-- | Declaration tag for data.
+pub fn item_data() : String @ bounded_stack = "data"
+
+-- | Declaration tag for newtype.
+pub fn item_newtype() : String @ bounded_stack = "newtype"
+
+-- | Declaration tag for effect.
+pub fn item_effect() : String @ bounded_stack = "effect"
+
+-- | Declaration tag for error.
+pub fn item_error() : String @ bounded_stack = "error"
+
+-- | Declaration tag for effect alias.
+pub fn item_effect_alias() : String @ bounded_stack = "effect-alias"
+
+-- | Declaration tag for type synonym.
+pub fn item_type_synonym() : String @ bounded_stack = "type-synonym"
+
+-- | Declaration tag for class.
+pub fn item_class() : String @ bounded_stack = "class"
+
+-- | Declaration tag for instance.
+pub fn item_instance() : String @ bounded_stack = "instance"
+
+-- | Declaration tag for canonical.
+pub fn item_canonical() : String @ bounded_stack = "canonical"
+
+-- | Declaration tag for pattern.
+pub fn item_pattern() : String @ bounded_stack = "pattern"
+
+-- | Declaration tag for stable.
+pub fn item_stable() : String @ bounded_stack = "stable"
+
+-- | Declaration tag for fn.
+pub fn item_fn() : String @ bounded_stack = "fn"
+
+-- | Declaration tag for const.
+pub fn item_const() : String @ bounded_stack = "const"
+
+-- | Declaration tag for logic fn.
+pub fn item_logic_fn() : String @ bounded_stack = "logic-fn"
+
+-- | Migration tag for auto.
+pub fn migration_auto() : String @ bounded_stack = "auto"
+
+-- | Diagnostic phase tag for lex.
+pub fn phase_lex() : String @ bounded_stack = "lex"
+
+-- | Diagnostic phase tag for parse.
+pub fn phase_parse() : String @ bounded_stack = "parse"

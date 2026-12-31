@@ -11,11 +11,11 @@ import Lower.Reduce (reduce)
 import Lower.Cleanup (Cleanup, analyze_cleanup, needs_guard)
 import Lower.Resume (strict, invokes, usage, strategy, DirectResume)
 import Lower.Terms (
-  WordValue, WText, WLong, WUnsigned, WLambda, WMobile, WConstructor,
-  IgnoreWord, BindWord, SplitWords, MatchWords, Term, Give, ApplyTerm, NegInt,
-  NegLong, NegReal, MathOp, PortOp, RuntimeOp, FailWith, Definition, ModuleBody,
-  ref, number, flag, unit, ret, tuple, bound, invoke, closure, call, cond,
-  binary, select, alternative, entry, target
+  WordValue, WText, WLong, WUnsigned, WLambda, WMobile, WConstructor, WNullable,
+  IgnoreWord, BindWord, SplitWords, MatchWords, MatchNull, MatchPresent, Term,
+  Give, ApplyTerm, NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp,
+  FailWith, Definition, ModuleBody, ref, number, flag, unit, ret, tuple, bound,
+  invoke, closure, call, cond, binary, select, alternative, entry, target
 )
 import Lower.Twin (deep_name, far_name)
 import Lower.Convention (
@@ -31,7 +31,7 @@ import Common.Refusal (Refusal, reject)
 import Data.Name (Name, bound_name, name_id)
 import Data.List (..)
 import Data.Map (map_lookup, map_from_list)
-import Data.Foldable (length, elem)
+import Data.Foldable (length)
 import Core.Wire (Verified, verified_entries)
 
 type Context = Context {
@@ -43,8 +43,7 @@ type Context = Context {
   ids: Map(String, Int),
   mobility: Mobility,
   owner: String,
-  kinds: List((String, String)),
-  cells: List(String)
+  kinds: List((String, String))
 }
 
 fn index_ops(ops : List(Operation), i : Int) : List((String, Int)) =
@@ -66,18 +65,21 @@ fn slot(x : Option(Local)) =
     None => None
     Some(y) => Some(binder(y))
 
-fn symbol(v : Variant) =
-  if v.parent == "OrNull" then
-    v.name
-  else
-    v.symbol
+-- Only the wired parent reserves the zero word. Ordinary variants may
+-- share both its constructor names and their tags.
+fn nullable(v : Variant) = v.parent == "OrNull"
 
 fn lower_pattern(p : Branch) =
   match p of
     Otherwise => IgnoreWord
     Whole(x) => BindWord(binder(x))
     Split(xs) => SplitWords(map(binder, xs))
-    Unpack(v, _, xs) => MatchWords(symbol(v), map(slot, xs))
+    Unpack(v, _, xs) if nullable(v) =>
+      match (v.tag, xs) of
+        (0, []) => MatchNull
+        (1, [x]) => MatchPresent(slot(x))
+        _ => reject("invalid nullable pattern")
+    Unpack(v, _, xs) => MatchWords(v.symbol, map(slot, xs))
 
 fn atom(ctx : Context, v : Value) : WordValue ! {Refusal} =
   match v of
@@ -90,8 +92,13 @@ fn atom(ctx : Context, v : Value) : WordValue ! {Refusal} =
     Var(n, _, _) => ref(variable(n))
     AsChar(x) | AsInt(x) => atom(ctx, x)
     Product(_, vs) | Unboxed(_, vs) => tuple(atoms(ctx, vs))
+    Packed(vr, _, vs) if nullable(vr) =>
+      match (vr.tag, vs) of
+        (0, []) => WNullable(None)
+        (1, [x]) => WNullable(Some(atom(ctx, x)))
+        _ => reject("invalid nullable value")
     Packed(vr, _, vs) =>
-      WConstructor(symbol(vr), vr.tag, atoms(ctx, vs), vr.origin)
+      WConstructor(vr.symbol, vr.tag, atoms(ctx, vs), vr.origin)
     Thunk(c) =>
       -- A saved body starts from the driver, so it has the stack to itself.
       let near = { ctx | facts = deepen(ctx.facts, []) }
@@ -143,7 +150,7 @@ fn dispatch(
       let op = arm.request.op
       let params = map(binder, arm.params)
       let key = bound_name(arm.resume.binder)
-      let guarded = guard_abort && not(elem(op.name, ctx.cells))
+      let guarded = guard_abort && not(op.private_cell)
       -- Keep the ordinary closure whenever abandonment is possible.
       -- A known site still replays the queue and reinstalls the prompt.
       let known = ctx.optimized
@@ -303,12 +310,11 @@ fn twins(ctx : Context, f : CoreFn) : List(Definition) ! {Refusal} =
   let run = finish(call(deep_name(name), map(ref, params)))
   [deep, entry(far_name(name), params, run)]
 
-fn layout(v : Variant) = (symbol(v), v.tag, length(v.fields))
+fn layout(v : Variant) = (v.symbol, v.tag, length(v.fields))
 
 -- | The runtime ABI is supplied separately by the toolchain.
 pub fn lower_module(
   route : Route,
-  cells : List(String),
   ops : List(Operation),
   data : List(DataDef),
   selected : (Verified, List(String))
@@ -334,8 +340,7 @@ pub fn lower_module(
       ids = map_from_list(index_ops(ops, 0)),
       mobility = analyze_mobility(fs, data, ops, program, optimized),
       owner = "",
-      kinds = [],
-      cells = cells
+      kinds = []
     }
   let start = entry("main", [], named_call(ctx, "main", [], ProgramEntry))
   let deep =
@@ -350,7 +355,10 @@ pub fn lower_module(
       start :: helpers(cleanup),
       append(near, concat_map(\(f) -> twins(below, f), paired)),
     )
-  let cs = concat_map(\(d) -> map(layout, d.variants), data)
+  let cs = concat_map(
+      \(d) -> map(layout, filter(\(v) -> not(nullable(v)), d.variants)),
+      data,
+    )
   let module_body = ModuleBody(queue_layout :: append(layouts(), cs), bodies)
   let words =
     filter(\(f) -> result_form(facts, Named(f.name)) == WordResult, fs)

@@ -1,0 +1,42 @@
+import Infer.Coverage (Verdict, Rejected, Skipped, MissingBinding)
+import Data.List (..)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (CtorInfo, Goal)
+import Infer.Eligibility (unsupported_tc_error)
+import Infer.Declaration (wire_scheme)
+
+-- | Render a checking error for the source report.
+pub fn diagnostic(err : TcError) : String =
+  match err of
+    MismatchAt(_, _, a, b) | Mismatch(a, b) =>
+      "type mismatch: expected {b}, got {a}"
+    FaultAt(_, _, _, detail) => detail
+    MissingOperator(_, _, cls, ty) => "no instance for {cls}({ty})"
+    GoalAt(_, _, cls) => "no instance for {cls}"
+    DimensionMismatch(a, b) => "dimensions {a} and {b} do not match"
+    RowMismatch(a, b) | RowMismatchAt(_, _, a, b) =>
+      "incompatible rows {a} and {b}"
+    OccursV(_, ty) => "infinite type involving {ty}"
+    OccursRow(_, row) => "infinite row involving {row}"
+    DuplicateLabel(label) => "duplicate label `{label}`"
+
+-- | Classify a failed declaration for coverage.
+pub fn failure_status(
+  err : TcError,
+  ctors : List(CtorInfo),
+  ops : List((String, String))
+) : Verdict =
+  match (err, unsupported_tc_error(err, ctors, ops)) of
+    (Mismatch(_, name), Some((kind, _))) if kind == "external-binding" =>
+      MissingBinding(name)
+    (_, Some((kind, reason))) => Skipped(kind, reason)
+    (_, None) => Rejected(diagnostic(err))
+
+-- | Bind each predicate argument under the very same quantifiers as the
+-- body. The reference compares the tuple structurally, including row tails.
+pub fn scheme_line(name : String, scheme : Scheme, goals : List(Goal)) : String =
+  let constraints = map(\(g) -> VCon(g.cls, [g.arg]), goals)
+  let packet =
+    wire_scheme({ scheme | body = VTuple(Cons(scheme.body, constraints)) })
+  "{name}\t{packet}"

@@ -1,0 +1,36 @@
+-- | Microseconds, peak resident bytes, cumulative cell bytes and cells.
+pub type Cost = Cost {
+  cpu: Int,
+  wall: Int,
+  peak: Int,
+  bytes: Int,
+  cells: Int
+} deriving (Eq, Show)
+
+let percent = 100
+
+let minimum_gain = 1
+
+let tolerance = 5
+
+let size_tolerance = 1
+
+fn within(old, new, margin) = new * percent <= old * (percent + margin)
+
+fn safe(a : Cost, b : Cost) =
+  within(a.cpu, b.cpu, tolerance)
+    && within(a.wall, b.wall, tolerance)
+    && within(a.peak, b.peak, tolerance)
+    && within(a.bytes, b.bytes, tolerance)
+
+-- | Both held-out builds count toward a gain. The full frontend is a guard.
+pub fn viable(base_size : Int, size : Int, prior, fresh) =
+  let (a, b, c) = prior
+  let (x, y, z) = fresh
+  within(base_size, size, size_tolerance)
+    && safe(a, x)
+    && safe(b, y)
+    && safe(c, z)
+    && (within(a.bytes + b.bytes, x.bytes + y.bytes, -minimum_gain)
+      || within(a.cpu + b.cpu, x.cpu + y.cpu, -minimum_gain)
+        && within(a.wall + b.wall, x.wall + y.wall, -minimum_gain))

@@ -388,7 +388,7 @@ def exercise(driver, root):
     # The real formatter has rewritten expressions. Recheck their types
     # before reusing coverage, even when only the caller changed.
     cache = root / "formatter"
-    formatter = Path("Syntax/Format/Expr.pr")
+    formatter = Path("Syntax/Format/Expr/Inline.pr")
     source = (Path(__file__).resolve().parents[1] / "src" / formatter).read_text()
     target = root / formatter
     target.parent.mkdir(parents=True)
@@ -396,16 +396,16 @@ def exercise(driver, root):
     main.write_text("import Syntax.Ast (Sp, EBool)\n"
                     "import Syntax.Source (Span)\n"
                     "import Syntax.Format.Context (Flat, make_cx)\n"
-                    "import Syntax.Format.Expr (inline)\n"
+                    "import Syntax.Format.Expr.Inline (inline_with)\n"
                     "fn main() =\n"
                     "  let e = Sp { node = EBool(true), span = Span { lo = 0, hi = 0 }, synth = true }\n"
-                    '  match inline(make_cx("", []), e, Flat) of\n'
+                    '  match inline_with(\\(cx, e, i, m) -> \"broken\", make_cx("", []), e, Flat) of\n'
                     "    Some(text) => println(text)\n"
                     '    None => println("empty")\n')
-    misses = "miss Syntax.Format.Expr.inline_all, miss Syntax.Format.Expr.inline"
+    misses = "miss Syntax.Format.Expr.Inline.inline_all, miss Syntax.Format.Expr.Inline.inline_with"
     compare(misses, b"true\n")
     main.write_text(main.read_text().replace("EBool(true)", "EBool(false)"))
-    compare("hit Syntax.Format.Expr.inline_all (coverage), hit Syntax.Format.Expr.inline (coverage)",
+    compare("hit Syntax.Format.Expr.Inline.inline_all (coverage), hit Syntax.Format.Expr.Inline.inline_with (coverage)",
             b"false\n")
     target.write_text(source.replace('Some("false")', 'Some("no")'))
     compare(misses, b"no\n")

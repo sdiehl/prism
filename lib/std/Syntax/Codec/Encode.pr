@@ -1,0 +1,815 @@
+-- | Encode surface syntax with sorted node fields and omitted optional values.
+import Data.List (append, flatten, foldr, map)
+import Json (Json, JStr, JArr, JObj, JInt, JBool)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Syntax.Codec.Tags as Tag
+import Syntax.Codec.Render (span_json)
+
+-- The `kind` tag fragment every node starts with.
+fn kf(k : String) : (String, Json) @ bounded_stack = ("kind", JStr(k))
+
+-- An always-present array field.
+fn arrf(key : String, xs : List(Json)) : (String, Json) @ bounded_stack =
+  (key, JArr(xs))
+
+-- A list field omitted when empty (mirrors the exporter's `put_list`).
+fn omit_list(
+  key : String,
+  xs : List(Json)
+) : List((String, Json)) @ bounded_stack =
+  match xs of
+    [] => []
+    _ => [(key, JArr(xs))]
+
+-- A string-array field omitted when empty (mirrors `put_strs`).
+fn omit_strs(key : String, xs : List(String)) : List((String, Json)) =
+  match xs of
+    [] => []
+    _ => [(key, JArr(map(JStr, xs)))]
+
+-- A boolean flag field omitted when false (mirrors `put_flag`).
+fn flag_field(key : String, b : Bool) : List((String, Json)) @ bounded_stack =
+  if b then
+    [(key, JBool(true))]
+  else
+    []
+
+-- An optional string field.
+fn opt_str_field(
+  key : String,
+  o : Option(String)
+) : List((String, Json)) @ bounded_stack =
+  match o of
+    None => []
+    Some(s) => [(key, JStr(s))]
+
+-- An optional field carrying an encoded value, omitted when absent.
+fn opt_field(
+  key : String,
+  o : Option(a),
+  f : (a) -> Json
+) : List((String, Json)) =
+  match o of
+    None => []
+    Some(x) => [(key, f(x))]
+
+fn vis_frag(v : Option(String)) : List((String, Json)) @ bounded_stack =
+  opt_str_field("vis", v)
+
+fn dep_frag(v : Option(String)) : List((String, Json)) @ bounded_stack =
+  opt_str_field("deprecated", v)
+
+fn field_key(kv : (String, Json)) : String @ {bounded_stack, noalloc} =
+  match kv of
+    (k, _v) => k
+
+-- Insert one field into a key-sorted list.
+fn ins_field(
+  kv : (String, Json),
+  acc : List((String, Json))
+) : List((String, Json)) =
+  match acc of
+    [] => [kv]
+    h :: t =>
+      if field_key(kv) < field_key(h) then
+        Cons(kv, acc)
+      else
+        Cons(h, ins_field(kv, t))
+
+-- Order a node object's fields by key: the exporter emits node objects with
+-- alphabetical (byte-lexicographic) keys, so encoding sorts before rendering.
+fn sort_fields(fs : List((String, Json))) : List((String, Json)) =
+  foldr(ins_field, [], fs)
+
+-- A node object with no span: sort the fields and wrap.
+fn node_obj(fs : List((String, Json))) : Json = JObj(sort_fields(fs))
+
+-- The spanned wrapper an expression or pattern object carries: its own fields
+-- plus `span`, plus `synth` when the parser set the sugar bit, all sorted.
+fn sp_obj(fs : List((String, Json)), s : Span, synth : Bool) : Json =
+  let withspan = append(fs, [("span", span_json(s))])
+  let all =
+    if synth then
+      append(withspan, [("synth", JBool(true))])
+    else
+      withspan
+  JObj(sort_fields(all))
+
+-- -------------------------------------------------------------------------
+-- Encoders
+-- -------------------------------------------------------------------------
+
+fn enc_kind(k : Kind) : Json =
+  match k of
+    KType => JStr(Tag.kind_type())
+    KShape => JStr(Tag.shape())
+    KRow => JStr(Tag.kind_row())
+    KNat => JStr(Tag.kind_nat())
+    KFun(a, b) => node_obj([("from", enc_kind(a)), ("to", enc_kind(b))])
+
+fn enc_efflabel(l : EffLabel) : Json =
+  node_obj(flatten([
+      [("name", JStr(l.name))],
+      omit_list("args", map(enc_ty, l.args)),
+    ]))
+
+fn enc_row(r : Row) : Json =
+  node_obj(flatten([
+      [arrf("labels", map(enc_efflabel, r.labels))],
+      opt_str_field("tail", r.tail),
+    ]))
+
+fn enc_cfield(c : CField) : Json =
+  node_obj([("name", JStr(c.name)), ("ty", enc_ty(c.ty))])
+
+fn enc_ty(t : Ty) : Json =
+  match t of
+    TyInt => node_obj([kf(Tag.ty_int())])
+    TyI64 => node_obj([kf(Tag.ty_i64())])
+    TyU64 => node_obj([kf(Tag.ty_u64())])
+    TyBool => node_obj([kf(Tag.ty_bool())])
+    TyUnit => node_obj([kf(Tag.ty_unit())])
+    TyFloat => node_obj([kf(Tag.ty_float())])
+    TyChar => node_obj([kf(Tag.ty_char())])
+    TyStr => node_obj([kf(Tag.ty_str())])
+    TyVar(n) => node_obj([kf(Tag.ty_var()), ("name", JStr(n))])
+    TyApp(h, args) =>
+      node_obj(flatten([
+          [kf(Tag.ty_app()), ("head", JStr(h))],
+          omit_list("args", map(enc_ty, args)),
+        ]))
+    TyState(n) => node_obj([kf(Tag.ty_state()), ("cell", JInt(n))])
+    TyForall(vars, b) =>
+      node_obj([
+          kf(Tag.ty_forall()),
+          arrf("vars", map(JStr, vars)),
+          ("ty", enc_ty(b)),
+        ])
+    TyFun(ps, row, ret) =>
+      node_obj(flatten([
+          [kf(Tag.ty_fun())],
+          omit_list("params", map(enc_ty, ps)),
+          [("effects", enc_row(row)), ("ret", enc_ty(ret))],
+        ]))
+    TyCon(n, args) =>
+      node_obj(flatten([
+          [kf(Tag.ty_con()), ("name", JStr(n))],
+          omit_list("args", map(enc_ty, args)),
+        ]))
+    TyTuple(items) =>
+      node_obj([kf(Tag.ty_tuple()), arrf("items", map(enc_ty, items))])
+    TyUnboxedTuple(items) =>
+      node_obj([kf(Tag.ty_unboxed_tuple()), arrf("items", map(enc_ty, items))])
+    TyUnboxedRecord(fs) =>
+      node_obj([
+          kf(Tag.ty_unboxed_record()),
+          arrf("fields", map(enc_cfield, fs)),
+        ])
+    TyShape(row) => node_obj([kf(Tag.shape()), ("row", enc_row(row))])
+    TyRowLit(row) => node_obj([kf(Tag.ty_row()), ("row", enc_row(row))])
+    TyNat(n) => node_obj([kf(Tag.ty_nat()), ("value", JInt(n))])
+    TyUsage(b, facts) =>
+      node_obj([
+          kf(Tag.ty_usage()),
+          ("ty", enc_ty(b)),
+          arrf("facts", map(JStr, facts)),
+        ])
+
+fn enc_named(n : NamedExpr) : Json =
+  node_obj([("name", JStr(n.name)), ("value", enc_expr(n.value))])
+
+fn enc_ensure(e : Ensure) : Json =
+  node_obj([("binder", JStr(e.binder)), ("expr", enc_expr(e.expr))])
+
+fn enc_param(p : Param) : Json =
+  node_obj(flatten([
+      [("name", JStr(p.name))],
+      opt_field("pat", p.pat, enc_pat),
+      opt_field("ty", p.ty, enc_ty),
+      flag_field("borrow", p.is_borrow),
+      opt_field("default", p.dflt, enc_expr),
+    ]))
+
+fn enc_constraint(c : Constraint) : Json =
+  node_obj([
+      ("class", JStr(c.cls)),
+      ("span", span_json(c.span)),
+      ("ty", enc_ty(c.ty)),
+    ])
+
+fn suffix_frag(s : Suffix) : List((String, Json)) =
+  match s of
+    SufNone => []
+    SufI64 => [("suffix", JStr(Tag.suffix_i64()))]
+    SufU64 => [("suffix", JStr(Tag.suffix_u64()))]
+
+fn enc_expr(e : Sp(Expr)) : Json =
+  sp_obj(enc_expr_node(e.node), e.span, e.synth)
+
+-- lint: allow(L0102)
+fn enc_expr_node(e : Expr) : List((String, Json)) =
+  match e of
+    EInt(v, suf) =>
+      append([kf(Tag.expr_int()), ("value", JStr(v))], suffix_frag(suf))
+    EFloat(v) => [kf(Tag.expr_float()), ("value", JStr(v))]
+    EChar(v) => [kf(Tag.expr_char()), ("value", JStr(v))]
+    EBool(b) => [kf(Tag.expr_bool()), ("value", JBool(b))]
+    EUnit => [kf(Tag.expr_unit())]
+    EStr(v) => [kf(Tag.expr_str()), ("value", JStr(v))]
+    EVar(n) => [kf(Tag.expr_var()), ("name", JStr(n))]
+    EHole(n) => [kf(Tag.expr_hole()), ("name", JStr(n))]
+    EBin(op, l, r) =>
+      [
+          kf(Tag.expr_bin()),
+          ("op", JStr(op)),
+          ("lhs", enc_expr(l)),
+          ("rhs", enc_expr(r)),
+        ]
+    ENeg(a) => [kf(Tag.expr_neg()), ("expr", enc_expr(a))]
+    EIf(c, t, f) =>
+      [
+          kf(Tag.expr_if()),
+          ("cond", enc_expr(c)),
+          ("then", enc_expr(t)),
+          ("else", enc_expr(f)),
+        ]
+    ELet(n, v, b) =>
+      [
+          kf(Tag.expr_let()),
+          ("name", JStr(n)),
+          ("value", enc_expr(v)),
+          ("body", enc_expr(b)),
+        ]
+    ELam(ps, b) =>
+      flatten([
+          [kf(Tag.expr_lam())],
+          omit_list("params", map(enc_param, ps)),
+          [("body", enc_expr(b))],
+        ])
+    ECall(h, args) =>
+      flatten([
+          [kf(Tag.expr_call()), ("head", enc_expr(h))],
+          omit_list("args", map(enc_expr, args)),
+        ])
+    EPipe(l, r) =>
+      [kf(Tag.expr_pipe()), ("lhs", enc_expr(l)), ("rhs", enc_expr(r))]
+    EMatch(s, arms) =>
+      [
+          kf(Tag.expr_match()),
+          ("scrutinee", enc_expr(s)),
+          arrf("arms", map(enc_arm, arms)),
+        ]
+    EList(items) => [kf(Tag.expr_list()), arrf("items", map(enc_expr, items))]
+    ETuple(items) => [kf(Tag.expr_tuple()), arrf("items", map(enc_expr, items))]
+    EField(b, n) =>
+      [kf(Tag.expr_field()), ("expr", enc_expr(b)), ("name", JStr(n))]
+    EUnboxedTuple(items) =>
+      [kf(Tag.expr_unboxed_tuple()), arrf("items", map(enc_expr, items))]
+    EUnboxedRecord(fs) =>
+      [kf(Tag.expr_unboxed_record()), arrf("fields", map(enc_named, fs))]
+    EUnboxedField(b, n) =>
+      [kf(Tag.expr_unboxed_field()), ("expr", enc_expr(b)), ("name", JStr(n))]
+    ERecord(n, fs) =>
+      [
+          kf(Tag.expr_record()),
+          ("name", JStr(n)),
+          arrf("fields", map(enc_named, fs)),
+        ]
+    ERecordUpdate(b, n, fs) =>
+      [
+          kf(Tag.expr_record_update()),
+          ("base", enc_expr(b)),
+          ("name", JStr(n)),
+          arrf("fields", map(enc_named, fs)),
+        ]
+    EPathUpdate(b, us) =>
+      [
+          kf(Tag.expr_path_update()),
+          ("base", enc_expr(b)),
+          arrf("updates", map(enc_pupdate, us)),
+        ]
+    EHandle(b, arms, partial) =>
+      flatten([
+          [kf(Tag.expr_handle()), ("body", enc_expr(b))],
+          omit_list("arms", map(enc_harm, arms)),
+          flag_field("partial", partial),
+        ])
+    EMask(eff, b) =>
+      [kf(Tag.expr_mask()), ("effect", JStr(eff)), ("body", enc_expr(b))]
+    EDefinitionScope(b) => [kf(Tag.definition_scope()), ("expr", enc_expr(b))]
+    EInst(b, args) =>
+      [
+          kf(Tag.expr_inst()),
+          ("expr", enc_expr(b)),
+          arrf("args", map(JStr, args)),
+        ]
+    EIndex(b, i) =>
+      [kf(Tag.expr_index()), ("expr", enc_expr(b)), ("index", enc_expr(i))]
+    EIndexSet(b, i, v) =>
+      [
+          kf(Tag.expr_index_set()),
+          ("expr", enc_expr(b)),
+          ("index", enc_expr(i)),
+          ("value", enc_expr(v)),
+        ]
+    EAnn(b, t) => [kf(Tag.expr_ann()), ("expr", enc_expr(b)), ("ty", enc_ty(t))]
+    EMarker(m) => [kf(Tag.expr_marker()), ("marker", JStr(m))]
+    ENamedHandle(n, b, arms) =>
+      flatten([
+          [
+              kf(Tag.expr_named_handle()),
+              ("name", JStr(n)),
+              ("body", enc_expr(b)),
+            ],
+          omit_list("arms", map(enc_harm, arms)),
+        ])
+    EVarDecl(n, v, b) =>
+      [
+          kf(Tag.expr_var_decl()),
+          ("name", JStr(n)),
+          ("value", enc_expr(v)),
+          ("body", enc_expr(b)),
+        ]
+    EAssign(n, v) =>
+      [kf(Tag.expr_assign()), ("name", JStr(n)), ("value", enc_expr(v))]
+    EIndexAssign(b, i, v) =>
+      [
+          kf(Tag.expr_index_assign()),
+          ("expr", enc_expr(b)),
+          ("index", enc_expr(i)),
+          ("value", enc_expr(v)),
+        ]
+    EThrow(n, args) =>
+      flatten([
+          [kf(Tag.expr_throw()), ("name", JStr(n))],
+          omit_list("args", map(enc_expr, args)),
+        ])
+    ETryCatch(b, arms) =>
+      [
+          kf(Tag.expr_try_catch()),
+          ("body", enc_expr(b)),
+          arrf("arms", map(enc_catch, arms)),
+        ]
+    EFor(bnd, seq, quals, b) =>
+      flatten([
+          [kf(Tag.expr_for()), ("binder", JStr(bnd)), ("seq", enc_expr(seq))],
+          omit_list("quals", map(enc_qual, quals)),
+          [("body", enc_expr(b))],
+        ])
+    EWhile(c, b) =>
+      [kf(Tag.expr_while()), ("cond", enc_expr(c)), ("body", enc_expr(b))]
+    ELoop(b) => [kf(Tag.expr_loop()), ("body", enc_expr(b))]
+    EBreak => [kf(Tag.expr_break())]
+    EContinue => [kf(Tag.expr_continue())]
+    EReturn(v) => [kf(Tag.expr_return()), ("value", enc_expr(v))]
+    EComp(h, bnd, seq, quals) =>
+      flatten([
+          [
+              kf(Tag.expr_comprehension()),
+              ("head", enc_expr(h)),
+              ("binder", JStr(bnd)),
+              ("seq", enc_expr(seq)),
+            ],
+          omit_list("quals", map(enc_qual, quals)),
+        ])
+    EDefault(b, f) =>
+      [kf(Tag.expr_default()), ("expr", enc_expr(b)), ("fallback", enc_expr(f))]
+    ECons(h, t) =>
+      [kf(Tag.expr_cons()), ("head", enc_expr(h)), ("tail", enc_expr(t))]
+    EPathJoin(a, b) =>
+      [kf(Tag.expr_path_join()), ("base", enc_expr(a)), ("rest", enc_expr(b))]
+    ETransact(b, f) =>
+      [
+          kf(Tag.expr_transact()),
+          ("body", enc_expr(b)),
+          ("fallback", enc_expr(f)),
+        ]
+    EProbe(n, b) =>
+      [kf(Tag.expr_probe()), ("name", JStr(n)), ("body", enc_expr(b))]
+    EReflect(d, n) =>
+      [kf(Tag.expr_reflect()), ("decl", JStr(d)), ("name", JStr(n))]
+    EOptChain(b, n) =>
+      [kf(Tag.expr_opt_chain()), ("expr", enc_expr(b)), ("name", JStr(n))]
+    ERange(prefix, e) =>
+      [
+          kf(Tag.expr_range()),
+          arrf("prefix", map(enc_expr, prefix)),
+          ("end", enc_expr(e)),
+        ]
+    ECompose(dir, l, r) =>
+      [
+          kf(Tag.expr_compose()),
+          ("dir", JStr(dir)),
+          ("lhs", enc_expr(l)),
+          ("rhs", enc_expr(r)),
+        ]
+    EReadPath(b, steps) =>
+      [
+          kf(Tag.expr_read_path()),
+          ("base", enc_expr(b)),
+          arrf("path", map(enc_pstep, steps)),
+        ]
+
+fn enc_arm(a : Arm) : Json = sp_expr_arm(a)
+
+fn sp_expr_arm(a : Arm) : Json =
+  node_obj(flatten([
+      [("pat", enc_pat(a.pat))],
+      opt_field("guard", a.guard, enc_expr),
+      [("body", enc_expr(a.body))],
+    ]))
+
+fn enc_harm(a : HandlerArm) : Json =
+  match a of
+    HReturn(b, body) =>
+      node_obj([
+          kf(Tag.harm_return()),
+          ("binder", JStr(b)),
+          ("body", enc_expr(body)),
+        ])
+    HOp(op, ps, rk, body) =>
+      node_obj([
+          kf(Tag.harm_op()),
+          ("op", JStr(op)),
+          arrf("params", map(JStr, ps)),
+          ("resume", JStr(rk)),
+          ("body", enc_expr(body)),
+        ])
+    HOnce(op, ps, body) =>
+      node_obj([
+          kf(Tag.harm_once()),
+          ("op", JStr(op)),
+          arrf("params", map(JStr, ps)),
+          ("body", enc_expr(body)),
+        ])
+    HVal(n, body) =>
+      node_obj([
+          kf(Tag.harm_val()),
+          ("name", JStr(n)),
+          ("body", enc_expr(body)),
+        ])
+    HNever(op, ps, body) =>
+      node_obj([
+          kf(Tag.harm_never()),
+          ("op", JStr(op)),
+          arrf("params", map(JStr, ps)),
+          ("body", enc_expr(body)),
+        ])
+    HFinally(body) =>
+      node_obj([kf(Tag.harm_finally()), ("body", enc_expr(body))])
+
+fn enc_catch(a : CatchArm) : Json =
+  node_obj(flatten([
+      [("name", JStr(a.name))],
+      omit_strs("binders", a.binders),
+      [("body", enc_expr(a.body)), ("span", span_json(a.span))],
+    ]))
+
+fn enc_qual(q : Qual) : Json =
+  match q of
+    QGuard(e) => node_obj([kf(Tag.qual_guard()), ("expr", enc_expr(e))])
+    QBind(n, e) =>
+      node_obj([kf(Tag.qual_bind()), ("name", JStr(n)), ("value", enc_expr(e))])
+
+fn enc_pstep(s : PathStep) : Json =
+  match s of
+    PSField(n) => node_obj([kf(Tag.pstep_field()), ("name", JStr(n))])
+    PSEach => node_obj([kf(Tag.pstep_each())])
+    PSCase(n) => node_obj([kf(Tag.pstep_case()), ("name", JStr(n))])
+    PSIndex(e) => node_obj([kf(Tag.pstep_index()), ("expr", enc_expr(e))])
+    PSWhere(e) => node_obj([kf(Tag.pstep_where()), ("expr", enc_expr(e))])
+
+fn enc_pop(o : PathOp) : Json =
+  match o of
+    POSet(e) => node_obj([kf(Tag.pop_set()), ("expr", enc_expr(e))])
+    POModify(e) => node_obj([kf(Tag.pop_modify()), ("expr", enc_expr(e))])
+
+fn enc_pupdate(u : PathUpdate) : Json =
+  node_obj([arrf("path", map(enc_pstep, u.path)), ("op", enc_pop(u.op))])
+
+fn enc_pat(p : Sp(Pat)) : Json = sp_obj(enc_pat_node(p.node), p.span, p.synth)
+
+fn enc_pfield(f : PatField) : Json =
+  node_obj([("name", JStr(f.name)), ("pat", enc_pat(f.pat))])
+
+fn enc_pat_node(p : Pat) : List((String, Json)) =
+  match p of
+    PWild => [kf(Tag.pat_wild())]
+    PVar(n) => [kf(Tag.pat_var()), ("name", JStr(n))]
+    PInt(v, suf) =>
+      append([kf(Tag.pat_int()), ("value", JStr(v))], suffix_frag(suf))
+    PFloat(v) => [kf(Tag.pat_float()), ("value", JStr(v))]
+    PChar(v) => [kf(Tag.pat_char()), ("value", JStr(v))]
+    PBool(b) => [kf(Tag.pat_bool()), ("value", JBool(b))]
+    PCtor(n, args) =>
+      flatten([
+          [kf(Tag.pat_ctor()), ("name", JStr(n))],
+          omit_list("args", map(enc_pat, args)),
+        ])
+    PTuple(items) => [kf(Tag.pat_tuple()), arrf("items", map(enc_pat, items))]
+    PRecord(n, fs, rest) =>
+      flatten([
+          [kf(Tag.pat_record()), ("name", JStr(n))],
+          omit_list("fields", map(enc_pfield, fs)),
+          flag_field("rest", rest),
+        ])
+    POr(alts) => [kf(Tag.pat_or()), arrf("alts", map(enc_pat, alts))]
+
+fn enc_ctor(c : Ctor) : Json =
+  match c.shape of
+    CPositional(args) =>
+      node_obj(flatten([
+          [("name", JStr(c.name))],
+          omit_list("args", map(enc_ty, args)),
+          [("span", span_json(c.span))],
+        ]))
+    CRecord(fs) =>
+      node_obj([
+          ("name", JStr(c.name)),
+          arrf("fields", map(enc_cfield, fs)),
+          ("span", span_json(c.span)),
+        ])
+
+fn enc_deriving(d : Deriving) : Json =
+  node_obj([("name", JStr(d.name)), ("span", span_json(d.span))])
+
+fn enc_method(m : Method) : Json =
+  node_obj([
+      ("name", JStr(m.name)),
+      ("span", span_json(m.span)),
+      ("ty", enc_ty(m.ty)),
+    ])
+
+fn enc_effop(o : EffOp) : Json =
+  node_obj(flatten([
+      [("name", JStr(o.name))],
+      omit_list("params", map(enc_ty, o.params)),
+      [("ret", enc_ty(o.ret)), ("span", span_json(o.span))],
+      opt_str_field("grade", o.grade),
+    ]))
+
+fn enc_rungfield(f : RungField) : Json =
+  node_obj(flatten([
+      [("name", JStr(f.name)), ("ty", enc_ty(f.ty))],
+      opt_field("default", f.dflt, enc_expr),
+    ]))
+
+fn enc_rung(r : Rung) : Json =
+  node_obj(flatten([
+      [("name", JStr(r.name))],
+      opt_str_field("base", r.base),
+      omit_list("fields", map(enc_rungfield, r.fields)),
+      opt_str_field("frozen", r.frozen),
+      [("span", span_json(r.span))],
+    ]))
+
+fn enc_converter(c : Converter) : Json =
+  node_obj(flatten([
+      [
+          ("dir", JStr(c.dir)),
+          ("from", JStr(c.from)),
+          ("to", JStr(c.to)),
+          ("base", enc_expr(c.base)),
+        ],
+      omit_list("overrides", map(enc_named, c.overrides)),
+      omit_strs("drop_loss", c.drop_loss),
+      [("span", span_json(c.span))],
+    ]))
+
+fn enc_mdir(d : MigrationDir) : Json =
+  match d of
+    DAuto => JStr(Tag.migration_auto())
+    DExpr(e) => enc_expr(e)
+
+fn enc_mroute(r : MigrationRoute) : Json =
+  match r of
+    MAuto => JStr(Tag.migration_auto())
+    MVersion(up, down) =>
+      node_obj([("upgrade", enc_mdir(up)), ("downgrade", enc_mdir(down))])
+
+fn enc_migration(m : Migration) : Json =
+  node_obj([
+      ("from", JStr(m.from)),
+      ("route", enc_mroute(m.route)),
+      ("span", span_json(m.span)),
+      ("to", JStr(m.to)),
+    ])
+
+-- The declaration fields shared by top-level fns/consts/logic-fns and by
+-- instance methods; the caller adds visibility and deprecation.
+fn enc_decl(d : Decl, kind : String) : List((String, Json)) =
+  flatten([
+      [kf(kind), ("name", JStr(d.name))],
+      omit_list("params", map(enc_param, d.params)),
+      opt_field("ret", d.ret, enc_ty),
+      opt_field("effects", d.eff, enc_row),
+      omit_list("constraints", map(enc_constraint, d.constraints)),
+      [("body", enc_expr(d.body))],
+      omit_list("wheres", map(enc_named, d.wheres)),
+      omit_list("requires", map(enc_expr, d.reqs)),
+      omit_list("ensures", map(enc_ensure, d.enss)),
+      opt_field("decreases", d.measure, enc_expr),
+      flag_field("test", d.is_test),
+      opt_str_field("total", d.totality),
+      opt_str_field("fip", d.fip_word),
+      flag_field("replayable", d.is_replayable),
+      flag_field("no_alloc", d.is_no_alloc),
+      flag_field("bounded_stack", d.is_bounded_stack),
+      flag_field("linear", d.is_linear),
+      [("span", span_json(d.span))],
+    ])
+
+fn enc_method_decl(d : Decl) : Json = node_obj(enc_decl(d, Tag.item_fn()))
+
+-- | Encode one top-level declaration.
+-- lint: allow(L0102)
+pub fn enc_item(it : Item) : Json =
+  match it of
+    IImport {
+      path = path,
+      mod_alias = ma,
+      names = names,
+      glob = glob,
+      reexport = reexport,
+      span = span,
+    } =>
+      node_obj(flatten([
+          [kf(Tag.item_import())],
+          opt_str_field("alias", ma),
+          opt_field("names", names, \(ns) -> JArr(map(JStr, ns))),
+          [arrf("path", map(JStr, path))],
+          flag_field("glob", glob),
+          flag_field("reexport", reexport),
+          [("span", span_json(span))],
+        ]))
+    IData {
+      nt = nt,
+      name = name,
+      params = params,
+      param_kinds = pks,
+      ctors = ctors,
+      derivs = derivs,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      node_obj(flatten([
+          [
+              kf(if nt then Tag.item_newtype() else Tag.item_data()),
+              ("name", JStr(name)),
+            ],
+          omit_strs("params", params),
+          omit_list("param_kinds", map(enc_kind, pks)),
+          omit_list("ctors", map(enc_ctor, ctors)),
+          omit_list("deriving", map(enc_deriving, derivs)),
+          [("span", span_json(span))],
+          vis_frag(vis),
+          dep_frag(dep),
+        ]))
+    IEffect {
+      name = name,
+      params = params,
+      ops = ops,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      node_obj(flatten([
+          [kf(Tag.item_effect()), ("name", JStr(name))],
+          omit_strs("params", params),
+          omit_list("ops", map(enc_effop, ops)),
+          [("span", span_json(span))],
+          vis_frag(vis),
+          dep_frag(dep),
+        ]))
+    IError {
+      name = name,
+      arg_types = params,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      node_obj(flatten([
+          [kf(Tag.item_error()), ("name", JStr(name))],
+          omit_list("params", map(enc_ty, params)),
+          [("span", span_json(span))],
+          vis_frag(vis),
+          dep_frag(dep),
+        ]))
+    IEffAlias {
+      name = name,
+      labels = labels,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      node_obj(flatten([
+          [kf(Tag.item_effect_alias()), ("name", JStr(name))],
+          omit_list("labels", map(enc_efflabel, labels)),
+          [("span", span_json(span))],
+          vis_frag(vis),
+          dep_frag(dep),
+        ]))
+    ISynonym {
+      name = name,
+      params = params,
+      ty = ty,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      node_obj(flatten([
+          [kf(Tag.item_type_synonym()), ("name", JStr(name))],
+          omit_strs("params", params),
+          [("ty", enc_ty(ty)), ("span", span_json(span))],
+          vis_frag(vis),
+          dep_frag(dep),
+        ]))
+    IClass {
+      name = name,
+      param = param,
+      supers = supers,
+      methods = methods,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      node_obj(flatten([
+          [kf(Tag.item_class()), ("name", JStr(name)), ("param", JStr(param))],
+          omit_strs("supers", supers),
+          omit_list("methods", map(enc_method, methods)),
+          [("span", span_json(span))],
+          vis_frag(vis),
+          dep_frag(dep),
+        ]))
+    IInstance {
+      name = name,
+      cls = cls,
+      head = head,
+      context = context,
+      decls = methods,
+      span = span,
+    } =>
+      node_obj(flatten([
+          [
+              kf(Tag.item_instance()),
+              ("name", JStr(name)),
+              ("class", JStr(cls)),
+              ("head", enc_ty(head)),
+            ],
+          omit_list("context", map(enc_constraint, context)),
+          omit_list("methods", map(enc_method_decl, methods)),
+          [("span", span_json(span))],
+        ]))
+    ICanonical { cls = cls, head = head, name = name, span = span } =>
+      node_obj([
+          kf(Tag.item_canonical()),
+          ("class", JStr(cls)),
+          ("head", enc_ty(head)),
+          ("name", JStr(name)),
+          ("span", span_json(span)),
+        ])
+    IPattern {
+      name = name,
+      params = params,
+      forty = forty,
+      viewfn = viewfn,
+      makefn = makefn,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      node_obj(flatten([
+          [kf(Tag.item_pattern()), ("name", JStr(name))],
+          omit_strs("params", params),
+          [("for", JStr(forty)), ("view", enc_expr(viewfn))],
+          opt_field("make", makefn, enc_expr),
+          [("span", span_json(span))],
+          vis_frag(vis),
+          dep_frag(dep),
+        ]))
+    IStable {
+      name = name,
+      rungs = rungs,
+      converters = converters,
+      migrations = migrations,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      node_obj(flatten([
+          [kf(Tag.item_stable()), ("name", JStr(name))],
+          omit_list("rungs", map(enc_rung, rungs)),
+          omit_list("converters", map(enc_converter, converters)),
+          omit_list("migrations", map(enc_migration, migrations)),
+          [("span", span_json(span))],
+          vis_frag(vis),
+          dep_frag(dep),
+        ]))
+    IDecl { decl = decl, declkind = declkind, vis = vis, dep = dep } =>
+      node_obj(flatten([
+          enc_decl(decl, declkind),
+          vis_frag(vis),
+          dep_frag(dep),
+        ]))

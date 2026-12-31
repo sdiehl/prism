@@ -1,9 +1,4 @@
--- | Semantic checks behind the generated structural type parser.
---
--- This module deliberately knows nothing about Type grammar control flow.
--- GeneratedType calls the one public hook only after consuming a complete
--- usage row, keeping diagnostics typed without threading parser callbacks
--- through recursive productions.
+-- | Usage and shape checks shared by the cursor parser and Refract.
 
 import Data.List (..)
 import Syntax.Ast (..)
@@ -28,9 +23,13 @@ pub fn validate_usage(
           ),
       )
   else
-    match validate_usage_facts(facts, Nil) of
+    match usage_facts(facts) of
       Ok(validated) => PTook(TyUsage(base, validated), c)
       Err(msg) => PFault(refuse(span, msg))
+
+-- | Validate a closed usage row and put its facts in canonical order.
+pub fn usage_facts(facts : List(String)) : Result(List(String), String) =
+  validate_usage_facts(facts, Nil)
 
 fn validate_usage_facts(
   facts : List(String),
@@ -116,12 +115,16 @@ fn insert_usage_fact(fact : String, facts : List(String)) : List(String) =
 
 -- | Shape labels are unique, independently of their dimensions.
 pub fn validate_shape(start : Cursor, row : Row, end_pos : Cursor) : Parsed(Ty) =
-  match duplicate_axis(row.labels, []) of
+  match repeated_axis(row.labels) of
     None => PTook(TyShape(row), end_pos)
     Some(name) =>
       PFault(
           refuse(cursor_since(start, end_pos), "duplicate shape axis `{name}`"),
         )
+
+-- | Find the first axis whose name has already occurred in the shape.
+pub fn repeated_axis(axes : List(EffLabel)) : Option(String) =
+  duplicate_axis(axes, [])
 
 fn duplicate_axis(axes : List(EffLabel), seen : List(String)) : Option(String) =
   match axes of

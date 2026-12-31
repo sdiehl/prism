@@ -16,7 +16,6 @@
 -- [Project.Dependency { name = "llvm", source = Project.Local { path = "../llvm" } }]
 -- ```
 
-import Data.Foldable (elem)
 import Data.List (sort_by)
 import Data.String (trim)
 import Project (..)

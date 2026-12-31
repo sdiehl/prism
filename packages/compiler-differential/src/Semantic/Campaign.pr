@@ -1,0 +1,122 @@
+-- | Shrink typed families, recomputing the independent observation for
+-- every proposal. A rejection cannot replace a wrong answer.
+import Shapes.Model as Shapes
+import Data.Maybe (map_option)
+import Shapes.Render as Render
+import Semantic.Handlers as Handlers
+import Semantic.Ownership as Ownership
+import Semantic.Oracle (relation, check_output, report)
+import Compare (Tools)
+import Suite (inconclusive_exit, save_failure)
+import Quickcheck (gen_map, shrink_path)
+import Test.Differential (Different, Inconclusive, Agree)
+import Test.Generator (campaign, Stopped, Complete)
+import Test.Reduce (Strategy, reduce_case_by)
+import Test.Replay (Receipt, replay_reduction)
+
+let depth = 3
+
+let limit = 24
+
+type Sample
+  = Datatype(Shapes.Family)
+  | Handler(Handlers.Program)
+  | Heap(Ownership.Program)
+
+fn source(x : Sample) =
+  match x of
+    Datatype(f) => Render.source(f)
+    Handler(p) => Handlers.source(p)
+    Heap(p) => Ownership.source(p)
+
+fn expected(x : Sample) =
+  match x of
+    Datatype(f) => Shapes.expected(f)
+    Handler(p) => Handlers.expected(p)
+    Heap(p) => Ownership.expected(p)
+
+fn smaller(x : Sample, i : Int) =
+  match x of
+    Datatype(f) => map_option(Datatype, Shapes.smaller(f, i))
+    Handler(p) => map_option(Handler, Handlers.smaller(p, i))
+    Heap(p) => map_option(Heap, Ownership.smaller(p, i))
+
+fn minimum(x : Sample) =
+  match x of
+    Datatype(_) => None
+    Handler(_) => Some(0)
+    Heap(p) => Some(Ownership.minimum(p))
+
+fn trial(t, f : Sample) = check_output(t, source(f), expected(f), minimum(f))
+
+fn key(f) = blake3(source(f))
+
+fn size(f) = byte_len(source(f))
+
+fn blocked(message) =
+  eprintln(message)
+  exit(inconclusive_exit)
+
+fn retain(t : Tools, f, reason) =
+  if t.corpus /= "" then
+    match (save_failure(
+          t.corpus,
+          relation(expected(f), minimum(f)),
+          reason,
+          source(f),
+        )) of
+      Err(e) => blocked(e)
+      Ok((id, fresh)) => eprintln("case {id} new={fresh}")
+
+fn minimize(t, f, reason : String) =
+  eprintln("different {reason}")
+  retain(t, f, reason)
+  let test_case = \(x) -> trial(t, x)
+  let result = reduce_case_by(
+      f,
+      reason,
+      limit,
+      Strategy { key = key, size = size, child = smaller },
+      test_case,
+    )
+  let receipt = Receipt {
+    original = key(f),
+    reduced = key(result.value),
+    reason = reason,
+    path = result.path
+  }
+  match replay_reduction(receipt, f, key, smaller, test_case) of
+    Err(e) => blocked(e)
+    Ok(reduced) =>
+      eprintln(
+          "input {receipt.original} reduced {receipt.reduced} path {shrink_path(receipt.path)}",
+        )
+      eprintln(
+          "bytes {size(f)} -> {size(reduced)}, attempts {result.attempts}, probes {result.probes}, inconclusive {result.unknown}, exhausted {result.exhausted}",
+        )
+      retain(t, reduced, reason)
+      report(t, source(reduced), expected(reduced), minimum(reduced))
+      print(source(reduced))
+      exit(1)
+
+-- | Exercise a reproducible sequence of typed datatype families.
+pub fn run_shapes(t, count, seed) =
+  run_samples(t, count, seed, gen_map(Datatype, Shapes.families()), "datatype")
+
+-- | Qualify direct, stored and multishot continuations.
+pub fn run_handlers(t, count, seed) =
+  run_samples(t, count, seed, gen_map(Handler, Handlers.programs()), "handler")
+
+-- | Qualify aliases and demand reuse of an unshared chain.
+pub fn run_ownership(t, count, seed) =
+  run_samples(t, count, seed, gen_map(Heap, Ownership.programs()), "ownership")
+
+fn run_samples(t, count, seed, samples, name : String) =
+  match (campaign(samples, to_u64(seed), depth, count, \(f) -> trial(t, f))) of
+    Complete(n) => eprintln("agree {n} {name} families")
+    Stopped(at, _, f, verdict) =>
+      eprintln("seed {show(at)}")
+      match verdict of
+        Different(reason) => minimize(t, f, reason)
+        Inconclusive(s) => blocked(s)
+        Agree => blocked("unexpected campaign stop")

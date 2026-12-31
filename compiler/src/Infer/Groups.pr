@@ -15,6 +15,7 @@ import Reports.Problem (Site, owner_of, located)
 import Syntax.Source (Span)
 import Control.Fresh (Fresh)
 import Data.Blake3 (digest_hex, hash_text)
+import Data.Set (set_member)
 import Data.Map (map_member, map_lookup, map_insert)
 import Data.Maybe (unwrap_or)
 import Data.Foldable (length, all, any)
@@ -29,7 +30,8 @@ import Infer.Instance (Inferred, published_entry)
 import Infer.Declaration (
   stacked, interface_packet, infer_group_nodes, SourceDecl
 )
-import Infer.Module (diagnostic, goal_site, failure_status, scheme_line)
+import Infer.Module.Diagnostics (diagnostic, failure_status, scheme_line)
+import Infer.Module.Methods (goal_site)
 import Infer.ProjectTypes (Component, Kept, Observed, Run)
 import Infer.Reporting (in_module)
 import Infer.Certificates (Resources, check_claims)
@@ -239,6 +241,7 @@ fn group_trial(inputs : List(SourceDecl), candidates) =
 -- | Shared inputs for checking recursive components.
 pub type GroupContext = GroupContext {
   claims: Resources,
+  declared_effects: Map(String, Unit),
   index: Map(String, SourceDecl),
   mode: ReportMode,
   known: Map(String, Inferred),
@@ -336,6 +339,10 @@ pub fn check_group(
       { run | statuses = append(failures, run.statuses) }
     Err(err) => group_failure(run, inputs, context, err)
     Ok(done) =>
+      let _entries = map(
+          \(pair) -> check_entry(fst(pair), snd(snd(pair)), context),
+          zip(inputs, done),
+        )
       check_claims(context.claims, inputs)
       -- A saved inference result came from a successful build. Coverage
       -- depends on the same body, node types and constructor layouts, all
@@ -370,6 +377,41 @@ pub fn check_group(
           done,
         )
       record_group(next, mode, inputs, done)
+
+-- Host capabilities are discharged by the installed driver. A user
+-- operation reaching the entry point has no such handler.
+fn check_entry(
+  input : SourceDecl,
+  info : Inferred,
+  context : GroupContext
+) : Unit ! {Refusal} =
+  match (input.display, info.scheme.body) of
+    (Some(name), VThunk(CFun([], CRet(_, row)))) if name == "main" =>
+      let allowed = [
+          "IO",
+          "Fail",
+          "Exn",
+          "Console",
+          "Output",
+          "FileSystem",
+          "Random",
+          "Entropy",
+          "Env",
+        ]
+      match (filter(
+            \(l : Label) -> set_member(l.name, context.declared_effects) || not(any(\(n) -> n == l.name, allowed)),
+            row.labels,
+          )) of
+        [] => ()
+        l :: _ =>
+          report_problem(
+              input,
+              input.decl.body.span,
+              context.index,
+              "E5004",
+              "unhandled effect {l.name} in main",
+            )
+    _ => ()
 
 fn record_group(next : Run, mode, inputs, done) =
   if elaborates(mode) || mode == DocCheck then

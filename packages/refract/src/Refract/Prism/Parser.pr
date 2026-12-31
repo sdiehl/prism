@@ -93,7 +93,7 @@ type LrSem
   | LrSem26(HandlerArm)
   | LrSem27(CatchArm)
   | LrSem28(List(List(PathStep)))
-  | LrSem29(ItemOf)
+  | LrSem29((Option(String), Option(String)) -> Item)
   | LrSem30((Bool) -> Item)
   | LrSem31(List(Ty))
   | LrSem32(List(CField))
@@ -572,15 +572,16 @@ fn lr_act_78(
   dot_call(e, m, trailing(or_none(args), ps, b, l), l, r)
 
 -- Named/0
-fn lr_act_79(i : ItemOf) : (Option(String)) -> Item =
+fn lr_act_79(i : (Option(String), Option(String)) -> Item) : (Option(String)) -> Item =
   \(dep) -> i(Some("opaque"), dep)
 
 -- Named/1
-fn lr_act_80(i : ItemOf) : (Option(String)) -> Item =
+fn lr_act_80(i : (Option(String), Option(String)) -> Item) : (Option(String)) -> Item =
   \(dep) -> i(Some("pub"), dep)
 
 -- Named/2
-fn lr_act_81(i : ItemOf) : (Option(String)) -> Item = \(dep) -> i(None, dep)
+fn lr_act_81(i : (Option(String), Option(String)) -> Item) : (Option(String)) -> Item =
+  \(dep) -> i(None, dep)
 
 -- Plain/0
 fn lr_act_82(i : (Bool) -> Item) : Item = i(false)
@@ -894,7 +895,7 @@ fn lr_act_141(
   cs : List(Ctor),
   ds : Option(List(Deriving)),
   r : Int
-) : ItemOf =
+) : (Option(String), Option(String)) -> Item =
   data(false, name, or_none(ps), cs, or_none(ds), extent(l, r))
 
 -- DataItem/1
@@ -906,7 +907,7 @@ fn lr_act_142(
   cs : List(Ctor),
   ds : Option(List(Deriving)),
   r : Int
-) : ItemOf =
+) : (Option(String), Option(String)) -> Item =
   data(false, name, or_none(ps), c :: cs, or_none(ds), extent(l, r))
 
 -- DataItem/2
@@ -917,15 +918,15 @@ fn lr_act_143(
   c : Ctor,
   ds : Option(List(Deriving)),
   r : Int
-) : Result(ItemOf, Diagnostic) =
+) : Result((Option(String), Option(String)) -> Item, Diagnostic) =
   newtype_data(name, or_none(ps), c, or_none(ds), extent(l, r))
 
 -- NamedItem/8
-fn lr_act_144(d : Decl) : ItemOf =
+fn lr_act_144(d : Decl) : (Option(String), Option(String)) -> Item =
   \(vis, dep) -> IDecl { decl = d, declkind = "fn", vis = vis, dep = dep }
 
 -- NamedItem/9
-fn lr_act_145(d : Decl) : ItemOf =
+fn lr_act_145(d : Decl) : (Option(String), Option(String)) -> Item =
   \(vis, dep) -> IDecl { decl = d, declkind = "logic-fn", vis = vis, dep = dep }
 
 -- Import/0
@@ -1143,11 +1144,12 @@ fn lr_act_202(
   ps : Option(List(String)),
   ops : List(EffOp),
   r : Int
-) : ItemOf =
+) : (Option(String), Option(String)) -> Item =
   \(vis, dep) -> IEffect { name = name, params = or_none(ps), ops = ops, span = extent(l, r), vis = vis, dep = dep }
 
 -- Effect/1
-fn lr_act_203(i : ItemOf) : ItemOf = i
+fn lr_act_203(i : (Option(String), Option(String)) -> Item) : (Option(String), Option(String)) -> Item =
+  i
 
 -- ErrorItem/0
 fn lr_act_204(
@@ -1155,11 +1157,16 @@ fn lr_act_204(
   name : String,
   args : Option(List(Ty)),
   r : Int
-) : ItemOf =
+) : (Option(String), Option(String)) -> Item =
   \(vis, dep) -> IError { name = name, arg_types = or_none(args), span = extent(l, r), vis = vis, dep = dep }
 
 -- Alias/0
-fn lr_act_205(l : Int, name : String, ls : List(EffLabel), r : Int) : ItemOf =
+fn lr_act_205(
+  l : Int,
+  name : String,
+  ls : List(EffLabel),
+  r : Int
+) : (Option(String), Option(String)) -> Item =
   \(vis, dep) -> IEffAlias { name = name, labels = ls, span = extent(l, r), vis = vis, dep = dep }
 
 -- Alias/1
@@ -1169,7 +1176,7 @@ fn lr_act_206(
   ps : Option(List(String)),
   t : Ty,
   r : Int
-) : ItemOf =
+) : (Option(String), Option(String)) -> Item =
   \(vis, dep) -> ISynonym { name = name, params = or_none(ps), ty = t, span = extent(l, r), vis = vis, dep = dep }
 
 -- Class/0
@@ -1180,11 +1187,12 @@ fn lr_act_207(
   sup : Option(List(Constraint)),
   ms : Option(List(Method)),
   r : Int
-) : ItemOf =
+) : (Option(String), Option(String)) -> Item =
   \(vis, dep) -> IClass { name = name, param = p, supers = map(\(c) -> c.cls, or_none(sup)), methods = or_none(ms), span = extent(l, r), vis = vis, dep = dep }
 
 -- Class/1
-fn lr_act_208(i : ItemOf) : ItemOf = i
+fn lr_act_208(i : (Option(String), Option(String)) -> Item) : (Option(String), Option(String)) -> Item =
+  i
 
 -- Pattern/0
 fn lr_act_209(
@@ -1194,7 +1202,7 @@ fn lr_act_209(
   ty : String,
   cs : List(PatternClause),
   r : Int
-) : Result(ItemOf, Diagnostic) =
+) : Result((Option(String), Option(String)) -> Item, Diagnostic) =
   pattern_item(name, ps, ty, cs, extent(l, r))
 
 -- Stable/0
@@ -1203,7 +1211,7 @@ fn lr_act_210(
   name : String,
   es : List(StableEntry),
   r : Int
-) : Result(ItemOf, Diagnostic) =
+) : Result((Option(String), Option(String)) -> Item, Diagnostic) =
   stable_item(name, es, extent(l, r))
 
 -- Const/0
@@ -1213,7 +1221,7 @@ fn lr_act_211(
   ty : Option(Ty),
   body : Sp(Expr),
   r : Int
-) : ItemOf =
+) : (Option(String), Option(String)) -> Item =
   constant(name, ty, body, extent(l, r))
 
 -- Fn/0
@@ -1323,7 +1331,10 @@ fn lr_act_226(xs : List(EffOp), x : Option(EffOp)) : List(EffOp) =
   with_last(xs, x)
 
 -- BracedEffect/0
-fn lr_act_227(l : Int, r : Int) : Result(ItemOf, Diagnostic) =
+fn lr_act_227(
+  l : Int,
+  r : Int
+) : Result((Option(String), Option(String)) -> Item, Diagnostic) =
   braced_body("effect", "operation", extent(l, r))
 
 -- Lines<Method>/0
@@ -1335,7 +1346,10 @@ fn lr_act_229(c : Constraint, cs : List(Constraint)) : List(Constraint) =
   c :: cs
 
 -- BracedClass/0
-fn lr_act_230(l : Int, r : Int) : Result(ItemOf, Diagnostic) =
+fn lr_act_230(
+  l : Int,
+  r : Int
+) : Result((Option(String), Option(String)) -> Item, Diagnostic) =
   braced_body("class", "method", extent(l, r))
 
 -- PatClauses/0

@@ -1,5 +1,6 @@
 -- | Reject locally consistent forgeries against independent declarations.
 import Core (..)
+import Core.Verify (function_index, verify_against)
 import Data.Map (map_from_list)
 import Test (expect_equal)
 

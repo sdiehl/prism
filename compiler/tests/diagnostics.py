@@ -2,6 +2,7 @@
 import json
 import os
 import pty
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -116,6 +117,19 @@ def exercise(image, work):
     span = scope["primary"]
     assert scope["code"] == "E2000" and span["file"] == "./Leaf.pr", scope
     assert leaf.read_bytes()[span["start"]:span["end"]] == b"unknown_name"
+    # A public library body that cannot resolve has no exported scheme.
+    # The diagnostic must point at the body, not at its import.
+    library = shutil.copytree(Path(__file__).resolve().parents[2] / "lib", work / "lib")
+    bad = library / "std/Data/Bad.pr"
+    bad.write_bytes(leaf.read_bytes())
+    main.write_text("import Data.Bad (get_value)\nfn main() = get_value() + 1\n")
+    env["PRISM_LIB"] = str(library)
+    broken = failure("check")
+    at = broken["primary"]
+    assert broken["code"] == "E2000" and Path(at["file"]) == bad, broken
+    assert bad.read_bytes()[at["start"]:at["end"]] == b"unknown_name"
+    del env["PRISM_LIB"]
+    main.write_text("import Leaf (get_value)\nfn main() = get_value() + 1\n")
     # A parse error in an import must keep the imported source and byte range.
     leaf.write_text("-- λ\npub fn get_value() = )\n")
     syntax = failure("check")

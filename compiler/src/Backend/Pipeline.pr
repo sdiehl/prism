@@ -1,5 +1,6 @@
 -- | Shared by the standalone compiler and the capture replay driver.
-import Json (JObj, JBool, decode, json_error_message)
+import Json (JObj, JBool)
+import Lowered.Document (decode_document)
 import Lowered.Wire (lift_program)
 import Runtime.Layout (runtime_layout)
 import Common.Refusal (attempt)
@@ -13,11 +14,7 @@ import Backend.Link (release_flags, link_result)
 
 -- | Validate the lowered worker response before native ownership analysis.
 fn prepared_input(document) =
-  let parsed =
-    match decode(document) of
-      Ok(tree) => Ok(tree)
-      Err(e) => Err(json_error_message(e))
-  let lowered = parsed?
+  let lowered = decode_document(document)?
   let raw = attempt(\() -> lift_program(runtime_layout(), lowered))?
   match lowered of
     JObj(xs) =>

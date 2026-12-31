@@ -5,7 +5,7 @@ import Data.List (..)
 import Data.Foldable (all, any, elem)
 import Syntax.Ast (..)
 import Solve (..)
-import Frontend.Deriving (ctor_field_types)
+import Frontend.Deriving.Build (ctor_field_types)
 import Infer.Environment (ClassScope, class_items, Goal)
 import Infer.Instance (Evidence, OperatorUse, Used, Use, chosen_instances)
 

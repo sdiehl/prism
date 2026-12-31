@@ -3,10 +3,11 @@ import Lower.Verify (Checked, contents)
 import Lower.Drive (instruction_word, frame_word)
 import Lower.Terms (
   WordValue, WStack, Issue, WUnit, WLocal, WInt, WBool, WText, WLong, WUnsigned,
-  WTuple, WConstructor, WMobile, WLambda, IgnoreWord, BindWord, SplitWords,
-  MatchWords, Term, Give, SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide,
-  BranchOn, Arithmetic, NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp,
-  MakeCell, ReadCell, WriteCell, FailWith, Definition, ModuleBody
+  WTuple, WConstructor, WNullable, WMobile, WLambda, IgnoreWord, BindWord,
+  SplitWords, MatchWords, MatchNull, MatchPresent, Term, Give, SequenceTerm,
+  NamedCall, ForceWord, ApplyTerm, Decide, BranchOn, Arithmetic, NegInt,
+  NegLong, NegReal, MathOp, PortOp, RuntimeOp, MakeCell, ReadCell, WriteCell,
+  FailWith, Definition, ModuleBody
 )
 import Lowered (..)
 import Lowered.Collect (
@@ -29,11 +30,9 @@ fn pattern_of(cs, p) =
     IgnoreWord => DefaultArm
     BindWord(x) => VariableArm(x)
     SplitWords(xs) => Fields(None, map(Some, xs))
-    MatchWords(name, xs) =>
-      match xs of
-        [] if name == "Null" => Nullable(false, None)
-        [x] if name == "This" => Nullable(true, x)
-        _ => Fields(Some(tag_of(cs, name, length(xs))), xs)
+    MatchNull => Nullable(false, None)
+    MatchPresent(x) => Nullable(true, x)
+    MatchWords(name, xs) => Fields(Some(tag_of(cs, name, length(xs))), xs)
 
 fn word(
   cs : Map(String, (Int, Int)),
@@ -48,14 +47,12 @@ fn word(
     WText(s) => literal(s)
     WLong(n) | WUnsigned(n) => BoxedWord(n)
     WTuple(xs) => Product(0, None, operands(cs, xs))
+    WNullable(None) => Immediate(0)
+    WNullable(Some(x)) => word(cs, x)
     WConstructor(name, tag, xs, origin) =>
-      match xs of
-        [] if name == "Null" && tag == 0 => Immediate(0)
-        [x] if name == "This" && tag == 1 => word(cs, x)
-        _ =>
-          if tag /= tag_of(cs, name, length(xs)) then
-            reject("tag of {name}")
-          Product(tag, origin, operands(cs, xs))
+      if tag /= tag_of(cs, name, length(xs)) then
+        reject("tag of {name}")
+      Product(tag, origin, operands(cs, xs))
     WMobile(kinds, body) => lift_mobile(kinds, action(cs, body))
     WLambda(params, body) => lift_body(params, action(cs, body))
 

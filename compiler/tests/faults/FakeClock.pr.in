@@ -1,0 +1,4 @@
+effect Clock
+  read_ticks() : Int
+
+fn main() = println(read_ticks())

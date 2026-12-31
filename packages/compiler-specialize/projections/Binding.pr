@@ -1,0 +1,96 @@
+import Data.List (map, append)
+import Compiler.Dataflow (solve, Backward)
+import Data.Map (map_lookup_default, map_from_list)
+import Tree (..)
+
+-- Nodes depend on operands. A call also depends on the entry's result.
+-- Only input D is a dynamic parameter. Named guest calls and tests of
+-- runtime data are residual primitives. Recursion is never guessed static.
+fn graph(e, i) =
+  let k = tag(e)
+  let x = 3 * i
+  let y = x + 1
+  let z = x + 2
+  if k <= 2 then
+    [(i, [], k == 2)]
+  elif k == 8 then
+    (i, [x, y, z], false) :: append(graph(left(e), x), append(graph(hd(right(e)), y), graph(tl(right(e)), z)))
+  elif k == 5 || k == 6 || k == 10 || k == 22 || k == 23 || k == 24 then
+    let deps =
+      if k == 10 then
+        [x, 1]
+      else
+        [x]
+    (i, deps, k >= 22 || k == 10) :: graph(left(e), x)
+  elif k == 4 || k == 7 || k == 9 || k == 21 then
+    let deps =
+      if k == 9 then
+        [x, y, 1]
+      else
+        [x, y]
+    (i, deps, k == 21) :: append(graph(left(e), x), graph(right(e), y))
+  else
+    panic("unknown source form")
+
+fn descendant(key) =
+  if tag(key) == 5 || tag(key) == 6 then
+    tag(left(key)) == 1 || descendant(left(key))
+  else
+    false
+
+fn stage(e, i, facts, need) =
+  let k = tag(e)
+  let x = 3 * i
+  let y = x + 1
+  let z = x + 2
+  let late = map_lookup_default(i, true, facts)
+  let result =
+    if k <= 2 then
+      e
+    elif k == 8 then
+      let residual = map_lookup_default(x, true, facts)
+      node(
+          if residual then 15 else 8,
+          stage(left(e), x, facts, residual),
+          P(
+              stage(hd(right(e)), y, facts, late),
+              stage(tl(right(e)), z, facts, late),
+            ),
+        )
+    elif k == 9 then
+      if map_lookup_default(x, true, facts) then
+        panic("dynamic unfold key")
+      elif not(descendant(left(e))) then
+        panic("non-decreasing unfold key")
+      else
+        node(
+            9,
+            stage(left(e), x, facts, false),
+            stage(right(e), y, facts, true),
+          )
+    else
+      let opcode =
+        if late && k >= 4 && k <= 7 then
+          k + 7
+        else
+          k
+      let a = stage(left(e), x, facts, late)
+      let b =
+        if k == 4 || k == 7 || k == 21 then
+          stage(right(e), y, facts, late)
+        else
+          zero
+      node(opcode, a, b)
+  if need && not(late) then
+    node(3, result, zero)
+  else
+    result
+
+pub fn analyze(e, fuel) =
+  let rows = graph(e, 1)
+  let edges = map(\((i, deps, _)) -> (i, deps), rows)
+  let seeds = map_from_list(map(\((i, _, late)) -> (i, late), rows))
+  let Ok(flow) = solve(Backward, fuel, edges, seeds, \(_, v) -> v)
+  else
+    panic("analysis exhausted")
+  stage(e, 1, flow.before, true)

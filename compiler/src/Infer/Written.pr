@@ -1,6 +1,6 @@
 -- | Keep source-bearing errors which would otherwise be lost when a
 -- pattern, named argument or derivation expands into ordinary declarations.
-import Infer.Module (structural_class)
+import Infer.Module.Instances (structural_class)
 import Frontend.Deriving (written_class)
 import Reports.Problem (Problem, located)
 import Syntax.Ast (..)
@@ -22,6 +22,30 @@ fn named_arg(arg : Sp(Expr)) =
     EAssign(n, _) => [(n, arg.span)]
     _ => []
 
+fn argument_order(
+  args : List(Sp(Expr)),
+  free : List(String),
+  seen : List(String),
+  named : Bool
+) : List(Problem) =
+  match args of
+    [] => []
+    a :: rest =>
+      match a.node of
+        EAssign(n, _) =>
+          if elem(n, seen) then
+            bad("E6055", "argument {n} given twice", a.span)
+          elif not(elem(n, free)) then
+            bad("E6054", "unknown argument {n}", a.span)
+          else
+            argument_order(rest, free, Cons(n, seen), true)
+        _ if named =>
+          bad("E6056", "positional argument after named argument", a.span)
+        _ =>
+          match free of
+            [] => bad("E6057", "too many arguments", a.span)
+            n :: ps => argument_order(rest, ps, Cons(n, seen), false)
+
 fn argument_error(items, name, args, span) =
   let names = concat_map(named_arg, args)
   if is_nil(names) then
@@ -31,9 +55,9 @@ fn argument_error(items, name, args, span) =
       None => []
       Some(d) =>
         let params = map(\(p) -> p.name, d.params)
-        match find(\(pair) -> not(elem(fst(pair), params)), names) of
-          Some((n, at)) => bad("E6054", "unknown argument {n}", at)
-          None =>
+        match argument_order(args, params, [], false) of
+          issue :: rest => Cons(issue, rest)
+          [] =>
             let positional = length(args) - length(names)
             let supplied = append(take(positional, params), map(fst, names))
             match (find(

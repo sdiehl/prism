@@ -27,10 +27,25 @@ def main():
         root = Path(tmp)
         for code in [*codes, codes[0].lower(), codes[0][1:], "bogus", "E0000"]:
             a, b = [run([tool, "explain", code], root) for tool in tools]
-            check((a.returncode, a.stdout, a.stderr) == (b.returncode, b.stdout, b.stderr), code)
+            expected = a.stdout
+            if code == "E6052":
+                # The reference predates checking @local. Pin both additions.
+                expected = expected.replace(
+                    b"rather than ignored.\n",
+                    b"rather than ignored. `local` is checked on a parameter or the value of a "
+                    b"`let`, and is rejected anywhere else for the same reason.\n",
+                ).replace(b"or `noescape`.", b"`noescape`, or `local`.")
+            elif code == "E6061":
+                expected = expected.replace(
+                    b"scoped callback can lose its token\n\n",
+                    b"scoped value can outlive its scope\n\n"
+                    b"A value is scoped when a callback receives it at an `@ noescape` domain, "
+                    b"or when a parameter or `let` binds it at `@ noescape` or `@ local`. ",
+                )
+            check((a.returncode, expected, a.stderr) == (b.returncode, b.stdout, b.stderr), code)
             if code in codes:
                 check(a.returncode == 0 and a.stdout.startswith((code + ": ").encode()), code)
-        print(f"{len(codes)} pages, aliases and unknown codes agree")
+        print(f"{len(codes)} pages checked including @local, aliases and unknown codes")
         source = root / "Main.pr"
         raw = b"fn main()=println(42)\n"
         canon = b"fn main() = println(42)\n"

@@ -1,0 +1,443 @@
+import Data.Foldable (any, length)
+import Data.List (reverse)
+import Data.Maybe (is_some)
+import Data.String (..)
+import Syntax.Ast (..)
+import Syntax.Format.Context (Mode, Flat)
+import Syntax.Format.Ops (low_prec_operand)
+import Syntax.Format.Text (is_blank_byte, fits_at)
+import Syntax.Source (..)
+import Syntax.Walk (expr_any)
+
+-- | Extra columns a scrutinee or condition leaves for the keywords around it.
+pub let head_reserve : Int = 16
+
+-- | Columns a list item sits past its opener, and its closer past the line.
+pub let item_nest : Int = 4
+
+-- | Indentation of a closing delimiter relative to its group.
+pub let close_nest : Int = 2
+
+-- | Indentation of continued binary operations.
+pub let op_nest : Int = 2
+
+-- | An arm sits one level inside its `match`, and a body broken onto its own
+-- line one further; the qualifiers of a `for` sit as deep.
+pub let body_depth : Int = 2
+
+-- The longest record literal that may stay on one line.
+let max_inline_fields : Int = 4
+
+let path_whole : String = "whole@"
+
+let path_part : String = "part@"
+
+let path_focus : String = "focus@"
+
+-- Sequencing ------------------------------------------------------------------
+
+-- | Continue a printing attempt only if its input rendered.
+pub fn need(o : Option(a), k : (a) -> Option(b)) : Option(b) =
+  match o of
+    Some(x) => k(x)
+    None => None
+
+-- | Render every element or abandon the whole attempt.
+pub fn each_some(f : (a) -> Option(b), xs : List(a)) : Option(List(b)) =
+  match xs of
+    [] => Some([])
+    x :: rest =>
+      with y <- need(f(x))
+      with ys <- need(each_some(f, rest))
+      Some(Cons(y, ys))
+
+-- | Keep a candidate that fits at the starting column.
+pub fn fitting(o : Option(String), col : Int) : Option(String) =
+  match o of
+    Some(s) =>
+      if fits_at(col, s) then
+        o
+      else
+        None
+    None => None
+
+-- | Join rendered items with a comma and space.
+pub fn commas(parts : List(String)) : String = str_join(", ", parts)
+
+-- | First source byte of an expression.
+pub fn start_of(e : Sp(Expr)) : Int = span_of(e).lo
+
+-- | Exclusive end offset of an expression.
+pub fn end_of(e : Sp(Expr)) : Int = span_of(e).hi
+
+-- | Separate a final item from the preceding sequence.
+pub fn split_last(xs : List(a)) : Option((List(a), a)) =
+  match reverse(xs) of
+    [] => None
+    final :: init => Some((reverse(init), final))
+
+fn is_var(e : Sp(Expr), name : String) : Bool =
+  match node_of(e) of
+    EVar(v) => v == name
+    _ => false
+
+-- | Recover the source spelling of an integer suffix.
+pub fn suffix_word(s : Suffix) : String @ bounded_stack =
+  match s of
+    SufNone => ""
+    SufI64 => "i64"
+    SufU64 => "u64"
+
+fn skip_blank(s : String, i : Int) : Int =
+  if i < byte_len(s) && is_blank_byte(byte_at(s, i)) then
+    skip_blank(s, i + 1)
+  else
+    i
+
+-- | Skip leading blank bytes.
+pub fn trim_start(s : String) : String = str_slice(s, skip_blank(s, 0), byte_len(s))
+
+-- Break predicates ------------------------------------------------------------
+
+fn is_record_lit(e : Sp(Expr)) : Bool @ {bounded_stack, noalloc} =
+  match node_of(e) of
+    ERecord(_, _) => true
+    ERecordUpdate(_, _, _) => true
+    EPathUpdate(_, _) => true
+    _ => false
+
+fn is_nested_control(e : Sp(Expr)) : Bool @ {bounded_stack, noalloc} =
+  match node_of(e) of
+    EHandle(_, _, _) => true
+    ETryCatch(_, _) => true
+    _ => false
+
+fn step_traverses(s : PathStep) : Bool @ {bounded_stack, noalloc} =
+  match s of
+    PSField(_) => false
+    _ => true
+
+fn crowded(fields : List(NamedExpr)) : Bool =
+  length(fields) > max_inline_fields
+    || any(\(f) -> expr_any(is_record_lit, f.value), fields)
+
+-- | Whether a node must take its broken form even when it would fit on a line.
+pub fn wants_break(e : Sp(Expr)) : Bool =
+  match node_of(e) of
+    ERecord(_, fields) => crowded(fields)
+    ERecordUpdate(_, _, fields) => crowded(fields)
+    EPathUpdate(_, ups) =>
+      length(ups) > 1 && any(\(u) -> any(step_traverses, u.path), ups)
+    ETryCatch(body, arms) =>
+      expr_any(is_nested_control, body)
+        || any(\(a) -> expr_any(is_nested_control, a.body), arms)
+    _ => false
+
+-- | Whether the expression has a block form.
+pub fn is_block_form(e : Expr) : Bool @ {bounded_stack, noalloc} =
+  match e of
+    EMatch(_, _) => true
+    EIf(_, _, _) => true
+    EFor(_, _, _, _) => true
+    EWhile(_, _) => true
+    ELoop(_) => true
+    ETransact(_, _) => true
+    _ => false
+
+-- | Whether a nested control expression needs offside layout.
+pub fn offside_body(body : Sp(Expr)) : Bool = is_nested_control(body)
+
+-- Call shapes -----------------------------------------------------------------
+
+-- | Surface call syntax recovered from a lowered application.
+pub type Shape
+  = SPath(String)
+  | SRecv(Sp(Expr))
+  | SDot(String, Sp(Expr), List(Sp(Expr)))
+  | SInst(Sp(Expr), List(String), List(Sp(Expr)))
+  | SPlain(Sp(Expr), List(Sp(Expr)))
+
+-- | Recognize a call with a trailing handler or continuation.
+pub fn is_with_call(args : List(Sp(Expr))) : Bool =
+  match split_last(args) of
+    Some((_, final)) =>
+      match node_of(final) of
+        ELam(_, _) => is_synth(final)
+        _ => false
+    None => false
+
+-- | Recover a method name, receiver and arguments.
+pub fn dot_parts(
+  f : Sp(Expr),
+  args : List(Sp(Expr))
+) : Option((String, Sp(Expr), List(Sp(Expr)))) @ bounded_stack =
+  match node_of(f) of
+    EVar(name) =>
+      if is_synth(f) then
+        match args of
+          first :: rest => Some((name, first, rest))
+          [] => None
+      else
+        None
+    _ => None
+
+fn getter_fields(body : Sp(Expr), acc : List(String)) : Option(List(String)) =
+  match node_of(body) of
+    EField(base, f) => getter_fields(base, Cons(f, acc))
+    EVar(v) =>
+      if v == path_whole then
+        Some(acc)
+      else
+        None
+    _ => None
+
+-- The type a path literal is anchored at: empty for none.
+fn param_anchor(p : Param) : Option(String) @ bounded_stack =
+  match p.ty of
+    None => Some("")
+    Some(t) =>
+      match t of
+        TyCon(name, targs) =>
+          match targs of
+            [] => Some(name)
+            _ => None
+        _ => None
+
+fn step_field(s : PathStep) : Option(String) @ bounded_stack =
+  match s of
+    PSField(f) => Some(f)
+    _ => None
+
+fn written_fields(write : Sp(Expr)) : Option(List(String)) =
+  match node_of(write) of
+    EPathUpdate(base, ups) =>
+      match ups of
+        [u] =>
+          match u.op of
+            POSet(part) =>
+              if (is_var(base, path_whole) && is_var(part, path_part)) then
+                each_some(step_field, u.path)
+              else
+                None
+            POModify(_) => None
+        _ => None
+    _ => None
+
+-- The anchor both lambdas of a lens name, when they name the same one.
+fn lens_anchor(gp : Param, sw : Param) : Option(String) =
+  with anchor <- need(param_anchor(gp))
+  with other <- need(param_anchor(sw))
+  if other == anchor then
+    Some(anchor)
+  else
+    None
+
+fn lens_spelling(
+  anchor : String,
+  read : Sp(Expr),
+  write : Sp(Expr)
+) : Option(String) =
+  with fields <- need(getter_fields(read, []))
+  with written <- need(written_fields(write))
+  let path = str_join(".", fields)
+  if path == "" || str_join(".", written) /= path then
+    None
+  elif anchor == "" then
+    Some("#path {path}")
+  else
+    Some("#path {anchor}.{path}")
+
+fn lens_path(get : Sp(Expr), set : Sp(Expr)) : Option(String) =
+  match (node_of(get), node_of(set)) of
+    (ELam(gps, read), ELam(sps, write)) =>
+      match (gps, sps) of
+        ([gp], [sw, sp]) =>
+          let named = gp.name == path_whole
+            && sw.name == path_whole
+            && sp.name == path_part
+          if named && not(is_some(sp.ty)) then
+            with anchor <- need(lens_anchor(gp, sw))
+            lens_spelling(anchor, read, write)
+          else
+            None
+        _ => None
+    _ => None
+
+fn path_lit(f : Sp(Expr), args : List(Sp(Expr))) : Option(String) =
+  match args of
+    [get, set] =>
+      if is_var(f, "lens") then
+        lens_path(get, set)
+      else
+        None
+    _ => None
+
+-- | The single path update a `get().a.b := v` state statement was lowered to.
+pub fn state_assign_parts(
+  f : Sp(Expr),
+  args : List(Sp(Expr))
+) : Option(PathUpdate) =
+  match args of
+    [arg] =>
+      if is_var(f, "put") && is_synth(arg) then
+        match node_of(arg) of
+          EPathUpdate(base, ups) =>
+            match (node_of(base), ups) of
+              (ECall(g, gargs), [u]) =>
+                match gargs of
+                  [] =>
+                    if is_var(g, "get") then
+                      Some(u)
+                    else
+                      None
+                  _ => None
+              _ => None
+          _ => None
+      else
+        None
+    _ => None
+
+-- | Recognize a specific compiler marker.
+pub fn is_marker(f : Sp(Expr), name : String) : Bool =
+  match node_of(f) of
+    EMarker(m) => m == name
+    _ => false
+
+-- | Recover the written form of an application.
+pub fn call_shape(f : Sp(Expr), args : List(Sp(Expr))) : Shape =
+  match path_lit(f, args) of
+    Some(lit) => SPath(lit)
+    None =>
+      match (is_marker(f, "try"), args) of
+        (true, [recv]) => SRecv(recv)
+        _ =>
+          match dot_parts(f, args) of
+            Some((name, recv, rest)) => SDot(name, recv, rest)
+            None =>
+              match node_of(f) of
+                EInst(inner, names) => SInst(inner, names, args)
+                _ => SPlain(f, args)
+
+fn loose_operand(e : Expr) : Bool @ {bounded_stack, noalloc} =
+  match e of
+    EBin(_, _, _) => true
+    ENeg(_) => true
+    EHandle(_, _, _) => true
+    EAssign(_, _) => true
+    ECons(_, _) => true
+    EPathJoin(_, _) => true
+    _ => false
+
+-- | Whether a receiver needs parentheses before a dot.
+pub fn dot_recv_parens(e : Expr) : Bool = low_prec_operand(e) || loose_operand(e)
+
+fn is_field(e : Expr) : Bool @ {bounded_stack, noalloc} =
+  match e of
+    EField(_, _) => true
+    _ => false
+
+-- | Whether a callee needs parentheses before its argument list.
+pub fn callee_parens(e : Expr) : Bool = dot_recv_parens(e) || is_field(e)
+
+-- Compound assignment ---------------------------------------------------------
+
+fn compound_op(op : String) : Bool @ bounded_stack =
+  op == "+" || op == "-" || op == "*" || op == "%"
+
+-- | Recover an operator and operand when the read matches the write.
+pub fn as_compound(
+  v : Sp(Expr),
+  lhs_ok : (Expr) -> Bool
+) : Option((String, Sp(Expr))) =
+  if is_synth(v) then
+    match node_of(v) of
+      EBin(op, lhs, rhs) =>
+        if compound_op(op) && lhs_ok(node_of(lhs)) then
+          Some((op, rhs))
+        else
+          None
+      _ => None
+  else
+    None
+
+fn names_var(e : Expr, x : String) : Bool =
+  match e of
+    EVar(n) => n == x
+    _ => false
+
+-- | Recognize an index expression.
+pub fn is_index(e : Expr) : Bool @ {bounded_stack, noalloc} =
+  match e of
+    EIndex(_, _) => true
+    _ => false
+
+fn is_place(e : Expr) : Bool @ {bounded_stack, noalloc} =
+  match e of
+    EField(_, _) => true
+    EIndex(_, _) => true
+    _ => false
+
+-- | Recover a compound assignment to the named variable.
+pub fn as_compound_assign(x : String, v : Sp(Expr)) : Option((String, Sp(Expr))) =
+  as_compound(v, \(lhs) -> names_var(lhs, x))
+
+fn as_path_compound(v : Sp(Expr)) : Option((String, Sp(Expr))) =
+  if is_synth(v) then
+    match node_of(v) of
+      ELam(ps, body) =>
+        match ps of
+          [p] =>
+            if p.name == path_focus then
+              as_compound(body, \(lhs) -> names_var(lhs, path_focus))
+            else
+              None
+          _ => None
+      _ => None
+  else
+    None
+
+-- | Recover the path update written as an assignment.
+pub fn as_path_assign(x : String, v : Sp(Expr)) : Option(PathUpdate) =
+  if is_synth(v) then
+    match node_of(v) of
+      EPathUpdate(base, ups) =>
+        match ups of
+          [u] =>
+            if is_var(base, x) then
+              Some(u)
+            else
+              None
+          _ => None
+      _ => None
+  else
+    None
+
+-- | The operator and right-hand side of a path write in statement position.
+pub fn stmt_op_surface(op : PathOp) : Option((String, Sp(Expr))) =
+  match op of
+    POSet(e) =>
+      match as_compound(e, is_place) of
+        Some((sym, rhs)) => Some(("{sym}=", rhs))
+        None => Some((":=", e))
+    POModify(e) =>
+      match as_path_compound(e) of
+        Some((sym, rhs)) => Some(("{sym}=", rhs))
+        None => None
+
+-- | The operator and right-hand side of a path write inside a record update.
+pub fn path_op_surface(op : PathOp) : (String, Sp(Expr)) =
+  match op of
+    POSet(e) => ("=", e)
+    POModify(e) =>
+      match as_path_compound(e) of
+        Some((sym, rhs)) => ("{sym}=", rhs)
+        None => ("~", e)
+
+-- One line --------------------------------------------------------------------
+
+-- | Keep parenthesized children inside their delimiters.
+pub fn child_mode(paren : Bool, mode : Mode) : Mode @ bounded_stack =
+  if paren then
+    Flat
+  else
+    mode

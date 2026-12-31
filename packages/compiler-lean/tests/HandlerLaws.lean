@@ -38,6 +38,29 @@ theorem recover_law (x fallback : Int) : recover x fallback = finish (attempt x)
 theorem fail_skips_return (x fallback : Int) (neg : x < 0) : recover x fallback = fallback := by
   simp [recover, neg]
 
+/-- The read sees the temporary write. The return clause runs before the
+write clause regains control, at which point it restores the old state. -/
+theorem resume_before_restore (s n : Int) (h : s < n) :
+    scoped_write s n = (n, s) ∧ resume_trace s n = (12, 1234) := by
+  simp [scoped_write, resume_trace, h]
+
+/-- Without a write, only the read and return clause run. -/
+theorem read_without_write (s n : Int) (h : ¬ s < n) :
+    scoped_write s n = (s, s) ∧ resume_trace s n = (2, 23) := by
+  simp [scoped_write, resume_trace, h]
+
+/-- The returned value differs from the final cell exactly on the longer trace. -/
+theorem trace_detects_temporary_write (s n : Int) :
+    (scoped_write s n).1 ≠ (scoped_write s n).2 ↔ (resume_trace s n).2 = 1234 := by
+  by_cases h : s < n
+  · obtain ⟨state, events⟩ := resume_before_restore s n h
+    simp [state, events, (Int.ne_of_lt h).symm]
+  · obtain ⟨state, events⟩ := read_without_write s n h
+    simp [state, events]
+
+#print axioms resume_before_restore
+#print axioms read_without_write
+#print axioms trace_detects_temporary_write
 #print axioms write_read_law
 #print axioms recover_law
 #print axioms fail_skips_return

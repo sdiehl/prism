@@ -148,15 +148,17 @@ pub fn drop_while(p, xs) =
 
 -- | `(take(n, xs), drop(n, xs))`, sharing one traversal of the prefix.
 -- Time complexity: O(min(l, n)), where `l` is the list length.
-pub fn split_at(n, xs) =
+pub fn split_at(n, xs) = split_prefix(n, xs, [])
+
+-- Stop at the split and share the untouched tail. A fold would visit it.
+-- lint: allow(L0105)
+fn split_prefix(n, xs, acc) =
   if n <= 0 then
-    (Nil, xs)
+    (reverse(acc), xs)
   else
     match xs of
-      [] => (Nil, Nil)
-      x :: rest =>
-        match split_at(n - 1, rest) of
-          (prefix, suffix) => (Cons(x, prefix), suffix)
+      [] => (reverse(acc), [])
+      x :: rest => split_prefix(n - 1, rest, Cons(x, acc))
 
 -- | Apply `f` to every element, preserving order and length.
 -- Time complexity: O(n), excluding calls to `f`.
@@ -407,11 +409,13 @@ pub fn replicate(n : Int, x : a) : List(a) @ bounded_stack =
 -- ```output
 -- [0, 1, 2, 3, 4]
 -- ```
-pub fn range(lo : Int, hi : Int) : List(Int) =
+pub fn range(lo : Int, hi : Int) : List(Int) = range_acc(lo, hi, [])
+
+fn range_acc(lo, hi, acc) =
   if lo >= hi then
-    Nil
+    acc
   else
-    Cons(lo, range(lo + 1, hi))
+    range_acc(lo, hi - 1, Cons(hi - 1, acc))
 
 -- | The list `[f(0), f(1), ..., f(n-1)]`.
 -- Time complexity: O(n), excluding calls to `f`.

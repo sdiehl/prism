@@ -3,6 +3,7 @@
 -- Both loops use ordinary owned products so reuse needs no writable holes.
 import Control.Fresh (Fresh, fresh)
 import Core (..)
+import Core.Substitute (field_types)
 import Core.Wire (Verified, verified_entries, reverify)
 import Data.Foldable (elem, length)
 import Data.List (..)

@@ -1,5 +1,6 @@
 -- | Each mutation has a checked control in exactly the same lexical context.
 import Core (..)
+import Core.Verify (verify_function)
 import Control.Fresh (Fresh, run_fresh)
 import Data.List (foldl, map)
 import Data.Foldable (length)
@@ -53,6 +54,7 @@ fn request(name) =
       arity = 0,
       inputs = [],
       answer = TInt,
+      private_cell = false,
       grade = None
     }
   Request { op = op, types = [] }

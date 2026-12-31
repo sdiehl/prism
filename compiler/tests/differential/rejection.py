@@ -20,6 +20,12 @@ TABLE = Path(__file__).with_name("rejection.tsv")
 # source-only verdict for every previously accepted invalid declaration.
 CODES = TABLE.with_name("certificate-codes.tsv")
 CERTIFICATES = dict(line.split("\t") for line in CODES.read_text().splitlines()[1:])
+# v39 allowed an unhandled effect to escape main. Pin the stricter verdict
+# in both Core emission and the diagnostic audit.
+UNHANDLED = {
+    "tests/cases/errors_unhandled.pr": ("NotFound", 106, 126),
+    "tests/fixtures/language/finally/unhandled.pr": ("Quit", 175, 188),
+}
 DEADLINE_SECONDS = 120
 WORKERS = 4
 COLUMNS = ["entry", "kind", "detail"]
@@ -66,6 +72,12 @@ def missing_entry(entry, reason):
 def verdict(compiler, entry):
     rejected, said = run([compiler, "check", entry], dict(os.environ))
     refused, reason = run([FRONTEND, "core", "--lib", "lib", entry], {"PATH": str(RUST)})
+    if entry in UNHANDLED:
+        effect, _, _ = UNHANDLED[entry]
+        expected = f"{entry}: error[E5004]: unhandled effect {effect} in main"
+        if rejected or not refused or reason.splitlines()[:1] != [expected]:
+            raise RuntimeError(f"{entry}: expected v39 acceptance and {expected}, got {said} {reason}")
+        return entry, "unhandled", effect
     if entry in CERTIFICATES:
         code = CERTIFICATES[entry]
         failed, message = run([FRONTEND, "check", "--lib", "lib", entry], {"PATH": str(RUST)})
@@ -94,6 +106,9 @@ def main():
         rows = list(pool.map(lambda entry: verdict(compiler, entry), entries))
     if not entries:
         sys.exit("empty rejection corpus")
+    if {entry for entry, kind, _ in rows if kind == "unhandled"} != UNHANDLED.keys():
+        sys.exit("incomplete unhandled effect checks")
+    print(f"{len(UNHANDLED)} stricter unhandled effect checks")
     print(f"{sum(kind == 'library' for _, kind, _ in rows)} checked without an entry point")
     claims = {entry: code for entry, kind, code in rows if kind == "claim"}
     stale_codes = CERTIFICATES.keys() - set(entries)

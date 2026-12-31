@@ -2,6 +2,7 @@
 -- conventions. Recognize operation semantics by binder identity and the
 -- shape of the verified clauses, independent of effect and operation names.
 import Core (..)
+import Core.Substitute (request_result)
 import Core.Wire (Verified, verified_entries, reverify)
 import Control.Fresh (Fresh, fresh)
 import Control.State (State, get, put, run_state)

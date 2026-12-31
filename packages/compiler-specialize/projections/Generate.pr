@@ -1,0 +1,18 @@
+import Tree (..)
+import Wire (read_tree, serialize)
+import Gen (compile_tree)
+import Render (render, receipt)
+
+fn main() =
+  let mode :: inputs = args() else exit(2)
+  let [text] = inputs else exit(2)
+  let code = compile_tree(P(read_tree(text), dyn))
+  if mode == "emit" then
+    println("import Tree (..)")
+    println("pub fn compile_tree(input_code : V) : V = {render(code, 256)}")
+  elif mode == "tree" then
+    println(serialize(code))
+  elif mode == "receipt" then
+    println(receipt(code))
+  else
+    exit(2)

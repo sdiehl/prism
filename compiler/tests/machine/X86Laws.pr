@@ -1,14 +1,18 @@
 import Test (expect_equal)
 import Machine.X86 as X
+import Runtime.ABI (retain_name, release_name, stats_symbol)
 import Machine.IR (
-  ShiftRight, FloatAdd, Data, WordDatum, Function, Block, Return, Reg, ordinary
+  ShiftRight, FloatAdd, Data, WordDatum, Function, Block, Return, Reg, ordinary,
+  Imm, Binary, Add, Sub, Compare, Less, Branch, Unary, FloatFloor, FloatRound,
+  FloatTrunc, FloatCeil, Switch, Guard
 )
-import Machine.Object (assemble, Mark, Octets, Rel32)
+import Machine.Object (assemble, Mark, Octets, Rel32, Saved, TableEntry)
 import Machine.Select (collect, Asm, layout)
-import Machine.Scan (Bank, Hardware, Spill, home)
+import Machine.X86.Select (bank, select_functions)
+import Machine.Scan (Hardware, Spill, home)
 import Machine.ELF (object_file, X86_64)
 import Common.Refusal (Refusal, attempt)
-import Data.List (map, range)
+import Data.List (map, range, filter_map)
 
 fn at(buf : Buf, start : Int, n : Int) =
   map(\(i) -> buf_get(buf, start + i), range(0, n))
@@ -129,13 +133,12 @@ test fn arguments_after_r9_use_the_incoming_stack() =
       convention = ordinary(9),
       blocks = [Block { label = "entry", body = [], term = Return(Reg(8)) }]
     }
-  let (frame, size) =
-    layout(f, true, 6, Bank { first = 12, last = 15, temporaries = [] })
+  let (frame, size) = layout(f, true, 6, bank)
   expect_equal(frame.incoming, 3)
-  expect_equal(frame.plan.saved, 4)
-  expect_equal(home(frame.plan, 3), Hardware(15))
-  expect_equal(home(frame.plan, 8), Spill(4))
-  expect_equal(size, 80)
+  expect_equal(frame.plan.saved, 5)
+  expect_equal(home(frame.plan, 6), Hardware(3))
+  expect_equal(home(frame.plan, 8), Spill(1))
+  expect_equal(size, 64)
 
 test fn function_buffers_keep_section_offsets_and_local_labels() =
   let prefix = [Mark("loop"), Octets([0x90, 0x90, 0xc3])]
@@ -148,3 +151,235 @@ test fn function_buffers_keep_section_offsets_and_local_labels() =
       Err(_) => ([], [])
       Ok(o) => (at(o.text, 3, 5), map(\(r) -> r.offset, o.relocs))
   expect_equal(actual, ([0xe9, 251, 255, 255, 255], [21, 16, 11]))
+
+fn sample(n, body, term) =
+  Function {
+    name = "f",
+    params = range(0, n),
+    convention = ordinary(n),
+    blocks = [Block { label = "entry", body = body, term = term }]
+  }
+
+fn selected_bytes(f) =
+  attempt() fn
+    let o = assemble(select_functions([f], true), [])
+    at(o.text, 0, buf_len(o.text))
+
+test fn leaf_arithmetic_reuses_r10_and_preserves_a_dying_right_input() =
+  let f = sample(
+      2,
+      [
+          Binary(2, Sub, Reg(1), Reg(0)),
+          Binary(3, Add, Reg(2), Imm(0 - 128)),
+          Binary(4, Sub, Reg(3), Imm(128)),
+        ],
+      Return(Reg(4)),
+    )
+  -- mov rdi,r10 / mov rsi,r11 / mov r11,rax / sub r10,rax / mov rax,r10
+  -- add $-128,r10 / sub $128,r10 / mov r10,rax / ret
+  expect_equal(selected_bytes(f), Ok([
+      0x49,
+      0x89,
+      0xfa,
+      0x49,
+      0x89,
+      0xf3,
+      0x4c,
+      0x89,
+      0xd8,
+      0x4c,
+      0x29,
+      0xd0,
+      0x49,
+      0x89,
+      0xc2,
+      0x49,
+      0x83,
+      0xc2,
+      0x80,
+      0x49,
+      0x81,
+      0xea,
+      0x80,
+      0,
+      0,
+      0,
+      0x4c,
+      0x89,
+      0xd0,
+      0xc3,
+    ]))
+
+fn choice(yes) =
+  let f = sample(1, [], Return(Reg(0)))
+  { f
+  | blocks = [
+        Block {
+          label = "entry",
+          body = [Compare(1, Less, Reg(0), Imm(7))],
+          term = Branch(Reg(1), "yes", "no")
+        },
+        Block { label = "yes", body = [], term = Return(yes) },
+        Block { label = "no", body = [], term = Return(Imm(0)) },
+      ]
+  }
+
+test fn a_single_use_comparison_branches_over_the_fallthrough() =
+  expect_equal(selected_bytes(choice(Imm(1))), Ok([
+      0x49,
+      0x89,
+      0xfa,
+      0x49,
+      0x83,
+      0xfa,
+      7,
+      0x0f,
+      0x8d,
+      6,
+      0,
+      0,
+      0,
+      0xb8,
+      1,
+      0,
+      0,
+      0,
+      0xc3,
+      0xb8,
+      0,
+      0,
+      0,
+      0,
+      0xc3,
+    ]))
+
+test fn a_successor_read_keeps_the_boolean() =
+  expect_equal(selected_bytes(choice(Reg(1))), Ok([
+      0x49,
+      0x89,
+      0xfa,
+      0x49,
+      0x83,
+      0xfa,
+      7,
+      0x0f,
+      0x9c,
+      0xc0,
+      0x0f,
+      0xb6,
+      0xc0,
+      0x49,
+      0x89,
+      0xc2,
+      0x4d,
+      0x85,
+      0xd2,
+      0x0f,
+      0x84,
+      4,
+      0,
+      0,
+      0,
+      0x4c,
+      0x89,
+      0xd0,
+      0xc3,
+      0xb8,
+      0,
+      0,
+      0,
+      0,
+      0xc3,
+    ]))
+
+fn rounding(op) =
+  let f = sample(
+      2,
+      [Unary(2, op, Reg(1)), Binary(3, Add, Reg(0), Reg(2))],
+      Return(Reg(3)),
+    )
+  let o = assemble(select_functions([f], true), [])
+  let saves = filter_map(
+      \((_, rule)) -> match rule of { Saved(r, _) => Some(r), _ => None },
+      o.rules,
+    )
+  (saves, map(\(r) -> r.symbol, o.relocs))
+
+test fn libm_calls_protect_live_words_and_release_dying_inputs() =
+  let ops = [FloatFloor, FloatCeil, FloatRound, FloatTrunc]
+  expect_equal(attempt(\() -> map(rounding, ops)), Ok([
+      ([12], ["floor"]),
+      ([12], ["ceil"]),
+      ([12], ["round"]),
+      ([12], ["trunc"]),
+    ]))
+
+test fn dense_tags_use_a_single_table_in_sorted_order() =
+  let arms = [(9, "b"), (7, "a"), (10, "a"), (8, "b"), (11, "c")]
+  let f = sample(1, [], Switch(Reg(0), "other", arms))
+  let result = attempt(
+      \() -> let rows = select_functions([f], true) in let get = \(i) -> match i of { TableEntry(slot, target) => Some((slot, target)), _ => None } in map(\(row) -> filter_map(get, snd(row)), rows),
+    )
+  expect_equal(result, Ok([[(0, "a"), (1, "b"), (2, "b"), (3, "a"), (4, "c")]]))
+
+-- Both early exits skip the call. Instrumentation and final release jump
+-- to the call, leaving the reference count unchanged for the runtime.
+fn guard_targets(name) =
+  let f = sample(1, [Guard(name, Reg(0))], Return(Reg(0)))
+  let o = assemble(select_functions([f], true), [])
+  match o.relocs of
+    [call, stats] =>
+      let target = call.offset - 1
+      let after = call.offset + 4
+      let test = stats.offset + 4
+      let zero = stats.offset - 3
+      let tagged = zero - 5
+      let store = target - 5
+      let final =
+        name /= release_name || store + buf_get(o.text, store - 1) == target
+      let skips = tagged + buf_get(o.text, tagged - 1) == after
+        && zero + buf_get(o.text, zero - 1) == after
+        && test + 5 + buf_get(o.text, test + 4) == target
+        && target + buf_get(o.text, target - 1) == after
+      call.symbol == name && stats.symbol == stats_symbol && skips && final
+    _ => false
+
+test fn counted_guards_delegate_statistics_and_final_release() =
+  expect_equal(
+      attempt(\() -> guard_targets(retain_name) && guard_targets(release_name)),
+      Ok(true),
+    )
+
+fn compact_memory() : Unit ! {Asm, Refusal} =
+  X.memory(true, 10, 12, 0)
+  X.memory(false, 11, 13, 0)
+  X.memory(true, 12, 4, 127)
+  X.memory(false, 13, 4, 128)
+
+test fn compact_displacements_preserve_sib_and_avoid_rip_relative_addressing() =
+  let result = attempt(
+      \() -> let o = assemble([("f", collect(compact_memory))], []) in at(o.text, 0, buf_len(o.text)),
+    )
+  expect_equal(result, Ok([
+      0x4d,
+      0x8b,
+      0x14,
+      0x24,
+      0x4d,
+      0x89,
+      0x5d,
+      0,
+      0x4c,
+      0x8b,
+      0x64,
+      0x24,
+      127,
+      0x4c,
+      0x89,
+      0xac,
+      0x24,
+      128,
+      0,
+      0,
+      0,
+    ]))

@@ -1,0 +1,545 @@
+import Control.Fresh (Fresh, gensym)
+import Control.Writer (Writer, tell, tells)
+import Control.Solve (Solve)
+import Syntax.Walk (expr_children)
+import Data.Foldable (length, elem, all, any, find)
+import Data.List (..)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Solve (..)
+import Infer.Environment (
+  InstanceInfo, EnvEntry, mono, local_put, env_put_instance, env_put_frame,
+  held_metas, Inputs, InferScope, with_bindings, frame_args, string_member,
+  int_member, scope_items
+)
+import Infer.Annotation (tyvars_of, unique_strings, written_row_residuals)
+import Infer.Eligibility (variable_names)
+import Infer.Instance (Evidence, Applied, NodeType, Aliased, Alias)
+import Infer.Handler (
+  body_op_uses, partial_discharged, forwards_effect, has_return_arm,
+  handler_frame, handler_ops, named_instance_info, handled_effects, op_parts_in
+)
+import Infer.Expression.Types (
+  discharge_layer, check_scoped, link_call_row, Checking
+)
+import Infer.Expression.Sugar (generated)
+
+-- | The operation a named instance performs in place of the source operation.
+pub fn private_op(op : String, info : InstanceInfo) : String =
+  "{op}{info.private_effect}"
+
+fn private_arm(a : HandlerArm, info : InstanceInfo) : HandlerArm =
+  match a of
+    HOp(op, ps, k, body) => HOp(private_op(op, info), ps, k, body)
+    HOnce(op, ps, body) => HOnce(private_op(op, info), ps, body)
+    HNever(op, ps, body) => HNever(private_op(op, info), ps, body)
+    _ => a
+
+fn private_alias(op : String, info : InstanceInfo) : Evidence =
+  Aliased(
+      Alias {
+        source = op,
+        source_owner = info.source_effect,
+        name = private_op(op, info),
+        owner = info.private_effect
+      },
+    )
+
+-- A handler's clauses name the operations it covers, so the effects it
+-- discharges are the effects those operations belong to. The handled body is
+-- checked against a row of its own and what survives subtracting the
+-- discharged effects is what the enclosing computation still performs, which
+-- is why installing a handler can only ever shrink a row. The clauses run
+-- where the handler is installed rather than inside the handled body, so what
+-- they perform is absorbed into the ambient row like any other call. An
+-- exhaustive handler discharges every effect its clauses name. A partial one
+-- discharges only what the body's operation-use evidence proves covered.
+fn infer_install(
+  recur : Checking,
+  arms : List(HandlerArm),
+  frame : List((String, List(VTy))),
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  match arms of
+    [] => tell(Applied("Handle"))
+    arm :: rest =>
+      match arm of
+        HVal(op, init) =>
+          tell(Applied("Let"))
+          match op_parts_in(op, frame, scope.env) of
+            (_, ret, _) => unify_v(ret, (recur.synth)(init, ambient, scope))
+        _ => ()
+      infer_install(recur, rest, frame, ambient, scope)
+
+-- A stored resumption can close a local tail without closing the
+-- surrounding computation. Delay absorption until its clauses are checked.
+-- A tail supplied by a callback already links the action to the caller.
+fn local_residual(row : Solve.Row, inputs : Inputs) : Bool ! {Solve(Sol)} =
+  match row.tail of
+    TailMeta(key) =>
+      not(int_member(key, free_row_metas_v(zonk_v(VTuple(inputs.params)))))
+    _ => false
+
+-- An exhaustive handler can supply missing labels to an input action.
+-- A locally created open tail alone does not imply that the action uses them.
+fn open_input_tail(
+  row : Solve.Row,
+  effects : List(String),
+  frame : List((String, List(VTy))),
+  inputs : Inputs
+) : Unit ! {Solve(Sol), TcFail} =
+  match row.tail of
+    TailMeta(id) =>
+      let missing = filter(
+          \(n) -> not(string_member(n, map(\(l) -> l.name, row.labels))),
+          unique_strings(effects),
+        )
+      if (is_nil(missing)
+          || int_member(id, written_row_residuals(inputs.rows))
+          || int_member(id, free_row_metas_v(zonk_v(inputs.result)))
+          || not(
+              int_member(id, free_row_metas_v(zonk_v(VTuple(inputs.params)))),
+            )) then
+        ()
+      else
+        let labels = map(
+            \(n) -> Label { name = n, args = match assoc_get(frame, n) of { None => [], Some(args) => args } },
+            missing,
+          )
+        unify_row(row_open([], row.tail), row_open(labels, fresh_row_meta()))
+    _ => ()
+
+-- A forwarding clause may return a closure that performs the operation.
+-- Such latent calls do not belong in the immediate operation-use summary.
+fn clause_refs(arm : HandlerArm) : List(String) =
+  match arm of
+    HOp(_, ps, k, body) =>
+      filter(\(n) -> not(string_member(n, Cons(k, ps))), variable_names(body))
+    HOnce(_, ps, body) | HNever(_, ps, body) =>
+      filter(\(n) -> not(string_member(n, ps)), variable_names(body))
+    HReturn(x, body) => filter(\(n) -> not(n == x), variable_names(body))
+    HFinally(body) => variable_names(body)
+    HVal(_, _) => []
+
+-- Check declarations even when the handled thunk has an open input row.
+fn check_operations(
+  items : List(Item),
+  names : List(String),
+  arms : List(HandlerArm),
+  partial
+) : Unit ! {TcFail} =
+  match items of
+    [] => ()
+    IEffect { ops = ops, params = params, .. } :: rest =>
+      if any(\(op : EffOp) -> elem(op.name, names), ops) then
+        let _checked =
+          map(\(op) -> check_operation(op, params, arms, partial), ops)
+        ()
+      check_operations(rest, names, arms, partial)
+    _ :: rest => check_operations(rest, names, arms, partial)
+
+fn poly_result(op : EffOp, params) =
+  let bound = append(params, concat_map(tyvars_of, op.params))
+  any(\(n) -> not(elem(n, bound)), tyvars_of(op.ret))
+
+fn check_operation(op : EffOp, params, arms : List(HandlerArm), site) =
+  let (partial, span) = site
+  match find(\(a) -> elem(op.name, handler_ops([a])), arms) of
+    None if not(partial) =>
+      fail_at("E5011", span, "missing clause for {op.name}")
+    Some(HOp(_, _, _, body)) | Some(HOnce(_, _, body)) | Some(HVal(_, body)) if poly_result(op, params) =>
+      fail_at(
+          "E6029",
+          body.span,
+          "cannot resume a polymorphic result of {op.name}",
+        )
+    Some(HOp(_, _, k, body)) if op.grade == Some("once") =>
+      match every_path_resumes(k, body) of
+        true => ()
+        _ =>
+          fail_at(
+              "E6028",
+              body.span,
+              "expected one tail resumption for {op.name}",
+            )
+    Some(HNever(_, _, body)) if op.grade == Some("once") =>
+      fail_at("E6028", body.span, "expected a resumption for {op.name}")
+    Some(HOnce(_, _, body)) if op.grade == Some("never") =>
+      fail_at("E6028", body.span, "unexpected resumption for {op.name}")
+    _ => ()
+
+fn validate_clauses(arms, site, scope : InferScope) : Unit ! {TcFail} =
+  unique_clauses(arms, [], false)
+  left_once(arms)
+  check_operations(scope_items(scope.env), handler_ops(arms), arms, site)
+
+-- | Infer a handler with its own effect arguments and residual row.
+pub fn infer_handle(
+  recur : Checking,
+  body : Sp(Expr),
+  arms : List(HandlerArm),
+  site : (Bool, Span),
+  context : (Solve.Row, InferScope)
+) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let (ambient, scope) = context
+  let (partial, _) = site
+  validate_clauses(arms, site, scope)
+  let frame = handler_frame(arms, scope.env)
+  infer_install(recur, arms, frame, ambient, scope)
+  let inner = row_open(ambient.labels, fresh_row_meta())
+  let body_ty = (recur.synth)(
+      body,
+      inner,
+      with_bindings(scope, env_put_frame(frame, scope.env)),
+    )
+  let discharged =
+    if partial then
+      partial_discharged(arms, body_op_uses(body, scope.env), scope.env)
+    else
+      handled_effects(arms, scope.env)
+  let used = zonk_row(inner)
+  -- A clause that forwards an operation already puts the effect in the
+  -- residual. Opening the callback tail as well would count it twice.
+  let forwards = elem(
+      true,
+      map(
+          \(n) -> forwards_effect(n, discharged, scope.env),
+          concat_map(clause_refs, arms),
+        ),
+    )
+  let nested = all(
+      \(n) -> match frame_args(n, scope.env) of { Some(_) => true, None => false },
+      discharged,
+    )
+  if not(partial) && (not(forwards) || nested) then
+    open_input_tail(used, discharged, frame, scope.inputs)
+  let residual = discharge_layer(zonk_row(inner), discharged)
+  let local_tail = local_residual(residual, scope.inputs)
+  if not(local_tail) then
+    row_absorb(ambient, residual)
+  let result = fresh_ty_meta()
+  -- Without a return clause the handled body's own result is the answer.
+  if has_return_arm(arms) then
+    ()
+  else
+    unify_v(result, body_ty)
+  infer_handler_arms(
+      recur,
+      arms,
+      HandleSite {
+        handled = body_ty,
+        result = result,
+        ambient = ambient,
+        residual = residual,
+        frame = frame
+      },
+      scope,
+    )
+  if local_tail then
+    row_absorb(ambient, residual)
+  if forwards && not(nested) then
+    link_call_row(inner, env_put_frame(frame, scope.env))
+  result
+
+-- | A named handler is checked as the private effect desugar gives to the Rust
+-- checker: directed calls accumulate in an inner row under one private label,
+-- then only that label is discharged. Source-effect calls remain residual.
+pub fn infer_named_handle(
+  recur : Checking,
+  site : (String, Span),
+  body : Sp(Expr),
+  arms : List(HandlerArm),
+  context : (Solve.Row, InferScope)
+) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let (ambient, scope) = context
+  let (instance_name, span) = site
+  validate_clauses(arms, (false, span), scope)
+  let info = named_instance_info(arms, scope.env)
+  let frame = [(info.source_effect, info.args)]
+  infer_install(recur, arms, frame, ambient, scope)
+  let private_label = Label { name = info.private_effect, args = info.args }
+  let inner = row_open(Cons(private_label, ambient.labels), fresh_row_meta())
+  let body_ty = (recur.synth)(
+      body,
+      inner,
+      with_bindings(scope, env_put_instance(instance_name, info, scope.env)),
+    )
+  let residual = discharge_layer(zonk_row(inner), [info.private_effect])
+  let local_tail = local_residual(residual, scope.inputs)
+  if not(local_tail) then
+    row_absorb(ambient, residual)
+  let result = fresh_ty_meta()
+  if has_return_arm(arms) then
+    ()
+  else
+    unify_v(result, body_ty)
+  infer_handler_arms(
+      recur,
+      arms,
+      HandleSite {
+        handled = body_ty,
+        result = result,
+        ambient = ambient,
+        residual = residual,
+        frame = frame
+      },
+      scope,
+    )
+  if local_tail then
+    row_absorb(ambient, residual)
+  if scope.record_types then
+    tells(map(\(p) -> private_alias(fst(p), info), info.ops))
+    let private = map(\(a) -> private_arm(a, info), arms)
+    tell(NodeType(generated(EHandle(body, private, false)), result))
+  result
+
+-- A handler binds each operation once and has at most one return clause,
+-- so the order of its clauses is never observable.
+fn arm_body(a : HandlerArm) =
+  match a of
+    HOp(
+      _,
+      _,
+      _,
+      b
+    ) | HVal(
+      _,
+      b
+    ) | HOnce(_, _, b) | HNever(_, _, b) | HFinally(b) | HReturn(_, b) =>
+      b
+
+fn unique_clauses(
+  arms : List(HandlerArm),
+  seen : List(String),
+  returned : Bool
+) : Unit ! {TcFail} =
+  match arms of
+    [] => ()
+    HReturn(_, body) :: rest =>
+      if returned then
+        fail_at("E5009", body.span, "duplicate return clause")
+      else
+        unique_clauses(rest, seen, true)
+    HFinally(body) :: rest =>
+      if elem(cleanup_clause, seen) then
+        fail_at("E6090", body.span, "duplicate finally clause")
+      else
+        unique_clauses(rest, Cons(cleanup_clause, seen), returned)
+    arm :: rest =>
+      let ops = handler_ops([arm])
+      if any(\(op) -> elem(op, seen), ops) then
+        fail_at("E5008", arm_body(arm).span, "duplicate operation clause")
+      else
+        unique_clauses(rest, append(ops, seen), returned)
+
+-- No operation is spelled with a space, so this marks the cleanup clause
+-- among the operations already seen.
+let cleanup_clause : String = "finally clause"
+
+-- A handler with a cleanup clause is left exactly once, so none of its
+-- clauses may resume a second time.
+fn left_once(arms : List(HandlerArm)) : Unit ! {TcFail} =
+  if (any(\(arm) -> match arm of { HFinally(_) => true, _ => false }, arms)) then
+    match find(resumes_again, arms) of
+      Some(HOp(op, _, _, body)) =>
+        fail_at(
+            "E6088",
+            body.span,
+            "{op} may resume more than once beside finally",
+          )
+      _ => ()
+
+fn resumes_again(arm : HandlerArm) : Bool =
+  match arm of
+    HOp(_, _, k, body) =>
+      let sites = resume_sites(k, true, body)
+      not(all(\(tail : Bool) -> tail, sites)) || length(sites) > 1
+    _ => false
+
+-- Alternatives are exclusive. Each reachable exit must transfer to k,
+-- and no test or prefix may already have consumed it.
+fn every_path_resumes(k : String, e : Sp(Expr)) : Bool =
+  let clean = \(x) -> is_nil(resume_sites(k, false, x))
+  match e.node of
+    EIf(test, yes, no) =>
+      clean(test) && every_path_resumes(k, yes) && every_path_resumes(k, no)
+    ELet(_, value, body) => clean(value) && every_path_resumes(k, body)
+    EMatch(x, arms) =>
+      clean(x)
+        && not(is_nil(arms))
+        && all(
+            \(arm) -> (match arm.guard of { None => true, Some(g) => clean(g) }) && every_path_resumes(k, arm.body),
+            arms,
+          )
+    _ => resume_sites(k, true, e) == [true]
+
+-- Every mention of the resumption in a clause body, marked by whether it
+-- is a direct call in tail position. Only a single such call is known to
+-- resume once.
+fn resume_sites(k : String, tail : Bool, e : Sp(Expr)) : List(Bool) =
+  match e.node of
+    EVar(n) if n == k => [false]
+    ECall(head, args) if spelled(head, k) =>
+      Cons(tail, concat_map(\(a) -> resume_sites(k, false, a), args))
+    EPipe(arg, head) if spelled(head, k) =>
+      Cons(tail, resume_sites(k, false, arg))
+    EIf(c, t, f) =>
+      append(
+          resume_sites(k, false, c),
+          append(resume_sites(k, tail, t), resume_sites(k, tail, f)),
+        )
+    ELet(_, v, b) => append(resume_sites(k, false, v), resume_sites(k, tail, b))
+    EMatch(scrut, arms) =>
+      append(
+          resume_sites(k, false, scrut),
+          concat_map(\(arm) -> arm_sites(k, tail, arm), arms),
+        )
+    _ => concat_map(\(child) -> resume_sites(k, false, child), expr_children(e))
+
+fn spelled(e : Sp(Expr), name : String) : Bool =
+  match e.node of
+    EVar(n) => n == name
+    _ => false
+
+fn arm_sites(k : String, tail : Bool, arm : Arm) : List(Bool) =
+  match arm.guard of
+    Some(guard) =>
+      append(resume_sites(k, false, guard), resume_sites(k, tail, arm.body))
+    None => resume_sites(k, tail, arm.body)
+
+-- What every clause of one handler is checked against: the handled body's
+-- type, the handle's own, the row around it and the instantiated effects.
+type HandleSite = HandleSite {
+  handled: VTy,
+  result: VTy,
+  ambient: Solve.Row,
+  residual: Solve.Row,
+  frame: List((String, List(VTy)))
+}
+
+fn infer_handler_arms(
+  recur : Checking,
+  arms : List(HandlerArm),
+  site : HandleSite,
+  scope : InferScope
+) : Unit ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  match arms of
+    [] => ()
+    arm :: rest =>
+      infer_handler_arm(recur, arm, site, scope)
+      infer_handler_arms(recur, rest, site, scope)
+
+-- A caller picks the operation's local types. Neither the handler answer
+-- nor a unification variable visible outside the clause may capture one.
+fn check_clause(
+  recur : Checking,
+  clause : (Sp(Expr), VTy),
+  ids : List(Int),
+  env,
+  context : (HandleSite, InferScope)
+) : Unit ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let (body, expected) = clause
+  let (site, scope) = context
+  let (tys, rows) =
+    match ids of
+      [] => ([], [])
+      _ => held_metas(site.ambient, scope.env)
+  unify_v(
+      expected,
+      (recur.synth)(body, site.ambient, with_bindings(scope, env)),
+    )
+  let _checked = map(
+      \(id) -> if v_has_name(zonk_v(site.result), id) then fail_at("E1022", body.span, "escaping type") else check_scoped(body, tys, rows, id),
+      ids,
+    )
+  ()
+
+-- The four operation clauses differ only in what their body answers with: a
+-- full clause and an abandoning one answer at the handle's own type, a
+-- tail-resumptive clause and an install-time constant answer at the
+-- operation's, because those two resume with what they compute.
+fn infer_handler_arm(
+  recur : Checking,
+  arm : HandlerArm,
+  site : HandleSite,
+  scope : InferScope
+) : Unit ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let result = site.result
+  let ambient = site.ambient
+  let frame = site.frame
+  match arm of
+    HReturn(name, body) =>
+      let local = local_put(name, mono(site.handled), scope.env)
+      unify_v(result, (recur.synth)(body, ambient, with_bindings(scope, local)))
+    HOp(op, params, resume, body) =>
+      match op_parts_in(op, frame, scope.env) of
+        (param_tys, ret, ids) =>
+          let bound = arm_params(params, param_tys, scope.env, body.span)
+          -- The resumption takes what the operation answers with and finishes
+          -- the handled body, so it lands at the handle's own type.
+          -- Storage must preserve the continuation's residual row, including
+          -- effects discovered later through a shared tail.
+          let k = v_fun([ret], c_ret(result, site.residual))
+          let local = local_put(resume, mono(k), bound)
+          check_clause(recur, (body, result), ids, local, (site, scope))
+    HOnce(op, params, body) =>
+      tell(Applied("Call"))
+      tell(Applied("Var"))
+      match op_parts_in(op, frame, scope.env) of
+        (param_tys, ret, ids) =>
+          let bound = arm_params(params, param_tys, scope.env, body.span)
+          check_clause(recur, (body, ret), ids, bound, (site, scope))
+    HVal(_, _) =>
+      -- Resume with the value bound at installation.
+      tell(Applied("Call"))
+      tell(Applied("Var"))
+      tell(Applied("Var"))
+    HNever(op, params, body) =>
+      match op_parts_in(op, frame, scope.env) of
+        (param_tys, _ret, ids) =>
+          let bound = arm_params(params, param_tys, scope.env, body.span)
+          check_clause(recur, (body, result), ids, bound, (site, scope))
+    -- The cleanup runs after the handler is left: no clause binder is in scope
+    -- and its answer, discarded, is unit.
+    HFinally(body) => (recur.check)(body, VUnit, ambient, scope)
+
+fn arm_params(params, tys, env, span) =
+  if length(params) /= length(tys) then
+    fail_at("E5010", span, "operation and handler clause arities differ")
+  else
+    bind_op_params(params, tys, env)
+
+fn bind_op_params(
+  params : List(String),
+  tys : List(VTy),
+  env : List(EnvEntry)
+) : List(EnvEntry) ! {TcFail, Fresh} =
+  match (params, tys) of
+    ([], []) => env
+    (param :: prest, ty :: trest) =>
+      bind_op_params(prest, trest, local_put(param, mono(ty), env))
+    _ => tc_fail(Mismatch("operation arity", "clause arity"))
+
+-- | Installation expressions execute before the action and exactly once.
+-- Give each its own lexical binding before recording the typed children.
+pub fn installed_value(arm : HandlerArm) =
+  match arm of
+    HVal(_, _) => true
+    _ => false
+
+-- | Bind each installation expression once before checking the handled body.
+pub fn install_values(
+  body : Sp(Expr),
+  arms : List(HandlerArm),
+  partial : Bool
+) : Sp(Expr) ! {Fresh} =
+  match filter(installed_value, arms) of
+    HVal(name, init) :: _ =>
+      let key = gensym("@")
+      let rest = map(
+          \(a) -> match a of { HVal(op, _) if op == name => HOnce(op, [], generated(EVar(key))), _ => a },
+          arms,
+        )
+      generated(ELet(key, init, install_values(body, rest, partial)))
+    _ => generated(EHandle(body, arms, partial))

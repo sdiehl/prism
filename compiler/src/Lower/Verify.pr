@@ -4,12 +4,13 @@
 import Data.Maybe (option_to_list)
 import Lower.Terms (
   WordValue, WUnit, WLocal, WStack, WInt, WBool, WText, WLong, WUnsigned,
-  WTuple, WConstructor, WMobile, WLambda, Instruction, Complete, RequestStep,
-  TailTransfer, WithConsumer, WithNext, RunArrow, SavedFrame, HandlerFrame,
-  NextFrame, SuffixFrame, StopFrame, IgnoreWord, BindWord, SplitWords,
-  MatchWords, Term, Give, Issue, SequenceTerm, NamedCall, ForceWord, ApplyTerm,
-  Decide, BranchOn, Arithmetic, NegInt, NegLong, NegReal, MathOp, PortOp,
-  RuntimeOp, MakeCell, ReadCell, WriteCell, FailWith, Definition, ModuleBody
+  WTuple, WConstructor, WNullable, WMobile, WLambda, Instruction, Complete,
+  RequestStep, TailTransfer, WithConsumer, WithNext, RunArrow, SavedFrame,
+  HandlerFrame, NextFrame, SuffixFrame, StopFrame, IgnoreWord, BindWord,
+  SplitWords, MatchWords, MatchNull, MatchPresent, Term, Give, Issue,
+  SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide, BranchOn, Arithmetic,
+  NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp, MakeCell, ReadCell,
+  WriteCell, FailWith, Definition, ModuleBody
 )
 import Lower.Drive (layouts, is_driver)
 import Lower.Steps (
@@ -99,8 +100,6 @@ fn join(a : Shape, b : Shape) =
 fn layout(env : Env, name : String, n : Int) : Int ! {Refusal} =
   match map_lookup(name, env.blocks) of
     Some((_, tag, count)) if n == count => tag
-    None if name == "Null" && n == 0 => 0
-    None if name == "This" && n == 1 => 1
     _ => reject("invalid layout of {name}")
 
 fn word(env : Env, w : WordValue) : Shape ! {Refusal} =
@@ -123,6 +122,13 @@ fn word(env : Env, w : WordValue) : Shape ! {Refusal} =
       match xs of
         WUnit :: _ => Payload
         _ => Scalar
+    WNullable(None) => Empty
+    WNullable(Some(x)) =>
+      let field = word(env, x)
+      if field == Empty then
+        reject("null word used as present payload")
+      expect_answer(field)
+      Scalar
     WConstructor(name, tag, xs, origin) =>
       match origin of
         Some((_, lo, hi)) if lo < 0 || hi <= lo =>
@@ -223,6 +229,8 @@ fn branch_env(env : Env, s, pat) =
     IgnoreWord => env
     BindWord(x) => bind_local(env, x, s)
     SplitWords(xs) => parameters(env, xs)
+    MatchNull => env
+    MatchPresent(x) => parameters(env, option_to_list(x))
     MatchWords(name, xs) =>
       let _tag = layout(env, name, length(xs))
       parameters(env, concat_map(option_to_list, xs))

@@ -12,7 +12,7 @@ import fixture_contracts
 
 ROOT = Path(__file__).resolve().parents[1]
 ROUTES = ("evaluator", "llvm", "native", "native-scan")
-SMOKE = set("""WordPatterns SuffixMismatch WrongWidth UnsignedOverflow SignedUnderflow NegativeWord
+SMOKE = set("""same_fringe NullableNames WordPatterns SuffixMismatch WrongWidth UnsignedOverflow SignedUnderflow NegativeWord
     default_lambda instance_capture shared_reuse adapter_open_result_row ShadowFacts ShadowCse nul_byte
     abort_after_resume masked_ask masked_resume multishot_thunk_param Console
     main_returns_int main_heap_result cleanup_outer_abort string_edges str_view read_bad_utf8 accum""".split())
@@ -42,9 +42,6 @@ def inventory(extra=None):
         unlisted = set(folder.glob("*.pr")) - cases.keys()
         if unlisted:
             raise ValueError(f"unclassified fixtures: {sorted(unlisted)}")
-    missing = SMOKE - {path.stem for path in cases}
-    if missing:
-        raise ValueError(f"missing smoke cases: {sorted(missing)}")
     # Nine historical examples have no input_file header. Their explicit
     # paths disambiguate the copies used in the documentation.
     examples = {}
@@ -52,8 +49,12 @@ def inventory(extra=None):
         path = ROOT / row["file"]
         if path.name in examples or path in cases or not path.is_file():
             raise ValueError(f"duplicate or missing example {path}")
-        examples[path.name] = path
+        if row.get("snapshot", True):
+            examples[path.name] = path
         cases[path] = row
+    missing = SMOKE - {path.stem for path in cases}
+    if missing:
+        raise ValueError(f"missing smoke cases: {sorted(missing)}")
     linked = set()
     for snap in (ROOT / "tests/snapshots").glob("*.snap"):
         if not snap.name.startswith("snapshots__interpreter@"):
@@ -202,6 +203,8 @@ def main():
             start = time.monotonic()
             if group == "properties":
                 runner = build("Main")
+                controls = ROOT / "packages/compiler-differential/tests/routes.sh"
+                subprocess.run(["sh", controls, runner], check=True, timeout=90)
                 config = [word for route in ROUTES for word in
                           ["--route", route, *([] if route == "evaluator" else flags)]]
                 corpus = ROOT / "target/behavior/reduced"
@@ -212,7 +215,8 @@ def main():
                     subprocess.run([runner, "llvm", driver, driver, ROOT / row["file"], "0"],
                                    env=env, check=True, timeout=120)
                 for row in records("properties/campaigns"):
-                    if row["mode"] == "generate":
+                    semantic = row["mode"] in ("shapes", "handlers", "ownership")
+                    if semantic or row["mode"] == "generate":
                         campaign = [str(row["full" if args.full else "quick"]), str(row["seed"])]
                     elif row["mode"] == "mutate":
                         if not args.full:
@@ -220,13 +224,15 @@ def main():
                         campaign = [ROOT / row["file"], str(row["budget"])]
                     else:
                         raise ValueError(row)
-                    command = [runner, row["mode"], driver, driver, *campaign, *config]
+                    # Semantic campaigns own their oracle and route matrix.
+                    options = [] if semantic else config
+                    command = [runner, row["mode"], driver, driver, *campaign, *options]
                     result = subprocess.run(command, env=env, capture_output=True, timeout=1200)
                     log = result.stderr.decode(errors="replace")
                     print(log, end="", flush=True)
                     if result.returncode:
                         (corpus.parent / "failure.json").write_text(json.dumps({
-                            "campaign": row, "routes": config, "result": log,
+                            "campaign": row, "routes": options or row["mode"], "result": log,
                             "replay": "compare replay DRIVER DRIVER target/behavior/reduced",
                         }, indent=2))
                         raise SystemExit(1)

@@ -1,0 +1,628 @@
+-- | Read surface types, patterns and expressions, including nested binders.
+import Json (Json, JStr, JObj)
+import Syntax.Ast (..)
+import Syntax.Codec.Error (CodecError, Decode, fail_decode)
+import Syntax.Codec.Read (
+  jget, flagf, obj_at, str_at, span_at, str_of, int_of, bool_of, req_at, opt_at,
+  list_at, strs_at
+)
+import Syntax.Codec.Tags as Tag
+
+-- | Decode a kind at the supplied path.
+pub fn dec_kind(j : Json, path : String) : Kind ! {Decode} =
+  match j of
+    JStr(s) =>
+      if s == Tag.kind_type() then
+        KType
+      elif s == Tag.shape() then
+        KShape
+      elif s == Tag.kind_row() then
+        KRow
+      elif s == Tag.kind_nat() then
+        KNat
+      else
+        fail_decode(CodecError { path = path, reason = "unknown kind `{s}`" })
+    JObj(fields) =>
+      let a = req_at(fields, "from", path, dec_kind)
+      KFun(a, req_at(fields, "to", path, dec_kind))
+    _ => fail_decode(CodecError { path = path, reason = "expected a kind" })
+
+-- | Decode an effect label at the supplied path.
+pub fn dec_efflabel(j : Json, path : String) : EffLabel ! {Decode} =
+  let fields = obj_at(j, path)
+  EffLabel {
+    name = str_at(fields, "name", path),
+    args = list_at(fields, "args", path, dec_ty)
+  }
+
+-- | Decode an effect row at the supplied path.
+pub fn dec_row(j : Json, path : String) : Row ! {Decode} =
+  let fields = obj_at(j, path)
+  Row {
+    labels = list_at(fields, "labels", path, dec_efflabel),
+    tail = opt_at(fields, "tail", path, str_of)
+  }
+
+-- | Decode a constructor field at the supplied path.
+pub fn dec_cfield(j : Json, path : String) : CField ! {Decode} =
+  let fields = obj_at(j, path)
+  CField {
+    name = str_at(fields, "name", path),
+    ty = req_at(fields, "ty", path, dec_ty)
+  }
+
+-- | Decode a type at the supplied path.
+pub fn dec_ty(j : Json, path : String) : Ty ! {Decode} =
+  let fields = obj_at(j, path)
+  dec_ty_kind(str_at(fields, "kind", path), fields, path)
+
+-- lint: allow(L0101)
+fn dec_ty_kind(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Ty ! {Decode} =
+  if kind == Tag.ty_int() then
+    TyInt
+  elif kind == Tag.ty_i64() then
+    TyI64
+  elif kind == Tag.ty_u64() then
+    TyU64
+  elif kind == Tag.ty_bool() then
+    TyBool
+  elif kind == Tag.ty_unit() then
+    TyUnit
+  elif kind == Tag.ty_float() then
+    TyFloat
+  elif kind == Tag.ty_char() then
+    TyChar
+  elif kind == Tag.ty_str() then
+    TyStr
+  elif kind == Tag.ty_var() then
+    TyVar(str_at(fields, "name", path))
+  elif kind == Tag.ty_app() then
+    let h = str_at(fields, "head", path)
+    TyApp(h, list_at(fields, "args", path, dec_ty))
+  else
+    dec_ty_kind2(kind, fields, path)
+
+-- lint: allow(L0101)
+fn dec_ty_kind2(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Ty ! {Decode} =
+  if kind == Tag.ty_state() then
+    TyState(req_at(fields, "cell", path, int_of))
+  elif kind == Tag.ty_forall() then
+    let vars = strs_at(fields, "vars", path)
+    TyForall(vars, req_at(fields, "ty", path, dec_ty))
+  elif kind == Tag.ty_fun() then
+    let ps = list_at(fields, "params", path, dec_ty)
+    let row = req_at(fields, "effects", path, dec_row)
+    TyFun(ps, row, req_at(fields, "ret", path, dec_ty))
+  elif kind == Tag.ty_con() then
+    let n = str_at(fields, "name", path)
+    TyCon(n, list_at(fields, "args", path, dec_ty))
+  elif kind == Tag.ty_tuple() then
+    TyTuple(list_at(fields, "items", path, dec_ty))
+  elif kind == Tag.ty_unboxed_tuple() then
+    TyUnboxedTuple(list_at(fields, "items", path, dec_ty))
+  elif kind == Tag.ty_unboxed_record() then
+    TyUnboxedRecord(list_at(fields, "fields", path, dec_cfield))
+  elif kind == Tag.shape() then
+    TyShape(req_at(fields, "row", path, dec_row))
+  elif kind == Tag.ty_row() then
+    TyRowLit(req_at(fields, "row", path, dec_row))
+  elif kind == Tag.ty_nat() then
+    TyNat(req_at(fields, "value", path, int_of))
+  elif kind == Tag.ty_usage() then
+    let b = req_at(fields, "ty", path, dec_ty)
+    TyUsage(b, strs_at(fields, "facts", path))
+  else
+    fail_decode(
+        CodecError {
+          path = "{path}.kind",
+          reason = "unknown type kind `{kind}`"
+        },
+      )
+
+-- | Decode a named expression at the supplied path.
+pub fn dec_named(j : Json, path : String) : NamedExpr ! {Decode} =
+  let fields = obj_at(j, path)
+  NamedExpr {
+    name = str_at(fields, "name", path),
+    value = req_at(fields, "value", path, dec_expr)
+  }
+
+-- | Decode a postcondition at the supplied path.
+pub fn dec_ensure(j : Json, path : String) : Ensure ! {Decode} =
+  let fields = obj_at(j, path)
+  Ensure {
+    binder = str_at(fields, "binder", path),
+    expr = req_at(fields, "expr", path, dec_expr)
+  }
+
+fn dec_suffix(fields : List((String, Json))) : Suffix =
+  match jget(fields, "suffix") of
+    Some(JStr(s)) =>
+      if s == Tag.suffix_i64() then
+        SufI64
+      elif s == Tag.suffix_u64() then
+        SufU64
+      else
+        SufNone
+    _ => SufNone
+
+-- | Decode a parameter at the supplied path.
+pub fn dec_param(j : Json, path : String) : Param ! {Decode} =
+  let fields = obj_at(j, path)
+  Param {
+    name = str_at(fields, "name", path),
+    pat = opt_at(fields, "pat", path, dec_pat),
+    ty = opt_at(fields, "ty", path, dec_ty),
+    is_borrow = flagf(fields, "borrow"),
+    dflt = opt_at(fields, "default", path, dec_expr)
+  }
+
+-- | Decode a class constraint at the supplied path.
+pub fn dec_constraint(j : Json, path : String) : Constraint ! {Decode} =
+  let fields = obj_at(j, path)
+  Constraint {
+    cls = str_at(fields, "class", path),
+    ty = req_at(fields, "ty", path, dec_ty),
+    span = span_at(fields, path)
+  }
+
+-- | Decode a spanned expression at the supplied path.
+pub fn dec_expr(j : Json, path : String) : Sp(Expr) ! {Decode} =
+  let fields = obj_at(j, path)
+  let kind = str_at(fields, "kind", path)
+  let span = span_at(fields, path)
+  Sp {
+    node = dec_expr_node(kind, fields, path),
+    span = span,
+    synth = flagf(fields, "synth")
+  }
+
+-- One expression field.
+fn e1(
+  fields : List((String, Json)),
+  path : String,
+  key : String,
+  mk : (Sp(Expr)) -> Expr
+) : Expr ! {Decode} =
+  mk(req_at(fields, key, path, dec_expr))
+
+-- Two expression fields.
+fn e2(
+  fields : List((String, Json)),
+  path : String,
+  k1 : String,
+  k2 : String,
+  mk : (Sp(Expr), Sp(Expr)) -> Expr
+) : Expr ! {Decode} =
+  let a = req_at(fields, k1, path, dec_expr)
+  mk(a, req_at(fields, k2, path, dec_expr))
+
+-- Three expression fields.
+-- lint: allow(L0103)
+fn e3(
+  fields : List((String, Json)),
+  path : String,
+  k1 : String,
+  k2 : String,
+  k3 : String,
+  mk : (Sp(Expr), Sp(Expr), Sp(Expr)) -> Expr
+) : Expr ! {Decode} =
+  let a = req_at(fields, k1, path, dec_expr)
+  let b = req_at(fields, k2, path, dec_expr)
+  mk(a, b, req_at(fields, k3, path, dec_expr))
+
+-- A string field then an expression field.
+fn se(
+  fields : List((String, Json)),
+  path : String,
+  ks : String,
+  ke : String,
+  mk : (String, Sp(Expr)) -> Expr
+) : Expr ! {Decode} =
+  let s = str_at(fields, ks, path)
+  mk(s, req_at(fields, ke, path, dec_expr))
+
+-- An expression field then a string field.
+fn es(
+  fields : List((String, Json)),
+  path : String,
+  ke : String,
+  ks : String,
+  mk : (Sp(Expr), String) -> Expr
+) : Expr ! {Decode} =
+  let x = req_at(fields, ke, path, dec_expr)
+  mk(x, str_at(fields, ks, path))
+
+-- A string field then two expression fields.
+-- lint: allow(L0103)
+fn s2e(
+  fields : List((String, Json)),
+  path : String,
+  ks : String,
+  k1 : String,
+  k2 : String,
+  mk : (String, Sp(Expr), Sp(Expr)) -> Expr
+) : Expr ! {Decode} =
+  let s = str_at(fields, ks, path)
+  let a = req_at(fields, k1, path, dec_expr)
+  mk(s, a, req_at(fields, k2, path, dec_expr))
+
+-- lint: allow(L0101)
+fn dec_expr_node(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Expr ! {Decode} =
+  if kind == Tag.expr_int() then
+    EInt(str_at(fields, "value", path), dec_suffix(fields))
+  elif kind == Tag.expr_float() then
+    EFloat(str_at(fields, "value", path))
+  elif kind == Tag.expr_char() then
+    EChar(str_at(fields, "value", path))
+  elif kind == Tag.expr_bool() then
+    EBool(req_at(fields, "value", path, bool_of))
+  elif kind == Tag.expr_unit() then
+    EUnit
+  elif kind == Tag.expr_str() then
+    EStr(str_at(fields, "value", path))
+  elif kind == Tag.expr_var() then
+    EVar(str_at(fields, "name", path))
+  elif kind == Tag.expr_hole() then
+    EHole(str_at(fields, "name", path))
+  elif kind == Tag.expr_bin() then
+    let op = str_at(fields, "op", path)
+    let l = req_at(fields, "lhs", path, dec_expr)
+    EBin(op, l, req_at(fields, "rhs", path, dec_expr))
+  elif kind == Tag.expr_neg() then
+    e1(fields, path, "expr", ENeg)
+  else
+    dec_expr_node2(kind, fields, path)
+
+-- lint: allow(L0101)
+fn dec_expr_node2(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Expr ! {Decode} =
+  if kind == Tag.expr_if() then
+    e3(fields, path, "cond", "then", "else", EIf)
+  elif kind == Tag.expr_let() then
+    s2e(fields, path, "name", "value", "body", ELet)
+  elif kind == Tag.expr_lam() then
+    let ps = list_at(fields, "params", path, dec_param)
+    ELam(ps, req_at(fields, "body", path, dec_expr))
+  elif kind == Tag.expr_call() then
+    let h = req_at(fields, "head", path, dec_expr)
+    ECall(h, list_at(fields, "args", path, dec_expr))
+  elif kind == Tag.expr_pipe() then
+    e2(fields, path, "lhs", "rhs", EPipe)
+  elif kind == Tag.expr_match() then
+    let s = req_at(fields, "scrutinee", path, dec_expr)
+    EMatch(s, list_at(fields, "arms", path, dec_arm))
+  elif kind == Tag.expr_list() then
+    EList(list_at(fields, "items", path, dec_expr))
+  elif kind == Tag.expr_tuple() then
+    ETuple(list_at(fields, "items", path, dec_expr))
+  elif kind == Tag.expr_field() then
+    es(fields, path, "expr", "name", EField)
+  elif kind == Tag.expr_unboxed_tuple() then
+    EUnboxedTuple(list_at(fields, "items", path, dec_expr))
+  else
+    dec_expr_node3(kind, fields, path)
+
+-- lint: allow(L0101)
+fn dec_expr_node3(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Expr ! {Decode} =
+  if kind == Tag.expr_unboxed_record() then
+    EUnboxedRecord(list_at(fields, "fields", path, dec_named))
+  elif kind == Tag.expr_unboxed_field() then
+    es(fields, path, "expr", "name", EUnboxedField)
+  elif kind == Tag.expr_record() then
+    let n = str_at(fields, "name", path)
+    ERecord(n, list_at(fields, "fields", path, dec_named))
+  elif kind == Tag.expr_record_update() then
+    let b = req_at(fields, "base", path, dec_expr)
+    let n = str_at(fields, "name", path)
+    ERecordUpdate(b, n, list_at(fields, "fields", path, dec_named))
+  elif kind == Tag.expr_path_update() then
+    let b = req_at(fields, "base", path, dec_expr)
+    EPathUpdate(b, list_at(fields, "updates", path, dec_pupdate))
+  elif kind == Tag.expr_handle() then
+    let b = req_at(fields, "body", path, dec_expr)
+    EHandle(
+        b,
+        list_at(fields, "arms", path, dec_harm),
+        flagf(fields, "partial"),
+      )
+  elif kind == Tag.expr_mask() then
+    se(fields, path, "effect", "body", EMask)
+  elif kind == Tag.definition_scope() then
+    EDefinitionScope(req_at(fields, "expr", path, dec_expr))
+  elif kind == Tag.expr_inst() then
+    let b = req_at(fields, "expr", path, dec_expr)
+    EInst(b, strs_at(fields, "args", path))
+  elif kind == Tag.expr_index() then
+    e2(fields, path, "expr", "index", EIndex)
+  elif kind == Tag.expr_index_set() then
+    e3(fields, path, "expr", "index", "value", EIndexSet)
+  else
+    dec_expr_node4(kind, fields, path)
+
+-- lint: allow(L0101)
+fn dec_expr_node4(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Expr ! {Decode} =
+  if kind == Tag.expr_ann() then
+    let b = req_at(fields, "expr", path, dec_expr)
+    EAnn(b, req_at(fields, "ty", path, dec_ty))
+  elif kind == Tag.expr_marker() then
+    EMarker(str_at(fields, "marker", path))
+  elif kind == Tag.expr_named_handle() then
+    let n = str_at(fields, "name", path)
+    let b = req_at(fields, "body", path, dec_expr)
+    ENamedHandle(n, b, list_at(fields, "arms", path, dec_harm))
+  elif kind == Tag.expr_var_decl() then
+    s2e(fields, path, "name", "value", "body", EVarDecl)
+  elif kind == Tag.expr_assign() then
+    se(fields, path, "name", "value", EAssign)
+  elif kind == Tag.expr_index_assign() then
+    e3(fields, path, "expr", "index", "value", EIndexAssign)
+  elif kind == Tag.expr_throw() then
+    let n = str_at(fields, "name", path)
+    EThrow(n, list_at(fields, "args", path, dec_expr))
+  elif kind == Tag.expr_try_catch() then
+    let b = req_at(fields, "body", path, dec_expr)
+    ETryCatch(b, list_at(fields, "arms", path, dec_catch))
+  elif kind == Tag.expr_for() then
+    let bnd = str_at(fields, "binder", path)
+    let seq = req_at(fields, "seq", path, dec_expr)
+    let quals = list_at(fields, "quals", path, dec_qual)
+    EFor(bnd, seq, quals, req_at(fields, "body", path, dec_expr))
+  elif kind == Tag.expr_while() then
+    e2(fields, path, "cond", "body", EWhile)
+  else
+    dec_expr_node5(kind, fields, path)
+
+-- lint: allow(L0101)
+fn dec_expr_node5(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Expr ! {Decode} =
+  if kind == Tag.expr_loop() then
+    e1(fields, path, "body", ELoop)
+  elif kind == Tag.expr_break() then
+    EBreak
+  elif kind == Tag.expr_continue() then
+    EContinue
+  elif kind == Tag.expr_return() then
+    e1(fields, path, "value", EReturn)
+  elif kind == Tag.expr_comprehension() then
+    let h = req_at(fields, "head", path, dec_expr)
+    let bnd = str_at(fields, "binder", path)
+    let seq = req_at(fields, "seq", path, dec_expr)
+    EComp(h, bnd, seq, list_at(fields, "quals", path, dec_qual))
+  elif kind == Tag.expr_default() then
+    e2(fields, path, "expr", "fallback", EDefault)
+  elif kind == Tag.expr_cons() then
+    e2(fields, path, "head", "tail", ECons)
+  elif kind == Tag.expr_path_join() then
+    e2(fields, path, "base", "rest", EPathJoin)
+  elif kind == Tag.expr_transact() then
+    e2(fields, path, "body", "fallback", ETransact)
+  elif kind == Tag.expr_probe() then
+    se(fields, path, "name", "body", EProbe)
+  elif kind == Tag.expr_reflect() then
+    EReflect(str_at(fields, "decl", path), str_at(fields, "name", path))
+  elif kind == Tag.expr_opt_chain() then
+    es(fields, path, "expr", "name", EOptChain)
+  elif kind == Tag.expr_range() then
+    let prefix = list_at(fields, "prefix", path, dec_expr)
+    ERange(prefix, req_at(fields, "end", path, dec_expr))
+  else
+    dec_expr_node6(kind, fields, path)
+
+fn dec_expr_node6(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Expr ! {Decode} =
+  if kind == Tag.expr_compose() then
+    let dir = str_at(fields, "dir", path)
+    let l = req_at(fields, "lhs", path, dec_expr)
+    ECompose(dir, l, req_at(fields, "rhs", path, dec_expr))
+  elif kind == Tag.expr_read_path() then
+    let b = req_at(fields, "base", path, dec_expr)
+    EReadPath(b, list_at(fields, "path", path, dec_pstep))
+  else
+    fail_decode(
+        CodecError {
+          path = "{path}.kind",
+          reason = "unknown expression kind `{kind}`"
+        },
+      )
+
+fn dec_arm(j : Json, path : String) : Arm ! {Decode} =
+  let fields = obj_at(j, path)
+  Arm {
+    pat = req_at(fields, "pat", path, dec_pat),
+    guard = opt_at(fields, "guard", path, dec_expr),
+    body = req_at(fields, "body", path, dec_expr)
+  }
+
+fn dec_harm(j : Json, path : String) : HandlerArm ! {Decode} =
+  let fields = obj_at(j, path)
+  let kind = str_at(fields, "kind", path)
+  if kind == Tag.harm_return() then
+    let b = str_at(fields, "binder", path)
+    HReturn(b, req_at(fields, "body", path, dec_expr))
+  elif kind == Tag.harm_op() then
+    let op = str_at(fields, "op", path)
+    let ps = strs_at(fields, "params", path)
+    let rk = str_at(fields, "resume", path)
+    HOp(op, ps, rk, req_at(fields, "body", path, dec_expr))
+  elif kind == Tag.harm_once() then
+    let op = str_at(fields, "op", path)
+    let ps = strs_at(fields, "params", path)
+    HOnce(op, ps, req_at(fields, "body", path, dec_expr))
+  elif kind == Tag.harm_val() then
+    let n = str_at(fields, "name", path)
+    HVal(n, req_at(fields, "body", path, dec_expr))
+  elif kind == Tag.harm_never() then
+    let op = str_at(fields, "op", path)
+    let ps = strs_at(fields, "params", path)
+    HNever(op, ps, req_at(fields, "body", path, dec_expr))
+  elif kind == Tag.harm_finally() then
+    HFinally(req_at(fields, "body", path, dec_expr))
+  else
+    fail_decode(
+        CodecError {
+          path = "{path}.kind",
+          reason = "unknown handler arm kind `{kind}`"
+        },
+      )
+
+fn dec_catch(j : Json, path : String) : CatchArm ! {Decode} =
+  let fields = obj_at(j, path)
+  CatchArm {
+    name = str_at(fields, "name", path),
+    binders = strs_at(fields, "binders", path),
+    body = req_at(fields, "body", path, dec_expr),
+    span = span_at(fields, path)
+  }
+
+fn dec_qual(j : Json, path : String) : Qual ! {Decode} =
+  let fields = obj_at(j, path)
+  let kind = str_at(fields, "kind", path)
+  if kind == Tag.qual_guard() then
+    QGuard(req_at(fields, "expr", path, dec_expr))
+  elif kind == Tag.qual_bind() then
+    let n = str_at(fields, "name", path)
+    QBind(n, req_at(fields, "value", path, dec_expr))
+  else
+    fail_decode(
+        CodecError {
+          path = "{path}.kind",
+          reason = "unknown qualifier kind `{kind}`"
+        },
+      )
+
+fn dec_pstep(j : Json, path : String) : PathStep ! {Decode} =
+  let fields = obj_at(j, path)
+  let kind = str_at(fields, "kind", path)
+  if kind == Tag.pstep_field() then
+    PSField(str_at(fields, "name", path))
+  elif kind == Tag.pstep_each() then
+    PSEach
+  elif kind == Tag.pstep_case() then
+    PSCase(str_at(fields, "name", path))
+  elif kind == Tag.pstep_index() then
+    PSIndex(req_at(fields, "expr", path, dec_expr))
+  elif kind == Tag.pstep_where() then
+    PSWhere(req_at(fields, "expr", path, dec_expr))
+  else
+    fail_decode(
+        CodecError {
+          path = "{path}.kind",
+          reason = "unknown path step kind `{kind}`"
+        },
+      )
+
+fn dec_pop(j : Json, path : String) : PathOp ! {Decode} =
+  let fields = obj_at(j, path)
+  let kind = str_at(fields, "kind", path)
+  if kind == Tag.pop_set() then
+    POSet(req_at(fields, "expr", path, dec_expr))
+  elif kind == Tag.pop_modify() then
+    POModify(req_at(fields, "expr", path, dec_expr))
+  else
+    fail_decode(
+        CodecError {
+          path = "{path}.kind",
+          reason = "unknown path op kind `{kind}`"
+        },
+      )
+
+fn dec_pupdate(j : Json, path : String) : PathUpdate ! {Decode} =
+  let fields = obj_at(j, path)
+  PathUpdate {
+    path = list_at(fields, "path", path, dec_pstep),
+    op = req_at(fields, "op", path, dec_pop)
+  }
+
+fn dec_pat(j : Json, path : String) : Sp(Pat) ! {Decode} =
+  let fields = obj_at(j, path)
+  let kind = str_at(fields, "kind", path)
+  let span = span_at(fields, path)
+  Sp {
+    node = dec_pat_node(kind, fields, path),
+    span = span,
+    synth = flagf(fields, "synth")
+  }
+
+fn dec_pfield(j : Json, path : String) : PatField ! {Decode} =
+  let fields = obj_at(j, path)
+  PatField {
+    name = str_at(fields, "name", path),
+    pat = req_at(fields, "pat", path, dec_pat)
+  }
+
+fn dec_pat_node(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Pat ! {Decode} =
+  if kind == Tag.pat_wild() then
+    PWild
+  elif kind == Tag.pat_var() then
+    PVar(str_at(fields, "name", path))
+  elif kind == Tag.pat_int() then
+    PInt(str_at(fields, "value", path), dec_suffix(fields))
+  elif kind == Tag.pat_float() then
+    PFloat(str_at(fields, "value", path))
+  elif kind == Tag.pat_char() then
+    PChar(str_at(fields, "value", path))
+  else
+    dec_pat_node2(kind, fields, path)
+
+fn dec_pat_node2(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Pat ! {Decode} =
+  if kind == Tag.pat_bool() then
+    PBool(req_at(fields, "value", path, bool_of))
+  elif kind == Tag.pat_ctor() then
+    let n = str_at(fields, "name", path)
+    PCtor(n, list_at(fields, "args", path, dec_pat))
+  elif kind == Tag.pat_tuple() then
+    PTuple(list_at(fields, "items", path, dec_pat))
+  elif kind == Tag.pat_record() then
+    let n = str_at(fields, "name", path)
+    PRecord(
+        n,
+        list_at(fields, "fields", path, dec_pfield),
+        flagf(fields, "rest"),
+      )
+  elif kind == Tag.pat_or() then
+    POr(list_at(fields, "alts", path, dec_pat))
+  else
+    fail_decode(
+        CodecError {
+          path = "{path}.kind",
+          reason = "unknown pattern kind `{kind}`"
+        },
+      )

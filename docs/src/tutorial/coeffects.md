@@ -137,7 +137,7 @@ The [Net library](../stdlib/net.md) uses the same contract for sockets. Read fro
 
 ## The checked vocabulary
 
-Prism currently checks seven coeffects:
+Prism currently checks eight coeffects.
 
 | Coeffect        | Promise                                                               |
 | --------------- | --------------------------------------------------------------------- |
@@ -148,6 +148,7 @@ Prism currently checks seven coeffects:
 | `many`          | a value may be consumed freely (the spelled default)                  |
 | `portable`      | a value carries only state safe to move across the supported boundary |
 | `noescape`      | a borrowed value does not escape its permitted scope                  |
+| `local`         | a value does not outlive the parameter or `let` that binds it         |
 
 Coeffects are compile-time contracts and are erased before execution. They do not perform operations and they do not need handlers.
 

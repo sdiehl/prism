@@ -12,6 +12,7 @@ import Data.List (
   reverse, foldl, foldr, map, filter, append, concat_map, drop, take, zip
 )
 import Data.Foldable (any, length, elem)
+import Data.String (starts_with, str_slice)
 
 fn lower_expr(e : Sp(Expr)) : Sp(Expr) =
   rw_everywhere(expr_layer(), lower_pipe, e)
@@ -25,8 +26,13 @@ fn lower_pipe(e : Sp(Expr)) : Option(Sp(Expr)) =
 -- A name the source cannot spell, so the binder cannot capture.
 fn sugar_binder(role : String) : String = "@{role}"
 
+fn definition_scope(e : Sp(Expr)) =
+  Sp { node = EDefinitionScope(e), span = e.span, synth = true }
+
+fn wired(name, at) = definition_scope(sugar_node(EVar(name), at))
+
 fn sugar_call(name : String, args : List(Sp(Expr)), at : Span) : Sp(Expr) =
-  let callee = Sp { node = EVar(name), span = at, synth = true }
+  let callee = wired(name, at)
   Sp { node = ECall(callee, args), span = at, synth = true }
 
 fn sugar_node(node : Expr, at : Span) : Sp(Expr) =
@@ -90,10 +96,19 @@ fn comprehension(
         let emitted = sugar_call("emit", [head], at)
         let body = sugar_node(qualified_loop((x, s, emitted), quals, at), at)
         sugar_node(ELam([minted_param(sugar_binder("unit"))], body), at)
-  ECall(sugar_node(EVar("scollect"), at), [stream])
+  ECall(wired("scollect", at), [stream])
 
 -- The operation an error declaration stands for.
-fn raise_operation(declared : String) : String = "throw@{declared}"
+fn raise_operation(declared : String) : String = "{raise_prefix}{declared}"
+
+let raise_prefix : String = "throw@"
+
+-- | The error an operation raises, when it stands for a `throw`.
+pub fn raised_error(operation : String) : Option(String) =
+  if starts_with(raise_prefix, operation) then
+    Some(str_slice(operation, str_len(raise_prefix), str_len(operation)))
+  else
+    None
 
 -- Each catch arm abandons the body at its error, the first arm innermost.
 fn caught(body : Sp(Expr), arm : CatchArm, at : Span) : Sp(Expr) =
@@ -110,8 +125,8 @@ fn caught(body : Sp(Expr), arm : CatchArm, at : Span) : Sp(Expr) =
       at,
     )
 
--- The operation a `return` performs, handled around its function's body.
-let leave_operation : String = "fn@return"
+-- | The operation a `return` performs, handled around its function's body.
+pub let leave_operation : String = "fn@return"
 
 fn leaves(e : Sp(Expr)) : Bool =
   match e.node of
@@ -246,17 +261,16 @@ fn index_assign(
 fn expand_node(e : Expr, at : Span) : Expr =
   match e of
     EIndexAssign(target, key, value) => index_assign(target, key, value, at)
-    EReturn(value) => ECall(sugar_node(EVar(leave_operation), at), [value])
-    EThrow(declared, args) =>
-      ECall(sugar_node(EVar(raise_operation(declared)), at), args)
+    EReturn(value) => ECall(wired(leave_operation, at), [value])
+    EThrow(declared, args) => ECall(wired(raise_operation(declared), at), args)
     ETryCatch(body, arms) =>
       foldl(\(acc, arm) -> caught(acc, arm, at), body, arms).node
     EDefault(a, b) => fallback(a, b, at)
     EOptChain(a, field) => EField(sugar_call("force", [a], at), field)
-    EPathJoin(a, b) => ECall(sugar_node(EVar("path_append"), at), [a, b])
-    ERange([lo], hi) => ECall(sugar_node(EVar("enum_from_to"), at), [lo, hi])
+    EPathJoin(a, b) => ECall(wired("path_append", at), [a, b])
+    ERange([lo], hi) => ECall(wired("enum_from_to", at), [lo, hi])
     ERange(lo :: next :: _, hi) =>
-      ECall(sugar_node(EVar("enum_from_then_to"), at), [lo, next, hi])
+      ECall(wired("enum_from_then_to", at), [lo, next, hi])
     ECompose(dir, f, g) =>
       if dir == "forward" then
         composition(g, f, at)
@@ -361,7 +375,10 @@ fn arranged(
       match (written(p.name, named), p.dflt) of
         (Some(v), _) => following(v, arranged(ps, [], named, known))
         (None, Some(d)) =>
-          following(supplied(d, known), arranged(ps, [], named, known))
+          following(
+              definition_scope(supplied(d, known, known)),
+              arranged(ps, [], named, known),
+            )
         (None, None) => None
 
 -- Whether the arguments written by name can be placed: each names a
@@ -388,7 +405,11 @@ fn following(
     Some(xs) => Some(Cons(a, xs))
     None => None
 
-fn completed(tree : Sp(Expr), known : List((String, List(Param)))) : Sp(Expr) =
+fn completed(
+  tree : Sp(Expr),
+  known : List((String, List(Param))),
+  definitions : List((String, List(Param)))
+) : Sp(Expr) =
   match tree.node of
     ECall(Sp { node = EVar(name), span = at, synth = s }, args) =>
       match filter(\(k) -> fst(k) == name, known) of
@@ -396,7 +417,7 @@ fn completed(tree : Sp(Expr), known : List((String, List(Param)))) : Sp(Expr) =
           let short = length(args) < length(params) || any(is_named, args)
           let leading = filter(\(a) -> not(is_named(a)), args)
           let named = filter(is_named, args)
-          let hidden = shadowed(name, known)
+          let hidden = shadowed(name, definitions)
           let filled = short && keyed(params, args, length(leading))
           match (filled, arranged(params, leading, named, hidden)) of
             (true, Some(full)) =>
@@ -408,12 +429,17 @@ fn completed(tree : Sp(Expr), known : List((String, List(Param)))) : Sp(Expr) =
 
 -- Fill the arguments a call leaves to the defaults of its callee, and put
 -- the ones it names in the order the callee declares.
-fn supplied(e : Sp(Expr), known : List((String, List(Param)))) : Sp(Expr) =
+-- A shadowed caller name is still available within a callee default.
+fn supplied(
+  e : Sp(Expr),
+  known : List((String, List(Param))),
+  definitions : List((String, List(Param)))
+) : Sp(Expr) =
   let inner = map(
-      \(pair) -> supplied(fst(pair), foldr(shadowed, known, snd(pair))),
+      \(pair) -> supplied(fst(pair), foldr(shadowed, known, snd(pair)), definitions),
       zip(expr_children(e), bound(e)),
     )
-  completed(expr_rebuild(e, inner), known)
+  completed(expr_rebuild(e, inner), known, definitions)
 
 fn pat_binders(p : Sp(Pat)) : List(String) =
   match p.node of
@@ -544,13 +570,13 @@ fn expand_decl(d : Decl, known : List((String, List(Param)))) : Decl =
   let at = Span { lo = d.body.span.lo, hi = d.body.span.lo }
   let named = positional(d.params, 0)
   let visible = foldr(\(p : Param, ks) -> shadowed(p.name, ks), known, d.params)
-  let body = expand_expr(supplied(d.body, visible), [])
+  let body = expand_expr(supplied(d.body, visible, known), [])
   Decl {
     ..d,
     params = plain(named),
     body = destructured(named, leaving(d.body, body, at)),
     wheres = map(
-        \(w) -> NamedExpr { ..w, value = expand_expr(supplied(w.value, visible), []) },
+        \(w) -> NamedExpr { ..w, value = expand_expr(supplied(w.value, visible, known), []) },
         d.wheres,
       )
   }

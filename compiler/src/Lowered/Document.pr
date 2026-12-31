@@ -1,0 +1,90 @@
+-- | Lowered programs can nest dozens of containers per handler. Keep the
+-- ordinary decoder on the fast path and its depth limit on public inputs.
+import Json (Json, JArr, JObj, decode, json_error_message)
+import Data.String (trim, str_slice, str_join)
+import Data.List (reverse, map_accum)
+
+type Frame = Frame { parts: List(String), pending: List(Json) }
+
+let empty_frame = Frame([], [])
+
+let escape_width = 2
+
+-- Each direct child container was replaced by []. Even a real empty array
+-- has its own entry, so no string, key, null or user value is reserved.
+fn restore(pending, value) =
+  match (pending, value) of
+    (child :: rest, JArr([])) => (rest, child)
+    _ => (pending, value)
+
+fn member(pending, field) =
+  let (rest, value) = restore(pending, snd(field))
+  (rest, (fst(field), value))
+
+fn close_frame(frame : Frame, suffix : String) : Option(Json) =
+  let text = str_join("[]", reverse(suffix :: frame.parts))
+  match decode(text) of
+    Ok(JArr(xs)) =>
+      Some(JArr(snd(map_accum(restore, reverse(frame.pending), xs))))
+    Ok(JObj(xs)) =>
+      Some(JObj(snd(map_accum(member, reverse(frame.pending), xs))))
+    _ => None
+
+-- Skip quoted text only to locate delimiters. Json.decode still checks
+-- every escape, scalar, closing delimiter and separator in its own frame.
+fn after_string(s : String, i : Int) : Int =
+  if i >= byte_len(s) then
+    i
+  else
+    match byte_at(s, i) of
+      34 => i + 1
+      92 => after_string(s, i + escape_width)
+      _ => after_string(s, i + 1)
+
+fn containers(
+  s : String,
+  start : Int,
+  i : Int,
+  frame : Frame,
+  parents : List(Frame)
+) : Option(Json) =
+  if i >= byte_len(s) then
+    None
+  else
+    match byte_at(s, i) of
+      34 => containers(s, start, after_string(s, i + 1), frame, parents)
+      91 | 123 =>
+        let parent = Frame(str_slice(s, start, i) :: frame.parts, frame.pending)
+        containers(s, i, i + 1, empty_frame, parent :: parents)
+      93 | 125 =>
+        let Some(value) = close_frame(frame, str_slice(s, start, i + 1))
+        else
+          None
+        match parents of
+          [] =>
+            if i + 1 == byte_len(s) then
+              Some(value)
+            else
+              None
+          parent :: rest =>
+            let next = Frame(parent.parts, value :: parent.pending)
+            containers(s, i + 1, i + 1, next, rest)
+      _ => containers(s, start, i + 1, frame, parents)
+
+-- | Decode a complete worker response, retaining the original diagnostic
+-- when a malformed packet also fails the nonrecursive container walk.
+pub fn decode_document(text : String) : Result(Json, String) =
+  match decode(text) of
+    Ok(value) => Ok(value)
+    Err(problem) =>
+      let s = trim(text)
+      let fallback = Err(json_error_message(problem))
+      if byte_len(s) == 0 then
+        fallback
+      else
+        match byte_at(s, 0) of
+          91 | 123 =>
+            match containers(s, 0, 1, empty_frame, []) of
+              Some(value) => Ok(value)
+              None => fallback
+          _ => fallback

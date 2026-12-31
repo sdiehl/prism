@@ -1,0 +1,79 @@
+import Shapes.Model (
+  families, smaller, meaning, expected, EmptyValue, UnitValue, NumberValue,
+  PairValue, Nested, Renamed, Plain, Alpha, Permuted, OptionNames
+)
+import Shapes.Render (source)
+import Semantic.Oracle (routes)
+import Quickcheck (gen_at)
+import Data.List (map, range)
+import Data.Foldable (all, any)
+import Data.String (contains)
+import Test (expect_equal, fail_with)
+
+let depth = 3
+
+let samples = 64
+
+test fn independent_meaning() =
+  let inputs = [
+      EmptyValue,
+      UnitValue,
+      NumberValue(7),
+      PairValue(2, 9),
+      PairValue(3, 9),
+      Nested(EmptyValue),
+      Nested(UnitValue),
+      Nested(Nested(UnitValue)),
+    ]
+  expect_equal(map(\(x) -> meaning(2, x), inputs), [0, 1, 8, 9, 12, 2, 3, 4])
+
+test fn seeds_cover_shapes_and_guard_directions() =
+  let fs = map(\(i) -> gen_at(families(), to_u64(i), depth), range(1, samples))
+  expect_equal(any(\(f) -> f.unit_field, fs), true)
+  expect_equal(any(\(f) -> not(f.unit_field), fs), true)
+  expect_equal(any(\(f) -> f.paired && f.inverted, fs), true)
+  expect_equal(any(\(f) -> f.paired && not(f.inverted), fs), true)
+  expect_equal(any(\(f) -> f.recursive, fs), true)
+  expect_equal(any(\(f) -> not(f.paired || f.recursive), fs), true)
+
+test fn variants_preserve_observations() =
+  let f = gen_at(families(), 2u64, depth)
+  let plain = { f | variants = [Plain] }
+  expect_equal(f.variants, [Renamed, Plain, Alpha, Permuted, OptionNames])
+  expect_equal(
+      all(
+          \(v) -> expected({ f | variants = [v] }) == expected(plain),
+          f.variants,
+        ),
+      true,
+    )
+  let text = source(f)
+  expect_equal(contains("Null | This(Unit)", text), true)
+  expect_equal(contains("None | Some(Unit)", text), true)
+  expect_equal(contains("scoreA(subject", text), true)
+  expect_equal(contains("BoxD(Unit) | ZeroD", text), true)
+  expect_equal(text, source(gen_at(families(), 2u64, depth)))
+
+test fn typed_shrink_keeps_a_complete_match() =
+  let f = gen_at(families(), 2u64, depth)
+  let Some(single) = smaller(f, 0) else fail_with("missing single variant")
+  let Some(basic) = smaller(single, 1)
+  else
+    fail_with("missing base constructors")
+  let Some(tiny) = smaller(basic, 2) else fail_with("missing first probe")
+  expect_equal(tiny.inputs, [UnitValue])
+  expect_equal(expected(tiny), "1\n")
+  expect_equal(contains("PairR", source(tiny)), false)
+  expect_equal(contains("This(_) => 1", source(tiny)), true)
+  let pair_only = { single | inputs = [PairValue(0, 1)] }
+  expect_equal(smaller(pair_only, 1), Some(pair_only))
+
+test fn semantic_routes() =
+  expect_equal(map(fst, routes()), [
+      "evaluator",
+      "llvm-0",
+      "llvm-2",
+      "general",
+      "stack",
+      "scan",
+    ])

@@ -41,7 +41,7 @@
 {"file": "tests/cases/coeffect_conflict.pr", "code": "E7100", "span": [122, 140]}
 {"file": "tests/cases/coeffect_noalloc_misplaced.pr", "code": "E6053", "span": [131, 164]}
 {"file": "tests/cases/coeffect_paren.pr", "code": "E7100", "span": [167, 193]}
-{"file": "tests/cases/coeffect_reserved.pr", "code": "E6052", "span": [270, 329]}
+{"file": "tests/cases/coeffect_reserved.pr", "code": "E6052", "span": [279, 338]}
 {"file": "tests/cases/coeffect_tail.pr", "code": "E7100", "span": [126, 142]}
 {"file": "tests/cases/coeffect_unknown.pr", "code": "E7100", "span": [157, 167]}
 {"file": "tests/cases/decl_brace_class.pr", "code": "E7100", "span": [12, 13]}
@@ -60,6 +60,7 @@
 {"file": "tests/cases/eq_no_instance.pr", "code": "E3012", "span": [42, 70]}
 {"file": "tests/cases/errors_ctl_poly.pr", "code": "E6029", "span": [109, 113]}
 {"file": "tests/cases/errors_undeclared.pr", "code": "E6049", "span": [34, 51]}
+{"file": "tests/cases/errors_unhandled.pr", "code": "E5004", "span": [106, 126]}
 {"file": "tests/cases/fbip_callee.pr", "code": "E6075", "span": [300, 328]}
 {"file": "tests/cases/field_projection_common.pr", "code": "E1023", "span": [370, 379]}
 {"file": "tests/cases/field_projection_nested.pr", "code": "E1023", "span": [186, 200]}
@@ -176,6 +177,7 @@
 {"file": "tests/fixtures/language/finally/sees_continuation.pr", "code": "E2000", "span": [129, 130]}
 {"file": "tests/fixtures/language/finally/sees_return_binder.pr", "code": "E2000", "span": [129, 130]}
 {"file": "tests/fixtures/language/finally/two_cleanups.pr", "code": "E6090", "span": [126, 138]}
+{"file": "tests/fixtures/language/finally/unhandled.pr", "code": "E5004", "span": [175, 188]}
 {"file": "tests/fixtures/language/soundness/borrow_open_row.pr", "code": "E5012", "span": [0, 73]}
 {"file": "tests/fixtures/language/soundness/covariant_datatype_arg.pr", "code": "E1998", "span": [121, 122]}
 {"file": "tests/fixtures/language/soundness/duplicate_handler_arm.pr", "code": "E5008", "span": [124, 129]}

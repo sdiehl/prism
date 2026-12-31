@@ -29,16 +29,14 @@ import Infer.Annotation (
 )
 import Infer.Eligibility (unsupported_tc_error, refusal)
 import Infer.Instance (Proof, Inferred)
-import Infer.Expression (generated_call, state_lambda)
+import Infer.Expression.Sugar (generated_call, state_lambda)
 import Infer.Declaration (
   scheme_contract, wire_scheme, components, check_components, support_solutions,
   publish_solution
 )
-import Infer.Module (
-  imported_names, imported_scope, module_names, module_instances,
-  instance_items, prelude_values, infer_modules, class_methods, primitive_env,
-  with_failure
-)
+import Infer.Module.Exports (imported_names, imported_scope, module_names)
+import Infer.Module.Instances (module_instances, instance_items, class_methods)
+import Infer.Module (prelude_values, infer_modules, primitive_env, with_failure)
 
 -- The argument slots the Rust CLI fills with each exported artifact.
 let arg_tc_input : Int = 0
@@ -402,7 +400,9 @@ fn build_workbench(
       },
     )
 
-fn print_unsupported(rows : List(Unsupported)) : Unit ! {IO} =
+-- Linking a replay driver routes println through Output. The standalone
+-- frontend prints directly through IO.
+fn print_unsupported(rows : List(Unsupported)) : Unit ! {IO, Output} =
   match rows of
     [] => ()
     row :: rest =>
@@ -411,7 +411,7 @@ fn print_unsupported(rows : List(Unsupported)) : Unit ! {IO} =
         )
       print_unsupported(rest)
 
-fn print_proofs(name : String, proofs : List(Proof)) : Unit ! {IO} =
+fn print_proofs(name : String, proofs : List(Proof)) : Unit ! {IO, Output} =
   match proofs of
     [] => ()
     p :: rest =>
@@ -420,7 +420,7 @@ fn print_proofs(name : String, proofs : List(Proof)) : Unit ! {IO} =
         )
       print_proofs(name, rest)
 
-fn print_facts(facts : List(ShadowFact)) : Unit ! {IO} =
+fn print_facts(facts : List(ShadowFact)) : Unit ! {IO, Output} =
   match facts of
     [] => ()
     fact :: rest =>

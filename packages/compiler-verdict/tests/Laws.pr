@@ -1,0 +1,56 @@
+import Budget (Cost, viable)
+import Test (fail_with)
+
+let base =
+  Cost {
+    cpu = 1000,
+    wall = 1000,
+    peak = 1000,
+    bytes = 1000,
+    cells = 100
+  }
+
+let prior = (base, base, base)
+
+let smaller = { base | bytes = 990 }
+
+fn expect(ok, message) =
+  if ok then
+    ()
+  else
+    fail_with(message)
+
+test fn minimum_gain() =
+  let slight = { base | bytes = 991 }
+  expect(not(viable(100, 100, prior, prior)), "tie should keep original")
+  expect(not(viable(100, 100, prior, (slight, slight, base))), "below floor")
+  expect(
+      viable(100, 101, prior, (smaller, smaller, base)),
+      "met both thresholds",
+    )
+  expect(
+      not(viable(100, 102, prior, (smaller, smaller, base))),
+      "executable regression",
+    )
+
+test fn held_out_times() =
+  let faster = { base | cpu = 970, wall = 970 }
+  let noisy = { base | wall = 950 }
+  expect(viable(100, 100, prior, (faster, base, base)), "measured runtime gain")
+  expect(not(viable(100, 100, prior, (noisy, noisy, base))), "wall only")
+  expect(
+      not(viable(100, 100, prior, (base, base, faster))),
+      "training case only",
+    )
+
+test fn regression_guards() =
+  let large = { base | peak = 1051 }
+  let slow = { base | cpu = 1051 }
+  expect(
+      not(viable(100, 100, prior, (smaller, smaller, large))),
+      "full frontend peak",
+    )
+  expect(
+      not(viable(100, 100, prior, (smaller, smaller, slow))),
+      "full frontend cpu",
+    )

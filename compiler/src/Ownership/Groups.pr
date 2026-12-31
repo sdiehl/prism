@@ -211,7 +211,7 @@ fn transform(raw : Program, late, cache, report) =
       )
   (checked, facts)
 
--- | A missing installation identity or a failed replay takes the ordinary path.
+-- | Missing caches are optional. A verifier refusal must reach the caller.
 pub fn cached_program(dir : String, raw, late : Bool, report) =
   let compiler = "{getenv("PRISM_HOME")}/bin/compiler"
   if not(file_exists(compiler)) then
@@ -230,9 +230,4 @@ pub fn cached_program(dir : String, raw, late : Bool, report) =
         eprintln("function groups bypass: cache unavailable")
       with_conventions("reuse", raw, late)
     else
-      match (attempt(\() -> transform(raw, late, (dir, identity), report))) of
-        Ok(result) => Ok(result)
-        Err(_) =>
-          if report then
-            eprintln("function groups bypass: retrying whole program")
-          with_conventions("reuse", raw, late)
+      attempt(\() -> transform(raw, late, (dir, identity), report))

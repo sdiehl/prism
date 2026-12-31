@@ -42,7 +42,7 @@ fn rec_bool(k, t, x) = k(x)(Cons(TBool(x), t))
 -- (console, file, random, and environment reads) into a trace. Returns
 -- `(result, trace)`; feed the trace to `replay` to reproduce the run without IO.
 --
--- ```prism,no_run
+-- ```prism,no_run,mod=Replay
 -- record(\(u) -> rng_rand() + rng_rand())
 -- ```
 pub fn record(action) =
@@ -94,7 +94,7 @@ fn rep_bool(k, t) =
 -- capability read is served from the trace and output is dropped, reproducing the
 -- original result. Fails if the trace does not match the action.
 --
--- ```prism,no_run
+-- ```prism,no_run,mod=Replay
 -- let (first, trace) = record(\(u) -> rng_rand())
 -- replay(trace, \(u) -> rng_rand()) == first
 -- ```
@@ -138,57 +138,75 @@ fn enc_entry(e) =
 -- | Encode a trace to a self-delimiting string for durable storage, read back
 -- with `deserialize`.
 --
--- ```prism,no_run
+-- ```prism,no_run,mod=Replay
 -- let (r, trace) = record(\(u) -> rng_rand())
 -- write_file("run.trace", serialize(trace))
 -- ```
 pub fn serialize(trace) = str_join("", map(enc_entry, trace))
 
-fn un_int(o) =
-  match o of
-    Some(x) => x
-    None => 0
+-- Accept exactly the decimal spelling emitted by the writer. In
+-- particular a malformed observation must never become a successful zero.
+fn decimal(s) =
+  match parse_int(s) of
+    Some(n) if str_eq(show_int(n), s) => Some(n)
+    _ => None
 
 fn de_entry(tag, payload) =
-  if str_eq(tag, "I") then
-    TInt(un_int(parse_int(payload)))
-  elif str_eq(tag, "B") then
-    TBool(str_eq(payload, "1"))
-  elif str_eq(tag, "N") then
-    TNet(payload)
-  elif str_eq(tag, "O") then
-    TOut
-  else
-    TStr(payload)
+  match tag of
+    _ if tag == "I" =>
+      let Some(n) = decimal(payload) else None
+      Some(TInt(n))
+    _ if tag == "B" && (payload == "0" || payload == "1") =>
+      Some(TBool(payload == "1"))
+    _ if tag == "O" && payload == "" => Some(TOut)
+    _ if tag == "N" => Some(TNet(payload))
+    _ if tag == "S" => Some(TStr(payload))
+    _ => None
 
--- Parse from byte offset i: one tag byte, a decimal length up to ':', then that
--- many payload bytes; advance past the payload and continue. A frame with no
--- delimiter is not a frame, so the walk stops rather than faulting.
-fn de_go(s, i) =
-  if i >= byte_len(s) then
-    Nil
+-- The strings are UTF-8. A byte count ending inside a scalar cannot
+-- describe a frame, even if the slice primitive would round the end.
+fn boundary(s, i) =
+  if i == byte_len(s) then
+    true
+  else
+    let b = byte_at(s, i)
+    let continuation = 128
+    let lead = 192
+    b < continuation || b >= lead
+
+fn de_go(s, i, acc) =
+  if i == byte_len(s) then
+    Some(acc)
   else
     let c = index_of_go(":", s, i + 1)
-    if c < 0 then
-      Nil
+    if c <= i + 1 then
+      None
     else
-      let tag = str_slice(s, i, i + 1)
-      let len = un_int(parse_int(str_slice(s, i + 1, c)))
-      let payload = str_slice(s, c + 1, c + 1 + len)
-      Cons(de_entry(tag, payload), de_go(s, c + 1 + len))
+      let Some(n) = decimal(str_slice(s, i + 1, c)) else None
+      let start = c + 1
+      if (n < 0 || n > byte_len(s) - start || not(boundary(s, start + n))) then
+        None
+      else
+        let tag = str_slice(s, i, i + 1)
+        let Some(e) = de_entry(tag, str_slice(s, start, start + n)) else None
+        de_go(s, start + n, Cons(e, acc))
 
 -- | Decode a trace produced by `serialize`; `deserialize(serialize(t))` is `t`.
 --
+-- Truncated or malformed frames raise Fail before any entry is served.
 -- The frames are self-delimiting (tag, length, `:`, payload), so the encoding
 -- round-trips through text:
 --
--- ```prism
+-- ```prism,mod=Replay
 -- serialize(deserialize("I2:42S3:abc"))
 -- ```
 -- ```output
 -- I2:42S3:abc
 -- ```
-pub fn deserialize(s) = de_go(s, 0)
+pub fn deserialize(s) =
+  match de_go(s, 0, []) of
+    Some(trace) => reverse(trace)
+    None => fail()
 
 -- Durable record/replay driver. A persisted log freezes the observations of an
 -- interrupted run; a re-run replays that prefix (no real IO) and, once it is
@@ -196,7 +214,7 @@ pub fn deserialize(s) = de_go(s, 0)
 -- resume is just the remaining-to-replay trace: an op consumes its head when
 -- replaying, and when the trace runs out the op goes live. Each live observation
 -- appends ONE self-delimiting frame to the log (O(1), not a whole-file rewrite),
--- so the total cost is linear and a crash leaves a well-formed prefix.
+-- so the total cost is linear. A torn append invalidates the entire log.
 fn persist_entry(path, e) = append_file(path, enc_entry(e))
 
 -- An input op: serve its recorded value from the trace head while replaying, or
@@ -258,10 +276,10 @@ fn out_step(path, k, t, real) =
 
 -- | Durable record/replay against a persisted log at `path`: replay the recorded
 -- prefix with no real IO, then perform each new observation for real, appending a
--- frame per observation so an interrupted run resumes where it left off, exactly
--- once at the crash boundary.
+-- frame per observation. A malformed or incomplete log raises Fail before
+-- the action starts. External effects and appends are not atomic.
 --
--- ```prism,no_run
+-- ```prism,no_run,mod=Replay
 -- durable("target/run.log", \(u) -> rng_rand() + rng_rand())
 -- ```
 pub fn durable(path, action) =

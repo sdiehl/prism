@@ -1,0 +1,9 @@
+type Token = Token(Int)
+
+type Box = Box(Token)
+
+fn open(Box(t) : Box @ noescape) : Token = t
+
+fn main() =
+  match open(Box(Token(1))) of
+    Token(n) => println(n)

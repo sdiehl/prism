@@ -1,0 +1,92 @@
+-- | Recover a closed comparison after inlining or dictionary forwarding.
+import Core (..)
+import Core.Verify (verify_indexed)
+import Core.Wire (function_tokens)
+import Control.Fresh (Fresh, run_fresh)
+import Data.Foldable (all, length)
+import Data.List (zip, split_at, foldl, is_nil)
+import Data.Map (map_empty, map_lookup)
+import Data.Name (bound_name)
+import Json (encode, JArr)
+import Optimize (describe)
+import Optimize.Facts (uses)
+import Optimize.Specialize (Definition, closed)
+import Optimize.Substitute (scope, Simplify, replace)
+import Optimize.Traverse (rewrite_fn)
+import Syntax.Source (Span)
+
+fn dictionary(v) =
+  match v of
+    Thunk(_) => true
+    _ => false
+
+fn same_inputs(params : List(Local), operands) =
+  match (params, operands) of
+    ([a, b], [Var(x, _, []), Var(y, _, [])]) =>
+      x == bound_name(a.binder) && y == bound_name(b.binder)
+    _ => false
+
+-- A pair comparison may forward the two orders and their equality
+-- dictionaries. Substitute only literal, single-use closures. The actual
+-- worker determines component order and when the second comparison runs.
+fn forwarded(index : Map(String, Definition), f : CoreFn) =
+  let Direct(name, ts, [], actuals, []) = f.body.node else None
+  let Some(d) = map_lookup(name, index) else None
+  let g = d.fn_body
+  let prefix = length(actuals) - length(f.params)
+  if (prefix <= 0 || not(is_nil(g.rows)) || length(g.variables) /= length(ts)) then
+    None
+  else
+    let (values, operands) = split_at(prefix, actuals)
+    let (dicts, inputs) = split_at(prefix, g.params)
+    let single = \(v : Local) -> uses(d.facts, bound_name(v.binder)) <= 1
+    if (not(
+          same_inputs(f.params, operands)
+            && all(dictionary, values)
+            && all(single, dicts),
+        )) then
+      None
+    else
+      let base = scope(Simplify, d, map_empty, [])
+      let inner = foldl(
+          \(s, pair) -> replace(s, fst(pair), snd(pair)),
+          base,
+          zip(dicts, values),
+        )
+      let copy = rewrite_fn(
+          { inner | types = zip(g.variables, ts) },
+          { g | params = inputs, variables = [] },
+        )
+      Some({ copy | name = f.name })
+
+-- | Only lift a monomorphic closed lambda. Check closure before moving any
+-- operands into another definition's lexical environment.
+pub fn comparison(index, functions, lam : Comp) : Option(CoreFn) ! {Fresh} =
+  let Lam([], [a, b], body) = lam.node else None
+  let TFunction([], _, TInt, []) = lam.result else None
+  if a.ty /= b.ty || not(closed(a.ty)) then
+    None
+  else
+    let f =
+      CoreFn {
+        name = "",
+        params = [a, b],
+        variables = [],
+        rows = [],
+        row = [],
+        body = body
+      }
+    let Ok(_) = verify_indexed(functions, f) else None
+    match (a.ty, body.node) of
+      (TInt, Bind(_, _, _)) => Some(f)
+      (TTuple([_, _]), Direct(_, _, _, _, _)) => forwarded(index, f)
+      _ => None
+
+-- | Compare the entire checked body modulo local identities. The temporary
+-- supply is used only for the key, never for code emitted into the program.
+pub fn normalized(f : CoreFn, span : Span) =
+  let d = describe((f, span))
+  let env = scope(Simplify, d, map_empty, [])
+  let copy = run_fresh(\() -> rewrite_fn(env, f))
+  let Ok(tokens) = function_tokens(copy) else None
+  Some(encode(JArr(tokens)))

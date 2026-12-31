@@ -1,0 +1,242 @@
+-- | Independently replay a reviewed compiler helper experiment.
+import Budget (Cost, viable)
+import Compiler.Analysis (allocation_evidence)
+import Compiler.Profile (counts)
+import Compare (Tools, Execute, compare_expected)
+import Routes (Route)
+import Proc (Outcome, Exited, Feed)
+import Test.Differential (Agree, Different, Inconclusive)
+import Data.List (map, filter)
+import Data.Foldable (all)
+import Data.String (split, ends_with)
+import Json (FromJson, decode, JObj, JStr, JBool)
+
+type Sample = Sample {
+  entry: String,
+  round_id: Int,
+  generation: String,
+  llvm: String,
+  peak: Int,
+  wall_us: Int,
+  cpu_us: Int,
+  counters: String
+} deriving (FromJson)
+
+type Variant = Variant {
+  name: String,
+  binary: String,
+  library: String,
+  size: Int,
+  receipt: String,
+  samples: List(Sample),
+  source: String,
+  allocation: String
+} deriving (FromJson)
+
+type Report = Report {
+  build: String,
+  variants: List(Variant)
+} deriving (FromJson)
+
+let digest_size = 64
+
+let last_round = 2
+
+fn parse(raw) : Result(Report, String) =
+  let Ok(tree) = decode(raw) else Err("invalid report")
+  let Some(v) = optional(\() -> from_json(tree))
+  else
+    Err("invalid report schema")
+  Ok(v)
+
+fn inspect(v : Variant) =
+  let evidence = allocation_evidence(v.allocation)?
+  let (JObj(doc), [_], JObj(build)) = evidence
+  else
+    Err("expected one allocation site")
+  let Some(JStr(name)) = assoc_get(doc, "function")
+  else
+    Err("missing definition")
+  let Some(JBool(false)) = assoc_get(doc, "truncated")
+  else
+    Err("incomplete report")
+  let Some(JStr(source)) = assoc_get(build, "source") else Err("missing source")
+  if (name == "candidate" && source == buf_hash(buf_of_string(v.source))) then
+    Ok(())
+  else
+    Err("unrelated allocation evidence")
+
+fn sample_cost(s : Sample) =
+  let c = counts(s.counters)?
+  let lines = split(ord('\n'), s.counters)
+  let [leaks] = filter(\(x) -> ends_with(" cells leaked", x), lines)
+  else
+    Err("missing or repeated leak report")
+  if leaks /= "prism: 0 cells leaked" then
+    Err("nonzero leak count")
+  elif (byte_len(s.generation) /= digest_size || byte_len(s.llvm) /= digest_size) then
+    Err("invalid sample identity")
+  elif (s.cpu_us <= 0
+      || s.wall_us <= 0
+      || s.peak <= 0
+      || c.bytes <= 0
+      || c.cells <= 0) then
+    Err("nonpositive measurement")
+  else
+    Ok(
+        Cost {
+          cpu = s.cpu_us,
+          wall = s.wall_us,
+          peak = s.peak,
+          bytes = c.bytes,
+          cells = c.cells
+        },
+      )
+
+fn median(a, b, c) = a + b + c - min(a, min(b, c)) - max(a, max(b, c))
+
+fn summarize(xs : List(Sample)) =
+  match xs of
+    [s] => sample_cost(s)
+    [a, b, c] =>
+      let x = sample_cost(a)?
+      let y = sample_cost(b)?
+      let z = sample_cost(c)?
+      if (x.bytes /= y.bytes
+          || y.bytes /= z.bytes
+          || x.cells /= y.cells
+          || y.cells /= z.cells) then
+        Err("unstable allocation counters")
+      else
+        Ok(
+            { x | cpu = median(x.cpu, y.cpu, z.cpu), wall = median(x.wall, y.wall, z.wall), peak = max(x.peak, max(y.peak, z.peak)) },
+          )
+    _ => Err("invalid repetition count")
+
+fn key(s : Sample) = ((s.entry, s.round_id), (s.generation, s.llvm))
+
+fn entry(v : Variant, name) = filter(\(s) -> s.entry == name, v.samples)
+
+fn matched(base : Variant, v : Variant) =
+  if map(key, base.samples) /= map(key, v.samples) then
+    Err("different inputs or LLVM")
+  else
+    Ok(())
+
+fn display(name : String, task : String, c : Cost) =
+  println(
+      "{name} {task} cpu_us={c.cpu} wall_us={c.wall} peak={c.peak} bytes={c.bytes} cells={c.cells}",
+    )
+
+fn summarize_build(v : Variant) =
+  let emission = entry(v, "Emit.pr")
+  let driver = entry(v, "Driver.pr")
+  let front = entry(v, "Main.pr")
+  if (map(\(s) -> (s.entry, s.round_id), v.samples)
+      /= [
+          ("Emit.pr", 0),
+          ("Emit.pr", 1),
+          ("Emit.pr", last_round),
+          ("Driver.pr", 0),
+          ("Driver.pr", 1),
+          ("Driver.pr", last_round),
+          ("Main.pr", 0),
+        ]) then
+    Err("wrong sample schedule")
+  else
+    let a = summarize(emission)?
+    let b = summarize(driver)?
+    let c = summarize(front)?
+    display(v.name, "Emit", a)
+    display(v.name, "Driver", b)
+    display(v.name, "Main", c)
+    println("{v.name} executable={v.size}")
+    Ok((a, b, c))
+
+fn check_variant(base, v : Variant) =
+  matched(base, v)?
+  inspect(v)?
+  if byte_len(v.receipt) /= digest_size then
+    Err("missing proof receipt")
+  else
+    summarize_build(v)
+
+fn decide(r : Report) =
+  let [base, x, y] = r.variants else Err("missing variant")
+  if ([base.name, x.name, y.name] /= ["original", "empty-right", "left-first"]
+      || byte_len(r.build) /= digest_size
+      || not(
+          all(
+              \(v) -> v.size > 0 && byte_len(v.binary) == digest_size && byte_len(v.library) == digest_size,
+              r.variants,
+            ),
+        )) then
+    Err("unexpected builds")
+  else
+    let prior = summarize_build(base)?
+    let first = check_variant(base, x)?
+    let second = check_variant(base, y)?
+    let winners = filter(\(p) -> viable(base.size, fst(p).size, prior, snd(p)), [
+        (x, first),
+        (y, second),
+      ])
+    Ok(map(\(p) -> fst(p).name, winners))
+
+fn replay(t, source, route) =
+  let expected = Outcome {
+    status = Exited(0),
+    out = buf_of_string("branch 2\n[7]\nbranch 1\n[7]\ninner\nouter\n3\n"),
+    err = buf_of_string("")
+  }
+  match (compare_expected(t, source, route, Feed(buf_of_string("0\n1\n")), expected)) of
+    Agree => Ok(())
+    Different(reason) => Err("disagreement: {reason}")
+    Inconclusive(reason) => Err("inconclusive: {reason}")
+
+fn verify(t, versions : List(Variant)) =
+  match versions of
+    [] => Ok(())
+    v :: rest =>
+      replay(
+          t,
+          v.source,
+          Route { name = "llvm", flags = ["-O0", "--backend-opt", "0"] },
+        )?
+      replay(
+          t,
+          v.source,
+          Route { name = "native-scan", flags = ["--general", "-O2"] },
+        )?
+      verify(t, rest)
+
+fn review(tool, raw, pin) =
+  if blake3(raw) /= pin then
+    Err("report digest mismatch")
+  else
+    let report = parse(raw)?
+    let winners = decide(report)?
+    let t =
+      Tools {
+        left = tool,
+        right = tool,
+        search = getenv("PATH"),
+        mode = Execute,
+        corpus = ""
+      }
+    verify(t, report.variants)?
+    match winners of
+      [] => Ok("keep original")
+      names => Ok("eligible for review: {names}")
+
+fn main() =
+  match args() of
+    [file] => println(blake3(read_file(file)))
+    [tool, file, pin] =>
+      match review(tool, read_file(file), pin) of
+        Ok(answer) => println(answer)
+        Err(reason) =>
+          eprintln(reason)
+          exit(1)
+    _ =>
+      eprintln("expected REPORT or DRIVER REPORT DIGEST")
+      exit(1)

@@ -1,0 +1,274 @@
+import Reports.Problem (located)
+import Syntax.Walk (expr_universe)
+import Common.Refusal (Refusal, reject, or_reject)
+import Infer.Coverage (Verdict, Checked, Rejected, Located, Finding)
+import Frontend.Desugar (desugar_decl, lower_helpers)
+import Frontend.Resolve (ModuleSource, Names, resolve_one)
+import Control.Fresh (Fresh)
+import Control.Solve (Solve)
+import Data.Foldable (length, any)
+import Data.List (..)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (CtorInfo, index_ctors, EnvEntry, type_scope)
+import Infer.Annotation (
+  AnnotationNames, names_of_params, nominal_name, ty_of, row_names_of_params,
+  tyvars_of, rowvars_of, unique_strings
+)
+import Infer.Instance (Inferred, goal_of, candidates)
+import Infer.Declaration (annotated_seed, check_body, finish_body, SourceDecl)
+import Infer.Module.Instances (class_scope, declares_class)
+import Infer.Module.Diagnostics (diagnostic)
+
+-- | Keep the instance head and method quantifiers in distinct scopes. In
+-- Functor(Res(a)), the method's a is independent of the error payload.
+pub type MethodScope = MethodScope {
+  env: List(EnvEntry),
+  ctors: List(CtorInfo),
+  globals: Option(Names),
+  dependencies: List(ModuleSource)
+}
+
+-- Library inventory needs signatures only. Project checks pass the same
+-- typed-body validator used by ordinary functions, without a second solve.
+alias MethodCheck = Option((SourceDecl, Inferred) -> Verdict)
+
+-- | Check instance methods against their class signatures.
+pub fn check_methods(
+  items : List(Item),
+  scope : MethodScope,
+  validate : MethodCheck
+) : List(Finding) ! {Fresh} =
+  let classes = class_scope(scope.env, scope.dependencies)
+  concat_map(\(i) -> instance_findings(i, classes, scope, validate), items)
+
+fn instance_findings(
+  i : Item,
+  classes : List(Item),
+  scope : MethodScope,
+  validate : MethodCheck
+) : List(Finding) ! {Fresh} =
+  match i of
+    IInstance { name = n, cls = cls, decls = ds, .. } =>
+      let symbol = nominal_name(cls, type_scope(scope.env))
+      let candidates = filter(\(c) -> declares_class(symbol, c), classes)
+      map(
+          \(d) -> Finding { name = "{n}.{d.name}", offset = d.span.lo, verdict = method_verdict(i, d, candidates, scope, validate) },
+          ds,
+        )
+    _ => []
+
+fn method_verdict(
+  i : Item,
+  d : Decl,
+  classes : List(Item),
+  scope : MethodScope,
+  validate : MethodCheck
+) : Verdict ! {Fresh} =
+  match (i, classes) of
+    (
+      IInstance { head = head, context = ctx, .. },
+      IClass { param = param, methods = ms, .. } :: _
+    ) =>
+      match filter(\(m) -> m.name == d.name, ms) of
+        [m] =>
+          match resolve_method(d, scope.globals) of
+            Err(msg) => Rejected(msg)
+            Ok(decl) =>
+              let record =
+                match validate of
+                  None => false
+                  Some(_) => true
+              let checked = run_tc(
+                  \() -> check_method(decl, (head, ctx), (param, m.ty), scope, record),
+                )
+              match (checked, validate) of
+                (Ok(info), Some(check)) =>
+                  check(method_source(decl, scope), info)
+                _ => method_result(checked, d)
+        _ => Rejected("unknown class method {d.name}")
+    _ => Rejected("unknown instance class")
+
+fn method_source(decl : Decl, scope : MethodScope) =
+  SourceDecl {
+    decl = decl,
+    constant = false,
+    scope = scope.env,
+    ctors = index_ctors(scope.ctors),
+    display = Some(decl.name)
+  }
+
+-- | Use the same resolved method body for checking and verification.
+pub fn resolve_method(
+  d : Decl,
+  globals : Option(Names)
+) : Result(Decl, String) ! {Fresh} =
+  let body = lower_helpers(d)
+  match globals of
+    None => Ok(desugar_decl(body))
+    Some(names) =>
+      match resolve_one((body, false), names) of
+        Err(msg) => Err(msg.message)
+        Ok((decl, _)) => Ok(desugar_decl(decl))
+
+-- | Use the callee range for a class obligation created at a call.
+pub fn goal_site(d : Decl, pos) =
+  match filter(\(e) -> e.span.lo == pos, expr_universe(d.body)) of
+    e :: _ =>
+      match e.node of
+        ECall(callee, _) => callee.span
+        _ => e.span
+    [] => d.body.span
+
+fn method_result(result : Result(Inferred, TcError), d : Decl) : Verdict =
+  match result of
+    Err(GoalAt(code, pos, cls)) =>
+      Located(located(code, "no instance for {cls}", "", goal_site(d, pos)))
+    Err(RowMismatch(a, b)) | Err(RowMismatchAt(_, _, a, b)) =>
+      Located(
+          located("E3006", "method effects {b} exceed {a}", "", d.body.span),
+        )
+    Err(MismatchAt(lo, hi, a, b)) =>
+      let site = { d.body.span | lo = lo, hi = hi }
+      Located(
+          located("E1022", "type mismatch: expected {b}, got {a}", "", site),
+        )
+    Err(Mismatch(a, b)) =>
+      Located(located("E1022", diagnostic(Mismatch(a, b)), "", d.body.span))
+    Err(FaultAt(code, lo, hi, message)) =>
+      Located(located(code, message, "", { d.body.span | lo = lo, hi = hi }))
+    Err(err) => Rejected(diagnostic(err))
+    Ok(_) => Checked
+
+fn check_method(
+  d : Decl,
+  instance_head : (Ty, List(Constraint)),
+  method : (String, Ty),
+  scope : MethodScope,
+  record : Bool
+) : Inferred ! {Fresh, Solve(Sol), TcFail} =
+  let (head, ctx) = instance_head
+  let (param, signature) = method
+  match signature of
+    TyFun(args, row, ret) =>
+      if not(length(args) == length(d.params)) then
+        tc_fail(Mismatch("method arity", d.name))
+      else
+        let (outer, bs) = names_of_params(unique_strings(tyvars_of(head)))
+        let names = append(outer, type_scope(scope.env))
+        let receiver = ty_of(head, names)
+        let vars =
+          filter(\(v) -> not(v == param), unique_strings(tyvars_of(signature)))
+        let (inner, quantifiers) = names_of_params(vars)
+        let ann = AnnotationNames {
+          tys = Cons((param, receiver), append(inner, type_scope(scope.env))),
+          tyvars = append(bs, quantifiers),
+          rows = row_names_of_params(unique_strings(rowvars_of(signature)))
+        }
+        let params = map(
+            \(pair) -> { fst(pair) | ty = Some(snd(pair)) },
+            zip(d.params, args),
+          )
+        let decl = { d | params = params, ret = Some(ret), eff = Some(row) }
+        let goals = map(\(c) -> goal_of(c, names), ctx)
+        let seed = annotated_seed(decl, false, ann, goals)
+        finish_body(
+            seed,
+            check_body(seed, scope.env, index_ctors(scope.ctors), record),
+            scope.env,
+            record,
+            scope.ctors,
+          )
+    _ => tc_fail(Mismatch("method signature", d.name))
+
+-- | The executable method uses the same rigid instance head and class
+-- signature as the ordinary check. Only Core emission retains witnesses.
+pub type Implementation = Implementation {
+  owner: String,
+  standby: Bool,
+  cls: String,
+  method: String,
+  param: String,
+  signature: Ty,
+  input: SourceDecl,
+  info: Inferred
+}
+
+-- | Check and collect instance implementations for elaboration.
+pub fn method_bodies(
+  items : List(Item),
+  scope : MethodScope
+) : List(Implementation) ! {Fresh, Refusal} =
+  let classes = class_scope(scope.env, scope.dependencies)
+  concat_map(
+      \(i) -> instance_bodies((i, outranked(i, items)), classes, scope),
+      items,
+    )
+
+-- A canonical declaration that names another instance of the same class
+-- and type leaves this one reachable only by name.
+fn outranked(i : Item, items : List(Item)) : Bool =
+  match i of
+    IInstance { name = n, cls = cls, head = head, .. } =>
+      any(\(x) -> prefers_other(x, (n, cls, head)), items)
+    _ => false
+
+fn prefers_other(x : Item, named : (String, String, Ty)) : Bool =
+  let (n, cls, head) = named
+  match x of
+    ICanonical { cls = c, head = h, name = chosen, .. } =>
+      c == cls && h == head && not(chosen == n)
+    _ => false
+
+fn instance_bodies(
+  found : (Item, Bool),
+  classes : List(Item),
+  scope : MethodScope
+) : List(Implementation) ! {Fresh, Refusal} =
+  let (i, standby) = found
+  match i of
+    IInstance { cls = cls, decls = ds, .. } =>
+      let symbol = nominal_name(cls, type_scope(scope.env))
+      let c :: _ = filter(\(x) -> declares_class(symbol, x), classes)
+      else
+        reject("missing class {cls}")
+      map(\(d) -> standing(method_body(i, c, d, scope), standby), ds)
+    _ => []
+
+fn standing(m : Implementation, standby : Bool) : Implementation =
+  { m | standby = standby }
+
+fn method_body(
+  i : Item,
+  c : Item,
+  d : Decl,
+  scope : MethodScope
+) : Implementation ! {Fresh, Refusal} =
+  match (i, c) of
+    (
+      IInstance { name = n, cls = cls, head = head, context = ctx, .. },
+      IClass { param = param, methods = ms, .. }
+    ) =>
+      let [m] = filter(\(m) -> m.name == d.name, ms)
+      else
+        reject("unknown method {d.name}")
+      let decl = or_reject(resolve_method(d, scope.globals))
+      let checked = run_tc(
+          \() -> check_method(decl, (head, ctx), (param, m.ty), scope, true),
+        )
+      match checked of
+        Err(e) => reject(diagnostic(e))
+        Ok(info) =>
+          let key = "$instance.{n}.{d.name}"
+          let input = method_source({ decl | name = key }, scope)
+          Implementation {
+            owner = n,
+            standby = false,
+            cls = nominal_name(cls, type_scope(scope.env)),
+            method = d.name,
+            param = param,
+            signature = m.ty,
+            input = input,
+            info = info
+          }
+    _ => reject("missing class or instance")

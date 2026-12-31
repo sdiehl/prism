@@ -62,8 +62,7 @@ name = "Specialize"
 [[lean_lib]]
 name = "Spine"
 
-# The closed-row unifier is checked here. Expression inference and the
-# historical Rust boundary are still placeholders.
+# Kind checking, substitution and first-order unification with closed rows.
 [[lean_lib]]
 name = "Tc"
 

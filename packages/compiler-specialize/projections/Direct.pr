@@ -1,0 +1,23 @@
+import Tree (..)
+import Machine (mixer, run)
+import Binding (analyze)
+import Wire (read_tree, serialize)
+
+fn compare(m, interp, cases) =
+  match cases of
+    [] => ()
+    s :: more =>
+      let expr = read_tree(s)
+      let code = run(m, interp, P(expr, dyn))
+      println(serialize(code))
+      println(show((
+          run(interp, expr, P(N(0), N(0))),
+          run(interp, expr, P(N(0), N(1))),
+          run(interp, expr, P(N(1), N(0))),
+          run(interp, expr, P(N(1), N(1))),
+        )))
+      compare(m, interp, more)
+
+fn main() =
+  let raw :: cases = args() else exit(2)
+  compare(analyze(mixer(), 20000), read_tree(raw), cases)

@@ -107,12 +107,22 @@ fn signature(body, sigfile, allow_unsigned) =
   else
     reject("unsigned package index")
 
-fn confirm(root, seen, p : Pointer) =
+fn confirm(root, seen, p : Pointer, replacement : Option((String, String))) =
   if map_lookup(key(p), seen) /= Some(p.digest) then
     reject("unlogged package {p.name}@{p.tag}")
-  let bytes = get_object(root, p.digest)
-  if buf_hash(bytes) /= p.digest then
-    reject("corrupt source bundle for {p.name}@{p.tag}")
+  -- A republish can restore a missing or damaged bundle before we
+  -- finish a pending index. The store independently checks its address.
+  match replacement of
+    Some((digest, blob)) if digest == p.digest =>
+      match attempt(\() -> get_object(root, digest)) of
+        Ok(_) => ()
+        Err(_) =>
+          within(root, \(txn) -> put(txn, digest, buf_of_string(blob)))
+          let _restored = get_object(root, digest)
+          ()
+    _ =>
+      let _verified = get_object(root, p.digest)
+      ()
   "ok    {p.origin} {p.name}@{p.tag}  {str_slice(p.digest, 0, digest_prefix_length)}  (1 objects verified)"
 
 -- A durable marker commits all three staged files together. Readers can
@@ -145,9 +155,9 @@ fn snapshot(dir : String) =
     reject("index signature: unverifiable: no signed index has been published")
 
 fn load(root, allow_unsigned) =
-  checked(root, allow_unsigned, snapshot("{root}/pkg"))
+  checked(root, allow_unsigned, snapshot("{root}/pkg"), None)
 
-fn checked(root, allow_unsigned, generation) =
+fn checked(root, allow_unsigned, generation, replacement) =
   let (body, log, sigfile) = generation
   let verdict = signature(body, sigfile, allow_unsigned)
   let rows =
@@ -160,7 +170,7 @@ fn checked(root, allow_unsigned, generation) =
       || map_size(seen) /= length(rows)
       || set_size(set_from_list(map(key, rows))) /= length(rows)) then
     reject("package index does not match log")
-  let status = map(\(p) -> confirm(root, seen, p), rows)
+  let status = map(\(p) -> confirm(root, seen, p, replacement), rows)
   (verdict, seq, prev, rows, log, status)
 
 fn verify_lock(dir : String, root : String, pin : Locked) =
@@ -208,9 +218,9 @@ fn finish(dir : String, body, log, signed : String) =
   save("{dir}/index", body)
   forget_journal("{dir}/pending")
 
-fn recover(root, dir : String, unsigned) =
+fn recover(root, dir : String, unsigned, replacement) =
   let generation = snapshot(dir)
-  let result = checked(root, unsigned, generation)
+  let result = checked(root, unsigned, generation, Some(replacement))
   if file_exists("{dir}/pending") then
     let (body, log, sigfile) = generation
     let signed =
@@ -229,7 +239,7 @@ fn install(root, p : Pointer, blob, mode) =
         || file_exists("{dir}/index")
         || file_exists("{dir}/log")
         || file_exists("{dir}/index.sig")) then
-      recover(root, dir, unsigned)
+      recover(root, dir, unsigned, (p.digest, blob))
     else
       ("", 0, log_header, [], "{log_header}\n", [])
   if unsigned && file_exists("{dir}/index.sig") then

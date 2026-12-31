@@ -1,0 +1,7 @@
+type Token = Token(Int)
+
+fn make() : Token @ local = Token(1)
+
+fn main() =
+  match make() of
+    Token(n) => println(n)

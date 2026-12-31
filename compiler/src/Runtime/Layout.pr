@@ -10,7 +10,15 @@ let header_bytes = 24
 
 let tag_offset = 8
 
-let static_count = 1152921504606846976
+-- | Static cells may be read-only. Arena cells are region owned.
+pub let static_bit = 60
+
+-- | Region-owned cells bypass reference counting.
+pub let arena_bit = 62
+
+let bit_base = 2
+
+let static_count = bit_base ^ static_bit
 
 let string_marker = 1398034944
 

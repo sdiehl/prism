@@ -33,7 +33,14 @@
           prism = pkgs.stdenv.mkDerivation {
             pname = "prism";
             version = pkgs.lib.removeSuffix "\n" (builtins.readFile ./compiler/compiler-version);
-            src = ./compiler;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                (pkgs.lib.fileset.difference ./compiler (pkgs.lib.fileset.maybeMissing ./compiler/target))
+                ./packages/compiler-lean/src
+              ];
+            };
+            sourceRoot = "source/compiler";
             nativeBuildInputs = tools pkgs ++ [ pkgs.makeWrapper ]
               ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.patchelf;
             dontConfigure = true;

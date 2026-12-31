@@ -1,38 +1,48 @@
 # compiler-analysis
 
-Inspect an allocation site and a rebuild decision from the same project revision. The public `Compiler.Analysis.inspect_site` function takes two JSON reports, a site path and a list of (filename, source text) pairs. It returns a typed `Result(Finding, String)`. The library performs no I/O.
+Trace an allocation site back to its source, callers, tests and rebuild decision. `Compiler.Analysis.inspect_site` joins two compiler reports from the same revision and returns `Result(Finding, String)`. It performs no I/O.
 
-Build the example client from this package with a development compiler. Run the following in a disposable copy of the example so the original stays intact.
+```prism
+import Compiler.Analysis (inspect_site)
+
+fn explain(alloc, changes, site, files) =
+  match inspect_site(alloc, changes, site, files) of
+    Ok(hit) => println("{hit.definition.name}: {hit.reason}")
+    Err(msg) => eprintln(msg)
+```
+
+`files` pairs each filename in the report's `dependencies.units` with its source text.
+
+## Usage
+
+[Site.pr](src/Site.pr) is a command-line client.
 
 ```sh
-work=$(mktemp -d)
-prism build src/Site.pr -o "$work/site"
-cp examples/*.pr "$work/"
-cd "$work"
-prism check Main.pr
-sed 's/42/43/' Leaf.pr > changed
-mv changed Leaf.pr
+prism build src/Site.pr -o site
+```
+
+To try it, copy the [example project](examples) somewhere disposable and run `prism check Main.pr`. Change `42` to `43` in `Leaf.pr`, then ask the compiler for both reports.
+
+```sh
 prism why-rebuild Main.pr --json > rebuild.json
 prism why-alloc Leaf.shrink Main.pr -O0 --json > alloc.json
-site=$(jq -r '.sites[0].site' alloc.json)
-./site alloc.json rebuild.json "$site" Main.pr ./Middle.pr ./Leaf.pr
+prism why-alloc Leaf.shrink Main.pr -O0
 ```
 
-The edit changes `Leaf` while preserving its interface. The import path leads through `Middle` to `Main`. The check stops at `Leaf`. The allocation belongs to `Leaf.shrink`, reached by `affected` through two helper functions. Pass `--profile FILE` to `why-alloc` for measured fresh cells. A null count means the site has no observation.
-
-Use filenames as recorded in `dependencies.units`. Regenerate both reports after any source edit. The client checks producer and evidence digests, module contents, the import path and UTF-8 byte ranges. These checks detect inconsistent inputs but do not authenticate the producer.
-
-Callers and tests follow static linked Core calls in this compilation. Dynamic calls and tests in unrelated entry points can be absent. The result is a navigation aid, never authorization to skip tests. Generated sites without a source origin and reports predating the snapshot projection are refused.
-
-## Rehearse a coordinated edit
-
-Use the same installed compiler and script on both sides. The reviewer only needs the installation, Python 3, a working local C toolchain and the saved JSON. Run from this package.
+The last command lists the site paths. Pass one to `site` with the source files.
 
 ```sh
-python3 rehearse.py /path/to/bin/prism --record review.json
-python3 rehearse.py /path/to/bin/prism --replay review.json
+site alloc.json rebuild.json root/rest/rest/arm0/rest/body/reuse Main.pr ./Middle.pr ./Leaf.pr
 ```
 
-The client moves one addition from a caller into its helper. Each replacement must typecheck against the previous namespace, preserve the interface, effects and grade, and invalidate the expected callers. The final program must still print 10. A second trial passes a string to the integer helper and must fail before either edit becomes visible.
+The result places the allocation in `Leaf.shrink`, reached by the test `affected`. The rebuild stops at `Leaf` because its interface did not change. Pass `--profile FILE` to `why-alloc` to include measured fresh cells. A null count means the site has no observation.
 
-Each trial uses a private store. The two native commits are sequential. Only the complete source is published by a single rename inside the disposable workspace. The client exercises a stale namespace, a hand edit, interruption before rename and rollback. Git remains authoritative. Replay regenerates both proposals and compares the complete report with the saved one, including compiler digest, namespaces, caller cones, source diff and verdicts. The runner executes only its fixed example.
+Regenerate both reports after any edit. The digests detect inconsistent inputs but do not authenticate the producer. Dynamic calls and tests in other entry points can be missing, so never use the result to skip tests.
+
+## Check
+
+```sh
+prism test . --fail-if-no-tests
+```
+
+[rehearse.py](rehearse.py) applies a two-file edit in a private store, checks rollback and compares a recorded run with its replay. See `--help`.

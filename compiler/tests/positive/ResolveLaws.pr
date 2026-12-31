@@ -1,4 +1,5 @@
 import Control.Fresh (run_fresh)
+import Data.Map (map_lookup)
 import Frontend.Parser (parse_source_items)
 import Frontend.Resolve (module_scope, resolve_one)
 import Syntax.Ast (..)
@@ -38,3 +39,15 @@ test fn handler_bindings_shadow_only_inside_their_arm() =
             _ => fail()
         _ => fail()
     _ => fail()
+
+test fn earlier_imports_win_and_only_distinct_peers_conflict() =
+  let tiers = [
+      [("x", "A.x"), ("x", "A.x"), ("y", "A.y"), ("y", "B.y")],
+      [],
+      [("x", "C.x"), ("y", "C.y"), ("z", "D.z"), ("z", "E.z"), ("z", "D.z")],
+    ]
+  let names = module_scope([], tiers, [])
+  expect_equal(Some(Some("A.x")), map_lookup("x", names.opened))
+  expect_equal(Some(None), map_lookup("y", names.opened))
+  expect_equal(Some(None), map_lookup("z", names.opened))
+  expect_equal(None, map_lookup("missing", names.opened))

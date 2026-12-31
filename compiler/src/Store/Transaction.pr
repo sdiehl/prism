@@ -31,7 +31,7 @@ pub type RefEdit = Point(String, String) | Forget(String)
 pub type Txn = Txn {
   root: Path,
   stage: Path,
-  objects: List(String),
+  objects: List((String, (Buf) -> Bool)),
   edits: List(RefEdit)
 }
 
@@ -94,9 +94,16 @@ pub fn get_ref(root : String, name : String) =
 
 -- | The bytes published at an address.
 pub fn get_object(root : String, h : String) =
+  get_verified(root, h, \(b) -> buf_hash(b) == h)
+
+-- | Structured objects use their canonical payload rather than raw bytes.
+pub fn get_verified(root : String, h : String, valid : (Buf) -> Bool) =
   if not(valid_digest(h)) then
     reject("invalid object address")
-  sure(read_at(object_file(store_root(root), h)))
+  let bytes = sure(read_at(object_file(store_root(root), h)))
+  if not(valid(bytes)) then
+    reject("damaged object {h}")
+  bytes
 
 -- | Open a private stage inside an existing store.
 pub fn begin(root : String) =
@@ -112,13 +119,17 @@ pub fn begin(root : String) =
 
 -- | Stage one immutable object under its address.
 pub fn put(txn : Txn, h : String, bytes : Buf) =
-  if not(valid_digest(h)) then
-    reject("invalid object address")
+  put_verified(txn, h, bytes, \(b) -> buf_hash(b) == h)
+
+-- | Check both the staged payload and any competing object by the same rule.
+pub fn put_verified(txn : Txn, h : String, bytes : Buf, valid : (Buf) -> Bool) =
+  if not(valid_digest(h)) || not(valid(bytes)) then
+    reject("invalid object payload {h}")
   sure(write_whole(at(txn.stage, [h]), bytes))
   Txn {
     root = txn.root,
     stage = txn.stage,
-    objects = Cons(h, txn.objects),
+    objects = Cons((h, valid), filter(\(pair) -> fst(pair) /= h, txn.objects)),
     edits = txn.edits
   }
 
@@ -144,17 +155,24 @@ pub fn set_ref(txn : Txn, name : String, h : String) =
 -- | Stage the removal of a ref. A ref that is not there is not an error.
 pub fn remove_ref(txn : Txn, name : String) = amend(txn, Forget(name))
 
--- An object already there must hold the same bytes.
-fn install(txn : Txn, h : String) =
+-- Never overwrite a distinct valid object at the same address.
+fn install(txn : Txn, item : (String, (Buf) -> Bool)) =
+  let (h, valid) = item
   let staged = at(txn.stage, [h])
   let home = object_file(txn.root, h)
+  let fresh = sure(read_at(staged))
+  if not(valid(fresh)) then
+    reject("damaged staged object {h}")
   match inspect(home) of
     None =>
       sure(make_dir(object_dir(txn.root, h)))
       sure(move_over(staged, home))
     Some(_) =>
-      if not(buf_eq(sure(read_at(home)), sure(read_at(staged)))) then
-        reject("content-hash collision at {h}")
+      let current = sure(read_at(home))
+      if not(buf_eq(current, fresh)) then
+        if valid(current) then
+          reject("content-hash collision at {h}")
+        sure(move_over(staged, home))
 
 fn host(argv) =
   let home = getenv("PRISM_HOME")
@@ -184,7 +202,10 @@ fn publish(txn : Txn) =
     host(
         Cons(
             "sync",
-            map(\(h) -> path_str(object_file(txn.root, h)), txn.objects),
+            map(
+                \(item) -> path_str(object_file(txn.root, fst(item))),
+                txn.objects,
+              ),
           ),
       )
   if not(is_nil(txn.edits)) then

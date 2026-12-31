@@ -1,0 +1,34 @@
+-- | Audit only guest programs. Driver and evaluator allocations must not
+-- contribute to the guest's leak balance or reuse evidence.
+import Test.Leak (balance, Clean, Leaked, Unreported)
+import Test.Differential (Verdict, Agree, Different, Inconclusive)
+import Proc (Outcome, text)
+import Data.String (split)
+
+fn count(line : String) =
+  match split(ord(' '), line) of
+    [prefix, n, unit, action] if prefix == "prism:" && unit == "cells" && action == "reused" =>
+      parse_int(n)
+    _ => None
+
+fn hits(err : String) =
+  let clean = "prism: 0 cells leaked"
+  match split(ord('\n'), err) of
+    [a, b, tail] if tail == "" && a == clean => count(b)
+    [a, b, tail] if tail == "" && b == clean => count(a)
+    _ => None
+
+-- | Both runtime reports are mandatory. Extra stderr is a discrepancy.
+pub fn evidence(o : Outcome, minimum : Int) : Verdict =
+  match balance(o) of
+    Unreported => Inconclusive("missing heap report")
+    Leaked(n) => Different("leaked {n} cells")
+    Clean =>
+      match text(o.err) of
+        None => Different("non-text diagnostic")
+        Some(err) =>
+          match hits(err) of
+            None =>
+              Inconclusive("unexpected stderr or missing reuse report: {err}")
+            Some(n) if n < minimum => Different("reuse below required minimum")
+            Some(_) => Agree

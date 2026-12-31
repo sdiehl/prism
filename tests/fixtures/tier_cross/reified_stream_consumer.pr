@@ -12,7 +12,7 @@ fn leaves(t) : Unit ! {Gen} =
       leaves(l)
       leaves(r)
 
-fn to_stream(thunk : () -> a ! {| e}) : Step(e) =
+fn to_stream(thunk : () -> a ! {Gen | e}) : Step(e) =
   handle thunk() with
     yield(v) resume k => More(v, \() -> k(()))
     return r => Done

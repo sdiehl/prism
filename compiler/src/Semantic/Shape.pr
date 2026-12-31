@@ -3,7 +3,7 @@
 import Syntax.Ast (..)
 import Desugar.Shape (kind_code)
 import Frontend.Resolve (ModuleSource)
-import Infer.Module (module_names, imported_names)
+import Infer.Module.Exports (module_names, imported_names)
 import Infer.Annotation (nominal_name)
 import Solve (VTy)
 import Semantic.Group (group_scheme)

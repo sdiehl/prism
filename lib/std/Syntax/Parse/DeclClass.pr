@@ -8,8 +8,7 @@
 -- Instance methods are parsed here as complete function declarations so this
 -- module does not depend on private helpers in `Syntax.Parse.Decl`.
 
--- lint: allow-file(L0110)
-
+import Syntax.Parse.ReturnCursor (cap_cursor, full_cursor, find_top_bang)
 import Data.List (..)
 import Syntax.Source (..)
 import Syntax.Token (..)
@@ -807,97 +806,6 @@ fn attach_decl_effect(ty : Ty, row : Row) : (Ty, Option(Row)) =
         (body2, None) => (TyForall(vars, body2), None)
         (_, Some(eff)) => (ty, Some(eff))
     _ => (ty, Some(row))
-
-fn cap_cursor(c : Cursor, stop : Int) : Cursor =
-  let toks = take(stop, array_to_list(c.toks))
-  let end_span =
-    match cursor_peek_at(c, stop - c.pos) of
-      None => c.stop
-      Some(t) => t.span.lo
-  Cursor {
-    toks = array_of_list(toks),
-    pos = c.pos,
-    stop = end_span,
-    far = min(c.far, stop),
-    wanted = c.wanted
-  }
-
-fn full_cursor(base : Cursor, parsed : Cursor) : Cursor @ bounded_stack =
-  Cursor { ..base, pos = parsed.pos }
-
--- lint: allow(L0101)
-fn find_top_bang(
-  c : Cursor,
-  i : Int,
-  parens : Int,
-  brackets : Int,
-  braces : Int
-) : Option(Int) =
-  if i >= cursor_count(c) then
-    None
-  else
-    let t = array_get(c.toks, i)
-    match t.kind of
-      TVOpen =>
-        if parens == 0 && brackets == 0 && braces == 0 then
-          None
-        else
-          find_top_bang(c, i + 1, parens, brackets, braces)
-      TVSemi =>
-        if parens == 0 && brackets == 0 && braces == 0 then
-          None
-        else
-          find_top_bang(c, i + 1, parens, brackets, braces)
-      TVClose =>
-        if parens == 0 && brackets == 0 && braces == 0 then
-          None
-        else
-          find_top_bang(c, i + 1, parens, brackets, braces)
-      TFixed(s) =>
-        if s == "(" then
-          find_top_bang(c, i + 1, parens + 1, brackets, braces)
-        elif s == ")" then
-          if parens == 0 && brackets == 0 && braces == 0 then
-            None
-          else
-            find_top_bang(c, i + 1, max(0, parens - 1), brackets, braces)
-        elif s == "[" then
-          find_top_bang(c, i + 1, parens, brackets + 1, braces)
-        elif s == "]" then
-          if parens == 0 && brackets == 0 && braces == 0 then
-            None
-          else
-            find_top_bang(c, i + 1, parens, max(0, brackets - 1), braces)
-        elif s == "\{" then
-          find_top_bang(c, i + 1, parens, brackets, braces + 1)
-        elif s == "\}" then
-          if parens == 0 && brackets == 0 && braces == 0 then
-            None
-          else
-            find_top_bang(c, i + 1, parens, brackets, max(0, braces - 1))
-        elif s == "!" && parens == 0 && brackets == 0 && braces == 0 then
-          Some(i)
-        elif ((s == "="
-            || s == ","
-            || s == "given"
-            || s == "requires"
-            || s == "ensures"
-            || s == "where")
-            && parens == 0
-            && brackets == 0
-            && braces == 0) then
-          None
-        else
-          find_top_bang(c, i + 1, parens, brackets, braces)
-      TIdent =>
-        if (token_text(t) == "decreases"
-            && parens == 0
-            && brackets == 0
-            && braces == 0) then
-          None
-        else
-          find_top_bang(c, i + 1, parens, brackets, braces)
-      _ => find_top_bang(c, i + 1, parens, brackets, braces)
 
 -- -------------------------------------------------------------------------
 -- Function clauses

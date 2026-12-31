@@ -7,7 +7,7 @@ import Core.Wire (verified_entries)
 import Data.Map (map_from_list, map_lookup)
 import Data.Set (set_empty, set_member, set_insert)
 import Data.List (map, append, reverse, filter, foldl)
-import Data.Foldable (any, elem)
+import Data.Foldable (any)
 import Json (Json, JArr, JObj, JBool, JInt, JStr, encode)
 import Common.Refusal (reject)
 
@@ -56,24 +56,24 @@ fn resumption(facts, guarded, arm : ClauseBody) =
       ("strategy", JStr("{route}")),
     ])
 
-fn at_handler(facts, guards, cells : List(String), label, c : Comp) =
+fn at_handler(facts, guards, label, c : Comp) =
   match c.node of
     Handle(action, _, _, _, arms, _, _) =>
       let guard = needs_guard(guards, action)
       let relevant = filter(\(arm) -> arm.request.op.owner == label, arms)
       map(
-          \(arm) -> resumption(facts, guard && not(elem(arm.request.op.name, cells)), arm),
+          \(arm) -> resumption(facts, guard && not(arm.request.op.private_cell), arm),
           relevant,
         )
     _ => []
 
-fn decisions(selected, cells, name, label) =
+fn decisions(selected, name, label) =
   let (program, stepped) = selected
   let fs = map(fst, verified_entries(program))
   let facts = analyze_with(fs, stepped)
   let guards = analyze_cleanup(fs, true, needs_cleanup(facts))
   let roots = map(\(f) -> f.body, filter(\(f) -> f.name == name, fs))
-  let clauses = \(c) -> at_handler(facts, guards, cells, label, c)
+  let clauses = \(c) -> at_handler(facts, guards, label, c)
   let (rev, limited) = collect_sites(roots, clauses, budget, [])
   (reverse(rev), limited)
 
@@ -175,7 +175,7 @@ fn advance(
         )
 
 -- | Follow direct calls once per context. Preserve open tails and handlers.
-pub fn trace_effect(verified, name, label, selected, cells) =
+pub fn trace_effect(verified, name, label, selected) =
   let entries = verified_entries(verified)
   let index = map_from_list(map(\(p) -> (fst(p).name, fst(p)), entries))
   let Some(f) = map_lookup(name, index) else reject("unknown function {name}")
@@ -191,7 +191,7 @@ pub fn trace_effect(verified, name, label, selected, cells) =
     next = 1
   }
   let (rows, truncated) = advance(w, index, label, budget)
-  let (sites, limited) = decisions(selected, cells, name, label)
+  let (sites, limited) = decisions(selected, name, label)
   encode(JObj([
       ("format", JStr("prism-why-effect-v1")),
       ("function", JStr(name)),

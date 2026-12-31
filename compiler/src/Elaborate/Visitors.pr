@@ -2,6 +2,7 @@
 -- backend. The visitor's row determines the callback calling convention.
 import Control.Fresh (Fresh)
 import Core (..)
+import Core.Substitute (replace_types)
 import Data.List (..)
 import Data.Map (map_empty, map_from_list, map_lookup)
 import Data.Maybe (unwrap_or)

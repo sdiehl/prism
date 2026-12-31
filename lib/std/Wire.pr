@@ -66,9 +66,8 @@
 -- `decode` is total. Every read advances the cursor over a finite window, so the
 -- bytes left strictly shrink and decode always terminates; a truncated or hostile
 -- input runs out of bytes and fails through `Fail` rather than looping or
--- panicking. Varints are length-capped and container and string lengths are
--- bounded on both encode and decode, so a hostile length prefix cannot force
--- unbounded work. The frame's total decoder checks the scheme, kind, and digest
+-- panicking. Fixed-width varints and element counts have separate limits.
+-- Strings must fit the remaining input. The frame checks scheme, kind and digest
 -- before touching the body and rejects trailing bytes after the value.
 --
 -- A bulk reader hoists its failure to the boundary rather than raising inside its
@@ -86,21 +85,14 @@
 -- itself `Stable`, so the derivability is the proof that a frozen format contains
 -- no unserializable value.
 
--- lint: allow-file(L0110)
-
+import Wire.Varint (
+  varint_radix, varint_max_bytes, scan_bad, zigzag, unzigzag, dec_bytes_go
+)
 import Data.List (..)
 import Data.Foldable (..)
 import Data.Map (..)
 
--- The varint radix (7 data bits per byte, the eighth a continuation flag) and the
--- byte cap that bounds a single varint, so a hostile all-continuation run cannot
--- read forever. Ten radix-128 groups cover a full 64-bit magnitude.
-let varint_radix : Int = 128
-
-let varint_max_bytes : Int = 10
-
--- The inclusive length bound on a decoded string or container, enforced on encode
--- and decode alike so a hostile length prefix is rejected outright (2^20 bytes).
+-- Element counts are capped because a user codec can consume zero bytes.
 let wire_len_max : Int = 1048576
 
 -- The largest Unicode scalar a `Char` may decode to (U+10FFFF).
@@ -109,15 +101,6 @@ let char_max : Int = 1114111
 -- A byte value is masked into `0..255` on the way in, so a builder never smuggles
 -- a wider word into the buffer.
 let byte_mask : Int = 256
-
--- Zigzag interleaves the negatives with the non-negatives, so both directions
--- scale a magnitude by two and use the low bit as the sign.
-let zigzag_scale : Int = 2
-
--- The cursor a pure scan returns in place of a position when the bytes run out
--- or a varint overruns its cap. No real cursor is negative, so the one caller
--- can test for it and raise the same failure the fallible reader would have.
-let scan_bad : Int = -1
 
 -- | A compact, positional byte body: an unboxed byte buffer and a window,
 -- `Bytes(buf, off, end)` denoting the bytes `buf[off .. end)`. The concrete
@@ -344,7 +327,7 @@ fn put_uvarint(n : Int) : Bytes =
   else
     wire_cat(wire_byte(lo + varint_radix), put_uvarint(hi))
 
--- Read an unsigned varint low-to-high, capped at `varint_max_bytes` so a hostile
+-- Read an unsigned varint low-to-high within a byte budget so a hostile
 -- run of continuation bytes cannot read unboundedly. `mult` is the place value of
 -- the current group.
 fn get_uvarint_go(
@@ -353,7 +336,7 @@ fn get_uvarint_go(
   acc : Int,
   count : Int
 ) : (Int, Bytes) =
-  if count >= varint_max_bytes then
+  if count <= 0 then
     fail()
   else
     match wire_uncons(bs) of
@@ -362,34 +345,10 @@ fn get_uvarint_go(
         if b < varint_radix then
           (acc2, rest)
         else
-          get_uvarint_go(rest, mult * varint_radix, acc2, count + 1)
+          get_uvarint_go(rest, mult * varint_radix, acc2, count - 1)
 
-fn get_uvarint(bs : Bytes) : (Int, Bytes) = get_uvarint_go(bs, 1, 0, 0)
-
--- The same reader as a total function over a raw cursor: it returns the value and
--- the next position, or `scan_bad` when the window runs out. Both cases the
--- fallible reader rejects are that one case, because the caller hands in a window
--- already clamped to `varint_max_bytes`, so a hostile run ends exactly where an
--- exhausted one does and the loop carries no separate counter. A bulk loop that
--- accumulates into a buffer needs this, because a buffer threaded through an
--- effectful bind is never uniquely owned and every push would copy the whole
--- accumulation.
-fn scan_uvarint(
-  b : Buf,
-  i : Int,
-  end : Int,
-  mult : Int,
-  acc : Int
-) : (Int, Int) =
-  if i >= end then
-    (0, scan_bad)
-  else
-    let x = buf_get(b, i)
-    let acc2 = acc + mod(x, varint_radix) * mult
-    if x < varint_radix then
-      (acc2, i + 1)
-    else
-      scan_uvarint(b, i + 1, end, mult * varint_radix, acc2)
+fn get_uvarint(bs : Bytes) : (Int, Bytes) =
+  get_uvarint_go(bs, 1, 0, varint_max_bytes)
 
 -- | Encode a constructor tag (a small non-negative integer) as a varint. The
 -- derived `Serialize` for a sum prefixes its body with this.
@@ -413,20 +372,6 @@ pub fn wire_tag(i : Int) : Bytes = put_uvarint(i)
 -- ```
 pub fn wire_get_tag(bs : Bytes) : (Int, Bytes) = get_uvarint(bs)
 
--- Zigzag a signed integer to a non-negative one so small negatives stay small
--- under LEB128: `0, -1, 1, -2, 2 -> 0, 1, 2, 3, 4`.
-fn zigzag(x : Int) : Int @ bounded_stack =
-  if x >= 0 then
-    zigzag_scale * x
-  else
-    -1 - zigzag_scale * x
-
-fn unzigzag(z : Int) : Int =
-  if mod(z, zigzag_scale) == 0 then
-    z / zigzag_scale
-  else
-    (-1 - z) / zigzag_scale
-
 fn put_svarint(x : Int) : Bytes = put_uvarint(zigzag(x))
 
 fn get_svarint(bs : Bytes) : (Int, Bytes) =
@@ -435,7 +380,9 @@ fn get_svarint(bs : Bytes) : (Int, Bytes) =
 
 instance serializeInt : Serialize(Int)
   fn encode(x) = put_svarint(x)
-  fn decode(bs) = get_svarint(bs)
+  fn decode(bs) =
+    match get_uvarint_go(bs, 1, 0, wire_len(bs)) of
+      (z, rest) => (unzigzag(z), rest)
 
 -- The primitive and container codecs. Each instance method is a one-liner that
 -- delegates to a top-level `enc_*`/`dec_*` function, so the readers that thread
@@ -512,11 +459,8 @@ fn enc_string(s : String) : Bytes =
 fn dec_string(bs : Bytes) : (String, Bytes) =
   match get_uvarint(bs) of
     (n, r) =>
-      if n > wire_len_max then
-        fail()
-      else
-        match take_bytes(r, n) of
-          (buf, rest) => (string_of_buf(buf), rest)
+      match take_bytes(r, n) of
+        (buf, rest) => (string_of_buf(buf), rest)
 
 instance serializeString : Serialize(String)
   fn encode(s) = enc_string(s)
@@ -591,23 +535,6 @@ fn dec_bytes(bs : Bytes) : (Bytes, Bytes) =
                   fail()
                 else
                   (bytes_of_buf(out), Bytes(b, j, end))
-
--- The loop is deliberately total: it reports a short or malformed run through the
--- cursor and lets `dec_bytes` raise, so the accumulator stays uniquely owned and
--- each push extends it in place instead of copying it. Each element is read from a
--- window closed at whichever comes first, the end of the run or the varint cap, so
--- an overlong run is refused by the same bounds check that catches a short one.
-fn dec_bytes_go(acc : Buf, b : Buf, i : Int, end : Int, n : Int) : (Buf, Int) =
-  if n <= 0 then
-    (acc, i)
-  else
-    let cap = i + varint_max_bytes
-    match scan_uvarint(b, i, if end < cap then end else cap, 1, 0) of
-      (z, j) =>
-        if j == scan_bad then
-          (acc, scan_bad)
-        else
-          dec_bytes_go(buf_push(acc, unzigzag(z)), b, j, end, n - 1)
 
 instance serializeBytes : Serialize(Bytes)
   fn encode(b) = enc_bytes(b)

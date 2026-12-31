@@ -3,11 +3,11 @@ import Lower.Verify (contents)
 import Lower.Drive (instruction_word, frame_word)
 import Lower.Terms (
   target, WordValue, WStack, Issue, WUnit, WLocal, WInt, WBool, WText, WLong,
-  WUnsigned, WTuple, WConstructor, WMobile, WLambda, IgnoreWord, BindWord,
-  SplitWords, MatchWords, Term, Give, SequenceTerm, NamedCall, ForceWord,
-  ApplyTerm, Decide, BranchOn, Arithmetic, NegInt, NegLong, NegReal, MathOp,
-  PortOp, RuntimeOp, MakeCell, ReadCell, WriteCell, FailWith, Definition,
-  ModuleBody
+  WUnsigned, WTuple, WConstructor, WNullable, WMobile, WLambda, IgnoreWord,
+  BindWord, SplitWords, MatchWords, MatchNull, MatchPresent, Term, Give,
+  SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide, BranchOn, Arithmetic,
+  NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp, MakeCell, ReadCell,
+  WriteCell, FailWith, Definition, ModuleBody
 )
 import Lower.Fields (
   slot, node, term, ref, number, ret, tuple, call, cond, binary, select
@@ -45,6 +45,8 @@ fn pattern_doc(p) =
     IgnoreWord => JStr("Wild")
     BindWord(x) => ref(x)
     SplitWords(xs) => term("Tuple", map(JStr, xs))
+    MatchNull => term("Nullable", [])
+    MatchPresent(x) => term("Nullable", [slot(x)])
     MatchWords(n, xs) => term("Ctor", [JStr(n), JArr(map(slot, xs))])
 
 fn operand(w : WordValue) : Json =
@@ -58,6 +60,8 @@ fn operand(w : WordValue) : Json =
     WLong(n) => node("I64", JInt(n))
     WUnsigned(n) => node("U64", JInt(n))
     WTuple(xs) => tuple(map(operand, xs))
+    WNullable(None) => term("Nullable", [])
+    WNullable(Some(x)) => term("Nullable", [operand(x)])
     WConstructor(n, tag, xs, origin) =>
       let product = term("Ctor", [JStr(n), JInt(tag), JArr(map(operand, xs))])
       match origin of

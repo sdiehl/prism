@@ -1,0 +1,19 @@
+fn clause_plan(
+  ops : List(Operation),
+  row : List(CoreEffect),
+  p : (HandlerArm, Term)
+) : List(ArmPlan) ! {Refusal} =
+  let t = snd(p)
+  match fst(p) of
+    HOp(name, ns, k, _) =>
+      let op = lookup_op(ops, name)
+      -- An explicit tail resumption has the same operand as once sugar.
+      -- Do not re-elaborate that operand when the outer row widens.
+      match (t.expr.node, t.children) of
+        (ECall(Sp { node = EVar(n), .. }, [_]), [_, arg]) if n == k && not(free_in(k, arg.expr)) =>
+          [plan(op, row, ns, Tail, arg)]
+        _ => [plan(op, row, ns, ResumeWith(k), t)]
+    HOnce(name, ns, _) => [plan(lookup_op(ops, name), row, ns, Tail, t)]
+    HNever(name, ns, _) => [plan(lookup_op(ops, name), row, ns, Abort, t)]
+    HVal(_, _) => reject("install-time value clause")
+    _ => []

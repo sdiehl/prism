@@ -1,0 +1,3 @@
+fn same(n : Int @ noescape) : Int = n
+
+fn main() = println(same(1))

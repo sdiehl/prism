@@ -2,6 +2,7 @@
 -- Effect parameters precede the fresh, per-invocation type arguments.
 import Control.Fresh (Fresh)
 import Core (..)
+import Core.Substitute (bind_parameters, request_args, request_result)
 import Data.List (..)
 import Data.Map (map_from_list, map_lookup)
 import Data.Foldable (length, any, elem)
@@ -9,6 +10,7 @@ import Data.Name (bound_name, name_id)
 import Elaborate.Build (comp, bind_result, operands, widen_closure, pure_unit)
 import Elaborate.Types (variables, core_type, recovered, value_rows, used_rows)
 import Infer.HIR (Term)
+import Infer.Scoped (free_in)
 import Infer.Instance (CellInfo, Alias)
 import Infer.Environment (
   EnvEntry, BOperation, operation_get, lookup_scheme, loop_break_op,
@@ -46,6 +48,7 @@ fn declaration(
     arity = length(label.args),
     inputs = inputs,
     answer = answer,
+    private_cell = false,
     grade = op.grade
   }
 
@@ -60,6 +63,7 @@ pub fn failure_operation() =
     arity = 0,
     inputs = [],
     answer = TParam(0),
+    private_cell = false,
     grade = Some("never")
   }
 
@@ -95,6 +99,7 @@ pub fn cell_operations(c : CellInfo) : List(Operation) =
       arity = 1,
       inputs = [TUnit],
       answer = t,
+      private_cell = true,
       grade = None
     }
   [
@@ -193,7 +198,11 @@ pub fn perform_call(
   operands(widened) fn(vs)
     comp(ty, Perform(Request { op = op, types = types }, vs))
 
-type Resumption = Abort | Tail | ResumeWith(String)
+type Resumption
+  = Abort
+  | Tail
+  | TailCall
+  | ResumeWith(String)
 
 type ArmPlan = ArmPlan {
   request: Request,
@@ -232,13 +241,9 @@ fn plan(
     match resumption of
       Abort => false
       _ => true
-  let once =
-    match resumption of
-      Tail => true
-      _ => false
   if op.grade == Some("never") && resumes then
     reject("never operation cannot resume")
-  if op.grade == Some("once") && not(once) then
+  if op.grade == Some("once") && not(resumes) then
     reject("once operation requires a tail clause")
   let args =
     match filter(\(l) -> owns(l, op), row) of
@@ -256,6 +261,21 @@ fn plan(
   }
   ArmPlan { request = r, names = ns, resumption = resumption, term = t }
 
+-- Peel only a tail call through lets independent of the continuation.
+-- Its operand, including all initializers, can be elaborated once even
+-- when a nested handler adds effects to the enclosing answer.
+fn tail_operand(k : String, t : Term) : Option(Term) =
+  match (t.expr.node, t.children) of
+    (ECall(Sp { node = EVar(n), .. }, [_]), [_, arg]) if n == k && not(free_in(k, arg.expr)) =>
+      Some(arg)
+    (ELet(name, _, _), [rhs, body]) if name /= k && not(free_in(k, rhs.expr)) =>
+      match tail_operand(k, body) of
+        None => None
+        Some(arg) =>
+          let expr = { t.expr | node = ELet(name, rhs.expr, arg.expr) }
+          Some({ t | expr = expr, ty = arg.ty, children = [rhs, arg] })
+    _ => None
+
 fn clause_plan(
   ops : List(Operation),
   row : List(CoreEffect),
@@ -264,7 +284,10 @@ fn clause_plan(
   let t = snd(p)
   match fst(p) of
     HOp(name, ns, k, _) =>
-      [plan(lookup_op(ops, name), row, ns, ResumeWith(k), t)]
+      let op = lookup_op(ops, name)
+      match tail_operand(k, t) of
+        Some(arg) => [plan(op, row, ns, TailCall, arg)]
+        None => [plan(op, row, ns, ResumeWith(k), t)]
     HOnce(name, ns, _) => [plan(lookup_op(ops, name), row, ns, Tail, t)]
     HNever(name, ns, _) => [plan(lookup_op(ops, name), row, ns, Abort, t)]
     HVal(_, _) => reject("install-time value clause")
@@ -304,12 +327,13 @@ type Settled = Settled {
 -- neither moves.
 fn settle_clauses(
   start : Settled,
-  plans : List(ArmPlan),
+  plans : List((ArmPlan, Option((List(Local), Comp)))),
   lower_term : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal},
   rounds : Int
 ) : Settled ! {Fresh, Refusal} =
-  let arms =
+  let built =
     map(\(p) -> build_clause(start.answer, start.row, lower_term, p), plans)
+  let arms = map(fst, built)
   let row = foldl(
       \(ls, arm : ClauseBody) -> merge_rows(ls, effects_of(arm.body)),
       start.row,
@@ -327,7 +351,7 @@ fn settle_clauses(
   else
     settle_clauses(
         Settled { answer = answer, row = row, arms = [] },
-        plans,
+        map(snd, built),
         lower_term,
         rounds - 1,
       )
@@ -336,10 +360,14 @@ fn build_clause(
   result : CoreType,
   row : List(CoreEffect),
   lower_term : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal},
-  p : ArmPlan
-) : ClauseBody ! {Fresh, Refusal} =
+  pending : (ArmPlan, Option((List(Local), Comp)))
+) : (ClauseBody, (ArmPlan, Option((List(Local), Comp)))) ! {Fresh, Refusal} =
+  let (p, saved) = pending
   let r = p.request
-  let params = zip_with(\(name, t) -> local(name, t), p.names, request_args(r))
+  let params =
+    match saved of
+      Some((ps, _)) => ps
+      None => zip_with(\(name, t) -> local(name, t), p.names, request_args(r))
   let f = TFunction([], [request_result(r)], result, row)
   let k = local("resume", TThunk(f))
   let bindings = zip(p.names, params)
@@ -347,16 +375,39 @@ fn build_clause(
     match p.resumption of
       ResumeWith(key) => Cons((key, k), bindings)
       _ => bindings
-  let term = lower_term(env, p.term)
+  -- Only an explicit resumption can observe the evolving answer and row.
+  -- Reuse the already lowered operand, never the synthetic tail call.
+  let term =
+    match saved of
+      Some((_, t)) => t
+      None => lower_term(env, p.term)
+  let next =
+    match p.resumption of
+      ResumeWith(_) => None
+      _ => Some((params, term))
   let body =
     match p.resumption of
-      Tail =>
+      Tail | TailCall =>
         let arg = local("answer", term.result)
-        bind_result(term, arg, comp(result, App(comp(f, Force(use_local(k))), [
-            use_local(arg),
-          ])))
+        let invoke = \(callee) -> comp(result, App(comp(f, Force(use_local(callee))), [use_local(arg)]))
+        -- Explicit k(x) has the same callee binding as any other call.
+        -- Keep it in pre-optimization Core for stable store identities.
+        let call =
+          match p.resumption of
+            TailCall =>
+              let callee = local("callee", k.ty)
+              bind_result(
+                  comp(k.ty, Return(use_local(k))),
+                  callee,
+                  invoke(callee),
+                )
+            _ => invoke(k)
+        bind_result(term, arg, call)
       _ => widen_answer(result, term)
-  ClauseBody { request = r, params = params, resume = k, body = body }
+  (
+      ClauseBody { request = r, params = params, resume = k, body = body },
+      (p, next),
+    )
 
 -- The operation at the arguments of the handled label that owns it.
 fn left_request(labels : List(CoreEffect), op : Operation) : List(Request) =
@@ -438,7 +489,12 @@ pub fn install(
     row = merge_rows(rest, outside),
     arms = []
   }
-  let done = settle_clauses(start, plans, lower_term, settle_rounds)
+  let done = settle_clauses(
+      start,
+      map(\(p) -> (p, None), plans),
+      lower_term,
+      settle_rounds,
+    )
   comp(
       done.answer,
       Handle(

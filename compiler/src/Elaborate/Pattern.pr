@@ -4,6 +4,7 @@
 -- reached twice becomes a local function of the values it still reads.
 import Control.Fresh (Fresh)
 import Core (..)
+import Core.Substitute (field_types)
 import Elaborate.Types (layouts_named)
 import Data.List (..)
 import Data.Foldable (length, all, any)

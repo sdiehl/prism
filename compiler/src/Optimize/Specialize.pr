@@ -1,6 +1,7 @@
 -- | Plan closed instances from the original program. Never feed newly
 -- generated calls back into discovery, even for polymorphic recursion.
 import Core (..)
+import Core.Substitute (open_tails, type_parameters)
 import Control.Fresh (Fresh, fresh)
 import Data.Map (map_lookup, map_member)
 import Data.Foldable (all, length)

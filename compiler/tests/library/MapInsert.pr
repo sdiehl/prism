@@ -1,0 +1,53 @@
+import Data.Map (map_empty, map_insert, map_lookup, map_to_list)
+
+-- Check the cached heights independently after every rotation.
+fn height(tree : Map(Int, Int)) : Int =
+  match tree of
+    Tip => 0
+    Bin(h, _, _, l, r) =>
+      let a = height(l)
+      let b = height(r)
+      if (a < 0 || b < 0 || a - b > 1 || b - a > 1 || h /= 1 + max(a, b)) then
+        -1
+      else
+        h
+
+-- Every order of six keys, keeping the old map live over each insertion.
+fn orders(tree : Map(Int, Int), key : Int, depth : Int) : Int =
+  if depth == 6 then
+    let updated = map_insert(3, 42, tree)
+    if (height(updated) == height(tree)
+        && map_to_list(tree) == [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]
+        && map_lookup(3, updated) == Some(42)) then
+      1
+    else
+      0
+  elif key == 6 then
+    0
+  elif map_lookup(key, tree) /= None then
+    orders(tree, key + 1, depth)
+  else
+    let next = map_insert(key, key, tree)
+    if height(next) < 0 || map_lookup(key, tree) /= None then
+      0
+    else
+      orders(next, 0, depth + 1) + orders(tree, key + 1, depth)
+
+-- Equal under this ordering need not mean identical keys. An overwrite
+-- keeps the old key and changes only its value.
+instance tens : Ord(Int)
+  fn cmp(a, b) =
+    if a / 10 < b / 10 then
+      -1
+    elif a / 10 > b / 10 then
+      1
+    else
+      0
+
+canonical Ord(Int) = ordInt
+
+fn main() =
+  println(orders(map_empty, 0, 0))
+  let first = map_insert(11, 1, map_empty, using tens)
+  let next = map_insert(19, 2, first, using tens)
+  println(map_to_list(next) == [(11, 2)] && map_to_list(first) == [(11, 1)])

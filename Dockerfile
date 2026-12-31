@@ -2,7 +2,7 @@
 FROM ubuntu:24.04 AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang llvm python3 ca-certificates curl
-WORKDIR /src
+WORKDIR /src/compiler
 COPY compiler/bootstrap.json .
 RUN set -eu; \
     target="$(uname -m)-unknown-linux-gnu"; \
@@ -13,8 +13,9 @@ RUN set -eu; \
     echo "$digest  seed.tar.gz" | sha256sum -c -; \
     mkdir -p previous/bin; \
     tar -xzf seed.tar.gz --strip-components=1 -C previous/bin "$pkg/prism"
+COPY packages/compiler-lean/src/ /src/packages/compiler-lean/src/
 COPY compiler/ ./
-RUN python3 scripts/successor.py build /src/previous /image
+RUN python3 scripts/successor.py build /src/compiler/previous /image
 
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends clang libc6-dev ca-certificates \

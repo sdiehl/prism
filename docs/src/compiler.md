@@ -695,7 +695,11 @@ The [`stable` block](./spec.md#stable-blocks) is also pure desugar: each rung be
 1. The checker follows lexical bindings to identify which callback arguments are scoped. A partial application records how many arguments have already been supplied. For example, after `with_tcp_connection(addr)`, the next argument is the callback. Forwarding it requires a matching contract. Losing the information needed to check the callback raises E6062.
 2. It then tracks the scoped value through the callback. For each reachable helper argument it records how the result relates to the value (discarded, aliased, captured by a scoped callable, contained in other data, or unknown) and whether the helper may retain it independently of the result. Recursive calls use the previous estimates until the summaries stop changing.
 
-This distinction explains why discarding `Some(stream)` can be safe while discarding the handle of a fiber that captures `stream` still raises E6061. The child retains the stream independently of the handle. A saved resumption can carry the same obligation when its handled computation refers to the stream.
+The same walk checks a function's own `@ noescape` or [`@ local`](./spec.md#coeffect-local) parameter and a `let` bound at either fact. It starts from that binding instead of a callback argument and reports the first way out it finds.
+
+Plain data read out of the value (scalars, and tuples and lists of them) is followed separately when its type has no room for the value itself. It may leave a named function or a `let`. A lambda written directly as a scoped callback may not return one that it matched out of the token itself.
+
+Tracking results apart from retention explains why discarding `Some(stream)` can be safe while discarding the handle of a fiber that captures `stream` still raises E6061. The child retains the stream independently of the handle. A saved resumption can carry the same obligation when its handled computation refers to the stream.
 
 ## 6. Type and Effect Inference {#type-and-effect-inference}
 

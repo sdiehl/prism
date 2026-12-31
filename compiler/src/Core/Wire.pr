@@ -2,6 +2,10 @@
 -- version two. Version three adds operation declarations. Version four
 -- gives each declared parameter a kind, so a parameter can stand for a row.
 import Core (..)
+import Core.Substitute (open_tails)
+import Core.Verify (
+  FunctionIndex, function_index, fragment_index, verify_function, verify_against
+)
 import Core.Contracts (contracts)
 import Data.Index (index_by)
 import Control.Writer (Writer, tell, exec_writer)

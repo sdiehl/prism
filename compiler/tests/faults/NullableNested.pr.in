@@ -1,0 +1,2 @@
+fn bad(x : OrNull(Int)) : OrNull(OrNull(Int)) = This(x)
+fn main() = println(1)

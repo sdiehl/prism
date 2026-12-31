@@ -48,8 +48,9 @@ import Data.Maybe (..)
 import Data.Result (..)
 import Data.String (..)
 import Data.Char (is_digit)
+import Wire (bytes_of_buf)
 import Data.Bytes (
-  Bytes, bytes_concat, bytes_index, bytes_length, bytes_slice, bytes_to_string,
+  Bytes, bytes_index, bytes_length, bytes_slice, bytes_to_string,
   string_to_bytes
 )
 
@@ -184,39 +185,44 @@ fn hex4(b : Bytes, n : Int, i : Int) : Option(Int) =
 -- Parse a JSON string body starting at the opening quote `i`, returning the
 -- decoded string and the byte index just past the closing quote. The raw run
 -- between escapes is sliced from the input whole, so an escape-free string
--- costs one slice; only an escape forces the decoded prefix to be copied.
+-- costs one slice. Escapes append to one growing byte buffer.
 fn parse_string(
   b : Bytes,
   n : Int,
   i : Int
 ) : Result((String, Int), JsonError) =
-  str_run(b, n, i + 1, i + 1, bytes_slice(b, 0, 0))
+  str_run(b, n, i + 1, i + 1, buf_empty())
 
 -- Scan the raw run that began at `start` with the cursor at `j`; `acc` holds
 -- the decoded bytes before `start`.
+fn append_run(b : Bytes, i : Int, end : Int, out : Buf) : Buf =
+  if i >= end then
+    out
+  else
+    append_run(b, i + 1, end, buf_push(out, bytes_index(b, i)))
+
 fn str_run(
   b : Bytes,
   n : Int,
   start : Int,
   j : Int,
-  acc : Bytes
+  acc : Buf
 ) : Result((String, Int), JsonError) =
   if j >= n then
     Err(mk_err(b, n, j, "unterminated string"))
   else
     let c = bytes_index(b, j)
     if c == 34 then
-      let whole = bytes_concat(acc, bytes_slice(b, start, j - start))
+      let whole =
+        if buf_len(acc) == 0 then
+          bytes_slice(b, start, j - start)
+        else
+          bytes_of_buf(append_run(b, start, j, acc))
       match bytes_to_string(whole) of
         Some(text) => Ok((text, j + 1))
         None => Err(mk_err(b, n, j, "invalid UTF-8 in string"))
     elif c == 92 then
-      parse_escape(
-          b,
-          n,
-          j + 1,
-          bytes_concat(acc, bytes_slice(b, start, j - start)),
-        )
+      parse_escape(b, n, j + 1, append_run(b, start, j, acc))
     elif c < 32 then
       Err(mk_err(b, n, j, "unescaped control character in string"))
     else
@@ -227,10 +233,10 @@ fn esc_emit(
   b : Bytes,
   n : Int,
   k : Int,
-  acc : Bytes,
+  acc : Buf,
   cp : Int
 ) : Result((String, Int), JsonError) =
-  str_run(b, n, k, k, bytes_concat(acc, string_to_bytes(char_str(cp))))
+  str_run(b, n, k, k, buf_append_str(acc, char_str(cp)))
 
 -- The escape grammar is a flat decision table over the byte after the backslash,
 -- with the surrogate-pair case nested inside the `\u` arm; splitting it would
@@ -240,7 +246,7 @@ fn parse_escape(
   b : Bytes,
   n : Int,
   i : Int,
-  acc : Bytes
+  acc : Buf
 ) : Result((String, Int), JsonError) =
   if i >= n then
     Err(mk_err(b, n, i, "unterminated escape"))
@@ -274,7 +280,7 @@ fn parse_unicode(
   b : Bytes,
   n : Int,
   i : Int,
-  acc : Bytes
+  acc : Buf
 ) : Result((String, Int), JsonError) =
   match hex4(b, n, i) of
     None => Err(mk_err(b, n, i, "invalid \\u escape"))

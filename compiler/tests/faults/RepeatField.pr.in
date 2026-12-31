@@ -1,0 +1,4 @@
+type R = R { n: Int }
+fn main() =
+  let r = R { n = 0, n = 1 }
+  println(r.n)

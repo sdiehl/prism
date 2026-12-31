@@ -88,6 +88,8 @@ pub type Expr
   | EUnit
   | EStr(String)
   | EVar(String)
+  -- Resolve inserted syntax in its declaration module, outside caller locals.
+  | EDefinitionScope(Sp(Expr))
   | EHole(String)
   | EBin(String, Sp(Expr), Sp(Expr))
   | ENeg(Sp(Expr))

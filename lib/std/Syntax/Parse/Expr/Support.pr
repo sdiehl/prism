@@ -1,0 +1,256 @@
+-- lint: allow-file(L0108)
+
+import Data.Maybe (..)
+import Data.String (ends_with)
+import Syntax.Source (..)
+import Syntax.Token (..)
+import Syntax.Cursor (..)
+import Syntax.Ast (..)
+import Syntax.Parse.Support (..)
+import Syntax.Parse.Build (..)
+
+-- | Recursive entry points shared by atom and block productions.
+pub type Parsers = Parsers {
+  expr: (Cursor, Int) -> Parsed(Sp(Expr)),
+  body: (Cursor, Int) -> Parsed(Sp(Expr)),
+  postfix: (Cursor, Int) -> Parsed(Sp(Expr)),
+  call_tail: (Sp(Expr), Cursor, Int) -> Parsed(Sp(Expr)),
+  conditional: (Cursor, Int, Bool) -> Parsed(Sp(Expr))
+}
+
+-- | A fixed, compiler-owned binding description. `tag` distinguishes the few
+-- low-precedence forms whose AST node is not `EBin`.
+pub type Binding = Binding {
+  op: String,
+  left: Int,
+  right: Int,
+  compare: Bool,
+  tag: Int
+}
+
+-- | A parsed branch and whether it leaves the layout open.
+pub type IfBranch = IfBranch { expr: Sp(Expr), open: Bool }
+
+-- | Test a fixed spelling at a lookahead offset.
+pub fn fixed_at(c : Cursor, ahead : Int, s : String) : Bool =
+  match cursor_peek_at(c, ahead) of
+    None => false
+    Some(t) => t.kind == TFixed(s)
+
+-- | Test a token kind at a lookahead offset.
+pub fn kind_at(c : Cursor, ahead : Int, k : TokenKind) : Bool =
+  match cursor_peek_at(c, ahead) of
+    None => false
+    Some(t) => t.kind == k
+
+-- | Attach the consumed source span to an authored expression.
+pub fn made(saved : Cursor, c : Cursor, node : Expr) : Sp(Expr) =
+  let s = cursor_since(saved, c)
+  authored(node, s.lo, s.hi)
+
+-- | Rebuild an expression over the consumed source span.
+pub fn remade(saved : Cursor, c : Cursor, node : Expr) : Sp(Expr) =
+  let s = cursor_since(saved, c)
+  synthesized(node, s.lo, s.hi)
+
+-- | Refuse a production at the current token.
+pub fn fail_at(c : Cursor, message : String) : Parsed(a) =
+  PFault(refuse(cursor_span(c), message))
+
+-- | Refuse a production over the consumed input.
+pub fn fail_run(saved : Cursor, c : Cursor, message : String) : Parsed(a) =
+  PFault(refuse(cursor_since(saved, c), message))
+
+-- The tokens that can begin an operand, written as one set rather than a chain
+-- of rebindings, because this is the half of an expectation set that a refusal
+-- reports and that the differential witness compares against the grammar's own
+-- first set. Every member is a spelling the parser really does accept here;
+-- noting a token it would refuse is how a refusal comes to name the very token
+-- it just rejected.
+let atom_starts : List(TokenKind) =
+  [
+      TIdent,
+      TUid,
+      TQual,
+      TInt,
+      TFloat,
+      TChar,
+      TStr,
+      TIStart,
+      TFixed("("),
+      TFixed("["),
+      TFixed("\{"),
+      TFixed("#"),
+      TFixed("-"),
+      TFixed("?"),
+      TFixed("break"),
+      TFixed("continue"),
+      TFixed("error"),
+      TFixed("false"),
+      TFixed("mask"),
+      TFixed("true"),
+    ]
+
+-- | The keywords that open a whole expression but not an operand. A refusal at
+-- expression entry reports them with the operand starts, because the grammar's
+-- first set there holds both.
+pub let keyword_starts : List(TokenKind) =
+  [
+      TFixed("\\"),
+      TFixed("for"),
+      TFixed("handle"),
+      TFixed("if"),
+      TFixed("let"),
+      TFixed("loop"),
+      TFixed("match"),
+      TFixed("probe"),
+      TFixed("return"),
+      TFixed("throw"),
+      TFixed("transact"),
+      TFixed("try"),
+      TFixed("while"),
+    ]
+
+-- | Record the possible token kinds at this cursor.
+pub fn note_kinds(c : Cursor, ks : List(TokenKind)) : Cursor =
+  match ks of
+    [] => c
+    k :: rest => note_kinds(cursor_note(c, k), rest)
+
+-- | Record the possible starts of an expression.
+pub fn note_expr(c : Cursor) : Cursor = note_kinds(c, atom_starts)
+
+-- | Separate an integer spelling from its type suffix.
+pub fn split_int(raw : String) : (String, Suffix) =
+  let n = byte_len(raw)
+  if ends_with("i64", raw) then
+    (surface_int(substring(raw, 0, n - 3)), SufI64)
+  elif ends_with("u64", raw) then
+    (surface_int(substring(raw, 0, n - 3)), SufU64)
+  else
+    (surface_int(raw), SufNone)
+
+-- | Prefix negation binds at the right operand precedence of exponentiation.
+pub let prefix_power : Int = 20
+
+-- | Binding powers are doubled in spirit but written out: left associative
+-- operators raise the right floor; `??`, `::`, and `^` keep it level. Unary minus
+-- parses at 20, between multiplication and power, giving both `-x ^ y` and
+-- `x ^ -y` the mathematical grouping used by the Rust grammar.
+-- lint: allow(L0101)
+pub fn infix_binding(k : TokenKind) : Option(Binding) =
+  match k of
+    TFixed(s) =>
+      if s == "??" then
+        Some(Binding { op = s, left = 1, right = 1, compare = false, tag = 1 })
+      elif s == "|>" then
+        Some(Binding { op = s, left = 2, right = 3, compare = false, tag = 2 })
+      elif s == ">>" then
+        Some(Binding { op = s, left = 4, right = 5, compare = false, tag = 3 })
+      elif s == "<<" then
+        Some(Binding { op = s, left = 4, right = 5, compare = false, tag = 4 })
+      elif s == "||" then
+        Some(Binding { op = s, left = 6, right = 7, compare = false, tag = 0 })
+      elif s == "&&" then
+        Some(Binding { op = s, left = 8, right = 9, compare = false, tag = 0 })
+      elif (s == "==" || s == "/=" || s == "<" || s == "<=" || s == ">" || s == ">=") then
+        Some(Binding { op = s, left = 10, right = 11, compare = true, tag = 0 })
+      elif s == "</>" then
+        Some(
+            Binding {
+              op = s,
+              left = 12,
+              right = 13,
+              compare = false,
+              tag = 6
+            },
+          )
+      elif s == "::" then
+        Some(
+            Binding {
+              op = s,
+              left = 15,
+              right = 14,
+              compare = false,
+              tag = 5
+            },
+          )
+      elif s == "+" || s == "-" then
+        Some(
+            Binding {
+              op = s,
+              left = 16,
+              right = 17,
+              compare = false,
+              tag = 0
+            },
+          )
+      elif s == "*" || s == "/" || s == "%" then
+        Some(
+            Binding {
+              op = s,
+              left = 18,
+              right = 19,
+              compare = false,
+              tag = 0
+            },
+          )
+      elif s == "^" then
+        Some(
+            Binding {
+              op = s,
+              left = 21,
+              right = prefix_power,
+              compare = false,
+              tag = 0
+            },
+          )
+      else
+        None
+    _ => None
+
+-- | Diagnose obsolete dotted operators.
+-- lint: allow(L0101)
+pub fn retired_dot(k : TokenKind) : Option(String) =
+  match k of
+    TFixed(s) =>
+      if s == "==." then
+        Some("the float dot-operator `==.` was removed: write `==`")
+      elif s == "/=." then
+        Some("the float dot-operator `/=.` was removed: write `/=`")
+      elif s == "<." then
+        Some("the float dot-operator `<.` was removed: write `<`")
+      elif s == "<=." then
+        Some("the float dot-operator `<=.` was removed: write `<=`")
+      elif s == ">." then
+        Some("the float dot-operator `>.` was removed: write `>`")
+      elif s == ">=." then
+        Some("the float dot-operator `>=.` was removed: write `>=`")
+      elif s == "+." then
+        Some("the float dot-operator `+.` was removed: write `+`")
+      elif s == "-." then
+        Some("the float dot-operator `-.` was removed: write `-`")
+      elif s == "*." then
+        Some("the float dot-operator `*.` was removed: write `*`")
+      elif s == "/." then
+        Some("the float dot-operator `/.` was removed: write `/`")
+      else
+        None
+    _ => None
+
+-- | Build the expression selected by a binding and its two operands.
+pub fn infix_node(b : Binding, lhs : Sp(Expr), rhs : Sp(Expr)) : Expr =
+  if b.tag == 1 then
+    EDefault(lhs, rhs)
+  elif b.tag == 2 then
+    EPipe(lhs, rhs)
+  elif b.tag == 3 then
+    ECompose("forward", lhs, rhs)
+  elif b.tag == 4 then
+    ECompose("backward", lhs, rhs)
+  elif b.tag == 5 then
+    ECons(lhs, rhs)
+  elif b.tag == 6 then
+    EPathJoin(lhs, rhs)
+  else
+    EBin(b.op, lhs, rhs)

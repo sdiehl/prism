@@ -206,7 +206,7 @@ Plain: Item = {
     "pub"? <i:Unnamed> => i,
 };
 
-NamedItem: ItemOf = {
+NamedItem: (Option(String), Option(String)) -> Item = {
     DataItem,
     Effect,
     ErrorItem,
@@ -243,7 +243,7 @@ ModPath: List(String) = {
 
 ImportName: String = { "ident", "uid" };
 
-DataItem: ItemOf = {
+DataItem: (Option(String), Option(String)) -> Item = {
     <l:@L> "type" <name:"uid"> <ps:KindedParams?> "=" <cs:Listing<Ctor>> <ds:Deriving?> <r:@R> =>
         data(false, name, or_none(ps), cs, or_none(ds), extent(l, r)),
     <l:@L> "type" <name:"uid"> <ps:KindedParams?> "=" "v{" <c:Ctor> <cs:("v;"? "|" <Ctor>)*> <ds:("v;"? <Deriving>)?> "v}" <r:@R> =>
@@ -280,7 +280,7 @@ Ctor: Ctor = {
         Ctor { name = name, shape = CRecord(fs), span = extent(l, r) },
 };
 
-Alias: ItemOf = {
+Alias: (Option(String), Option(String)) -> Item = {
     <l:@L> "alias" <name:"uid"> TyParams? "=" "{" <ls:Comma<EffLabel>> "}" <r:@R> =>
         \(vis, dep) -> IEffAlias {
             name = name, labels = ls, span = extent(l, r), vis = vis, dep = dep
@@ -291,14 +291,14 @@ Alias: ItemOf = {
         },
 };
 
-ErrorItem: ItemOf = {
+ErrorItem: (Option(String), Option(String)) -> Item = {
     <l:@L> "error" <name:"uid"> <args:TyArgs?> <r:@R> =>
         \(vis, dep) -> IError {
             name = name, arg_types = or_none(args), span = extent(l, r), vis = vis, dep = dep
         },
 };
 
-Effect: ItemOf = {
+Effect: (Option(String), Option(String)) -> Item = {
     <l:@L> "effect" <name:"uid"> <ps:TyParams?> "v{" <ops:Lines<EffOp>> "v}" <r:@R> =>
         \(vis, dep) -> IEffect {
             name = name, params = or_none(ps), ops = ops, span = extent(l, r), vis = vis, dep = dep
@@ -306,7 +306,7 @@ Effect: ItemOf = {
     "effect" "uid" TyParams? <i:BracedEffect> => i,
 };
 
-BracedEffect: ItemOf = <l:@L> "{" <r:@R> =>? braced_body("effect", "operation", extent(l, r));
+BracedEffect: (Option(String), Option(String)) -> Item = <l:@L> "{" <r:@R> =>? braced_body("effect", "operation", extent(l, r));
 
 EffOp: EffOp = {
     <l:@L> <name:"ident"> <r:@R> "(" <ps:Comma<EffOpParam>> ")" ":" <ret:Type> =>
@@ -322,7 +322,7 @@ EffOpParam: Ty = {
     "ident" ":" <t:Type> => t,
 };
 
-Class: ItemOf = {
+Class: (Option(String), Option(String)) -> Item = {
     <l:@L> "class" <name:"uid"> "(" <p:"ident"> ")" <sup:Given?> <ms:("v{" <Lines<Method>> "v}")?> <r:@R> =>
         \(vis, dep) -> IClass {
             name = name, param = p, supers = map(\(c) -> c.cls, or_none(sup)), methods = or_none(ms),
@@ -331,7 +331,7 @@ Class: ItemOf = {
     "class" "uid" "(" "ident" ")" Given? <i:BracedClass> => i,
 };
 
-BracedClass: ItemOf = <l:@L> "{" <r:@R> =>? braced_body("class", "method", extent(l, r));
+BracedClass: (Option(String), Option(String)) -> Item = <l:@L> "{" <r:@R> =>? braced_body("class", "method", extent(l, r));
 
 Method: Method = {
     <l:@L> <name:"ident"> <r:@R> ":" <ty:Type> =>
@@ -356,7 +356,7 @@ Constraint: Constraint = {
         Constraint { cls = cls, ty = ty, span = extent(l, r) },
 };
 
-Pattern: ItemOf = {
+Pattern: (Option(String), Option(String)) -> Item = {
     <l:@L> "pattern" <name:"uid"> "(" <ps:Comma<"ident">> ")" "for" <ty:"uid"> "=" <cs:PatClauses> <r:@R> =>?
         pattern_item(name, ps, ty, cs, extent(l, r)),
 };
@@ -372,7 +372,7 @@ PatClause: PatternClause = {
         extent(l, r), "expected `view` or `make` in pattern declaration"),
 };
 
-Stable: ItemOf = {
+Stable: (Option(String), Option(String)) -> Item = {
     <l:@L> "stable" <name:"uid"> "{" <es:Comma<StableEntry>> "}" <r:@R> =>?
         stable_item(name, es, extent(l, r)),
 };
@@ -470,7 +470,7 @@ Decreases: Sp(Expr) = {
         w == "decreases", e, extent(l, r), expected_word("`decreases` or `=`", w)),
 };
 
-Const: ItemOf = {
+Const: (Option(String), Option(String)) -> Item = {
     <l:@L> "let" <name:"ident"> <ty:Ann?> "=" <body:ExprOrBlock> <r:@R> =>
         constant(name, ty, body, extent(l, r)),
 };

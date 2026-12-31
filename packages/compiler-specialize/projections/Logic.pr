@@ -1,0 +1,37 @@
+import Generated (compile_tree)
+import Tree (..)
+import Wire (read_tree, serialize)
+
+-- Backend for the Boolean residual language. Only constants, projections,
+-- and conditional branches remain.
+fn emit(e, depth) =
+  if depth == 0 then
+    panic("residual depth")
+  else
+    let a = left(e)
+    let b = right(e)
+    match tag(e) of
+      0 => show(number(a))
+      23 if a == dyn => "x"
+      24 if a == dyn => "y"
+      15 =>
+        let test = emit(a, depth - 1)
+        let yes = emit(hd(b), depth - 1)
+        let no = emit(tl(b), depth - 1)
+        "(if {test} == 0 then {no} else {yes})"
+      _ => panic("unexpected expression")
+
+fn output(mode, xs, i) =
+  match xs of
+    [] => ()
+    s :: more =>
+      let e = compile_tree(P(read_tree(s), dyn))
+      if mode == "tree" then
+        println(serialize(e))
+      else
+        println("fn f_{i}(x : Int, y : Int) : Int = {emit(e, 128)}")
+      output(mode, more, i + 1)
+
+fn main() =
+  let mode :: xs = args() else exit(2)
+  output(mode, xs, 0)

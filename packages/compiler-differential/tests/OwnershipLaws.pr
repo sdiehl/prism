@@ -1,0 +1,50 @@
+import Semantic.Ownership (
+  Program, Unique, Shared, Captured, Suffix, Filtered, observation, minimum
+)
+import Semantic.Memory (evidence)
+import Proc (Outcome, Exited)
+import Test.Differential (Agree, Different, Inconclusive)
+import Test (expect_equal)
+
+let links = 4
+
+let threshold = 2
+
+let sample =
+  Program {
+    count = links,
+    delta = 1,
+    cutoff = threshold,
+    uses = [Unique, Shared]
+  }
+
+test fn aliases_survive_reversal() =
+  expect_equal(observation(sample, Unique), "182\n")
+  expect_equal(observation(sample, Shared), "182\n58\n")
+  expect_equal(observation(sample, Captured), "182\n58\n")
+  expect_equal(observation(sample, Suffix), "182\n18\n")
+  expect_equal(observation(sample, Filtered), "19\n")
+  expect_equal(minimum(sample), sample.count)
+  expect_equal(minimum({ sample | uses = [Shared] }), 0)
+
+fn audit(err) =
+  evidence(
+      Outcome {
+        status = Exited(0),
+        out = buf_empty(),
+        err = buf_of_string(err)
+      },
+      minimum(sample),
+    )
+
+test fn audit_requires_both_reports() =
+  let clean = "prism: 0 cells leaked\n"
+  let reused = "prism: 4 cells reused\n"
+  expect_equal(audit(concat(clean, reused)), Agree)
+  expect_equal(audit(concat(reused, clean)), Agree)
+  expect_equal(audit(reused), Inconclusive("missing heap report"))
+  expect_equal(audit("prism: 1 cells leaked\n"), Different("leaked 1 cells"))
+  expect_equal(
+      audit(concat(clean, "prism: 0 cells reused\n")),
+      Different("reuse below required minimum"),
+    )

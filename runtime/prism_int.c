@@ -256,7 +256,13 @@ static long big_divrem(long a, long b, int want_rem) {
     unsigned long *q = malloc(prism_ckd_words_bytes(ma));
     unsigned long *r = malloc(prism_ckd_words_bytes(mr));
     if (!q || !r) abort();
-    mag_divrem(big_limbs(a), ma, big_limbs(b), mb, q, r);
+    if (mb == 1) {
+        memcpy(q, big_limbs(a), prism_ckd_words_bytes(ma));
+        r[0] = mag_divmod_small(q, ma, big_limbs(b)[0]);
+        r[1] = 0;
+    } else {
+        mag_divrem(big_limbs(a), ma, big_limbs(b), mb, q, r);
+    }
     long res = want_rem ? big_make(r, mr, big_count(a) < 0)
                         : big_make(q, ma, (big_count(a) < 0) != (big_count(b) < 0));
     free(q);

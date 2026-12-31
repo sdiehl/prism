@@ -2,6 +2,9 @@
 -- Eq superclass so equality keeps the instance's own semantics.
 import Control.Fresh (Fresh)
 import Core (..)
+import Core.Substitute (
+  replace_types, specialize_type, open_tails, type_parameters, substitute_row
+)
 import Common.Distinct (distinct)
 import Data.List (..)
 import Data.String (str_slice)

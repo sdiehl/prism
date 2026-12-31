@@ -1,0 +1,407 @@
+import Control.Fresh (Fresh, fresh)
+import Core (..)
+import Elaborate.Traverse (Traversal)
+import Data.List (..)
+import Data.Foldable (length, any, elem)
+import Infer.Module.Methods (Implementation)
+import Elaborate.Derive (Spec, Derived, derive_specs)
+import Elaborate.Dictionary (
+  DictMethod, Rule, builtin_method, class_method, method_type, method_variables,
+  custom_method, Shape, class_variable, receiver_of
+)
+import Infer.HIR (ModuleInput, checked_body)
+import Elaborate.Types (respelled)
+import Common.Refusal (Refusal, attempt, refuse)
+import Reports.Problem (owner_of, located)
+import Infer.Annotation (tyvars_of, rowvars_of)
+import Solve (..)
+import Syntax.Ast (..)
+import Elaborate.Headers (Header, header, known, class_of)
+import Elaborate.Values (root_effect)
+
+-- | Build the signature used to call an instance method.
+pub fn method_header(seed : List(Rule), m : Implementation) : Header ! {Refusal} =
+  header(seed, checked_body(m.input, m.info))
+
+-- | An instance context names a class whose methods are known from the
+-- instances that need no context. Those are planned first, and an instance
+-- that asks for more than the empty seed waits for the full pass.
+pub fn seed_rules(ms : List(Implementation)) : List(Rule) =
+  map(fst, plannable([], ms))
+
+-- | Collect the derived implementations available to this module.
+pub fn available_derives(
+  items : List((String, Item)),
+  data : List(DataDef)
+) : List(Derived) =
+  match items of
+    [] => []
+    i :: rest =>
+      let tail = available_derives(rest, data)
+      match attempt(\() -> derive_specs([i], data)) of
+        Ok(specs) => append(specs, tail)
+        Err(_) => tail
+
+-- | Give a derived visitor the same row-polymorphic evidence as a handwritten method.
+pub fn with_visitors(
+  rules : List(Rule),
+  plans : List(Traversal)
+) : List(Rule) ! {Fresh} =
+  let Some(method) = class_method(rules, "Traverse", "traverse_children")
+  else
+    rules
+  append(rules, map(\(p) -> visitor_rule(method, p), plans))
+
+fn visitor_rule(method : DictMethod, p : Traversal) : Rule ! {Fresh} =
+  let id = fresh()
+  let row = [OpenTail(id)]
+  let f = TThunk(TFunction([], [p.target], p.target, row))
+  let signature = TThunk(TFunction([], [p.target, f], p.target, []))
+  Rule {
+    method = method,
+    receiver = p.target,
+    name = p.name,
+    owner = p.name,
+    standby = false,
+    vars = p.params,
+    needs = [],
+    shape = Some(Shape { rows = [id], declared = signature, latent = row })
+  }
+
+-- | A class without an instance in scope still names the evidence a
+-- constrained function takes. Its methods are read from the declaration.
+pub fn declared_rules(known : List(Rule), input : ModuleInput) : List(Rule) =
+  let names = concat_map(declared_name, input.declarations)
+  foldl(
+      \(rules, p) -> append(rules, class_rules(append(known, rules), names, p)),
+      [],
+      input.declarations,
+    )
+
+fn declared_name(p : (String, Item)) : List((String, String)) =
+  match snd(p) of
+    IData { name = n, .. } | IEffect { name = n, .. } => [(fst(p), n)]
+    _ => []
+
+fn class_rules(
+  known : List(Rule),
+  names : List((String, String)),
+  home : (String, Item)
+) : List(Rule) =
+  let path = fst(home)
+  match snd(home) of
+    IClass { name = n, param = param, methods = ms, vis = v, .. } if path == "" || not(v == None) =>
+      let cls =
+        if path == "" then
+          n
+        else
+          "{path}.{n}"
+      let scope =
+        Signatures {
+          path = path,
+          param = param,
+          vars = [],
+          kept = [],
+          known = names
+        }
+      if any(\(r : Rule) -> class_of(r.method) == cls, known) then
+        []
+      else
+        concat_map(\(m) -> signature_rule(cls, scope, m), ms)
+    _ => []
+
+-- What the method types of a class can name: the class parameter, the
+-- variables one method quantifies, and the types and effects declared by
+-- the class's own module or the prelude. A row variable is kept where a
+-- value type mentions it.
+type Signatures = Signatures {
+  path: String,
+  param: String,
+  vars: List(String),
+  kept: List(String),
+  known: List((String, String))
+}
+
+-- No instance answers this rule. It only carries the method's type.
+fn signature_rule(cls : String, scope : Signatures, m : Method) : List(Rule) =
+  match m.ty of
+    TyFun(args, row, ret) =>
+      let s = { scope | vars = append(tyvars_of(m.ty), rowvars_of(m.ty)), kept = concat_map(rowvars_of, Cons(ret, args)) }
+      match ((plain_types(s, Cons(ret, args)), plain_row(s, row, false))) of
+        (Some(result :: params), Some(effects)) =>
+          [
+              Rule {
+                method = custom_method((cls, m.name), params, result, effects),
+                receiver = TData("", []),
+                name = "",
+                owner = "",
+                standby = true,
+                vars = [],
+                needs = [],
+                shape = None
+              },
+            ]
+        _ => []
+    _ => []
+
+fn plain_types(s : Signatures, ts : List(Ty)) : Option(List(CoreType)) =
+  match ts of
+    [] => Some([])
+    t :: rest =>
+      match (plain_type(s, t), plain_types(s, rest)) of
+        (Some(x), Some(xs)) => Some(Cons(x, xs))
+        _ => None
+
+fn plain_type(s : Signatures, t : Ty) : Option(CoreType) =
+  match t of
+    TyVar(n) if n == s.param => Some(class_variable)
+    TyVar(n) =>
+      match variable_id(n, s.vars) of
+        Some(id) => Some(TParam(id))
+        None => None
+    TyInt => Some(TInt)
+    TyBool => Some(TBool)
+    TyStr => Some(TString)
+    TyUnit => Some(TUnit)
+    TyFloat => Some(TFloat)
+    TyCon(n, args) =>
+      match (homed_name(s, n), plain_types(s, args)) of
+        (Some(name), Some(xs)) => Some(TData(name, xs))
+        _ => None
+    TyFun(args, row, ret) =>
+      match (plain_types(s, Cons(ret, args)), plain_row(s, row, true)) of
+        (Some(result :: params), Some(effects)) =>
+          Some(TThunk(TFunction([], params, result, effects)))
+        _ => None
+    _ => None
+
+fn plain_row(
+  s : Signatures,
+  row : Syntax.Ast.Row,
+  inner : Bool
+) : Option(List(CoreEffect)) =
+  let tail =
+    match row.tail of
+      Some(n) if inner || elem(n, s.kept) =>
+        match variable_id(n, s.vars) of
+          Some(id) => Some([OpenTail(id)])
+          None => None
+      _ => Some([])
+  match (plain_labels(s, row.labels), tail) of
+    (Some(labels), Some(rest)) => Some(append(ordered_row(labels), rest))
+    _ => None
+
+fn plain_labels(
+  s : Signatures,
+  labels : List(EffLabel)
+) : Option(List(CoreEffect)) =
+  match labels of
+    [] => Some([])
+    l :: rest =>
+      match (plain_label(s, l), plain_labels(s, rest)) of
+        (Some(x), Some(xs)) => Some(Cons(x, xs))
+        _ => None
+
+fn plain_label(s : Signatures, l : EffLabel) : Option(CoreEffect) =
+  let name =
+    if root_effect(l.name) then
+      Some(l.name)
+    else
+      homed_name(s, l.name)
+  match (name, plain_types(s, l.args)) of
+    (Some(n), Some(xs)) => Some(NamedEffect(n, xs))
+    _ => None
+
+-- A name the class's module declares is spelled under that module, and
+-- any other name has to be the prelude's.
+fn homed_name(s : Signatures, name : String) : Option(String) =
+  if any(\(p) -> fst(p) == s.path && snd(p) == name, s.known) then
+    Some(if s.path == "" then name else "{s.path}.{name}")
+  elif any(\(p) -> fst(p) == "" && snd(p) == name, s.known) then
+    Some(name)
+  else
+    None
+
+-- Each variable of a signature is numbered by where its name first stands.
+fn variable_id(name : String, names : List(String)) : Option(Int) =
+  match names of
+    [] => None
+    n :: rest =>
+      if n == name then
+        Some(length(rest) + 1)
+      else
+        variable_id(name, rest)
+
+-- | Every instance of a class method is called through one dictionary type, so
+-- each is given the effects that any of them performs.
+pub fn widened(all : List(Implementation), m : Implementation) : Implementation =
+  let info = m.info
+  let scheme = info.scheme
+  match scheme.body of
+    VThunk(CFun(args, CRet(result, row))) =>
+      let labels = foldl(
+          with_label,
+          row.labels,
+          concat_map(\(o) -> sibling_labels(m, o), all),
+        )
+      let body = VThunk(CFun(args, CRet(result, { row | labels = labels })))
+      { m | info = { info | scheme = { scheme | body = body } } }
+    _ => m
+
+fn sibling_labels(m : Implementation, o : Implementation) : List(Solve.Label) =
+  if not(o.cls == m.cls && o.method == m.method) then
+    []
+  else
+    match o.info.scheme.body of
+      VThunk(CFun(_, CRet(_, row))) => row.labels
+      _ => []
+
+fn with_label(have : List(Solve.Label), l : Solve.Label) : List(Solve.Label) =
+  if any(\(h : Solve.Label) -> h.name == l.name, have) then
+    have
+  else
+    append(have, [l])
+
+-- | Build a dictionary rule for a checked instance.
+pub fn instance_rule(impl : Implementation, h : Header) : Rule ! {Refusal} =
+  let Some(method) = declared_method(impl, h)
+  else
+    refuse(
+        located(
+            "elaborate",
+            "unsupported method {h.name}",
+            owner_of(impl.input.decl),
+            impl.input.decl.span,
+          ),
+      )
+  let Some(t) = receiver_of(method, h.params, h.result)
+  else
+    refuse(
+        located(
+            "elaborate",
+            "method needs a receiver",
+            owner_of(impl.input.decl),
+            impl.input.decl.span,
+          ),
+      )
+  if not(implements(method, t, h)) then
+    refuse(
+        located(
+            "elaborate",
+            "unsupported method {h.name}",
+            owner_of(impl.input.decl),
+            impl.input.decl.span,
+          ),
+      )
+  Rule {
+    method = method,
+    receiver = t,
+    name = h.name,
+    owner = impl.owner,
+    standby = impl.standby,
+    vars = h.variables,
+    needs = h.needs,
+    shape = Some(
+        Shape {
+          rows = h.rows,
+          declared = TThunk(TFunction([], h.params, h.result, [])),
+          latent = h.row
+        },
+      )
+  }
+
+-- An instance method has the type its class declares once the method's
+-- own variables are named the way the instance names them.
+fn implements(method : DictMethod, t : CoreType, h : Header) : Bool =
+  let written = TFunction([], h.params, h.result, h.row)
+  match method_type(method, t) of
+    TFunction(_, params, result, row) =>
+      respelled(
+          method_variables(method),
+          TFunction([], params, result, row),
+          written,
+        )
+        == written
+    _ => false
+
+-- A position declared as exactly the class parameter stays open. Any
+-- other position keeps the type this instance gives it.
+fn declared_method(impl : Implementation, h : Header) : Option(DictMethod) =
+  let open = \(declared, t) -> opened(impl.param, declared, t)
+  match (builtin_method(impl.cls), impl.signature) of
+    (Some(m), _) => Some(m)
+    (None, TyFun(args, _, ret)) =>
+      Some(
+          custom_method(
+              (impl.cls, impl.method),
+              zip_with(open, args, h.params),
+              open(ret, h.result),
+              h.row,
+            ),
+        )
+    _ => None
+
+-- The class parameter may sit inside a tuple, a data type or a callback.
+fn opened(param : String, declared : Ty, t : CoreType) : CoreType =
+  let inner = \(d, x) -> opened(param, d, x)
+  match (declared, t) of
+    (TyVar(n), _) if n == param => class_variable
+    (TyTuple(ds), TTuple(ts)) => TTuple(zip_with(inner, ds, ts))
+    (TyCon(_, ds), TData(n, ts)) if length(ds) == length(ts) =>
+      TData(n, zip_with(inner, ds, ts))
+    (TyApp(n, ds), TData(_, ts)) if n == param && length(ds) <= length(ts) =>
+      TApply(
+          class_variable,
+          zip_with(inner, ds, drop(length(ts) - length(ds), ts)),
+        )
+    (TyApp(_, ds), TData(n, ts)) if length(ds) == length(ts) =>
+      TData(n, zip_with(inner, ds, ts))
+    (TyFun(ds, _, r), TThunk(TFunction(ids, ts, x, row))) =>
+      TThunk(TFunction(ids, zip_with(inner, ds, ts), inner(r, x), row))
+    _ => t
+
+-- | A method implementation supplied by a declaration or a derivation.
+pub type Provider = Handwritten(Header) | Generated(Spec)
+
+-- | Every instance of a program is planned against the full seed, and one
+-- that cannot be refuses the program by name.
+pub fn providers(
+  seed : List(Rule),
+  ms : List(Implementation)
+) : List((Rule, Provider)) ! {Refusal} =
+  match ms of
+    [] => []
+    m :: rest =>
+      let tail = providers(seed, rest)
+      match attempt(\() -> provider(seed, m)) of
+        Ok(p) => Cons(p, tail)
+        Err(why) =>
+          refuse(
+              located(
+                  "elaborate",
+                  "instance {m.owner}: {why}",
+                  owner_of(m.input.decl),
+                  m.input.decl.span,
+                ),
+            )
+
+-- | The instances `seed` is enough to plan. Seeding and the coverage report
+-- ask which instances are available, so one that is not is left out.
+pub fn plannable(
+  seed : List(Rule),
+  ms : List(Implementation)
+) : List((Rule, Provider)) =
+  match ms of
+    [] => []
+    m :: rest =>
+      let tail = plannable(seed, rest)
+      match attempt(\() -> provider(seed, m)) of
+        Ok(p) => Cons(p, tail)
+        Err(_) => tail
+
+fn provider(
+  seed : List(Rule),
+  m : Implementation
+) : (Rule, Provider) ! {Refusal} =
+  let h = method_header(seed, m)
+  (instance_rule(m, h), Handwritten(h))

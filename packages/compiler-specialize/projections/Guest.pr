@@ -1,0 +1,56 @@
+import Tree (..)
+
+-- Mutually recursive first-order programs over integer leaves and binary trees.
+pub type Expr
+  = Arg
+  | Atom(Int)
+  | Fork(Expr, Expr)
+  | Split(Expr, Expr)
+  | First
+  | Second
+  | Call(Int, Expr)
+  | Peek(Int, Expr, Expr)
+  deriving (Eq, Show)
+
+pub fn encode(e : Expr) : V =
+  match e of
+    Arg => node(0, zero, zero)
+    Atom(n) => node(1, N(n), zero)
+    Fork(a, b) => node(2, encode(a), encode(b))
+    Split(a, b) => node(3, encode(a), encode(b))
+    First => node(4, zero, zero)
+    Second => node(5, zero, zero)
+    Call(i, a) => node(6, N(i), encode(a))
+    Peek(c, a, b) => node(7, N(c), P(encode(a), encode(b)))
+
+pub fn at(xs : List(a), i : Int) : a =
+  let a :: more = xs else panic("bad function reference")
+  if i == 0 then
+    a
+  else
+    at(more, i - 1)
+
+-- A direct, unstaged interpreter. Fuel counts rule calls on a path.
+pub fn evaluate(rules, e, x, fuel) =
+  let go = \(expr) -> evaluate(rules, expr, x, fuel)
+  match e of
+    Arg => x
+    Atom(n) => N(n)
+    Fork(a, b) => P(go(a), go(b))
+    Split(a, b) =>
+      match x of
+        N(_) => go(a)
+        P(_, _) => go(b)
+    First => field(x)
+    Second => rest_of(x)
+    Call(i, v) =>
+      let value = go(v)
+      if fuel == 0 then
+        panic("call limit")
+      else
+        evaluate(rules, at(rules, i), value, fuel - 1)
+    Peek(c, a, b) =>
+      if field(x) == N(c) then
+        go(a)
+      else
+        go(b)

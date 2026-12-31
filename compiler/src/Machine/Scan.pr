@@ -4,13 +4,25 @@
 -- edge copies. For a back edge the stack route remains valid.
 -- lint: allow(L0106)
 import Machine.IR (..)
-import Data.List (foldl, sort_by, map)
+import Data.List (foldl, sort_by, map, nth)
 import Data.Foldable (any)
 import Data.Map (map_empty, map_insert, map_lookup, map_values, map_member)
 
--- | Saved registers form a contiguous range. Temporaries are caller-saved
--- and exclude argument registers and selector scratch space.
-pub type Bank = Bank { first: Int, last: Int, temporaries: List(Int) }
+-- | Wasm locals form a large range. Native saves follow ABI order.
+pub type Preserved = Contiguous(Int, Int) | Registers(List(Int))
+
+-- | Temporaries exclude argument registers and selector scratch space.
+pub type Bank = Bank { preserved: Preserved, temporaries: List(Int) }
+
+-- | The same order determines allocation and prologue save slots.
+pub fn saved_register(bank : Bank, i : Int) =
+  match bank.preserved of
+    Contiguous(first, last) =>
+      if first + i <= last then
+        Some(first + i)
+      else
+        None
+    Registers(rs) => nth(i, rs)
 
 -- | Spill indices are relative to the end of the outgoing argument area.
 pub type Home = Hardware(Int) | Spill(Int) deriving (Eq, Show)
@@ -75,25 +87,29 @@ fn walk(bs : List(Block), seen : Map(String, Unit), w : Walk) =
         walk(rest, visited, advance(done))
 
 -- Reuse expired registers before spilling the incoming interval.
-fn assign(active : List((Int, Int)), x : Interval, next : Int, bank : Bank) =
+fn assign(
+  active : List((Int, Int, Bool)),
+  x : Interval,
+  saved : Int,
+  bank : Bank
+) =
   match active of
     [] =>
-      if next > bank.last then
-        None
-      else
-        Some((next, [(next, x.stop)]))
-    (r, stop) :: rest if stop < x.start && (not(x.crosses) || r >= bank.first && r <= bank.last) =>
-      Some((r, (r, x.stop) :: rest))
-    pair :: rest =>
-      match assign(rest, x, next, bank) of
+      match saved_register(bank, saved) of
         None => None
-        Some((r, updated)) => Some((r, pair :: updated))
+        Some(r) => Some((r, [(r, x.stop, true)], saved + 1))
+    (r, stop, preserved) :: rest if stop < x.start && (not(x.crosses) || preserved) =>
+      Some((r, (r, x.stop, preserved) :: rest, saved))
+    pair :: rest =>
+      match assign(rest, x, saved, bank) of
+        None => None
+        Some((r, updated, n)) => Some((r, pair :: updated, n))
 
 fn scan(xs : List(Interval), active, plan : Plan, bank : Bank) : Plan =
   match xs of
     [] => plan
     x :: rest =>
-      match assign(active, x, bank.first + plan.saved, bank) of
+      match assign(active, x, plan.saved, bank) of
         None =>
           let homes = map_insert(x.reg, Spill(plan.spills), plan.homes)
           scan(
@@ -102,13 +118,8 @@ fn scan(xs : List(Interval), active, plan : Plan, bank : Bank) : Plan =
               { plan | homes = homes, spills = plan.spills + 1 },
               bank,
             )
-        Some((r, updated)) =>
+        Some((r, updated, saved)) =>
           let homes = map_insert(x.reg, Hardware(r), plan.homes)
-          let saved =
-            if r >= bank.first && r <= bank.last then
-              max(plan.saved, r - bank.first + 1)
-            else
-              plan.saved
           scan(rest, updated, { plan | homes = homes, saved = saved }, bank)
 
 fn order(a : Interval, b : Interval) =
@@ -124,5 +135,5 @@ pub fn allocate(f : Function, slots : Int, bank : Bank) : Plan =
   match walk(f.blocks, map_empty, advance(params)) of
     None => stack(slots)
     Some(w) =>
-      let free = map(\(r) -> (r, 0 - 1), bank.temporaries)
+      let free = map(\(r) -> (r, 0 - 1, false), bank.temporaries)
       scan(sort_by(order, map_values(w.intervals)), free, stack(0), bank)

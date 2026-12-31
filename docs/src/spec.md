@@ -1466,7 +1466,7 @@ The two pieces fit together in a few lines: `roll` is `replayable` because it re
 {{#include ../examples/replay_intro.pr}}
 ```
 
-`durable(path, action)` persists the trace as each observation is made, so a run that stops partway resumes on re-run: the logged prefix replays performing no real input, then the run continues live once the log is exhausted. Re-running this workflow reaches the same result rather than redrawing its inputs.
+`durable(path, action)` validates the entire log before starting the action. A truncated or malformed frame raises `Fail` and leaves the log untouched. With a valid log, recorded observations replay without live input. Once the log is exhausted, new observations run live and append one frame each. A log append and an external effect are separate operations, so a crash can interrupt either one.
 
 ```prism
 {{#include ../examples/durable_intro.pr}}
@@ -1733,11 +1733,11 @@ The facts themselves:
 | `many`          | Multiplicity | may be consumed or called many times (the spelled default)                   | **checked** |
 | `unique`        | Aliasing     | statically unaliased ownership                                               | reserved    |
 | `aliased`       | Aliasing     | explicitly shared, non-unique                                                | reserved    |
-| `local`         | Escape       | tied to the current dynamic scope or region                                  | reserved    |
+| `local`         | Escape       | tied to the scope of the parameter or `let` that binds it                    | **checked** |
 | `noescape`      | Escape       | cannot be stored, returned, or captured past the boundary                    | **checked** |
 | `portable`      | Mobility     | may cross a mobility/replay/receiver boundary                                | **checked** |
 
-The checked facts are `noalloc`, `linear`, `bounded_stack`, `once`, `many`, `portable`, and `noescape`; each has a subsection below. Other reserved facts are rejected ([reserved facts](#coeffect-reserved)).
+The checked facts are `noalloc`, `linear`, `bounded_stack`, `once`, `many`, `portable`, `noescape`, and `local`; each has a subsection below. Other reserved facts are rejected ([reserved facts](#coeffect-reserved)).
 
 **Boundary facts, not ambient modes.** This design space ranges from ambient classifications carried by every value to explicit claims checked only where needed. Prism chooses the latter: `@ once` constrains one consumer, `@ portable` one crossing, and `@ noalloc`, `@ linear`, and `@ bounded_stack` one call tree; unannotated values carry no mode vector. Operation grades are the established instance of this design: `never < once < many` constrains one handler boundary, survives desugaring as typed data, and is consumed directly by lowering.
 
@@ -1745,6 +1745,7 @@ The position of a fact tells you who must satisfy it.
 
 - On a function's return annotation, `@ noalloc`, `@ linear`, and `@ bounded_stack` certify properties of the whole call tree. The `fip` and `fbip` keywords bundle these claims.
 - On a function-typed parameter, `@ noalloc` requires the caller to supply a certified function. The contracts `@ once`, `@ many`, and `@ portable` govern use or movement of a function value. Writing any of those three on a non-function type raises E6085.
+- On a function's own parameter, `@ noescape` and `@ local` require its body to finish with the value before it returns. On a `let` binding they require the same of the rest of the block.
 - Inside a callback's parameter list, `(Token @ noescape) -> a` requires the callback to keep the token within the call. The callback may return a result of type `a` only if the token cannot escape through it.
 
 These contracts affect which programs the compiler accepts. They add no runtime checks and leave the behavior of accepted programs unchanged across backends.
@@ -1973,9 +1974,56 @@ fn with_token(f : (Token @ noescape) -> Token) : Token = f(Token(41))
 fn main() = println(read(with_token(\(t) -> t)))
 ```
 
-### 9.10 Reserved Facts {#coeffect-reserved}
+A function can make the same promise about its own parameter. The body is checked where it is written, so a caller learns from the signature that the argument is finished with when the call returns. A lambda parameter works the same way.
 
-`unique`, `aliased`, and `local` parse as facts of their axes and are rejected wherever written, because their checkers do not exist yet. Reserving the vocabulary ahead of the checkers is deliberate: an unknown word in usage position is a hard error rather than a warning, so no program or package can give a fact a private meaning that a later checker would have to honor or break.
+```prism
+fn total(xs : List(Int) @ noescape) : Int =
+  match xs of
+    [] => 0
+    x :: rest => x + total(rest)
+
+fn main() = println(total([1, 2, 3]))
+```
+
+```prism,compile_fail
+type Token = Token(Int)
+
+fn keep(t : Token @ noescape) : Option(Token) = Some(t)
+```
+
+### 9.10 local {#coeffect-local}
+
+`@ noescape` is a promise made by the function that receives a value. `@ local` ties the value to the scope that binds it. Write it on a parameter, or on the value of a `let`.
+
+```prism
+type Token = Token(Int)
+
+fn read(t : Token) : Int =
+  match t of
+    Token(n) => n
+
+fn main() =
+  let token = (Token(41) : Token @ local)
+  println(read(token) + 1)
+```
+
+The block may use `token` and pass it to helpers. If it escapes, E6061 traces the escape through those helpers.
+
+```prism,compile_fail
+type Token = Token(Int)
+
+fn make() : Option(Token) =
+  let token = (Token(41) : Token @ local)
+  Some(token)
+```
+
+Both facts use the same [escape analysis](./compiler.md#scoped-callback-checks). You can return a scalar read from the value, or a tuple or list of such scalars, when its type rules out retaining the original value. A scoped function may be called. The analysis reads the bodies of functions it can see. Passing the value to anything else, including a builtin or a class method, is refused.
+
+Other positions have no scope to check. `@ local` on a result, a field, a type argument or a callback domain is an E6052 error. Use `@ noescape` on a callback domain. `@ local` does not change where a value is allocated.
+
+### 9.11 Reserved Facts {#coeffect-reserved}
+
+`unique` and `aliased` are reserved. The parser recognizes them, but the compiler rejects them until it can check their promises. Unknown facts are also errors.
 
 ## 10. Expressions {#expressions}
 

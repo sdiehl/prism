@@ -1,0 +1,44 @@
+import Data.Foldable (length)
+import Data.List (map)
+import Data.String (split)
+import Tree (panic)
+import Guest (..)
+
+-- Postfix input. One expression per function. Functions are numbered from zero.
+fn parse(xs : List(String), stack : List(Expr), fuel : Int) : Expr =
+  if fuel == 0 then
+    panic("rule too large")
+  else
+    match xs of
+      [] =>
+        let [g] = stack else panic("bad rule")
+        g
+      s :: more =>
+        let next =
+          match s of
+            _ if s == "x" => Arg :: stack
+            _ if s == "hd" => First :: stack
+            _ if s == "tl" => Second :: stack
+            _ if s == "pair" || s == "match" =>
+              let b :: a :: rest = stack else panic("need two arguments")
+              (if s == "pair" then Fork(a, b) else Split(a, b)) :: rest
+            _ if s == "peek" =>
+              let Atom(c) :: b :: a :: rest = stack
+              else
+                panic("need branches and byte")
+              Peek(c, a, b) :: rest
+            _ if s == "call" =>
+              let Atom(i) :: a :: rest = stack
+              else
+                panic("need argument and index")
+              Call(i, a) :: rest
+            _ =>
+              let Some(n) = parse_int(s) else panic("unknown token")
+              Atom(n) :: stack
+        parse(more, next, fuel - 1)
+
+pub fn read_rules(lines) =
+  if length(lines) > 32 || length(lines) == 0 then
+    panic("need 1 to 32 functions")
+  else
+    map(\(s) -> parse(split(32, s), [], 97), lines)

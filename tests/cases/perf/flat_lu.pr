@@ -72,6 +72,6 @@ fn lu(a : Square, n : Int) =
 fn main() =
   let n = 100
   let a = matrix(n)
-  let r = lu(a, n)
+  let r = try lu(a, n) catch { Singular(_j) => fail() }
   let u = r.u
   println(u[n - 1, n - 1])

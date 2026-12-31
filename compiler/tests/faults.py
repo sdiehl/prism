@@ -4,12 +4,32 @@ import platform
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 CASES = Path(__file__).with_name("faults")
 REJECTIONS = {"Duplicate": "E5008", "Incomplete": "E5011", "Escape": "E6061", "EscapeInit": "E6061", "Missing": "E3012"}
 # Both the cheap checker and the elaborating path must refuse at the source.
 CHECKER = {
+    "PartialOnce": "E6028",
+    "RepeatField": "E1010",
+    "EscapePattern": "E6061",
+    "ScopeReturn": "E6061",
+    "ScopeHelper": "E6061",
+    "ScopeStored": "E6061",
+    "ScopeThrown": "E6061",
+    "ScopeWhere": "E6061",
+    "ScopePattern": "E6061",
+    "ScopeScalar": "E6061",
+    "ScopeFacts": "E6061",
+    "ScopePosition": "E6052",
+    "UnhandledMain": "E5004",
+    "FakeClock": "E5004",
+    "NamedTwice": "E6055",
+    "NullableInferred": "E1019",
+    "NullableNested": "E1019",
+    "NullableOpen": "E1019",
+    "NullableField": "E1019",
     "OnceCapture": "E6059",
     "OnceUnrestricted": "E6059",
     "OnceTwice": "E6059",
@@ -39,6 +59,15 @@ CHECKER = {
     "LambdaType": "E1001",
 }
 ANSWERS = {
+    "Scopes": b"42\n6\n7\n9\n5\n12\n[1, 2]\n11\n",
+    "Hygiene": b"2\n[1, 2, 3]\n",
+    "WideTail": b"225000000\n",
+    "TotalOnce": b"6\n",
+    "WireWidth": b"true\ntrue\ntrue\n",
+    "ConstructorNames": b"null\nthis\nboth\n",
+    "NullTag": b"null\n",
+    "TornTrace": (b"[" + b", ".join([b'"rejected"'] * 10)
+                  + "]\nI3:-42S3:λ:B1:1O0:S0:\nrejected\nS5:firstS11:hel\nfirst\n".encode()),
     "OnceForward": b"42\n",
     "TupleClosure": b"2\n",
     "ManualTraverse": b"3\n4\n6\n",
@@ -270,6 +299,59 @@ def integer_abi(run, driver, root):
             raise RuntimeError((source.name, backend, reports))
 
 
+def host_io(run, driver, tmp):
+    source = tmp / "HostIO.pr"
+    source.write_bytes((CASES / source.name).read_bytes())
+    exe = tmp / "host-io"
+    built = run(driver, "build", source, "-o", exe)
+    if built.returncode:
+        raise RuntimeError(built)
+    result = run(exe, stdin=b"deadline", timeout=10)
+    if result.returncode or result.stdout != b"deadline\n":
+        raise RuntimeError(result)
+    # No reader exists when the program starts, even for a buffered write.
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as output:
+        failed = subprocess.run([exe], cwd=tmp, input=b"pipe", stdout=output,
+                                stderr=subprocess.PIPE, timeout=10)
+        if not failed.returncode:
+            raise RuntimeError("lost stdout reported success")
+    time.sleep(1.2)
+    if (tmp / "late").exists():
+        raise RuntimeError("deadline left a grandchild running")
+
+
+def nested_checks(run, driver, tmp):
+    for name, body in (("Alternatives", "()"), ("Resumptions", "()"), ("LetResume", "println(1)")):
+        for i in range(16):
+            if name == "Alternatives":
+                body = f"match true of {{ true | false => {body} }}"
+            elif name == "LetResume":
+                # IO in the innermost initializer widens every enclosing row.
+                nested = body.replace("\n", "\n      ")
+                body = (f"handle ask() with\n  ask() resume k{i} =>\n"
+                        f"    let x{i} =\n      {nested}\n    k{i}(x{i})\n  return r => r")
+            else:
+                body = (f"handle ask() with {{ ask() resume k{i} => "
+                        f"k{i}({body}), return r => r }}")
+        source = tmp / f"{name}.pr"
+        block = body.replace("\n", "\n  ")
+        source.write_text(f"effect Ask\n  ask() : Unit\nfn main() =\n  {block}\n")
+        if name == "LetResume":
+            # Measure the frontend itself. Re-elaborating each initializer
+            # twice cost over 300M cells at depth 16, versus about 21M.
+            result = run(*worker(driver, tmp, "core", source), stats=True)
+            cells = [int(line.split()[1]) for line in result.stderr.splitlines()
+                     if line.endswith(b" cells allocated")]
+            if len(cells) != 1 or cells[0] > 80_000_000:
+                raise RuntimeError((name, result.stderr))
+        else:
+            result = run(driver, "dump", "core", source)
+        if result.returncode or len(result.stdout) > 32768:
+            raise RuntimeError((name, result.stderr, len(result.stdout)))
+
+
 def exercise(image):
     driver = image.resolve() / "bin/prism"
     with TemporaryDirectory() as tmp:
@@ -281,6 +363,8 @@ def exercise(image):
             return subprocess.run(command, cwd=tmp, capture_output=True, timeout=timeout,
                                   env=child, input=stdin)
 
+        host_io(run, driver, Path(tmp))
+        nested_checks(run, driver, Path(tmp))
         certificate_campaign(run, driver, Path(tmp))
         closure_campaign(run, driver, Path(tmp))
         checker_probes(run, driver, Path(tmp))
@@ -308,11 +392,13 @@ def exercise(image):
                 if result.returncode or result.stdout != expected:
                     raise RuntimeError((name, result))
             oracle = name in (
+                "Scopes", "Hygiene", "TotalOnce", "ConstructorNames", "NullTag",
                 "ByteBounds", "TupleClosure", "ManualTraverse", "StoredResidual",
                 "LocalCallback", "ShadowOperation", "LoopClosure", "Mask", "Promoted",
                 "Finally", "ResumeCleanup", "StoredCleanup", "ConditionalRow",
             )
             check_answer(run, driver, file, expected, oracle, native=name in (
+                "Hygiene", "TotalOnce", "ConstructorNames", "NullTag", "TornTrace", "WideTail", "WireWidth",
                 "TopClosure", "BoundedEquality", "StoredCleanup", "ConditionalRow", "GuardedFs", "SharedWalk",
             ))
     print("Frontend refusals and both native routes passed")

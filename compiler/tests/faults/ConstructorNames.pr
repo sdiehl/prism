@@ -1,0 +1,12 @@
+type W = Null | This(Unit) | Both(Int, Int)
+
+fn render(w : W) =
+  match w of
+    Null => "null"
+    This(_) => "this"
+    Both(_, _) => "both"
+
+fn main() =
+  println(render(Null))
+  println(render(This(())))
+  println(render(Both(1, 1)))

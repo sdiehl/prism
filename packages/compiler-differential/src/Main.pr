@@ -1,3 +1,4 @@
+import Semantic.Campaign (run_shapes, run_handlers, run_ownership)
 import Suite (inconclusive_exit, mode_of, replay_suite, record_failure)
 import Test.Mutation (mutate)
 import Variants (mutate_literal)
@@ -26,7 +27,7 @@ fn stop(code, message) =
 fn usage() =
   stop(
       inconclusive_exit,
-      "usage: compare MODE LEFT RIGHT INPUT [budget-or-seed] [--route NAME [flags...]]... (check, llvm, run, routes, effects, generate, mutate, meta-ref, meta-host, replay)",
+      "usage: compare MODE LEFT RIGHT INPUT [budget-or-seed] [--route NAME [flags...]]... (check, llvm, run, routes, effects, generate, shapes, handlers, ownership, mutate, meta-ref, meta-host, replay)",
     )
 
 fn byte_count(s) = bytes_length(string_to_bytes(s))
@@ -127,6 +128,22 @@ fn execution_mode(mode : String, options) =
   else
     Execute
 
+fn generated(mode) =
+  mode == "generate"
+    || mode == "shapes"
+    || mode == "handlers"
+    || mode == "ownership"
+
+fn run_generated(m, t : Tools, n, seed, execution) =
+  if m == "shapes" then
+    run_shapes(t, n, seed)
+  elif m == "handlers" then
+    run_handlers(t, n, seed)
+  elif m == "ownership" then
+    run_ownership(t, n, seed)
+  else
+    generate_cases({ t | mode = execution }, n, seed)
+
 fn dispatch(mode, paths, file, budget, options) =
   let (left, right) = paths
   if (not(starts_with("/", left) && starts_with("/", right)) || budget < 0) then
@@ -146,10 +163,9 @@ fn dispatch(mode, paths, file, budget, options) =
         compare_file({ t | mode = execution }, file, budget, m == "mutate")
       m if m == "effects" =>
         compare_file({ t | mode = Effects }, file, budget, false)
-      m if m == "generate" =>
+      m if generated(m) =>
         match parse_int(file) of
-          Some(n) if n > 0 =>
-            generate_cases({ t | mode = execution }, n, budget)
+          Some(n) if n > 0 => run_generated(m, t, n, budget, execution)
           _ => usage()
       m if m == "replay" =>
         match replay_suite(t, file) of
@@ -166,7 +182,7 @@ fn main() =
       let fallback =
         if mode == "mutate" || mode == "routes" then
           default_budget
-        elif mode == "generate" then
+        elif generated(mode) then
           1
         else
           0

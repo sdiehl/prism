@@ -1,0 +1,108 @@
+-- | Field accessors and optional optics for record declarations.
+import Syntax.Ast (..)
+import Data.List (map, append, concat_map, zip)
+import Data.Foldable (any, length)
+import Data.String (chars, str_of_char, to_lower)
+import Data.Char (is_upper, is_lower, is_digit)
+import Desugar.Place (minted, minted_var, minted_call)
+import Frontend.Deriving.Positions (
+  derived_lenses, lens_blocks, lens_setter, lens_pairing, derived_placed
+)
+import Frontend.Deriving.Build (
+  helper_decl, derive_indices, derived_param, helper_item
+)
+
+-- A type name in the spelling values are written in: lowercased, with a
+-- separator before each capital that follows a lowercase letter or a digit.
+fn lens_prefix(name : String) : String = lens_spelled(chars(name), false)
+
+fn lens_spelled(cs : List(Char), after_small : Bool) : String =
+  match cs of
+    [] => ""
+    c :: rest =>
+      let code = ord(c)
+      let piece = to_lower(str_of_char(c))
+      let tail = lens_spelled(rest, is_lower(code) || is_digit(code))
+      if is_upper(code) && after_small then
+        "_{piece}{tail}"
+      else
+        "{piece}{tail}"
+
+fn lens_read(label : String, from : Sp(Expr)) : Sp(Expr) =
+  minted(EField(from, label))
+
+fn lens_write(label : String, from : Sp(Expr)) : Sp(Expr) =
+  let set = PathUpdate { path = [PSField(label)], op = POSet(minted_var("_v")) }
+  minted(EPathUpdate(from, [set]))
+
+fn lens_receiver(whole : Ty) : Sp(Expr) = minted(EAnn(minted_var("_r"), whole))
+
+-- The getter and the setter of one field, and their pairing as a lens value
+-- when the optic library is in scope. The value holds its own copies of the
+-- two functions because their names carry the field and not the type.
+fn field_lenses(
+  item : Int,
+  owner : (String, Ty),
+  paired : Bool,
+  p : (Int, CField)
+) : List(Item) =
+  let (i, f) = p
+  let (name, whole) = owner
+  let block = derived_lenses + lens_blocks * i
+  let read = derived_placed(item, block, lens_read(f.name, minted_var("_r")))
+  let write = derived_placed(
+      item,
+      block + lens_setter,
+      lens_write(f.name, minted_var("_r")),
+    )
+  let getter = helper_decl(
+      "{f.name}_of",
+      [derived_param("_r", Some(whole))],
+      Some(f.ty),
+      read,
+    )
+  let setter = helper_decl(
+      "with_{f.name}",
+      [derived_param("_r", Some(whole)), derived_param("_v", Some(f.ty))],
+      Some(whole),
+      write,
+    )
+  let accessors = [helper_item("fn", getter), helper_item("fn", setter)]
+  if not(paired) then
+    accessors
+  else
+    let reader = minted(
+        ELam(
+            [derived_param("_r", None)],
+            lens_read(f.name, lens_receiver(whole)),
+          ),
+      )
+    let writer = minted(
+        ELam(
+            [derived_param("_r", None), derived_param("_v", None)],
+            lens_write(f.name, lens_receiver(whole)),
+          ),
+      )
+    let pair = derived_placed(item, block + lens_pairing, minted_call("MkLens", [
+        reader,
+        writer,
+      ]))
+    let value = helper_decl("{lens_prefix(name)}_{f.name}", [], None, pair)
+    append(accessors, [helper_item("const", value)])
+
+-- | Generate field accessors and pair them when MkLens is in scope.
+pub fn derived_lens_items(item : Int, paired : Bool, i : Item) : List(Item) =
+  match i of
+    IData {
+      name = name,
+      params = params,
+      ctors = [Ctor { shape = CRecord(fields), .. }],
+      derivs = ds,
+      ..
+    } if any(\(d : Deriving) -> d.name == "Lens", ds) =>
+      let owner = (name, TyCon(name, map(TyVar, params)))
+      concat_map(
+          \(p) -> field_lenses(item, owner, paired, p),
+          zip(derive_indices(length(fields)), fields),
+        )
+    _ => []

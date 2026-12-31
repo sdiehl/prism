@@ -1,5 +1,7 @@
 -- | Execute two installed toolchains in fresh project directories.
 import Routes (Route)
+import Semantic.Memory (evidence)
+import Test.Leak (audited)
 import Interpret (observation, recording)
 import Data.List (append, reverse)
 import Data.String (str_join, index_of)
@@ -8,7 +10,7 @@ import Test.Metamorphic (check_law)
 import Test.Observation (observe, compare_output, completed, first_byte)
 import Test.Differential (Verdict, Agree, Different, Inconclusive, compare_case)
 import Path (path_str, join, relative, path)
-import Proc (NoInput, Outcome, Exited, Clean, SetVar, command, text)
+import Proc (Command, NoInput, Outcome, Exited, Clean, SetVar, command, text)
 import Temp (with_temp_dir)
 import Filesystem (run_filesystem, explain, write_text)
 
@@ -36,7 +38,7 @@ type Run = Finished(Outcome) | Rejected(String) | Failed(String)
 
 type Action
   = Inspect(List(String))
-  | Build(List(String))
+  | Build(List(String), Bool)
   | Interpret(List(String))
   | Evaluate(List(String))
 
@@ -54,10 +56,9 @@ let evaluation_ms = 180000
 let execution_ms = 3000
 
 fn invoke(dir, search, program, argv, timeout) =
-  invoke_with(dir, search, program, argv, timeout, NoInput)
+  invoke_with(dir, search, command(program, argv), timeout, false)
 
-fn invoke_with(dir, search, program, argv, timeout, stream) =
-  let cmd = command(program, argv)
+fn invoke_with(dir, search, cmd : Command, timeout, audit) =
   let home = path_str(dir)
   let vars = [
       SetVar("HOME", home),
@@ -68,19 +69,21 @@ fn invoke_with(dir, search, program, argv, timeout, stream) =
       SetVar("LC_ALL", "C"),
       SetVar("TZ", "UTC"),
     ]
-  observe(
-      { cmd | input = stream, directory = Some(dir), base_env = Clean, env_edits = vars },
-      timeout,
-      output_limit,
-    )
+  let base = { cmd | directory = Some(dir), base_env = Clean, env_edits = vars }
+  let prepared =
+    if audit then
+      audited({ base | env_edits = SetVar("PRISM_REUSE_STATS", "1") :: vars })
+    else
+      base
+  observe(prepared, timeout, output_limit)
 
 fn action(mode, reference) =
   let args = ["Input.pr", "-o", "program"]
   match mode of
     CheckOnly => Inspect(["check", "Input.pr"])
     LLVM => Inspect(["dump", "llvm", "Input.pr"])
-    Effects => Build("build" :: "--general" :: args)
-    _ => Build(if reference then args else "build" :: args)
+    Effects => Build("build" :: "--general" :: args, false)
+    _ => Build(if reference then args else "build" :: args, false)
 
 fn rejection(o : Outcome) =
   if completed(o) then
@@ -91,11 +94,18 @@ fn rejection(o : Outcome) =
 fn run_one(t : Tools, compiler, dir, task, stream) =
   match task of
     Inspect(argv) => Finished(invoke(dir, t.search, compiler, argv, compile_ms))
-    Build(argv) =>
+    Build(argv, audit) =>
       let built = invoke(dir, t.search, compiler, argv, compile_ms)
       if built.status == Exited(0) then
+        let guest = command("./program", [])
         Finished(
-            invoke_with(dir, t.search, "./program", [], execution_ms, stream),
+            invoke_with(
+                dir,
+                t.search,
+                { guest | input = stream },
+                execution_ms,
+                audit,
+              ),
           )
       else
         rejection(built)
@@ -107,8 +117,13 @@ fn run_one(t : Tools, compiler, dir, task, stream) =
       else
         let argv =
           "exec" :: "interpret" :: "--live" :: append(flags, ["Input.pr"])
-        let ran =
-          invoke_with(dir, t.search, compiler, argv, evaluation_ms, stream)
+        let ran = invoke_with(
+            dir,
+            t.search,
+            { command(compiler, argv) | input = stream },
+            evaluation_ms,
+            false,
+          )
         if ran.status == Exited(0) then
           Finished(ran)
         else
@@ -134,7 +149,13 @@ fn run_one(t : Tools, compiler, dir, task, stream) =
       else
         let argv =
           "run" :: "--record" :: recording :: append(flags, ["Input.pr"])
-        let ran = invoke_with(dir, t.search, compiler, argv, compile_ms, stream)
+        let ran = invoke_with(
+            dir,
+            t.search,
+            { command(compiler, argv) | input = stream },
+            compile_ms,
+            false,
+          )
         match observation(checked, ran) of
           Ok(o) => Finished(o)
           Err(e) => Failed(e)
@@ -182,7 +203,8 @@ fn compare_ir(a : Outcome, b : Outcome) =
   else
     Different("LLVM")
 
-fn run_in(t : Tools, compiler, dir, input, task, stream) =
+fn run_in(t : Tools, compiler, dir, input, request) =
+  let (task, stream) = request
   let file = join(dir, relative(["Input.pr"]))
   match write_text(file, input) of
     Err(e) => Failed(explain(e))
@@ -196,7 +218,7 @@ fn trial(t, compiler, input, task, stream) =
     Err(_) => Failed("temporary root")
     Ok(parent) =>
       let attempt = run_filesystem(
-          \() -> with_temp_dir(parent, "diff", \(dir) -> run_in(t, compiler, dir, input, task, stream)),
+          \() -> with_temp_dir(parent, "diff", \(dir) -> run_in(t, compiler, dir, input, (task, stream))),
         )
       match attempt of
         Ok(v) => v
@@ -217,7 +239,7 @@ fn judge(mode, x, y) =
     (Rejected(a), Finished(o)) => build_difference("left", a, o)
     (Finished(o), Rejected(b)) => build_difference("right", b, o)
 
-fn run_route(t : Tools, input, r : Route, stream) =
+fn run_route(t : Tools, input, r : Route, stream, audit) =
   if r.name == "interpreter" then
     trial(t, t.left, input, Interpret(r.flags), stream)
   elif r.name == "evaluator" then
@@ -230,13 +252,25 @@ fn run_route(t : Tools, input, r : Route, stream) =
       else
         r.name
     let argv = "build" :: "--backend" :: backend :: append(r.flags, ["Input.pr", "-o", "program"])
-    trial(t, t.right, input, Build(argv), stream)
+    trial(t, t.right, input, Build(argv, audit), stream)
 
 -- | A frozen observation catches a shared miscompilation. A build refusal
 -- cannot stand in for an expected nonzero exit from the guest.
 pub fn compare_expected(t, input, route, stream, expected) =
-  match run_route(t, input, route, stream) of
-    Finished(o) => compare_pair(Execute, expected, o)
+  compare_audited(t, input, route, stream, (expected, None))
+
+-- | A present floor asks for guest heap reports. Compare the guest's
+-- stdout and exit status before interpreting the two runtime lines.
+pub fn compare_audited(t, input, route, stream, expectation) =
+  let (expected, floor) = expectation
+  match run_route(t, input, route, stream, floor /= None) of
+    Finished(o) =>
+      match floor of
+        None => compare_pair(Execute, expected, o)
+        Some(minimum) =>
+          match (compare_pair(Execute, expected, { o | err = buf_empty() })) of
+            Agree => evidence(o, minimum)
+            other => other
     Rejected(status) => Different("build rejected {status}")
     Failed(reason) => Inconclusive(reason)
 
@@ -272,7 +306,7 @@ fn matrix(t, input, routes : List(Route), runs, rejected) =
   match routes of
     [] => verdict(runs, rejected)
     r :: rest =>
-      match run_route(t, input, r, NoInput) of
+      match run_route(t, input, r, NoInput, false) of
         Finished(o) =>
           if completed(o) then
             matrix(t, input, rest, (r.name, o) :: runs, rejected)

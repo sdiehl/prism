@@ -14,7 +14,7 @@ import Infer.Environment (
 )
 import Infer.Annotation (
   operation_declared, first_some, decl_row_refusal, decl_ty_refusal,
-  decl_tys_refusal
+  binding_refusal
 )
 
 -- | Classify expression forms for coverage reporting.
@@ -71,7 +71,9 @@ fn first_unsupported_supported(e : Expr) : Option((String, Span, String)) =
       first_some(first_unsupported(left), first_unsupported(right))
     EIndexSet(base, key, value) | EIndexAssign(base, key, value) =>
       first_unsupported_list([base, key, value])
-    ELoop(value) | EField(value, _) | ENeg(value) | EMask(_, value) =>
+    EDefinitionScope(
+      value
+    ) | ELoop(value) | EField(value, _) | ENeg(value) | EMask(_, value) =>
       first_unsupported(value)
     EUnboxedField(value, _) => first_unsupported(value)
     EIf(cond, yes, no) =>
@@ -80,6 +82,10 @@ fn first_unsupported_supported(e : Expr) : Option((String, Span, String)) =
           first_some(first_unsupported(yes), first_unsupported(no)),
         )
     EAssign(_, value) => first_unsupported(value)
+    ELet(_, Sp { node = EAnn(value, ty), span = span, .. }, body) =>
+      match binding_refusal(ty) of
+        Some((kind, reason)) => Some((kind, span, reason))
+        None => first_some(first_unsupported(value), first_unsupported(body))
     ELet(_, value, body) | EVarDecl(_, value, body) =>
       first_some(first_unsupported(value), first_unsupported(body))
     ELam(params, body) =>
@@ -160,7 +166,7 @@ fn unsupported_param_types(params : List(Param)) : Option((String, Span, String)
       let own =
         match param.ty of
           None => None
-          Some(ty) => decl_ty_refusal(ty)
+          Some(ty) => binding_refusal(ty)
       match own of
         Some((kind, reason)) => Some((kind, Span { lo = 0, hi = 0 }, reason))
         None => unsupported_param_types(rest)
@@ -168,11 +174,21 @@ fn unsupported_param_types(params : List(Param)) : Option((String, Span, String)
 fn signature_refusal(decl : Decl) : Option((String, String)) =
   first_some(
       eff_refusal(decl.eff),
-      first_some(
-          decl_tys_refusal(concat_map(param_ty_list, decl.params)),
-          result_refusal(decl.ret),
-        ),
+      first_some(params_refusal(decl.params), result_refusal(decl.ret)),
     )
+
+fn params_refusal(params : List(Param)) : Option((String, String)) =
+  match concat_map(refused_param, params) of
+    [] => None
+    found :: _ => Some(found)
+
+fn refused_param(param : Param) : List((String, String)) =
+  match param.ty of
+    None => []
+    Some(ty) =>
+      match binding_refusal(ty) of
+        None => []
+        Some(found) => [found]
 
 fn eff_refusal(eff : Option(Syntax.Ast.Row)) : Option((String, String)) =
   match eff of

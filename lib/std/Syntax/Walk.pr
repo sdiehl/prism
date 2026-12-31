@@ -59,7 +59,7 @@ pub fn expr_children(e : Sp(Expr)) : List(Sp(Expr)) =
     EPathUpdate(r, ups) => Cons(r, concat_map(update_children, ups))
     EHandle(action, arms, _) => Cons(action, map(handler_body, arms))
     EMask(_, a) => [a]
-    EInst(a, _) => [a]
+    EDefinitionScope(a) | EInst(a, _) => [a]
     EIndex(r, i) => [r, i]
     EIndexSet(r, i, v) => [r, i, v]
     EAnn(a, _) => [a]
@@ -277,6 +277,10 @@ fn wk_node(e : Expr, cs : List(Sp(Expr))) : Option(Expr) =
     EMask(n, _) =>
       match cs of
         [a] => Some(EMask(n, a))
+        _ => None
+    EDefinitionScope(_) =>
+      match cs of
+        [a] => Some(EDefinitionScope(a))
         _ => None
     EInst(_, ts) =>
       match cs of

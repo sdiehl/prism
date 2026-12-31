@@ -3,8 +3,12 @@
 -- lint: allow-file(L0108)
 -- lint: allow(L0106)
 import Machine.IR (..)
+import Runtime.ABI (retain_name, release_name, stats_symbol)
+import Runtime.Layout (static_bit, arena_bit)
 import Machine.Object (Octets, Linked, CallSite, JumpSite, AddressSite, Rel32)
 import Machine.Select (Asm, issue_item)
+import Data.Foldable (length)
+import Data.List (append, flatten)
 import Common.Refusal (Refusal, reject)
 
 -- | Append fixed instruction bytes.
@@ -26,30 +30,68 @@ fn little(n : Int, size : Int) : List(Int) =
   else
     n % 256 :: little(n / 256, size - 1)
 
--- | MOVABS preserves the entire word, including floating point bit patterns.
+let byte_limit = 128
+
+let byte_modulus = 256
+
+let dword_limit = 2147483648
+
+let dword_modulus = 4294967296
+
+let dword_bytes = 4
+
+let word_bytes = 8
+
+let register_count = 8
+
+let register_mode = 0xc0
+
+fn unsigned(n, modulus) =
+  if n < 0 then
+    n + modulus
+  else
+    n
+
+-- | Arithmetic immediates are sign extended, even for bitwise operations.
+pub fn immediate(n : Int) = n >= 0 - dword_limit && n < dword_limit
+
+-- | MOV r32 clears the high half. MOVABS handles arbitrary word patterns.
 pub fn constant(dst : Int, n : Int) : Unit ! {Asm, Refusal} =
   let modulus = 18446744073709551616
   if n + 9223372036854775808 < 0 || n >= modulus then
     reject("a constant wider than a word")
-  let u =
-    if n < 0 then
-      n + modulus
-    else
-      n
-  bytes(rex(0, dst) :: 0xb8 + dst % 8 :: little(u, 8))
+  let opcode = 0xb8 + dst % register_count
+  if n >= 0 && n < dword_modulus then
+    let code = opcode :: little(n, dword_bytes)
+    bytes(if dst < register_count then code else 0x41 :: code)
+  elif immediate(n) then
+    bytes(
+        rex(0, dst) :: 0xc7 :: register_mode + fields(0, dst) :: little(unsigned(n, dword_modulus), dword_bytes),
+      )
+  else
+    bytes(rex(0, dst) :: opcode :: little(unsigned(n, modulus), word_bytes))
 
--- | Encode a base plus disp32. RSP and R12 require a no-index SIB.
+-- | RSP and R12 require a no-index SIB. RBP and R13 need an explicit
+-- displacement even at zero to avoid RIP-relative addressing.
 pub fn memory(
   load : Bool,
   reg : Int,
   base : Int,
   offset : Int
 ) : Unit ! {Asm, Refusal} =
-  if offset < 0 || offset >= 2147483648 then
+  if offset < 0 || offset >= dword_limit then
     reject("unsupported x86 memory offset {offset}")
-  let disp = little(offset, 4)
+  let base_code = base % register_count
+  let rip_relative = 5
+  let (mode, disp) =
+    if offset == 0 && base_code /= rip_relative then
+      (0, [])
+    elif offset < byte_limit then
+      (0x40, [offset])
+    else
+      (0x80, little(offset, dword_bytes))
   let suffix =
-    if base % 8 == 4 then
+    if base_code == 4 then
       0x24 :: disp
     else
       disp
@@ -58,7 +100,7 @@ pub fn memory(
       0x8b
     else
       0x89
-  bytes(rex(reg, base) :: op :: 0x80 + fields(reg, base) :: suffix)
+  bytes(rex(reg, base) :: op :: mode + fields(reg, base) :: suffix)
 
 -- | Reserve stack space, touching each full page before the next step.
 pub fn reserve(n : Int) : Unit ! {Asm, Refusal} =
@@ -84,14 +126,61 @@ pub fn transfer(name : String, tail_jump : Bool) : Unit ! {Asm} =
     bytes([0xe8])
     issue_item(Linked(0, CallSite, name))
 
+-- Short branches skip an already sized sequence and the linked CALL.
+let call_bytes = 1 + dword_bytes
+
+fn skip_bit(bit, rest) =
+  -- BT RAX,bit / JC end
+  append([0x48, 0x0f, 0xba, 0xe0, bit, 0x72, length(rest) + call_bytes], rest)
+
+fn count_update(release) =
+  -- Store RAX only on the fast path. A final decrement must leave the
+  -- original count intact for the runtime to release the children.
+  let store = [0x48, 0x89, 0x07, 0xeb, call_bytes]
+  let adjust =
+    if release then
+      [0x48, 0xff, 0xc8, 0x74, length(store)]
+    else
+      [0x48, 0xff, 0xc0]
+  let checked = skip_bit(static_bit, skip_bit(arena_bit, append(adjust, store)))
+  append([0x48, 0x8b, 0x07], checked)
+
+-- | RDI holds the guarded word. Statistics must observe even inert cells.
+-- The runtime handles instrumentation, final release and unknown guards.
+pub fn guarded_call(name : String) : Unit ! {Asm} =
+  let counted = name == retain_name || name == release_name
+  let update =
+    if counted then
+      count_update(name == release_name)
+    else
+      []
+  -- MOV RCX,[RIP+stats] / TEST RCX,RCX / JNZ call
+  let load = [0x48, 0x8b, 0x0d]
+  let test = [0x48, 0x85, 0xc9, 0x75, length(update)]
+  let extra =
+    if counted then
+      length(load) + dword_bytes + length(test) + length(update)
+    else
+      0
+  let skip = extra + call_bytes
+  let zero = [0x48, 0x85, 0xff, 0x74, skip]
+  let tagged = [0x40, 0xf6, 0xc7, 1, 0x75, length(zero) + skip]
+  if counted then
+    bytes(flatten([tagged, zero, load]))
+    issue_item(Linked(0, AddressSite, stats_symbol))
+    bytes(append(test, update))
+  else
+    bytes(append(tagged, zero))
+  transfer(name, false)
+
 -- | JMP to a label in this function.
 pub fn jump(label : String) : Unit ! {Asm} =
   bytes([0xe9])
   issue_item(Rel32(label))
 
 -- | Near conditional branch. No short-branch relaxation is needed.
-pub fn branch(condition : Int, label : String) : Unit ! {Asm} =
-  bytes([0x0f, 0x80 + condition])
+pub fn branch(cc : Int, label : String) : Unit ! {Asm} =
+  bytes([0x0f, 0x80 + cc])
   issue_item(Rel32(label))
 
 -- | MOVQ from a general register to an SSE register.
@@ -110,26 +199,59 @@ fn scalar(op : Int) =
   bytes([0xf2, 0x0f, op, 0xc1])
   from_double()
 
--- | Combine RAX and RCX, leaving the result in RAX.
-pub fn binary(op : BinOp) : Unit ! {Asm} =
+-- | The group-1 extension also selects the register opcode.
+pub let cmp_group = 7
+
+-- | SUB normalizes a dense switch to its zero-based index.
+pub let sub_group = 5
+
+-- | JAE rejects both unsigned overflow and wrapped negative indices.
+pub let unsigned_at_least = 3
+
+-- | LEA RCX,[RIP+skip] followed by MOVSXD RAX,[RCX+RAX*4],
+-- ADD RAX,RCX and JMP RAX. The signed offsets follow the jump.
+pub fn table_jump() : Unit ! {Asm} =
+  let code = [0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0]
+  bytes(0x48 :: 0x8d :: 0x0d :: append(little(length(code), dword_bytes), code))
+
+-- | Two-address integer operations with a sign-extended immediate form.
+pub fn arithmetic(op : BinOp) =
   match op of
-    Add => bytes([0x48, 0x01, 0xc8])
-    Sub => bytes([0x48, 0x29, 0xc8])
-    BitAnd => bytes([0x48, 0x21, 0xc8])
-    BitOr => bytes([0x48, 0x09, 0xc8])
-    BitXor => bytes([0x48, 0x31, 0xc8])
+    Add => Some(0)
+    BitOr => Some(1)
+    BitAnd => Some(4)
+    Sub => Some(sub_group)
+    BitXor => Some(6)
+    _ => None
+
+-- | The r/m operand is the left input and, except for CMP, the result.
+pub fn registers(group : Int, dst : Int, src : Int) : Unit ! {Asm} =
+  bytes([
+      rex(src, dst),
+      group * register_count + 1,
+      register_mode + fields(src, dst),
+    ])
+
+-- | Encode a checked signed immediate using the narrowest extension.
+pub fn literal(group : Int, dst : Int, n : Int) : Unit ! {Asm} =
+  let modrm = register_mode + fields(group, dst)
+  if n >= 0 - byte_limit && n < byte_limit then
+    bytes([rex(0, dst), 0x83, modrm, unsigned(n, byte_modulus)])
+  else
+    bytes(
+        rex(0, dst) :: 0x81 :: modrm :: little(unsigned(n, dword_modulus), dword_bytes),
+      )
+
+-- | Shifts use CL. Scalar double operations use XMM0 and XMM1.
+pub fn binary(op : BinOp) : Unit ! {Asm, Refusal} =
+  match op of
     ShiftLeft => bytes([0x48, 0xd3, 0xe0])
     ShiftRight => bytes([0x48, 0xd3, 0xf8])
     FloatAdd => scalar(0x58)
     FloatSub => scalar(0x5c)
     FloatMul => scalar(0x59)
     FloatDiv => scalar(0x5e)
-
--- SSE2 is sufficient. Use libm for rounding, including ties away from zero.
-fn rounding(name : String) =
-  to_double(0, 0)
-  transfer(name, false)
-  from_double()
+    _ => reject("expected a shift or floating point operation")
 
 -- | Operate on RAX, preserving the bit representation between operations.
 pub fn unary(op : UnOp) : Unit ! {Asm, Refusal} =
@@ -140,10 +262,8 @@ pub fn unary(op : UnOp) : Unit ! {Asm, Refusal} =
       to_double(0, 0)
       bytes([0xf2, 0x0f, 0x51, 0xc0])
       from_double()
-    FloatFloor => rounding("floor")
-    FloatCeil => rounding("ceil")
-    FloatRound => rounding("round")
-    FloatTrunc => rounding("trunc")
+    FloatFloor | FloatCeil | FloatRound | FloatTrunc =>
+      reject("rounding must be lowered to a call before allocation")
     IntToFloat =>
       bytes([0xf2, 0x48, 0x0f, 0x2a, 0xc0])
       from_double()
@@ -159,14 +279,36 @@ pub fn unary(op : UnOp) : Unit ! {Asm, Refusal} =
       constant(1, 9223372036854775807)
       bytes([0x48, 0x0f, 0x43, 0xc1, 0x48, 0x0f, 0x4a, 0xc2])
 
--- | CMP RAX, RCX.
-pub fn cmp_words() : Unit ! {Asm} = bytes([0x48, 0x39, 0xc8])
+-- | Signed conditions use adjacent complementary codes.
+pub let equal = 4
+
+-- | JNE also tests a nonzero branch input.
+pub let not_equal = 5
+
+-- | JGE selects the upper half of a sparse switch.
+pub let greater_equal = 13
+
+-- | A single Jcc suffices for every signed comparison.
+pub fn condition(t : Test) =
+  match t of
+    Equal => Some(equal)
+    NotEqual => Some(not_equal)
+    Less => Some(12)
+    LessEqual => Some(14)
+    Greater => Some(15)
+    GreaterEqual => Some(greater_equal)
+    _ => None
+
+-- | TEST a word against itself without materializing zero.
+pub fn test_word(r : Int) : Unit ! {Asm} =
+  bytes([rex(r, r), 0x85, register_mode + fields(r, r)])
 
 fn flag(cc : Int) = bytes([0x0f, 0x90 + cc, 0xc0])
 
-fn integer(cc : Int) =
-  cmp_words()
+-- | Materialize a signed condition into RAX.
+pub fn boolean(cc : Int) : Unit ! {Asm} =
   flag(cc)
+  bytes([0x0f, 0xb6, 0xc0])
 
 fn ordered(swapped : Bool, cc : Int) =
   pair()
@@ -175,22 +317,17 @@ fn ordered(swapped : Bool, cc : Int) =
 
 -- | UCOMISD sets ZF and PF together on NaN. Test parity separately for
 -- equality. JA and JAE both reject unordered pairs, even after swapping.
-pub fn compare(t : Test) : Unit ! {Asm} =
+pub fn compare_double(t : Test) : Unit ! {Asm, Refusal} =
   match t of
-    Equal => integer(4)
-    NotEqual => integer(5)
-    Less => integer(12)
-    LessEqual => integer(14)
-    Greater => integer(15)
-    GreaterEqual => integer(13)
     FloatEqual =>
-      ordered(false, 4)
+      ordered(false, equal)
       bytes([0x0f, 0x9b, 0xc2, 0x20, 0xd0])
     FloatNotEqual =>
-      ordered(false, 5)
+      ordered(false, not_equal)
       bytes([0x0f, 0x9a, 0xc2, 0x08, 0xd0])
     FloatGreater => ordered(false, 7)
     FloatGreaterEqual => ordered(false, 3)
     FloatLess => ordered(true, 7)
     FloatLessEqual => ordered(true, 3)
+    _ => reject("expected a floating point comparison")
   bytes([0x0f, 0xb6, 0xc0])

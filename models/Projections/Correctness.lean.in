@@ -1,0 +1,235 @@
+
+-- The recursive argument is the compiler's next call, not the guest's.
+def step (rec : V → V) (d : V) : V → V
+  | p (n 0) (p a _) => a
+  | p (n 2) _ => d
+  | p (n 10) (p a _) => rec (step rec d a)
+  | p (n 11) (p a b) => p (step rec d a) (step rec d b)
+  | p (n 12) (p a _) => hd (step rec d a)
+  | p (n 13) (p a _) => tl (step rec d a)
+  | p (n 14) (p a b) => same (step rec d a) (step rec d b)
+  | p (n 15) (p a (p b c)) =>
+    if step rec d a = z then step rec d c else step rec d b
+  | _ => n (-2)
+
+inductive G where
+  | arg
+  | atom (v : Int)
+  | fork (a b : G)
+  | split (a b : G)
+  | first
+  | second
+  | call (i : Nat) (a : G)
+  | peek (c : Int) (a b : G)
+open G
+
+def encode : G → V
+  | arg => node 0 z z
+  | atom v => node 1 (n v) z
+  | fork a b => node 2 (encode a) (encode b)
+  | split a b => node 3 (encode a) (encode b)
+  | first => node 4 z z
+  | second => node 5 z z
+  | call i a => node 6 (n i) (encode a)
+  | peek c a b => node 7 (n c) (p (encode a) (encode b))
+
+def code : G → V
+  | arg => dyn
+  | atom v => lit (n v)
+  | fork a b => node 11 (code a) (code b)
+  | split a b => node 15 (node 22 dyn z) (p (code b) (code a))
+  | first => node 23 dyn z
+  | second => node 24 dyn z
+  | call i a => node 21 (lit (n i)) (code a)
+  | peek c a b => node 15 (node 14 (node 23 dyn z) (lit (n c))) (p (code a) (code b))
+
+def height : G → Nat
+  | fork a b | split a b | peek _ a b => 1 + max (height a) (height b)
+  | call _ a => 1 + height a
+  | _ => 1
+
+def generate : Nat → V → V
+  | 0, _ => n (-2)
+  | fuel+1, x => step (generate fuel) x compiler
+
+theorem generated_correct (g : G) (fuel : Nat) (h : height g ≤ fuel) :
+    generate fuel (p (encode g) dyn) = code g := by
+  induction g generalizing fuel <;> cases fuel <;> simp [height] at h <;> try omega
+  case arg.succ => rfl
+  case atom.succ => rfl
+  case first.succ => rfl
+  case second.succ => rfl
+  case fork.succ a b ha hb k =>
+    simp only [code]
+    rw [← ha k (by omega), ← hb k (by omega)]
+    rfl
+  case split.succ a b ha hb k =>
+    simp only [code]
+    rw [← ha k (by omega), ← hb k (by omega)]
+    rfl
+  case call.succ i a ha k =>
+    simp only [code]
+    rw [← ha k (by omega)]
+    rfl
+  case peek.succ c a b ha hb k =>
+    simp only [code]
+    rw [← ha k (by omega), ← hb k (by omega)]
+    rfl
+
+-- Guest semantics. Calls may refer to any definition, including this one.
+-- Both sides return none when a call path outlives its budget.
+abbrev Calls := Nat → V → Option V
+def source (calls : Calls) (x : V) : G → Option V
+  | arg => some x
+  | atom v => some (n v)
+  | fork a b => return p (← source calls x a) (← source calls x b)
+  | split a b => match x with
+    | n _ => source calls x a
+    | p .. => source calls x b
+  | first => some (hd x)
+  | second => some (tl x)
+  | call i a => do calls i (← source calls x a)
+  | peek c a b =>
+    if hd x = n c then source calls x a else source calls x b
+
+-- Executable target semantics, independent of G.
+def target (calls : Calls) (x : V) : V → Option V
+  | p (n 0) (p a _) => some a
+  | p (n 2) _ => some x
+  | p (n 11) (p a b) => return p (← target calls x a) (← target calls x b)
+  | p (n 14) (p a b) => return same (← target calls x a) (← target calls x b)
+  | p (n 15) (p a (p b c)) => do
+    if (← target calls x a) = z then target calls x c else target calls x b
+  | p (n 21) (p (p (n 0) (p (n i) _)) b) => do calls i.toNat (← target calls x b)
+  | p (n 22) (p a _) => return isPair (← target calls x a)
+  | p (n 23) (p a _) => return hd (← target calls x a)
+  | p (n 24) (p a _) => return tl (← target calls x a)
+  | _ => none
+
+theorem body (g : G) (calls : Calls) (x : V) :
+    target calls x (code g) = source calls x g := by
+  induction g with
+  | split a b ha hb => cases x <;> simp [code, node, target, dyn, isPair, z, source, ha, hb]
+  | peek c a b ha hb =>
+    by_cases h : hd x = n c <;> simp [code, node, target, dyn, lit, same, z, h, source, ha, hb]
+  | _ => simp_all [code, node, lit, dyn, target, source]
+
+def execute {α : Type} (evalBody : Calls → V → α → Option V)
+    (defs : Nat → α) : Nat → Calls
+  | 0 => fun _ _ => none
+  | fuel+1 => fun i x => evalBody (execute evalBody defs fuel) x (defs i)
+
+def compileAll (defs : Nat → G) (i : Nat) :=
+  generate (height (defs i)) (p (encode (defs i)) dyn)
+
+theorem second_projection (defs : Nat → G) (fuel : Nat) :
+    execute target (compileAll defs) fuel = execute source defs fuel := by
+  induction fuel with
+  | zero => rfl
+  | succ fuel ih =>
+    funext i x
+    simp only [execute, ih, compileAll, generated_correct _ _ (Nat.le_refl _), body]
+#print axioms second_projection
+
+
+-- Link the specific self-application with the universal statement about
+-- its output. The per-body depth bound covers structural compilation.
+def compileWith (c : V) : Nat → V → V
+  | 0, _ => n (-2)
+  | fuel+1, x => step (compileWith c fuel) x c
+
+theorem compiler_identity (k : Nat) : compileWith compiler k = generate k := by
+  induction k with
+  | zero => rfl
+  | succ k ih => funext x; simp only [compileWith, ih, generate]
+
+
+theorem parserGenerated : compileWith generator 128 (p interpreter dyn) = compiler := by
+  decide +kernel
+
+theorem logicGenerated : compileWith generator 128 (p booleanInterpreter dyn) = booleanCompiler := by
+  decide +kernel
+
+theorem fixedPoint : compileWith generator 128 (p mixer dyn) = generator := by
+  decide +kernel
+
+theorem parser_end_to_end :
+    ∀ (defs : Nat → G) (fuel : Nat),
+      execute target (fun i => compileWith (compileWith generator 128 (p interpreter dyn))
+        (height (defs i)) (p (encode (defs i)) dyn)) fuel = execute source defs fuel := by
+  intro defs fuel
+  simp only [parserGenerated, compiler_identity]
+  exact second_projection defs fuel
+
+#print axioms fixedPoint
+#print axioms logicGenerated
+#print axioms parser_end_to_end
+
+-- Interpretation of all Boolean formulas, including nested short-circuit nodes.
+inductive B where
+  | x
+  | y
+  | const (b : Bool)
+  | neg (a : B)
+  | conj (a b : B)
+  | disj (a b : B)
+def bit (b : Bool) := if b then n 1 else z
+def B.encode : B → V
+  | .x => node 0 z z
+  | .y => node 1 z z
+  | .const b => node 5 (bit b) z
+  | .neg a => node 2 a.encode z
+  | .conj a b => node 3 a.encode b.encode
+  | .disj a b => node 4 a.encode b.encode
+def B.size : B → Nat
+  | .neg a => 1 + a.size
+  | .conj a b | .disj a b => 1 + max a.size b.size
+  | _ => 1
+def B.meaning (x y : Bool) : B → Bool
+  | .x => x
+  | .y => y
+  | .const b => b
+  | .neg a => !(a.meaning x y)
+  | .conj a b => a.meaning x y && b.meaning x y
+  | .disj a b => a.meaning x y || b.meaning x y
+def B.code : B → V
+  | .x => node 23 dyn z
+  | .y => node 24 dyn z
+  | .const b => lit (bit b)
+  | .neg a => node 15 a.code (p (lit z) (lit (n 1)))
+  | .conj a b => node 15 a.code (p b.code (lit z))
+  | .disj a b => node 15 a.code (p (lit (n 1)) b.code)
+
+theorem formula_code (f : B) (fuel : Nat) (h : f.size ≤ fuel) :
+    compileWith booleanCompiler fuel (p f.encode dyn) = f.code := by
+  induction f generalizing fuel <;> cases fuel <;> simp [B.size] at h <;> try omega
+  case x.succ => rfl
+  case y.succ => rfl
+  case const.succ => rfl
+  case neg.succ a ha k =>
+    simp only [B.code]
+    rw [← ha k (by omega)]
+    rfl
+  case conj.succ a b ha hb k =>
+    simp only [B.code]
+    rw [← ha k (by omega), ← hb k (by omega)]
+    rfl
+  case disj.succ a b ha hb k =>
+    simp only [B.code]
+    rw [← ha k (by omega), ← hb k (by omega)]
+    rfl
+
+theorem formula_eval (f : B) (x y : Bool) (calls : Calls) :
+    target calls (p (bit x) (bit y)) f.code = some (bit (f.meaning x y)) := by
+  induction f with
+  | neg a ha => cases e : a.meaning x y <;> simp [B.code, B.meaning, node, lit, target, ha, e] <;> simp [bit, z]
+  | conj a b ha hb | disj a b ha hb =>
+    cases e : a.meaning x y <;> simp [B.code, B.meaning, node, lit, target, ha, hb, e] <;> simp [bit, z]
+  | _ => simp [B.code, B.meaning, target, node, dyn, lit, hd, tl]
+
+theorem logic_end_to_end (f : B) (x y : Bool) (calls : Calls) :
+    target calls (p (bit x) (bit y))
+      (compileWith (compileWith generator 128 (p booleanInterpreter dyn)) f.size (p f.encode dyn))
+      = some (bit (f.meaning x y)) := by
+  rw [logicGenerated, formula_code f _ (Nat.le_refl _), formula_eval]
+#print axioms logic_end_to_end

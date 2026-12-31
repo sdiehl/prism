@@ -1,6 +1,7 @@
 -- | A persistent lexical substitution. All replacements are already in
 -- output scope, so a lookup never chases them through the input map.
 import Core (..)
+import Core.Substitute (specialize_type, substitute_row)
 import Control.Fresh (Fresh)
 import Data.Map (map_lookup, map_insert, map_empty)
 import Data.Set (set_insert, set_empty)

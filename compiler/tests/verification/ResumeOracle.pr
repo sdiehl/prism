@@ -1,6 +1,7 @@
 -- | Generate typed clauses together with their lexical use counts.
 -- No traversal of the completed Core contributes to the expected result.
 import Core (..)
+import Core.Verify (verify_function)
 import Control.Fresh (Fresh, run_fresh)
 import Lower.Analysis (unknown)
 import Lower.Resume (usage, strategy, KeepClosure, KeepGuard, DirectResume)
@@ -43,6 +44,7 @@ let op =
     arity = 1,
     inputs = [TBool],
     answer = TInt,
+    private_cell = false,
     grade = None
   }
 

@@ -1,5 +1,8 @@
 -- | Checked expression witnesses and positional constructor layouts.
 import Core (..)
+import Core.Substitute (
+  replace_types, specialize_type, apply_type, bind_parameters, same_type
+)
 import Data.Map (map_empty, map_lookup_default, map_lookup, map_insert)
 import Data.Index (group_by)
 import Data.Graph (graph_from_edges, graph_reachable)

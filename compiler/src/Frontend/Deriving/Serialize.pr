@@ -1,0 +1,92 @@
+-- | Encode and decode constructor tags and fields in declaration order.
+import Syntax.Ast (..)
+import Data.List (map, append, foldr, zip)
+import Data.Foldable (length)
+import Desugar.Place (minted, minted_pat, minted_var, minted_call)
+import Frontend.Deriving.Positions (
+  derived_encode, derived_decode, derived_placed
+)
+import Frontend.Deriving.Build (
+  derived_decl, derive_indices, ctor_arity, minted_arm, minted_binders,
+  minted_ctor, minted_int
+)
+
+-- The fields in declaration order, each through its own instance. Derived
+-- code names a method by its class's module, since the deriving module may
+-- import a function of the same name.
+fn encoded_fields(n : Int) : Sp(Expr) =
+  foldr(
+      \(i, rest) -> minted_call("Wire.wire_cat", [minted_call("Wire.encode", [minted_var("_f{i}")]), rest]),
+      minted_var("Wire.wire_empty"),
+      derive_indices(n),
+    )
+
+-- A sum writes the constructor's position first. A product has no tag.
+fn encode_arm(tagged : Bool, p : (Int, Ctor)) : Arm =
+  let (tag, c) = p
+  let n = ctor_arity(c)
+  let fields = encoded_fields(n)
+  let body =
+    if tagged then
+      let mark = minted_call("Wire.wire_tag", [minted_int(tag)])
+      minted_call("Wire.wire_cat", [mark, fields])
+    else
+      fields
+  minted_arm(PCtor(c.name, minted_binders("_f", n)), body)
+
+fn remaining(start : String, i : Int) : String =
+  if i == 0 then
+    start
+  else
+    "_r{i}"
+
+-- Each field is read from what the field before it left.
+fn decoded_ctor(c : Ctor, start : String) : Sp(Expr) =
+  let n = ctor_arity(c)
+  let built =
+    minted_ctor(c, map(\(i) -> minted_var("_a{i}"), derive_indices(n)))
+  let result = minted(ETuple([built, minted_var(remaining(start, n))]))
+  foldr(\(i, body) -> decoded_field(start, i, body), result, derive_indices(n))
+
+fn decoded_field(start : String, i : Int, body : Sp(Expr)) : Sp(Expr) =
+  let read = minted_call("Wire.decode", [minted_var(remaining(start, i))])
+  let pair = PTuple([minted_pat(PVar("_a{i}")), minted_pat(PVar("_r{i + 1}"))])
+  minted(EMatch(read, [minted_arm(pair, body)]))
+
+fn decode_arm(p : (Int, Ctor)) : Arm =
+  let (tag, c) = p
+  minted_arm(PInt(show(tag), SufNone), decoded_ctor(c, "_r0"))
+
+-- A tag no constructor has is hostile input, answered by failing.
+fn decoded_sum(ctors : List(Ctor)) : Sp(Expr) =
+  let unknown = minted_arm(PWild, minted_call("fail", []))
+  let known = map(decode_arm, zip(derive_indices(length(ctors)), ctors))
+  let chosen = minted(EMatch(minted_var("_t"), append(known, [unknown])))
+  let pair = PTuple([minted_pat(PVar("_t")), minted_pat(PVar("_r0"))])
+  let tag = minted_call("Wire.wire_get_tag", [minted_var("_bs")])
+  minted(EMatch(tag, [minted_arm(pair, chosen)]))
+
+-- | Write the two methods of a Serialize instance.
+pub fn serialize_methods(item : Int, ctors : List(Ctor)) : List(Decl) =
+  let tagged = length(ctors) > 1
+  let arms = map(
+      \(p) -> encode_arm(tagged, p),
+      zip(derive_indices(length(ctors)), ctors),
+    )
+  let encode = minted(EMatch(minted_var("_x"), arms))
+  let decode =
+    match ctors of
+      [only] => decoded_ctor(only, "_bs")
+      _ => decoded_sum(ctors)
+  [
+      derived_decl(
+          "encode",
+          "_x",
+          derived_placed(item, derived_encode, encode),
+        ),
+      derived_decl(
+          "decode",
+          "_bs",
+          derived_placed(item, derived_decode, decode),
+        ),
+    ]

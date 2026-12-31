@@ -1,0 +1,54 @@
+import Guest (..)
+import Tree (..)
+
+-- A rule returns the remaining input, or -1 on rejection.
+-- Empty input is 0. Non-empty input is a pair (byte, rest).
+let reject = Atom(-1)
+
+fn digits(lo, yes, no) =
+  if lo > 57 then
+    no
+  else
+    Peek(lo, yes, digits(lo + 1, yes, no))
+
+fn blanks(cs) =
+  match cs of
+    [] => Arg
+    c :: more => Peek(c, Call(1, Second), blanks(more))
+
+fn spaces(v) = Call(1, v)
+
+fn value(v) = Call(2, spaces(v))
+
+fn after(v) = Call(5, spaces(v))
+
+-- JSON restricted to signed integers and recursive arrays.
+-- 0 entry, 1 whitespace, 2 value, 3 array start, 4 integer,
+-- 5 array delimiter, 6 remaining digits.
+pub fn arrays() =
+  [
+      spaces(value(Arg)),
+      blanks([32, 9, 10, 13]),
+      Peek(
+          91,
+          Call(3, spaces(Second)),
+          Peek(45, Call(4, Second), Call(4, Arg)),
+        ),
+      Peek(93, Second, after(value(Arg))),
+      Peek(48, Second, digits(49, Call(6, Second), reject)),
+      Peek(93, Second, Peek(44, after(value(Second)), reject)),
+      digits(48, Call(6, Second), Arg),
+    ]
+
+-- A second grammar for balanced parentheses, including the empty word.
+pub fn balanced() =
+  [Peek(40, Call(1, Call(0, Second)), Arg), Peek(41, Call(0, Second), reject)]
+
+pub fn rules(name) =
+  match name of
+    _ if name == "json" => arrays()
+    _ if name == "parens" => balanced()
+    _ if name == "mirror" => [Split(Arg, Fork(Call(0, Second), Call(0, First)))]
+    _ if name == "loop" => [Call(0, Arg)]
+    _ if name == "bad" => [Call(1, Arg)]
+    _ => panic("no grammar")

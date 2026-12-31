@@ -1,0 +1,559 @@
+-- | Recheck typed Core against lexical scope, sibling signatures and module contracts.
+import Core (..)
+import Core.Substitute (
+  replace_types, specialize_type, bind_parameters, field_types, substitute_row,
+  request_args, request_result, same_type
+)
+import Data.Name (bound_name, name_id)
+import Data.Map (map_lookup, map_empty, map_insert, map_member)
+import Data.List (append, concat_map, filter, foldl, is_nil, map, nth, zip)
+import Data.Foldable (length, elem, all)
+
+effect InvalidCore
+  never reject_core(CoreError) : a
+
+type Scope = Scope {
+  contracts: Option(Contracts),
+  rows: List(Int),
+  locals: Map(Int, CoreType),
+  functions: FunctionIndex
+}
+
+-- A wire row ends in at most one bound variable. Reject incompatible
+-- tails before encoding rather than discarding one of them.
+fn check_row(scope : Scope, row : List(CoreEffect)) : Unit ! {InvalidCore} =
+  match row of
+    [] => ()
+    [OpenTail(id)] if elem(id, scope.rows) => ()
+    NamedEffect(_, args) :: rest =>
+      check_types(scope, args)
+      check_row(scope, rest)
+    _ => reject_core(InvalidRow(row))
+
+fn check_types(scope : Scope, ts : List(CoreType)) : Unit ! {InvalidCore} =
+  match ts of
+    [] => ()
+    t :: rest =>
+      check_type_rows(scope, t)
+      check_types(scope, rest)
+
+fn check_type_rows(scope : Scope, t : CoreType) : Unit ! {InvalidCore} =
+  match t of
+    TFunction(ids, args, result, row) =>
+      let inner = { scope | rows = append(ids, scope.rows) }
+      check_row(inner, row)
+      check_type_rows(inner, result)
+      check_types(inner, args)
+    TTuple(ts) | TData(_, ts) => check_types(scope, ts)
+    TThunk(body) => check_type_rows(scope, body)
+    TRow(row) => check_row(scope, row)
+    TApply(head, ts) =>
+      check_type_rows(scope, head)
+      check_types(scope, ts)
+    _ => ()
+
+fn extend(scope : Scope, x : Local) : Scope ! {InvalidCore} =
+  check_type_rows(scope, x.ty)
+  let key = bound_name(x.binder)
+  match map_lookup(name_id(key), scope.locals) of
+    None => { scope | locals = map_insert(name_id(key), x.ty, scope.locals) }
+    Some(_) => reject_core(ReusedBinder(key))
+
+fn parameters(scope : Scope, xs : List(Local)) : Scope ! {InvalidCore} =
+  match xs of
+    [] => scope
+    x :: rest => parameters(extend(scope, x), rest)
+
+fn expect_type(want : CoreType, got : CoreType) : Unit ! {InvalidCore} =
+  if same_type(want, got) then
+    ()
+  else
+    reject_core(WrongType(want, got))
+
+fn check_variant(scope : Scope, v : Variant, args : List(CoreType)) =
+  if length(v.params) /= length(args) then
+    reject_core(WrongArity)
+  match scope.contracts of
+    None => ()
+    Some(table) =>
+      let Some(d) = map_lookup(v.parent, table.data)
+      else
+        reject_core(InvalidConstructor(v.parent))
+      if v.tag < 0 || v.params /= d.params then
+        reject_core(InvalidConstructor(v.symbol))
+      let Some(expected) = nth(v.tag, d.variants)
+      else
+        reject_core(InvalidConstructor(v.symbol))
+      if (expected.tag /= v.tag
+          || expected.symbol /= v.symbol
+          || expected.parent /= v.parent
+          || expected.params /= v.params
+          || expected.fields /= v.fields
+          || expected.labels /= v.labels) then
+        reject_core(InvalidConstructor(v.symbol))
+
+fn exhaustive(scope : Scope, ty : CoreType, arms : List((Branch, Comp))) =
+  let (seen, fallback) = foldl(note_branch, (map_empty, false), arms)
+  if not(fallback) then
+    match (scope.contracts, ty) of
+      (Some(table), TData(n, _)) =>
+        let Some(d) = map_lookup(n, table.data)
+        else
+          reject_core(InvalidConstructor(n))
+        if (not(all(\(v : Variant) -> map_member(v.tag, seen), d.variants))) then
+          reject_core(InvalidSwitch)
+      (None, TData(_, _)) => ()
+      _ => reject_core(InvalidSwitch)
+
+fn note_branch(acc : (Map(Int, Unit), Bool), arm : (Branch, Comp)) =
+  let (seen, fallback) = acc
+  if fallback then
+    reject_core(InvalidSwitch)
+  match fst(arm) of
+    Unpack(v, _, _) =>
+      if map_member(v.tag, seen) then
+        reject_core(InvalidSwitch)
+      (map_insert(v.tag, (), seen), false)
+    _ => (seen, true)
+
+fn fixed_contract(op : BuiltinOp) =
+  let [a, b] = op.params else false
+  let signed = a == long_type
+  let arithmetic = elem(op.name, ["I64Add", "I64Sub", "I64Mul"])
+  let division =
+    if signed then
+      elem(op.name, ["I64Div", "I64Rem"])
+    else
+      elem(op.name, ["U64Div", "U64Rem"])
+  (arithmetic || division)
+    && (signed || a == word_type)
+    && a == b
+    && a == op.result
+    && op.convention == Call
+    && is_nil(op.types)
+
+fn check_builtin(scope : Scope, op : BuiltinOp) =
+  match scope.contracts of
+    None => ()
+    Some(table) =>
+      match map_lookup(op.name, table.builtins) of
+        None =>
+          if not(fixed_contract(op)) then
+            reject_core(InvalidBuiltin(op.name))
+        Some(declared) =>
+          if op.convention /= declared.convention then
+            reject_core(InvalidBuiltin(op.name))
+          match (declared.types, op.types) of
+            ([], []) =>
+              if op /= declared then
+                reject_core(InvalidBuiltin(op.name))
+            ([TParam(i)], [t]) =>
+              let sub = [(i, t)]
+              if (op.params /= map(\(a) -> replace_types(sub, a), declared.params)
+                  || op.result /= replace_types(sub, declared.result)) then
+                reject_core(InvalidBuiltin(op.name))
+            _ => reject_core(InvalidBuiltin(op.name))
+
+fn value_type(scope : Scope, v : Value) : CoreType ! {InvalidCore} =
+  match v of
+    UnitVal => TUnit
+    IntVal(_) => TInt
+    WordVal(_) => word_type
+    LongVal(_) => long_type
+    AsChar(inner) =>
+      expect_type(TInt, value_type(scope, inner))
+      char_type
+    AsInt(inner) =>
+      expect_type(char_type, value_type(scope, inner))
+      TInt
+    TextVal(_) => TString
+    Product(ts, xs) =>
+      arguments(scope, ts, xs)
+      TTuple(ts)
+    Unboxed(ty, xs) =>
+      let Some(ts) = unboxed_parts(ty) else reject_core(WrongType(ty, ty))
+      arguments(scope, ts, xs)
+      ty
+    BoolVal(_) => TBool
+    Var(key, claimed, types) =>
+      match map_lookup(name_id(key), scope.locals) of
+        None => reject_core(Unbound(key))
+        Some(ty) =>
+          let actual =
+            match ty of
+              -- A generic closure named without type arguments is passed
+              -- on whole, still generic.
+              TThunk(TFunction(_ :: _, _, _, _)) if is_nil(types) => ty
+              TThunk(TFunction(ids, args, result, row)) =>
+                if not(length(ids) == length(types)) then
+                  reject_core(WrongArity)
+                bind_parameters(
+                    ids,
+                    types,
+                    TThunk(TFunction([], args, result, row)),
+                  )
+              _ =>
+                if not(is_nil(types)) then
+                  reject_core(WrongArity)
+                ty
+          expect_type(actual, claimed)
+          actual
+    Thunk(body) => TThunk(fst(check_comp(scope, body)))
+    Packed(variant, types, fields) =>
+      check_variant(scope, variant, types)
+      arguments(scope, field_types(variant, types), fields)
+      TData(variant.parent, types)
+
+fn arguments(
+  scope : Scope,
+  types : List(CoreType),
+  values : List(Value)
+) : Unit ! {InvalidCore} =
+  match (types, values) of
+    ([], []) => ()
+    (ty :: rest, v :: more) =>
+      expect_type(ty, value_type(scope, v))
+      arguments(scope, rest, more)
+    _ => reject_core(WrongArity)
+
+-- Check a subtree once. Its annotation is the type seen by the parent,
+-- including any permitted widening of a lambda's answer.
+
+fn check_comp(
+  scope : Scope,
+  c : Comp
+) : (CoreType, List(CoreEffect)) ! {InvalidCore} =
+  check_type_rows(scope, c.result)
+  let (actual, row) = check_node(scope, c.result, c.node)
+  check_row(scope, row)
+  match c.node of
+    Lam(_, _, _) => expect_answer(TThunk(c.result), TThunk(actual))
+    _ => expect_type(c.result, actual)
+  (c.result, row)
+
+fn check_cleanup(
+  scope : Scope,
+  cleanup : Option(Comp)
+) : List(CoreEffect) ! {InvalidCore} =
+  match cleanup of
+    Some(body) =>
+      let (ty, effects) = check_comp(scope, body)
+      expect_type(TUnit, ty)
+      effects
+    None => []
+
+fn check_node(
+  scope : Scope,
+  expected : CoreType,
+  node : CompNode
+) : (CoreType, List(CoreEffect)) ! {InvalidCore} =
+  match node of
+    Return(v) => (value_type(scope, v), [])
+    Perform(r, vs) =>
+      if not(length(r.types) == length(r.op.variables)) then
+        reject_core(WrongArity)
+      arguments(scope, request_args(r), vs)
+      (request_result(r), merge_rows([request_label(r)], request_rows(r)))
+    Handle(action, binder, ret, cleanup, arms, forwarded, row) =>
+      let (value, performed) = check_comp(scope, action)
+      expect_type(binder.ty, value)
+      let (answer, returned) = check_comp(extend(scope, binder), ret)
+      expect_answer(expected, answer)
+      let clauses = map(\(arm) -> check_clause(scope, expected, row, arm), arms)
+      let cleanup_row = check_cleanup(scope, cleanup)
+      check_boundary(
+          scope,
+          (performed, returned, cleanup_row),
+          zip(arms, clauses),
+          forwarded,
+          row,
+        )
+      (expected, row)
+    Bind(first, x, body) =>
+      let (ty, left) = check_comp(scope, first)
+      expect_type(x.ty, ty)
+      let (result, right) = check_comp(extend(scope, x), body)
+      (result, merge_rows(left, right))
+    Mask(ops, body) =>
+      let (result, row) = check_comp(scope, body)
+      (result, masked_row(ops, row))
+    DeferredFault(_) => (expected, [])
+    Trap(v) =>
+      let t = value_type(scope, v)
+      if not(t == TInt || t == TString) then
+        reject_core(WrongType(TInt, t))
+      (expected, [NamedEffect("Exn", [])])
+    Force(v) =>
+      match value_type(scope, v) of
+        TThunk(result) => (result, [])
+        other => reject_core(ExpectedThunk(other))
+    Lam(ids, xs, body) =>
+      let inner = { scope | rows = append(ids, scope.rows) }
+      let (result, row) = check_comp(parameters(inner, xs), body)
+      (TFunction(ids, map(\(x) -> x.ty, xs), result, row), [])
+    App(callee, args) =>
+      match check_comp(scope, callee) of
+        (TFunction([], params, result, latent), row) =>
+          arguments(scope, params, args)
+          (result, merge_rows(row, latent))
+        (other, _) => reject_core(ExpectedFunction(other))
+    IfThenElse(test, yes, no) => check_conditional(scope, test, yes, no)
+    Direct(name, types, effects, args, row) =>
+      let ty = direct_type(
+          scope,
+          find_function(scope.functions, name),
+          (types, effects),
+          args,
+          row,
+        )
+      (ty, row)
+    Switch(value, arms) => check_switch(scope, value, arms)
+    PrintText(v) =>
+      expect_type(TString, value_type(scope, v))
+      (TUnit, io_row)
+    PrintInt(v) =>
+      expect_type(TInt, value_type(scope, v))
+      (TUnit, io_row)
+    Newline => (TUnit, io_row)
+    BuiltinCall(op, vs) =>
+      check_builtin(scope, op)
+      arguments(scope, op.params, vs)
+      (op.result, builtin_row(op))
+    IntPrim(op, a, b) =>
+      expect_type(TInt, value_type(scope, a))
+      expect_type(TInt, value_type(scope, b))
+      (op_result(op), [])
+    FloatPrim(op, a, b) =>
+      expect_type(TFloat, value_type(scope, a))
+      expect_type(TFloat, value_type(scope, b))
+      if is_comparison(op) then
+        (TBool, [])
+      else
+        (TFloat, [])
+    Negate(v) =>
+      let t = value_type(scope, v)
+      if not(t == TInt || t == TFloat || t == long_type) then
+        reject_core(WrongType(TInt, t))
+      (t, [])
+
+fn check_conditional(
+  scope : Scope,
+  test : Value,
+  yes : Comp,
+  no : Comp
+) : (CoreType, List(CoreEffect)) ! {InvalidCore} =
+  expect_type(TBool, value_type(scope, test))
+  let (result, left) = check_comp(scope, yes)
+  let (other, right) = check_comp(scope, no)
+  expect_type(result, other)
+  (result, merge_rows(left, right))
+
+fn check_switch(
+  scope : Scope,
+  value : Value,
+  arms : List((Branch, Comp))
+) : (CoreType, List(CoreEffect)) ! {InvalidCore} =
+  let ty = value_type(scope, value)
+  let first :: rest = arms else reject_core(WrongArity)
+  exhaustive(scope, ty, arms)
+  let (result, initial) = check_arm(scope, ty, first)
+  let rows =
+    foldl(\(acc, arm) ->
+          let (actual, effects) = check_arm(scope, ty, arm) in
+          let _ = expect_type(result, actual) in
+          merge_rows(acc, effects), initial, rest)
+  (result, rows)
+
+-- A direct call instantiates the callee's declared row and parameters.
+fn direct_type(
+  scope : Scope,
+  target : CoreSignature,
+  chosen : (List(CoreType), List(List(CoreEffect))),
+  args : List(Value),
+  row : List(CoreEffect)
+) : CoreType ! {InvalidCore} =
+  let (types, effects) = chosen
+  if not(length(target.variables) == length(types)) then
+    reject_core(WrongArity)
+  if not(length(target.rows) == length(effects)) then
+    reject_core(WrongArity)
+  let _checked = map(\(r) -> check_row(scope, r), effects)
+  let rows = zip(target.rows, effects)
+  let sub = zip(target.variables, types)
+  let expected = substitute_row(sub, rows, target.row)
+  if not(row == expected) then
+    reject_core(WrongRow(row, expected))
+  arguments(
+      scope,
+      map(\(x) -> specialize_type(sub, rows, x.ty), target.params),
+      args,
+    )
+  specialize_type(sub, rows, target.result)
+
+-- A pure returned closure can inhabit a handler answer with a wider
+-- latent row. Its argument and result types still have to agree.
+fn expect_answer(want : CoreType, got : CoreType) : Unit ! {InvalidCore} =
+  match (want, got) of
+    (TThunk(TFunction([], xs, x, a)), TThunk(TFunction([], ys, y, b))) if xs == ys && x == y && is_nil(residual(b, a)) =>
+      ()
+    _ => expect_type(want, got)
+
+-- A forwarded operation keeps its entire effect visible. Only fully
+-- handled labels can discharge an occurrence from the protected action.
+fn check_boundary(
+  scope : Scope,
+  bodies : (List(CoreEffect), List(CoreEffect), List(CoreEffect)),
+  arms : List((ClauseBody, List(CoreEffect))),
+  forwarded : List(Request),
+  row : List(CoreEffect)
+) : Unit ! {InvalidCore} =
+  let (action, ret, cleanup) = bodies
+  let labels =
+    foldl(\(ls, a) -> merge_rows(ls, [request_label(fst(a).request)]), [], arms)
+  let names = map(\(a) -> fst(a).request.op.name, arms)
+  let _seen =
+    foldl(\(seen, r) -> check_forward(scope, labels, seen, r), names, forwarded)
+  let left = map(request_label, forwarded)
+  let closed = filter(\(l) -> not(elem(l, left)), labels)
+  let rest = residual(action, closed)
+  let outside = merge_rows(rest, ret)
+  let exits = merge_rows(outside, cleanup)
+  let required = foldl(merge_rows, exits, map(snd, arms))
+  if not(is_nil(residual(required, row))) then
+    reject_core(WrongRow(required, row))
+
+fn check_forward(
+  scope,
+  labels : List(CoreEffect),
+  seen : List(String),
+  r : Request
+) =
+  if not(length(r.types) == length(r.op.variables)) then
+    reject_core(WrongArity)
+  if elem(r.op.name, seen) || not(elem(request_label(r), labels)) then
+    reject_core(InvalidForward(r.op.name))
+  check_types(scope, r.types)
+  r.op.name :: seen
+
+fn check_clause(
+  scope : Scope,
+  result : CoreType,
+  row : List(CoreEffect),
+  arm : ClauseBody
+) : List(CoreEffect) ! {InvalidCore} =
+  let r = arm.request
+  let ts = request_args(r)
+  if (not(
+        length(ts) == length(arm.params)
+          && length(r.types) == length(r.op.variables),
+      )) then
+    reject_core(WrongArity)
+  let _args = map(\(p) -> expect_type(fst(p), snd(p).ty), zip(ts, arm.params))
+  expect_type(
+      TThunk(TFunction([], [request_result(r)], result, row)),
+      arm.resume.ty,
+    )
+  let (actual, effects) =
+    check_comp(parameters(scope, Cons(arm.resume, arm.params)), arm.body)
+  expect_answer(result, actual)
+  effects
+
+fn check_arm(
+  scope : Scope,
+  ty : CoreType,
+  arm : (Branch, Comp)
+) : (CoreType, List(CoreEffect)) ! {InvalidCore} =
+  let inner =
+    match fst(arm) of
+      Otherwise => scope
+      Split(xs) =>
+        let found = TTuple(map(\(x : Local) -> x.ty, xs))
+        match unboxed_parts(ty) of
+          Some(ts) => expect_type(TTuple(ts), found)
+          None => expect_type(ty, found)
+        parameters(scope, xs)
+      Whole(x) =>
+        expect_type(ty, x.ty)
+        extend(scope, x)
+      Unpack(variant, args, fields) =>
+        check_variant(scope, variant, args)
+        expect_type(ty, TData(variant.parent, args))
+        let types = field_types(variant, args)
+        if not(length(fields) == length(types)) then
+          reject_core(WrongArity)
+        parameters(scope, concat_map(check_field, zip(types, fields)))
+  check_comp(inner, snd(arm))
+
+fn check_field(pair : (CoreType, Option(Local))) : List(Local) ! {InvalidCore} =
+  match snd(pair) of
+    None => []
+    Some(x) =>
+      expect_type(fst(pair), x.ty)
+      [x]
+
+opaque type FunctionIndex = FunctionIndex(Map(String, CoreSignature))
+
+fn find_function(
+  fs : FunctionIndex,
+  name : String
+) : CoreSignature ! {InvalidCore} =
+  let FunctionIndex(table) = fs
+  match map_lookup(name, table) of
+    None => reject_core(UnknownFunction(name))
+    Some(f) => f
+
+fn add_signatures(
+  fs : List(CoreSignature),
+  table : Map(String, CoreSignature)
+) : Result(FunctionIndex, CoreError) =
+  match fs of
+    [] => Ok(FunctionIndex(table))
+    f :: rest =>
+      if map_member(f.name, table) then
+        Err(DuplicateFunction(f.name))
+      else
+        add_signatures(rest, map_insert(f.name, f, table))
+
+-- | Check duplicate names once, retaining the program list for emission.
+pub fn function_index(fs : List(CoreFn)) : Result(FunctionIndex, CoreError) =
+  fragment_index([], fs)
+
+-- | Include external signatures when checking an open fragment.
+pub fn fragment_index(imports : List(CoreSignature), fs : List(CoreFn)) =
+  add_signatures(append(imports, map(core_signature, fs)), map_empty)
+
+-- | Recheck every nested result annotation, including suspended bodies.
+pub fn verify_function(f : CoreFn) : Result(CoreType, CoreError) = verify_in([f], f)
+
+-- | Check a function body against its parameters and sibling signatures.
+pub fn verify_in(fs : List(CoreFn), f : CoreFn) : Result(CoreType, CoreError) =
+  let index = function_index(fs)?
+  verify_indexed(index, f)
+
+-- | Reuse the module index across all sibling calls.
+pub fn verify_indexed(
+  fs : FunctionIndex,
+  f : CoreFn
+) : Result(CoreType, CoreError) =
+  verify_against(None, fs, f)
+
+-- | Check a linked definition against its module's declarations.
+pub fn verify_against(
+  table : Option(Contracts),
+  fs : FunctionIndex,
+  f : CoreFn
+) : Result(CoreType, CoreError) =
+  let scope = Scope {
+    contracts = table,
+    rows = f.rows,
+    locals = map_empty,
+    functions = fs
+  }
+  handle check_comp(parameters(scope, f.params), f.body) with
+    never reject_core(problem) => Err(problem)
+    return checked =>
+      let (ty, performed) = checked
+      if is_nil(residual(performed, f.row)) then
+        Ok(ty)
+      else
+        Err(WrongRow(performed, f.row))

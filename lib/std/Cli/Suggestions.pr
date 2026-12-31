@@ -1,0 +1,85 @@
+import Data.List (map, filter, foldl, range, last)
+import Data.Maybe (..)
+import Data.Result (..)
+import Data.String (starts_with, str_slice)
+
+-- A suggestion is offered when a third of the typed word, rounded up, covers the
+-- edits that separate it from a known name.
+let near_divisor : Int = 3
+
+-- | `a`, `a or b`, `a, b or c`: the last two joined by "or", the rest by commas.
+pub fn alternatives(xs) =
+  match xs of
+    [] => ""
+    [x] => x
+    [x, y] => concat_all([x, " or ", y])
+    x :: rest => concat_all([x, ", ", alternatives(rest)])
+
+-- Suggestions -----------------------------------------------------------------
+
+-- One row of the edit-distance table from the row above it. `diag` and `left`
+-- are the cells up-left and left of the one being filled.
+fn distance_row(ca, bs, diag, left, above) =
+  match (bs, above) of
+    (cb :: more, up :: rest) =>
+      let step =
+        if cb == ca then
+          0
+        else
+          1
+      let cell = min(min(up + 1, left + 1), diag + step)
+      Cons(cell, distance_row(ca, more, up, cell, rest))
+    _ => Nil
+
+fn next_row(a, bs, above, i) =
+  match above of
+    [] => Nil
+    diag :: rest =>
+      Cons(i + 1, distance_row(byte_at(a, i), bs, diag, i + 1, rest))
+
+-- Byte edit distance: insertions, deletions and substitutions turning `a` into
+-- `b`. Names on a command line are short, so the quadratic table is small.
+fn edit_distance(a, b) =
+  let bs = map(\(j) -> byte_at(b, j), range(0, byte_len(b)))
+  let top = range(0, byte_len(b) + 1)
+  let bottom =
+    foldl(\(row, i) -> next_row(a, bs, row, i), top, range(0, byte_len(a)))
+  match last(bottom) of
+    Some(d) => d
+    None => 0
+
+-- | The known names a typed word plausibly meant, in declaration order: those it
+-- abbreviates and those a few edits away. A single letter suggests nothing.
+pub fn near(word, names) =
+  let budget = (byte_len(word) + near_divisor - 1) / near_divisor
+  filter(\(n) -> is_near(word, budget, n), names)
+
+-- A prefix always qualifies. Otherwise each edit changes length by at most one.
+fn is_near(word, budget, name) =
+  byte_len(word) > 1
+    && (starts_with(word, name)
+      || abs(byte_len(word) - byte_len(name)) <= budget
+        && edit_distance(word, name) <= budget)
+
+-- | Remove leading flag sigils before comparing spellings.
+pub fn strip_dashes(tok) =
+  if starts_with("-", tok) then
+    strip_dashes(str_slice(tok, 1, byte_len(tok)))
+  else
+    tok
+
+fn quoted(s) = concat_all(["'", s, "'"])
+
+-- | Format suggested alternatives for an invalid option or command.
+pub fn tip_lines(hints) =
+  match hints of
+    [] => Nil
+    _ :: _ =>
+      [
+          "",
+          concat_all([
+              "  tip: did you mean ",
+              alternatives(map(quoted, hints)),
+              "?",
+            ]),
+        ]

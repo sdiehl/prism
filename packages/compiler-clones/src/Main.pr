@@ -1,4 +1,4 @@
-import Candidates (sites, rank_findings, Site)
+import Candidates (sites, rank_findings, Site, Finding)
 import Report (render)
 import Data.List (filter, append, map)
 import Data.String (ends_with)
@@ -13,6 +13,8 @@ let invalid_input = 2
 let minimum_nodes = 12
 
 let report_limit = 30
+
+let kinds = ["exact", "alpha", "near"]
 
 fn fail_scan(msg : String) =
   eprintln(msg)
@@ -37,7 +39,7 @@ fn collect_files(
     p :: rest =>
       collect_files(rest, minimum, append(scan_file(p, minimum), acc))
 
-fn scan(file, minimum, limit) =
+fn scan(file, minimum, limit, wanted : List(String)) =
   let root =
     match path(file) of
       Err(_) => fail_scan("bad path")
@@ -58,7 +60,7 @@ fn scan(file, minimum, limit) =
   let xs = collect_files(paths, minimum, [])
   eprintln("{length(paths)} files, {length(xs)} candidates")
   let findings = rank_findings(xs, limit)
-  display(findings)
+  display(filter(\(f : Finding) -> elem(f.kind, wanted), findings))
 
 fn display(xs) =
   match xs of
@@ -69,9 +71,14 @@ fn display(xs) =
 
 fn main() =
   match args() of
-    [file] => scan(file, minimum_nodes, report_limit)
-    [file, n, k] =>
+    [file] => scan(file, minimum_nodes, report_limit, kinds)
+    file :: n :: k :: rest =>
       match (parse_int(n), parse_int(k)) of
-        (Some(m), Some(limit)) if m > 0 && limit > 0 => scan(file, m, limit)
+        (Some(m), Some(limit)) if m > 0 && limit > 0 =>
+          match rest of
+            [] => scan(file, m, limit, kinds)
+            [kind] if elem(kind, kinds) => scan(file, m, limit, [kind])
+            _ => fail_scan("expected one kind: exact, alpha or near")
         _ => fail_scan("expected positive minimum size and report limit")
-    _ => fail_scan("usage: compiler-clones FILE_OR_DIR [MIN_NODES LIMIT]")
+    _ =>
+      fail_scan("usage: compiler-clones FILE_OR_DIR [MIN_NODES LIMIT [KIND]]")

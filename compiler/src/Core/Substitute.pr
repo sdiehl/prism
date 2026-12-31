@@ -1,0 +1,165 @@
+-- | Instantiate Core types and rows, including the parameters of nested closures.
+import Core (..)
+import Data.List (append, concat_map, map, zip, zip_with)
+import Data.Foldable (length)
+
+-- | Substitute type arguments while leaving row parameters open.
+pub fn replace_types(env : List((Int, CoreType)), t : CoreType) : CoreType =
+  specialize_type(env, [], t)
+
+-- | Instantiate type and effect parameters together.
+pub fn specialize_type(
+  env : List((Int, CoreType)),
+  rows : List((Int, List(CoreEffect))),
+  t : CoreType
+) : CoreType =
+  match t of
+    TTuple(xs) => TTuple(map(\(x) -> specialize_type(env, rows, x), xs))
+    TParam(n) => replacement(n, env)
+    TData(name, args) =>
+      TData(name, map(\(arg) -> specialize_type(env, rows, arg), args))
+    TThunk(result) => TThunk(specialize_type(env, rows, result))
+    TFunction(ids, args, result, row) =>
+      TFunction(
+          ids,
+          map(\(arg) -> specialize_type(env, rows, arg), args),
+          specialize_type(env, rows, result),
+          substitute_row(env, rows, row),
+        )
+    TRow(row) => TRow(substitute_row(env, rows, row))
+    TApply(head, args) =>
+      apply_type(
+          specialize_type(env, rows, head),
+          map(\(arg) -> specialize_type(env, rows, arg), args),
+        )
+    _ => t
+
+-- | Apply a type constructor to further arguments. A constructor that is
+-- known takes them directly, and a variable waits for its instantiation.
+pub fn apply_type(head : CoreType, args : List(CoreType)) : CoreType =
+  match (head, args) of
+    (_, []) => head
+    (TData(name, held), _) => TData(name, append(held, args))
+    (TApply(inner, held), _) => TApply(inner, append(held, args))
+    _ => TApply(head, args)
+
+-- | The row variables a type mentions, in the order it mentions them.
+pub fn open_tails(t : CoreType) : List(Int) =
+  match t of
+    TTuple(ts) | TData(_, ts) => concat_map(open_tails, ts)
+    TThunk(body) => open_tails(body)
+    TFunction(_, args, result, row) =>
+      append(concat_map(open_tails, append(args, [result])), row_tails(row))
+    TRow(row) => row_tails(row)
+    TApply(head, args) => concat_map(open_tails, Cons(head, args))
+    _ => []
+
+-- | The type variables a type mentions, in the order it mentions them.
+pub fn type_parameters(t : CoreType) : List(Int) =
+  match t of
+    TParam(id) => [id]
+    TTuple(ts) | TData(_, ts) => concat_map(type_parameters, ts)
+    TThunk(body) => type_parameters(body)
+    TFunction(_, args, result, row) =>
+      append(
+          concat_map(type_parameters, append(args, [result])),
+          concat_map(
+              \(l) -> match l of { NamedEffect(_, ts) => concat_map(type_parameters, ts), _ => [] },
+              row,
+            ),
+        )
+    TApply(head, args) => concat_map(type_parameters, Cons(head, args))
+    _ => []
+
+fn row_tails(row : List(CoreEffect)) : List(Int) =
+  concat_map(
+      \(l) -> match l of { OpenTail(id) => [id], NamedEffect(_, ts) => concat_map(open_tails, ts) },
+      row,
+    )
+
+fn replacement(
+  n : Int,
+  env : List((Int, CoreType))
+) : CoreType @ bounded_stack =
+  match env of
+    [] => TParam(n)
+    (k, ty) :: rest =>
+      if k == n then
+        ty
+      else
+        replacement(n, rest)
+
+-- | Bind declared parameters to the arguments of a use. A row argument
+-- binds the row parameter in its position.
+pub fn bind_parameters(params : List(Int), args : List(CoreType), t : CoreType) =
+  let env = zip(params, args)
+  specialize_type(env, concat_map(row_argument, env), t)
+
+-- | Instantiate constructor fields in their storage order.
+pub fn field_types(v : Variant, args : List(CoreType)) : List(CoreType) =
+  map(\(field) -> bind_parameters(v.params, args, field), v.fields)
+
+fn row_value(id : Int, rows : List((Int, List(CoreEffect)))) =
+  match rows of
+    [] => [OpenTail(id)]
+    (k, r) :: rest =>
+      if k == id then
+        r
+      else
+        row_value(id, rest)
+
+fn substituted_label(
+  sub : List((Int, CoreType)),
+  rows : List((Int, List(CoreEffect))),
+  l : CoreEffect
+) : List(CoreEffect) =
+  match l of
+    NamedEffect(n, ts) =>
+      [NamedEffect(n, map(\(t) -> specialize_type(sub, rows, t), ts))]
+    OpenTail(id) => row_value(id, rows)
+
+-- | Apply row arguments to an effect signature.
+pub fn substitute_row(
+  sub : List((Int, CoreType)),
+  rows : List((Int, List(CoreEffect))),
+  row : List(CoreEffect)
+) : List(CoreEffect) =
+  ordered_row(concat_map(\(l) -> substituted_label(sub, rows, l), row))
+
+-- | Parameter types at the request site.
+pub fn request_args(r : Request) =
+  map(\(t) -> bind_parameters(r.op.variables, r.types, t), r.op.inputs)
+
+-- | The type returned to the caller of an operation.
+pub fn request_result(r : Request) =
+  bind_parameters(r.op.variables, r.types, r.op.answer)
+
+-- | Whether two types agree up to the names their closures quantify.
+pub fn same_type(want : CoreType, got : CoreType) : Bool =
+  want == got || respelled_like(want, got) == got
+
+-- Spell the variables a closure type binds the way a type of the same
+-- shape spells them.
+fn respelled_like(want : CoreType, got : CoreType) : CoreType =
+  match (want, got) of
+    (TThunk(a), TThunk(b)) => TThunk(respelled_like(a, b))
+    (TFunction(ids, _, _, _), TFunction(others, ys, y, _)) if length(ids) == length(others) =>
+      let open = specialize_type(
+          zip(ids, map(TParam, others)),
+          zip(ids, map(\(o) -> [OpenTail(o)], others)),
+          want,
+        )
+      match open of
+        TFunction(_, xs, x, row) if length(xs) == length(ys) =>
+          TFunction(
+              others,
+              zip_with(respelled_like, xs, ys),
+              respelled_like(x, y),
+              row,
+            )
+        _ => want
+    (TTuple(xs), TTuple(ys)) if length(xs) == length(ys) =>
+      TTuple(zip_with(respelled_like, xs, ys))
+    (TData(n, xs), TData(m, ys)) if n == m && length(xs) == length(ys) =>
+      TData(n, zip_with(respelled_like, xs, ys))
+    _ => want

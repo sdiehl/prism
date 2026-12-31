@@ -1,0 +1,289 @@
+-- | Validate JSON shapes, schema tags and byte spans with precise error paths.
+import Json (Json, JObj, JArr, JStr, JInt, JBool, decode, json_error_message)
+import Syntax.Source (SourceFile, Span, span_valid)
+import Syntax.Codec.Error (CodecError, Decode, fail_decode)
+
+-- | Assoc lookup over a JSON object's parse-order fields.
+pub fn jget(fields : List((String, Json)), key : String) : Option(Json) =
+  match fields of
+    [] => None
+    (k, v) :: rest =>
+      if k == key then
+        Some(v)
+      else
+        jget(rest, key)
+
+fn need(
+  fields : List((String, Json)),
+  key : String,
+  path : String
+) : Result(Json, CodecError) =
+  match jget(fields, key) of
+    Some(v) => Ok(v)
+    None => Err(CodecError { path = path, reason = "missing field `{key}`" })
+
+fn as_obj(
+  j : Json,
+  path : String
+) : Result(List((String, Json)), CodecError) @ bounded_stack =
+  match j of
+    JObj(fields) => Ok(fields)
+    _ => Err(CodecError { path = path, reason = "expected an object" })
+
+fn as_arr(
+  j : Json,
+  path : String
+) : Result(List(Json), CodecError) @ bounded_stack =
+  match j of
+    JArr(items) => Ok(items)
+    _ => Err(CodecError { path = path, reason = "expected an array" })
+
+fn as_str(
+  j : Json,
+  path : String
+) : Result(String, CodecError) @ bounded_stack =
+  match j of
+    JStr(s) => Ok(s)
+    _ => Err(CodecError { path = path, reason = "expected a string" })
+
+fn as_int(j : Json, path : String) : Result(Int, CodecError) @ bounded_stack =
+  match j of
+    JInt(n) => Ok(n)
+    _ => Err(CodecError { path = path, reason = "expected an integer" })
+
+fn as_bool(j : Json, path : String) : Result(Bool, CodecError) @ bounded_stack =
+  match j of
+    JBool(b) => Ok(b)
+    _ => Err(CodecError { path = path, reason = "expected a boolean" })
+
+-- | Boolean flag field: absent or false is false.
+pub fn flagf(fields : List((String, Json)), key : String) : Bool =
+  match jget(fields, key) of
+    Some(JBool(b)) => b
+    _ => false
+
+-- | Bail out of the current decode by lifting a `Result`'s `Err`, returning the
+-- `Ok` value directly. The bridge from the `Result`-returning primitives to the
+-- effectful style.
+pub fn ok_or_bail(r : Result(a, CodecError)) : a @ bounded_stack ! {Decode} =
+  match r of
+    Ok(value) => value
+    Err(err) => fail_decode(err)
+
+-- The effectful field/shape accessors: each lifts its `Result`-returning
+-- primitive through `ok_or_bail`, so a decoder body never matches on failure.
+-- | Read an object at the given path.
+pub fn obj_at(j : Json, path : String) : List((String, Json)) ! {Decode} =
+  ok_or_bail(as_obj(j, path))
+
+-- | Read an array at the given path.
+pub fn arr_at(j : Json, path : String) : List(Json) ! {Decode} =
+  ok_or_bail(as_arr(j, path))
+
+-- | Read a required string field.
+pub fn str_at(
+  fields : List((String, Json)),
+  key : String,
+  path : String
+) : String ! {Decode} =
+  str_of(need_at(fields, key, path), "{path}.{key}")
+
+-- | Read a required integer field.
+pub fn int_at(
+  fields : List((String, Json)),
+  key : String,
+  path : String
+) : Int ! {Decode} =
+  int_of(need_at(fields, key, path), "{path}.{key}")
+
+-- | Find a required field or report its enclosing path.
+pub fn need_at(
+  fields : List((String, Json)),
+  key : String,
+  path : String
+) : Json ! {Decode} =
+  ok_or_bail(need(fields, key, path))
+
+-- | Read a required span field.
+pub fn span_at(fields : List((String, Json)), path : String) : Span ! {Decode} =
+  span_value(need_at(fields, "span", path), "{path}.span")
+
+-- | Check the schema before decoding the payload.
+pub fn schema_at(fields : List((String, Json)), want : String) : String ! {Decode} =
+  let schema = str_at(fields, "schema", "$")
+  if schema == want then
+    schema
+  else
+    fail_decode(
+        CodecError {
+          path = "$.schema",
+          reason = "unsupported schema `{schema}`"
+        },
+      )
+
+-- | Read the embedded source and its digest.
+pub fn source_at(fields : List((String, Json))) : SourceFile ! {Decode} =
+  source_of(need_at(fields, "source", "$"), "$.source")
+
+-- The effectful leaf decoders, each lifting a `Result`-returning primitive
+-- through `ok_or_bail` so a decoder body reads as straight-line code.
+-- | Read a string at the given path.
+pub fn str_of(j : Json, path : String) : String ! {Decode} =
+  ok_or_bail(as_str(j, path))
+
+-- | Read an integer at the given path.
+pub fn int_of(j : Json, path : String) : Int ! {Decode} =
+  ok_or_bail(as_int(j, path))
+
+-- | Read a boolean at the given path.
+pub fn bool_of(j : Json, path : String) : Bool ! {Decode} =
+  ok_or_bail(as_bool(j, path))
+
+-- | A `[lo, hi]` span array, checked well formed.
+pub fn span_value(j : Json, path : String) : Span ! {Decode} =
+  match j of
+    JArr([jlo, jhi]) =>
+      let s =
+        Span { lo = int_of(jlo, "{path}[0]"), hi = int_of(jhi, "{path}[1]") }
+      if span_valid(s) then
+        s
+      else
+        fail_decode(
+            CodecError { path = path, reason = "inverted or negative span" },
+          )
+    _ =>
+      fail_decode(
+          CodecError {
+            path = path,
+            reason = "expected a two-element span array"
+          },
+        )
+
+fn source_of(j : Json, path : String) : SourceFile ! {Decode} =
+  let fields = obj_at(j, path)
+  SourceFile {
+    digest = str_at(fields, "digest", path),
+    text = str_at(fields, "text", path)
+  }
+
+-- | Read an array of strings.
+pub fn strs_of(j : Json, path : String) : List(String) ! {Decode} =
+  each_of(arr_at(j, path), path, str_of)
+
+-- Map an effectful decoder over a JSON array, tagging each element's path with
+-- its index. The effectful counterpart of the old `decode_each`.
+fn each_of(
+  items : List(Json),
+  path : String,
+  f : (Json, String) -> a ! {Decode}
+) : List(a) ! {Decode} =
+  each_of_go(items, path, 0, f)
+
+fn each_of_go(
+  items : List(Json),
+  path : String,
+  i : Int,
+  f : (Json, String) -> a ! {Decode}
+) : List(a) ! {Decode} =
+  match items of
+    [] => []
+    x :: rest =>
+      let v = f(x, "{path}[{i}]")
+      Cons(v, each_of_go(rest, path, i + 1, f))
+
+-- | The same traversal for an array whose path is already precise: every element
+-- carries the path unchanged rather than an indexed one.
+--
+-- Both traversals are spelled out rather than routed through `map`. A shared
+-- combinator's function slot carries a single calling convention for the whole
+-- program, so a performing decoder handed to `map` settles that slot for every
+-- pure caller of `map` as well.
+pub fn each_at(
+  items : List(Json),
+  path : String,
+  f : (Json, String) -> a ! {Decode}
+) : List(a) ! {Decode} =
+  match items of
+    [] => []
+    x :: rest => Cons(f(x, path), each_at(rest, path, f))
+
+-- | Required field, then decode with the effectful `f`. Mirrors `req`.
+pub fn req_at(
+  fields : List((String, Json)),
+  key : String,
+  path : String,
+  f : (Json, String) -> a ! {Decode}
+) : a ! {Decode} =
+  f(need_at(fields, key, path), "{path}.{key}")
+
+-- | Optional field: `None` when absent, else decoded with `f`. Mirrors `opt`.
+pub fn opt_at(
+  fields : List((String, Json)),
+  key : String,
+  path : String,
+  f : (Json, String) -> a ! {Decode}
+) : Option(a) ! {Decode} =
+  match jget(fields, key) of
+    None => None
+    Some(v) => Some(f(v, "{path}.{key}"))
+
+-- List field: absent decodes to the empty list. Mirrors `listf`.
+-- | Decode a list field, defaulting to empty when omitted.
+pub fn list_at(
+  fields : List((String, Json)),
+  key : String,
+  path : String,
+  f : (Json, String) -> a ! {Decode}
+) : List(a) ! {Decode} =
+  match jget(fields, key) of
+    None => []
+    Some(v) => each_of(arr_at(v, "{path}.{key}"), "{path}.{key}", f)
+
+-- Required array field, then decode each element. Mirrors `token_stream`.
+-- | Decode a required array with indexed error paths.
+pub fn req_arr(
+  fields : List((String, Json)),
+  key : String,
+  path : String,
+  f : (Json, String) -> a ! {Decode}
+) : List(a) ! {Decode} =
+  each_of(arr_at(need_at(fields, key, path), "{path}.{key}"), "{path}.{key}", f)
+
+-- String-list field: absent decodes to the empty list. Mirrors `strsf`.
+-- | Read a string list, defaulting to empty when omitted.
+pub fn strs_at(
+  fields : List((String, Json)),
+  key : String,
+  path : String
+) : List(String) ! {Decode} =
+  match jget(fields, key) of
+    None => []
+    Some(v) => strs_of(v, "{path}.{key}")
+
+-- | Every span ends within the embedded source text: a span reaching past it
+-- indexes bytes the document does not carry, so the whole document is refused
+-- rather than decoded into offsets a consumer cannot slice. `path` names the
+-- stream or section the offending span came from.
+pub fn check_span_ends(
+  spans : List(Span),
+  len : Int,
+  path : String
+) : Unit ! {Decode} =
+  match spans of
+    [] => ()
+    s :: rest =>
+      if s.hi <= len then
+        check_span_ends(rest, len, path)
+      else
+        fail_decode(
+            CodecError {
+              path = path,
+              reason = "span [{s.lo}, {s.hi}) past source length {len}"
+            },
+          )
+
+-- | Attach the root path to a JSON syntax error.
+pub fn decode_or_codec_error(text : String) : Result(Json, CodecError) =
+  match decode(text) of
+    Ok(j) => Ok(j)
+    Err(e) => Err(CodecError { path = "$", reason = json_error_message(e) })

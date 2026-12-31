@@ -7,7 +7,7 @@ import Data.Name (Binder, fresh_binder, render_binder)
 import Data.String (str_join)
 import Data.List (..)
 import Data.Map (map_empty, map_from_list, map_lookup, map_insert)
-import Data.Maybe (is_none, is_some, unwrap_or)
+import Data.Maybe (is_some, unwrap_or)
 import Data.Set (set_from_list, set_member)
 import Data.Foldable (elem, length, all, any)
 import Syntax.Ast (..)
@@ -417,11 +417,28 @@ fn add_tier(
   index : Map(String, Option(String)),
   tier : List((String, String))
 ) : Map(String, Option(String)) =
-  foldl(
-      add_opened,
-      index,
-      filter(\(p) -> is_none(map_lookup(fst(p), index)), tier),
-    )
+  merge_tier(index, index, tier)
+
+-- Only earlier tiers hide a name. Keep their index fixed while collecting
+-- conflicts in this tier, without building a filtered list of imports.
+fn merge_tier(
+  borrow earlier : Map(String, Option(String)),
+  index : Map(String, Option(String)),
+  tier : List((String, String))
+) : Map(String, Option(String)) =
+  match tier of
+    [] => index
+    entry :: rest =>
+      let hidden =
+        match earlier of
+          Tip => false
+          _ => is_some(map_lookup(fst(entry), earlier))
+      let next =
+        if hidden then
+          index
+        else
+          add_opened(index, entry)
+      merge_tier(earlier, next, rest)
 
 type Environment = Environment { locals: Scope(Local), globals: Names }
 
@@ -585,6 +602,8 @@ fn qualifiers(
 fn resolve_expr(e : Sp(Expr), s : Environment) : Sp(Expr) ! {Fresh, Refusal} =
   let node =
     match e.node of
+      EDefinitionScope(body) =>
+        resolve_expr(body, { s | locals = scope_empty }).node
       EVar(n) => EVar(reference_at(n, s, Some(e.span)))
       ELet(n, x, y) | EVarDecl(n, x, y) =>
         let rhs = resolve_expr(x, s)

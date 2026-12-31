@@ -1,0 +1,190 @@
+-- | Function modifiers and allocation budgets.
+
+import Data.List (..)
+import Syntax.Source (..)
+import Syntax.Token (..)
+import Syntax.Cursor (..)
+import Syntax.Ast (..)
+import Syntax.Parse.Support (..)
+import Data.String (..)
+
+-- The longest declaration-modifier phrase before `fn`: `test assume total`.
+fn fn_mod_max_words() : Int @ {bounded_stack, noalloc} = 3
+
+-- | Read modifiers before the function keyword.
+pub fn parse_fn_mods(c : Cursor) : Parsed((Bool, Option(String), Option(String), Bool)) =
+  let (words, c1, remaining) = take_fn_mod_words(c, fn_mod_max_words(), Nil)
+  if fn_mod_follow(c1) then
+    match classify_fn_mod_words(words) of
+      None =>
+        let written = str_join(" ", words)
+        PFault(
+            refuse(
+                cursor_since(c, c1),
+                concat(
+                    "`",
+                    concat(
+                        written,
+                        "` is not a declaration modifier; expected `test`, `total`, or `assume total` before `fn`",
+                      ),
+                  ),
+              ),
+          )
+      Some((is_test, totality)) => parse_reserved_fn_mods(c1, is_test, totality)
+  else
+    -- DeclMods reduces, and runs its deliberate validation, only when its
+    -- lookahead is a reserved modifier or `fn`. A fourth identifier or a
+    -- layout boundary is instead a generic miss at that lookahead.
+    PStuck(
+        note_fn_mod_follow(
+            c1,
+            remaining > 0,
+            remaining == fn_mod_max_words() - 1,
+          ),
+      )
+
+-- lint: allow(L0105)
+fn take_fn_mod_words(
+  c : Cursor,
+  remaining : Int,
+  rev : List(String)
+) : (List(String), Cursor, Int) =
+  if remaining > 0 && at_kind(c, TIdent) then
+    take_fn_mod_words(cursor_advance(c), remaining - 1, Cons(peek_word(c), rev))
+  else
+    (reverse(rev), c, remaining)
+
+fn fn_mod_follow(c : Cursor) : Bool =
+  at_fixed(c, "replayable")
+    || at_fixed(c, "fip")
+    || at_fixed(c, "fbip")
+    || at_fixed(c, "fn")
+
+fn note_fn_mod_follow(
+  c : Cursor,
+  allow_ident : Bool,
+  allow_deprecation_string : Bool
+) : Cursor =
+  let c1 =
+    if allow_ident then
+      cursor_note(c, TIdent)
+    else
+      c
+  let c2 =
+    if allow_deprecation_string then
+      cursor_note(c1, TStr)
+    else
+      c1
+  let c3 = cursor_note(c2, TFixed("replayable"))
+  let c4 = cursor_note(c3, TFixed("fip"))
+  let c5 = cursor_note(c4, TFixed("fbip"))
+  cursor_note(c5, TFixed("fn"))
+
+fn classify_fn_mod_words(words : List(String)) : Option((Bool, Option(String))) @ bounded_stack =
+  match words of
+    [] => Some((false, None))
+    [a] =>
+      if a == "test" then
+        Some((true, None))
+      elif a == "total" then
+        Some((false, Some("prove")))
+      else
+        None
+    [a, b] =>
+      if a == "test" && b == "total" then
+        Some((true, Some("prove")))
+      elif a == "assume" && b == "total" then
+        Some((false, Some("assume")))
+      else
+        None
+    [a, b, c] =>
+      if a == "test" && b == "assume" && c == "total" then
+        Some((true, Some("assume")))
+      else
+        None
+    _ => None
+
+fn parse_reserved_fn_mods(
+  c : Cursor,
+  is_test : Bool,
+  totality : Option(String)
+) : Parsed((Bool, Option(String), Option(String), Bool)) =
+  if at_fixed(c, "replayable") then
+    let c1 = cursor_advance(c)
+    if at_fixed(c1, "fip") || at_fixed(c1, "fbip") then
+      parse_fip_then_fn(c1, is_test, totality, true)
+    elif at_fixed(c1, "fn") then
+      PTook((is_test, totality, None, true), c1)
+    else
+      let c2 = cursor_note(c1, TFixed("fip"))
+      let c3 = cursor_note(c2, TFixed("fbip"))
+      PStuck(cursor_note(c3, TFixed("fn")))
+  elif at_fixed(c, "fip") || at_fixed(c, "fbip") then
+    parse_fip_then_fn(c, is_test, totality, false)
+  else
+    PTook((is_test, totality, None, false), c)
+
+fn parse_fip_then_fn(
+  c : Cursor,
+  is_test : Bool,
+  totality : Option(String),
+  is_replayable : Bool
+) : Parsed((Bool, Option(String), Option(String), Bool)) =
+  let p1 = parse_fip_word(c)
+  let PTook(word, c1) = p1 else parsed_refused(p1)
+  if at_fixed(c1, "fn") then
+    PTook((is_test, totality, Some(word), is_replayable), c1)
+  elif c1.pos == cursor_advance(c).pos then
+    PStuck(cursor_note(cursor_note(c1, TFixed("(")), TFixed("fn")))
+  else
+    PStuck(cursor_note(c1, TFixed("fn")))
+
+-- A `fip` or `fbip` keyword with its optional allocation budget, in the
+-- spelling the certificate renders: bare at zero, `fip(n)` otherwise.
+fn parse_fip_word(c : Cursor) : Parsed(String) =
+  let word =
+    if at_fixed(c, "fip") then
+      "fip"
+    else
+      "fbip"
+  let c1 = cursor_advance(c)
+  if not(at_fixed(c1, "(")) then
+    PTook(word, c1)
+  else
+    let p2 = take_word(cursor_advance(c1), TInt)
+    let PTook(raw, c2) = p2 else parsed_refused(p2)
+    let p3 = take_fixed(c2, ")")
+    let PTook(_, c3) = p3 else parsed_refused(p3)
+    fip_budget(word, raw, cursor_since(c1, c3), c3)
+
+-- The largest allocation budget a certificate records (an unsigned 32-bit count).
+let max_fip_budget : Int = 4294967295
+
+-- Validate a parsed budget literal and render the keyword it spells.
+fn fip_budget(
+  word : String,
+  raw : String,
+  span : Span,
+  c : Cursor
+) : Parsed(String) =
+  if ends_with("i64", raw) || ends_with("u64", raw) then
+    PFault(
+        refuse(
+            span,
+            "an allocation budget is a plain integer; drop the width suffix",
+          ),
+      )
+  else
+    let digits = surface_int(raw)
+    match parse_int(digits) of
+      Some(n) =>
+        if n > max_fip_budget then
+          budget_out_of_range(span, digits)
+        elif n == 0 then
+          PTook(word, c)
+        else
+          PTook("{word}({digits})", c)
+      None => budget_out_of_range(span, digits)
+
+fn budget_out_of_range(span : Span, digits : String) : Parsed(String) =
+  PFault(refuse(span, "allocation budget `{digits}` is out of range"))

@@ -1,0 +1,27 @@
+
+-- Execute the self-application in the kernel. None means malformed or out of fuel.
+def run (root home : V) : Nat → V → V → V → Option V
+  | 0, _, _, _ => none
+  | fuel+1, s, d, p (n k) (p a b) => do
+    let go := run root home fuel s d
+    match k with
+    | 0 => pure a
+    | 1 => pure s
+    | 2 => pure d
+    | 3 => go a
+    | 4 | 11 => pure (p (← go a) (← go b))
+    | 5 | 12 => match ← go a with | p l _ => pure l | _ => none
+    | 6 | 13 => match ← go a with | p _ r => pure r | _ => none
+    | 7 | 14 => pure (same (← go a) (← go b))
+    | 8 | 15 =>
+      match ← go a, b with
+      | n v, p yes no => go (if v = 0 then no else yes)
+      | _, _ => none
+    | 9 => run root home fuel (← go a) (← go b) root
+    | 10 => run root home fuel home (← go a) root
+    | _ => none
+  | _, _, _, _ => none
+
+theorem third : run mixer mixer 4096 mixer (p mixer dyn) mixer = some generator := by
+  decide +kernel
+#print axioms third

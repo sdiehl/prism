@@ -236,26 +236,5 @@ def unifyRow (r s : Row) : TcM Subst := do
     | some _ => pure σ
     | none => throw (.rowMismatch r s)
 
-def inferExpr (_Γ : TermEnv) (_e : Expr) : TcM (Ty × Row) :=
-  throw (.unsupported "expression inference")
-
-/-- Abstract model of Rust `tc::check`. A real proof would replace this with an
-extracted/verified model of `src/tc`, or avoid trusting it by checking emitted
-certificates instead. -/
-def rustTypecheck (_p : RustProgram) : TcM RustChecked :=
-  throw (.unsupported "Rust typechecker model")
-
-structure RustTcCert where
-  scheme : String
-  payload : String
-  deriving Repr
-
-inductive CheckedProgram where
-  | checked : CheckedProgram
-
-def checkRustTcCert (_cert : RustTcCert) : TcM CheckedProgram :=
-  throw (.unsupported "Rust typechecker certificate validation")
-
 end Tc
-
 end Prism

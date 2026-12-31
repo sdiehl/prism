@@ -1,0 +1,39 @@
+-- Exercise the semantic actions of the generated Prism grammar.
+import Data.List (map)
+import Refract.Prism.Parser (parse_program, parse_type)
+import Refract.Prism.Lexer (tokenize)
+import Syntax.Codec.Encode (enc_item)
+import Syntax.Codec (canonical_json)
+import Syntax.Layout (layout)
+import Syntax.Parse (parse_source)
+import Syntax.Token (Token)
+import Test (expect_equal)
+
+fn item_bytes(item) = canonical_json(enc_item(item))
+
+fn located(t : Token) = (t.span.lo, t, t.span.hi)
+
+fn agrees(text : String) =
+  match layout(text) of
+    Err(_) => false
+    Ok(tokens) =>
+      match (parse_source(text), parse_program(map(located, tokens))) of
+        (Ok(expected), Ok(actual)) =>
+          map(item_bytes, expected) == map(item_bytes, actual)
+        _ => false
+
+test fn path_actions_match_the_cursor_parser() =
+  expect_equal(true, agrees("pub fn focus() = #path user.address"))
+  expect_equal(true, agrees("fn update(x) = x.count += 1"))
+
+fn accepts_type(text : String) =
+  match tokenize(text) of
+    Err(_) => false
+    Ok(tokens) =>
+      match parse_type(tokens) of
+        Ok(_) => true
+        Err(_) => false
+
+test fn usage_rows_reject_repeated_facts() =
+  expect_equal(true, accepts_type("Int @ unique"))
+  expect_equal(false, accepts_type("Int @ \{unique, unique\}"))

@@ -1,0 +1,25 @@
+import Tree (..)
+import Data.String (split)
+
+pub fn serialize(v : V) : String =
+  match v of
+    N(n) => show(n)
+    P(a, b) => "{serialize(a)} {serialize(b)} ."
+
+fn parse(tokens : List(String), stack : List(V), fuel : Int) : V =
+  if fuel == 0 then
+    panic("tree too large")
+  else
+    match tokens of
+      [] =>
+        let [term] = stack else panic("bad tree")
+        term
+      s :: more =>
+        if s == "." then
+          let b :: a :: rest = stack else panic("missing operands")
+          parse(more, P(a, b) :: rest, fuel - 1)
+        else
+          let Some(n) = parse_int(s) else panic("bad integer")
+          parse(more, N(n) :: stack, fuel - 1)
+
+pub fn read_tree(s) = parse(split(32, s), [], 8192)

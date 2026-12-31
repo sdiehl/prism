@@ -1,6 +1,8 @@
 -- | Specialize non-suspending callbacks at a known argument position. Keep the original
 -- callee for all other sites. Follow only proven dictionary edges into workers.
 import Core (..)
+import Core.Substitute (open_tails, type_parameters)
+import Core.Verify (FunctionIndex, function_index, verify_indexed)
 import Control.Fresh (Fresh)
 import Control.State (State, get, put, run_state)
 import Data.Foldable (elem, all, any, length)
@@ -12,6 +14,7 @@ import Lower.Analysis (Analysis, from_facts, direct, non_suspending)
 import Optimize (describe, definition_index)
 import Optimize.Facts (Instance, inspect, uses)
 import Optimize.Specialize (Definition, closed)
+import Optimize.Order (comparison, normalized)
 import Optimize.Join (lift_joins)
 import Optimize.ListFusion (fuse_lists)
 import Optimize.Substitute (scope, Simplify)
@@ -37,9 +40,14 @@ fn order_type(order) =
     TextOrder => TString
     NamedOrder(_, _, t) => t
 
-type Ordering = Ordering { name: String, key_slot: Int, omit_next: Bool }
+type Ordering = Ordering {
+  name: String,
+  key_slot: Option(Int),
+  omit_next: Bool
+}
 
 type Copies = Copies {
+  comparisons: Map(String, String),
   orders: Map(String, List((Comparator, Option(Ordering)))),
   private_workers: Map(String, (CoreFn, CoreFn)),
   budget: Int,
@@ -84,7 +92,7 @@ let body_limit = 128
 
 -- Large programs can exhaust the one-site budget before their hot walks
 -- are visited. Reserve at most one extra node per sixteen input nodes
--- for workers that remove a callback from an actual recursive edge.
+-- for recursive workers and the wrappers that forward to them.
 let loop_divisor = 16
 
 fn loop_allowance(ds : List(Definition)) =
@@ -233,6 +241,7 @@ fn attempt(
                 private_workers = if candidate.single
                   then map_insert(name, (w, cb), copies.private_workers)
                   else copies.private_workers,
+                comparisons = copies.comparisons,
                 orders = copies.orders,
                 order_budget = copies.order_budget,
                 budget = if reserve then copies.budget else copies.budget - cost,
@@ -406,6 +415,17 @@ fn comparator(p : Plan, lam : Comp) =
 
 fn without_slot(i, xs) = append(take(i, xs), drop(i + 1, xs))
 
+-- Earlier specialization may already have fixed the key type.
+fn without_key(slot, xs) =
+  match slot of
+    None => xs
+    Some(i) => without_slot(i, xs)
+
+fn matches_key(slot, ts, order) =
+  match slot of
+    None => true
+    Some(i) => nth(i, ts) == Some(order_type(order))
+
 -- Preserve the step convention when a recursive edge has work left to do.
 fn pending_call(name : String, c : Comp) =
   match c.node of
@@ -443,14 +463,14 @@ fn ordered_call(
 ) : Comp ! {Fresh, State(Copies), WorkerNames} =
   let Direct(name, ts, [], _ :: rest, row) = c.node else c
   match ordering(p, name, order) of
-    Some(w) if nth(w.key_slot, ts) == Some(order_type(order)) =>
+    Some(w) if matches_key(w.key_slot, ts, order) =>
       let actuals =
         if w.omit_next then
           drop(1, rest)
         else
           rest
       { c
-      | node = Direct(w.name, without_slot(w.key_slot, ts), [], actuals, row)
+      | node = Direct(w.name, without_key(w.key_slot, ts), [], actuals, row)
       }
     _ => c
 
@@ -472,19 +492,24 @@ fn forward_order(
 fn order_worker(
   p : Plan,
   d : Definition,
-  slot : Int,
-  id : Int,
+  slot : Option(Int),
+  key : CoreType,
   order : Comparator
 ) : Option(Ordering) ! {Fresh, State(Copies), WorkerNames} =
   let f = d.fn_body
   let env = scope(Simplify, d, map_empty, [])
-  let inner = { env | types = [(id, order_type(order))] }
+  let inner =
+    match key of
+      TParam(id) => { env | types = [(id, order_type(order))] }
+      _ => env
   let copy = rewrite_fn(inner, f)
   let formal :: rest = copy.params else None
   let name = unused(p)
-  let vars = without_slot(slot, f.variables)
-  let types =
-    map(\(v) -> if v == id then order_type(order) else TParam(v), f.variables)
+  let vars = without_key(slot, f.variables)
+  let types = map(
+      \(v) -> if TParam(v) == key then order_type(order) else TParam(v),
+      f.variables,
+    )
   let site =
     Site {
       edge = Some(
@@ -527,6 +552,12 @@ fn order_worker(
     put({ copies | added = (w, d.span) :: copies.added, stepped = stepped })
     Some(Ordering { name = name, key_slot = slot, omit_next = omit })
 
+fn charge_order(copies : Copies, cost) =
+  if cost <= copies.order_budget then
+    { copies | order_budget = copies.order_budget - cost }
+  else
+    { copies | loop_budget = copies.loop_budget - cost }
+
 fn discover_order(
   p : Plan,
   name : String,
@@ -536,31 +567,29 @@ fn discover_order(
   let Some(d) = map_lookup(name, p.index) else None
   let f = d.fn_body
   let formal :: _ = f.params else None
-  let TThunk(TFunction([], [TParam(id), TParam(other)], TInt, [])) = formal.ty
-  else
-    None
-  -- Forwarding wrappers cannot drain the reserve for recursive comparisons.
-  let reserve = d.facts.cost > copies.order_budget
-  if (id /= other
+  let TThunk(TFunction([], [key, other], TInt, [])) = formal.ty else None
+  -- A wrapper may be the only way to reach a recursive comparison.
+  -- Charge before descending. order_worker requires a recursive edge or
+  -- a call to a specialized worker, and ordering rolls back a failed chain.
+  if (key /= other
       || not(is_nil(f.rows))
       || d.facts.quantified
       || d.facts.cost > body_limit
-      || reserve
-        && (d.facts.cost > copies.loop_budget
-          || not(any(\(i : Instance) -> i.target == name, d.facts.calls)))
+      || d.facts.cost > copies.order_budget && d.facts.cost > copies.loop_budget
       || is_nil(d.facts.calls)
       || uses(d.facts, bound_name(formal.binder)) == 0) then
     None
   else
-    let slot = length(take_while(\(v) -> v /= id, f.variables))
-    if slot == length(f.variables) then
+    let slot =
+      match key of
+        TParam(id) => Some(length(take_while(\(v) -> v /= id, f.variables)))
+        _ => None
+    if (slot == Some(length(f.variables))
+        || slot == None && key /= order_type(order)) then
       None
     else
-      if reserve then
-        put({ copies | loop_budget = copies.loop_budget - d.facts.cost })
-      else
-        put({ copies | order_budget = copies.order_budget - d.facts.cost })
-      order_worker(p, d, slot, id, order)
+      put(charge_order(copies, d.facts.cost))
+      order_worker(p, d, slot, key, order)
 
 fn cached_order(order, entries : List((Comparator, Option(Ordering)))) =
   match entries of
@@ -663,6 +692,55 @@ fn next_operand(p, visible, binding : (Local, Comp, Int), b : Comp, owner) =
   let Some(out) = site(p, visible, binding, first, owner) else None
   Some({ b | node = Bind(out, y, rest) })
 
+fn lift_order(
+  p : Plan,
+  span : Span,
+  name,
+  f : CoreFn,
+  c : Comp
+) : Comp ! {Fresh, State(Copies), WorkerNames} =
+  let [a, _] = f.params else c
+  let Some(key) = normalized(f, span) else c
+  let saved = get()
+  match map_lookup(key, saved.comparisons) of
+    Some(target) => ordered_call(p, NamedOrder(target, [], a.ty), c)
+    None =>
+      let d = describe((f, span))
+      let cost = d.facts.cost
+      let reserve = cost > saved.order_budget
+      if (cost > body_limit
+          || reserve && cost > saved.loop_budget
+          || not(eligible(p, f))) then
+        c
+      else
+        let copy = rewrite_fn(scope(Simplify, d, map_empty, []), f)
+        let cb = { copy | name = unused(p) }
+        let charged = charge_order(saved, cost)
+        let cache = map_insert(key, cb.name, saved.comparisons)
+        put(
+            { charged | added = (cb, span) :: saved.added, comparisons = cache },
+          )
+        let out = ordered_call(p, NamedOrder(cb.name, [], a.ty), c)
+        match out.node of
+          Direct(target, _, _, _, _) if target /= name => out
+          _ =>
+            put(saved)
+            c
+
+-- A comparison can have been simplified past the eta form. Keep its
+-- verified implementation and share it across payloads and call sites.
+fn specialize_order(
+  p : Plan,
+  span : Span,
+  c : Comp
+) : Comp ! {Fresh, State(Copies), WorkerNames} =
+  let Direct(name, _, [], Thunk(lam) :: _, _) = c.node else c
+  match comparator(p, lam) of
+    Some(order) => ordered_call(p, order, c)
+    None =>
+      let Some(f) = comparison(p.index, p.functions, lam) else c
+      lift_order(p, span, name, f, c)
+
 fn visit(
   p : Plan,
   d : Definition,
@@ -703,10 +781,12 @@ fn visit(
               ),
           )
       }
-    Direct(_, _, [], Thunk(lam) :: _, _) =>
-      let Some(order) = comparator(p, lam) else c
-      ordered_call(p, order, c)
-    _ => c
+    _ =>
+      -- Closed orders can be specialized even below delayed computations.
+      -- Never move a captured callback across the lambda boundary.
+      match nested_comps(c) of
+        [] => c
+        _ => transform_m(\(node) -> specialize_order(p, d.span, node), c)
 
 fn specialize_definition(plan, d : Definition) =
   let f = d.fn_body
@@ -744,6 +824,7 @@ pub fn callbacks_with(
       let start =
         Copies {
           private_workers = map_empty,
+          comparisons = map_empty,
           orders = map_empty,
           added = [],
           stepped = [],

@@ -20,6 +20,13 @@ def compare(path):
     result = run(structured.BINARY, "check-json", "--lib", structured.RUST / "lib", path)
     result.check_returncode()
     errors = json.loads(result.stdout)
+    entry = str(path.relative_to(structured.RUST)) if path.is_relative_to(structured.RUST) else None
+    if entry in rejection.UNHANDLED:
+        effect, lo, hi = rejection.UNHANDLED[entry]
+        if (expected != "accepted" or len(errors) != 1
+                or errors[0]["message"] != f"unhandled effect {effect} in main"):
+            raise ValueError(f"{entry}: unexpected diagnostic change: {expected}, {errors}")
+        expected = f"E5004 at bytes {lo}..{hi}"
     if expected == "accepted" and not errors:
         return expected
     actual, kind = "-", "missing"
@@ -33,7 +40,7 @@ def compare(path):
         if span:
             actual += f" at bytes {span['start']}..{span['end']}"
         if actual == expected and span and span["file"] == str(path):
-            return "match"
+            return "unhandled" if entry in rejection.UNHANDLED else "match"
         kind = "span" if actual.split()[0] == expected.split()[0] else "code"
     return (kind, str(path.relative_to(structured.RUST.parent)), expected, actual)
 
@@ -53,7 +60,9 @@ def audit():
                 result = result[0]
             counts[result] += 1
     print(json.dumps(counts, sort_keys=True))
-    unexpected = counts.keys() - {"match", "accepted", "code_only"}
+    unexpected = counts.keys() - {"match", "accepted", "code_only", "unhandled"}
+    if counts["unhandled"] != len(rejection.UNHANDLED):
+        raise SystemExit("incomplete unhandled effect audit")
     if not counts["match"] or counts["code_only"] > 1 or unexpected:
         raise SystemExit(1)
 

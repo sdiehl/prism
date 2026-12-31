@@ -4,7 +4,10 @@ effect Tick
 effect Tock
   tock() : Int
 
-fn run_two(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! { | e} =
+fn run_two(
+  a : () -> Int ! {Tick | e},
+  b : () -> Int ! {Tock | e}
+) : Int ! { | e} =
   let x =
     handle a() with
       tick() resume k => k(1) + k(2)

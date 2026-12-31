@@ -1,3 +1,6 @@
+import Lowered.Document (decode_document)
+import Json (Json, JArr, JInt, JStr, JObj, decode, encode)
+import Data.String (str_repeat)
 import Runtime.Layout (runtime_layout)
 import Lowered (..)
 import Lowered.Verify (verify)
@@ -108,3 +111,41 @@ test fn runtime_contracts() =
   expect_equal(Err("invalid primitive RefSet/1"), check(Primitive("RefSet", [
       word,
     ])))
+
+let packet_depth = 1024
+
+fn nested_packet(text) =
+  concat(
+      str_repeat("[", packet_depth),
+      concat(text, str_repeat("]", packet_depth)),
+    )
+
+fn inner_packet(j : Json, n : Int) : String =
+  if n == 0 then
+    encode(j)
+  else
+    match j of
+      JArr([x]) => inner_packet(x, n - 1)
+      _ => "lost container"
+
+test fn deep_worker_packet() =
+  let leaf = encode(JObj([
+      ("a", JArr([])),
+      ("b", JStr("é\\\"[]\}")),
+      ("c", JArr([JInt(7)])),
+    ]))
+  let text = nested_packet(leaf)
+  expect_equal(true, match decode(text) of { Err(_) => true, Ok(_) => false })
+  let actual =
+    match decode_document(text) of
+      Err(msg) => msg
+      Ok(j) => inner_packet(j, packet_depth)
+  expect_equal(leaf, actual)
+
+test fn malformed_worker_packet() =
+  let rejected =
+    \(s) -> match decode_document(s) of { Err(_) => true, Ok(_) => false }
+  expect_equal(true, rejected(nested_packet("[],[\}")))
+  expect_equal(true, rejected(nested_packet("[] []")))
+  expect_equal(true, rejected(nested_packet("1,")))
+  expect_equal(true, rejected(concat(nested_packet("1"), "[]")))

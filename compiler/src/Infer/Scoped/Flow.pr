@@ -1,0 +1,834 @@
+-- | Trace one scoped value through an expression and close the summaries
+-- of every helper it enters. The caller decides which exits violate a contract.
+
+import Control.Writer (Writer, run_writer, tell)
+import Data.Map (
+  map_empty, map_lookup, map_insert, map_member, map_delete, map_to_list,
+  map_values
+)
+import Data.Foldable (length, any, all, elem)
+import Frontend.Desugar (leave_operation, raised_error)
+import Data.List (map, concat_map, filter, zip, foldl, is_nil, nth, range)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Syntax.Walk (expr_children)
+
+let noescape_fact : String = "noescape"
+
+-- | Name of the built-in list constructor.
+pub let list_type_name : String = "List"
+
+-- | What is known of a type without its declaration.
+pub type Shape
+  = ShapeScalar
+  | ShapeList
+  | ShapeTuple
+  | ShapeOther
+  | ShapeAny
+  deriving (Eq)
+
+-- | How a value relates to the scoped token: unrelated, plain data read out of
+-- its contents, the token itself, a checked callable that carries it, data or
+-- a closure holding it, or something the analysis cannot place.
+pub type Reach
+  = ReachNone
+  | ReachPlain
+  | ReachAlias
+  | ReachCallable
+  | ReachInside
+  | ReachUnknown
+  deriving (Eq)
+
+-- What a walk reports besides its result: the token was retained somewhere
+-- it cannot be followed, a `return` left with a value, or a helper was
+-- entered at an input.
+type Note = Kept(Escape) | Left(Reach, Span) | Asked(String, Int, Reach)
+
+-- | How the token gets out, and the expression that lets it.
+pub type Escape = Escape { how: String, at: Span } deriving (Eq)
+
+-- | What is known of a helper entered at one parameter with one relation.
+pub type Entry = Entry {
+  name: String,
+  index: Int,
+  input: Reach,
+  result: Reach,
+  kept: Option(Escape)
+} deriving (Eq)
+
+-- | The domains of a function type that promise not to keep their argument,
+-- and how many arguments complete a call.
+pub type Lend = Lend { domains: List(Int), arity: Int }
+
+-- | Bindings visible at one point in the expression walk.
+pub type Frame = Frame {
+  values: Map(String, Reach),
+  helpers: Map(String, (String, Int)),
+  lends: Map(String, Lend)
+}
+
+-- | `slots` lists the types declared for each constructor field. `synonyms`
+-- names the types whose shape a declaration hides. `shape` is what the
+-- token's type is known to be, and `call` its arity and result when it is a
+-- function.
+pub type World = World {
+  fns: Map(String, Decl),
+  ctors: List(String),
+  slots: Map(String, List(Ty)),
+  synonyms: List(String),
+  shape: Shape,
+  call: Option((Int, Ty)),
+  known: Map(String, Entry)
+}
+
+-- | A scoped value under audit: where it starts, the facts known of it, the
+-- expression it must not outlive and the written result type.
+pub type Subject = Subject { root: Frame, ty: Ty, body: Sp(Expr), ret: Option(Ty) }
+
+-- | How the token leaves a body: with its result, by an escape on the way, and
+-- the `return` that hands it out.
+pub type Outcome = Outcome {
+  result: Reach,
+  kept: Option(Escape),
+  site: Option(Span)
+}
+
+-- | A value with no scoped callback domains.
+pub let no_lend : Lend = Lend { domains = [], arity = 0 }
+
+-- A call being walked: its head, the helper the head names and the number
+-- of arguments written.
+type Site = Site { head: Sp(Expr), target: Option((String, Int)), count: Int }
+
+fn reach_live(r : Reach) : Bool = not(r == ReachNone)
+
+-- | Whether the result may still contain the scoped value.
+pub fn reach_holds(r : Reach) : Bool = reach_live(r) && not(r == ReachPlain)
+
+fn reach_join(a : Reach, b : Reach) : Reach =
+  if a == ReachNone then
+    b
+  elif b == ReachNone || a == b || b == ReachPlain then
+    a
+  elif a == ReachPlain then
+    b
+  else
+    ReachUnknown
+
+fn reach_tag(r : Reach) : String =
+  match r of
+    ReachNone => "none"
+    ReachPlain => "plain"
+    ReachAlias => "alias"
+    ReachCallable => "callable"
+    ReachInside => "inside"
+    ReachUnknown => "unknown"
+
+fn entry_key(name : String, index : Int, input : Reach) : String =
+  "{name}/{index}/{reach_tag(input)}"
+
+fn scoped_domain(pair : (Int, Ty)) : List(Int) =
+  match snd(pair) of
+    TyUsage(_, facts) =>
+      if elem(noescape_fact, facts) then
+        [fst(pair)]
+      else
+        []
+    _ => []
+
+fn scoped_domains(p : Param) : List(Int) =
+  match p.ty of
+    Some(TyFun(doms, _, _)) =>
+      concat_map(scoped_domain, zip(range(0, length(doms)), doms))
+    _ => []
+
+-- | Types received at each scoped callback position.
+pub fn scoped_types(p : Param) : List((Int, Ty)) =
+  match p.ty of
+    Some(TyFun(doms, _, _)) =>
+      filter(
+          \(pair) -> elem(fst(pair), scoped_domains(p)),
+          zip(range(0, length(doms)), doms),
+        )
+    _ => []
+
+-- | Whether the parameter takes a scoped argument.
+pub fn scoped_param(p : Param) : Bool = not(is_nil(scoped_domains(p)))
+
+-- | Callback arity and the domains that must stay local.
+pub fn lend_of(p : Param) : Lend =
+  match p.ty of
+    Some(TyFun(doms, _, _)) =>
+      Lend { domains = scoped_domains(p), arity = length(doms) }
+    _ => no_lend
+
+-- The shape of a type, or `ShapeAny` for a type variable or a synonym.
+fn shape_of(world : World, ty : Ty) : Shape =
+  match ty of
+    TyInt | TyI64 | TyU64 | TyBool | TyUnit | TyFloat | TyChar | TyStr =>
+      ShapeScalar
+    TyTuple(_) => ShapeTuple
+    TyFun(_, _, _) => ShapeOther
+    TyCon(name, _) if elem(name, world.synonyms) => ShapeAny
+    TyCon(name, _) if name == list_type_name => ShapeList
+    TyCon(_, _) => ShapeOther
+    TyUsage(body, _) => shape_of(world, body)
+    _ => ShapeAny
+
+fn call_of(ty : Ty) : Option((Int, Ty)) =
+  match ty of
+    TyFun(domains, _, ret) => Some((length(domains), ret))
+    TyUsage(body, _) => call_of(body)
+    _ => None
+
+-- Whether a type is built from scalars, tuples and lists alone and none of
+-- its parts has the shape of the token.
+fn plain(world : World, ty : Ty) : Bool =
+  let shape = shape_of(world, ty)
+  if world.shape == ShapeAny || shape == world.shape then
+    false
+  else
+    match (shape, ty) of
+      (_, TyUsage(body, _)) => plain(world, body)
+      (ShapeScalar, _) => true
+      (ShapeTuple, TyTuple(parts)) => all(\(part) -> plain(world, part), parts)
+      (ShapeList, TyCon(_, items)) => all(\(item) -> plain(world, item), items)
+      _ => false
+
+-- A value written at a plain type cannot be a token that is not one.
+fn at_type(world : World, ty : Ty, r : Reach) : Reach =
+  if reach_holds(r) && plain(world, ty) then
+    ReachPlain
+  else
+    r
+
+fn at_result(world : World, ty : Option(Ty), r : Reach) : Reach =
+  match ty of
+    Some(t) => at_type(world, t, r)
+    None => r
+
+-- | Parameters of a known helper.
+pub fn params_of(world : World, name : String) : List(Param) =
+  match map_lookup(name, world.fns) of
+    Some(decl) => decl.params
+    None => []
+
+-- | The names a pattern binds, in source order. An or-pattern lists the
+-- names of every alternative.
+pub fn bound_patterns(p : Sp(Pat)) : List(String) =
+  match p.node of
+    PVar(name) => [name]
+    PCtor(_, parts) => concat_map(bound_patterns, parts)
+    PTuple(parts) => concat_map(bound_patterns, parts)
+    PRecord(_, fields, _) =>
+      concat_map(\(f : PatField) -> bound_patterns(f.pat), fields)
+    POr(parts) => concat_map(bound_patterns, parts)
+    _ => []
+
+fn named(name : String, names : List(String)) : Bool =
+  any(\(n) -> n == name, names)
+
+fn free_token_arm(token : String, arm : Arm) : Bool =
+  if named(token, bound_patterns(arm.pat)) then
+    false
+  else
+    match arm.guard of
+      Some(guard) => free_token(token, guard) || free_token(token, arm.body)
+      None => free_token(token, arm.body)
+
+-- | Whether the token occurs outside every lambda parameter, `let` and match
+-- pattern that rebinds its name.
+pub fn free_token(token : String, e : Sp(Expr)) : Bool =
+  match e.node of
+    EVar(name) => name == token
+    ELam(params, _) =>
+      not(any(\(p : Param) -> p.name == token, params))
+        && any(\(c) -> free_token(token, c), expr_children(e))
+    ELet(name, value, body) | EVarDecl(name, value, body) =>
+      free_token(token, value) || not(name == token) && free_token(token, body)
+    EMatch(scrutinee, arms) =>
+      free_token(token, scrutinee)
+        || any(\(arm) -> free_token_arm(token, arm), arms)
+    _ => any(\(c) -> free_token(token, c), expr_children(e))
+
+-- | Start a walk without any bindings.
+pub let empty_frame : Frame =
+  Frame { values = map_empty, helpers = map_empty, lends = map_empty }
+
+fn reach_of(frame : Frame, name : String) : Reach =
+  match map_lookup(name, frame.values) of
+    Some(r) => r
+    None => ReachNone
+
+-- | Bind the name and shadow any helper of the same name.
+pub fn frame_bind(frame : Frame, name : String, r : Reach) : Frame =
+  Frame {
+    values = map_insert(name, r, frame.values),
+    helpers = map_delete(name, frame.helpers),
+    lends = map_delete(name, frame.lends)
+  }
+
+fn frame_binds(frame : Frame, names : List(String), r : Reach) : Frame =
+  foldl(\(acc, name) -> frame_bind(acc, name, r), frame, names)
+
+-- What a part of a matched value is, given the whole.
+fn part_of(world : World, slot : String, whole : Reach) : Reach =
+  if not(reach_holds(whole)) then
+    whole
+  else
+    match map_lookup(slot, world.slots) of
+      Some(tys) if all(\(ty) -> plain(world, ty), tys) => ReachPlain
+      _ => ReachUnknown
+
+fn bind_parts(
+  world : World,
+  frame : Frame,
+  whole : Reach,
+  slot : String,
+  parts : List(Sp(Pat))
+) : Frame =
+  foldl(
+      \(acc, pair) -> bind_pattern(world, acc, part_of(world, "{slot}/{fst(pair)}", whole), snd(pair)),
+      frame,
+      zip(range(0, length(parts)), parts),
+    )
+
+fn bind_pattern(
+  world : World,
+  frame : Frame,
+  input : Reach,
+  p : Sp(Pat)
+) : Frame =
+  match p.node of
+    PVar(name) => frame_bind(frame, name, input)
+    PCtor(name, parts) => bind_parts(world, frame, input, name, parts)
+    PTuple(parts) => bind_parts(world, frame, input, "", parts)
+    PRecord(name, fields, _) =>
+      foldl(
+          \(acc, f : PatField) -> bind_pattern(world, acc, part_of(world, "{name}.{f.name}", input), f.pat),
+          frame,
+          fields,
+        )
+    POr(parts) =>
+      foldl(\(acc, part) -> bind_pattern(world, acc, input, part), frame, parts)
+    _ => frame
+
+-- | Record the relation of a parameter to the scoped value.
+pub fn bind_param(world : World, frame : Frame, p : Param, input : Reach) : Frame =
+  let inner = frame_bind(frame, p.name, input)
+  let lending = { inner | lends = map_insert(p.name, lend_of(p), inner.lends) }
+  match p.pat of
+    Some(pat) => bind_pattern(world, lending, input, pat)
+    None => lending
+
+fn held_free(pair : (String, Reach), e : Sp(Expr)) : Bool =
+  reach_holds(snd(pair)) && free_token(fst(pair), e)
+
+-- Whether an expression closes over a value still tied to the token.
+fn frame_captures(frame : Frame, e : Sp(Expr)) : Bool =
+  any(\(pair) -> held_free(pair, e), map_to_list(frame.values))
+
+fn helper_applied(
+  world : World,
+  found : Option((String, Int)),
+  count : Int
+) : Option((String, Int)) =
+  match found of
+    Some((name, offset)) =>
+      if offset + count >= length(params_of(world, name)) then
+        None
+      else
+        Some((name, offset + count))
+    None => None
+
+-- The helper of this file an expression names once the applications around
+-- its head are counted, when arguments are still owed.
+fn helper_of(
+  world : World,
+  frame : Frame,
+  e : Sp(Expr)
+) : Option((String, Int)) =
+  match e.node of
+    EVar(name) =>
+      if map_member(name, frame.values) then
+        map_lookup(name, frame.helpers)
+      elif map_member(name, world.fns) then
+        Some((name, 0))
+      else
+        None
+    ECall(head, args) =>
+      helper_applied(world, helper_of(world, frame, head), length(args))
+    EAnn(inner, _) => helper_of(world, frame, inner)
+    EInst(inner, _) => helper_of(world, frame, inner)
+    _ => None
+
+fn let_frame(
+  world : World,
+  frame : Frame,
+  name : String,
+  value : Sp(Expr),
+  result : Reach
+) : Frame =
+  let inner = frame_bind(frame, name, result)
+  if reach_live(result) then
+    inner
+  else
+    match helper_of(world, frame, value) of
+      Some(target) =>
+        { inner | helpers = map_insert(name, target, inner.helpers) }
+      None => inner
+
+fn flow_all(
+  world : World,
+  frame : Frame,
+  es : List(Sp(Expr))
+) : List(Reach) ! {Writer(Note)} =
+  map(\(e) -> flow(world, frame, e), es)
+
+fn flow_arm(
+  world : World,
+  frame : Frame,
+  input : Reach,
+  arm : Arm
+) : Reach ! {Writer(Note)} =
+  let inner = bind_pattern(world, frame, input, arm.pat)
+  let _guard =
+    match arm.guard of
+      Some(guard) => flow(world, inner, guard)
+      None => ReachNone
+  flow(world, inner, arm.body)
+
+fn keep(how : String, at : Span) : Unit ! {Writer(Note)} =
+  tell(Kept(Escape { how = how, at = at }))
+
+-- Walk a value that is put where the walk cannot follow it.
+fn flow_stored(
+  world : World,
+  frame : Frame,
+  how : String,
+  value : Sp(Expr)
+) : Reach ! {Writer(Note)} =
+  let stored = flow(world, frame, value)
+  if reach_holds(stored) then
+    keep(how, value.span)
+    ReachNone
+  else
+    stored
+
+-- A clause that resumes on its own hands its value to the resumption, which
+-- nothing follows.
+fn flow_resumed(
+  world : World,
+  frame : Frame,
+  body : Sp(Expr)
+) : Reach ! {Writer(Note)} =
+  flow_stored(world, frame, "it is handed to a resumption", body)
+
+fn resumption(saved : Bool) : Reach =
+  if saved then
+    ReachCallable
+  else
+    ReachNone
+
+fn flow_clause(
+  world : World,
+  frame : Frame,
+  input : (Reach, Bool),
+  arm : HandlerArm
+) : Reach ! {Writer(Note)} =
+  match arm of
+    HReturn(x, body) => flow(world, frame_bind(frame, x, fst(input)), body)
+    HOp(_, params, k, body) =>
+      let inner = frame_binds(frame, params, ReachNone)
+      flow(world, frame_bind(inner, k, resumption(snd(input))), body)
+    HOnce(_, params, body) =>
+      flow_resumed(world, frame_binds(frame, params, ReachNone), body)
+    HVal(_, body) => flow_resumed(world, frame, body)
+    HNever(_, params, body) =>
+      flow(world, frame_binds(frame, params, ReachNone), body)
+    HFinally(body) =>
+      let _cleanup = flow(world, frame, body)
+      ReachNone
+
+fn resumable(arm : HandlerArm) : Bool @ noalloc =
+  match arm of
+    HReturn(_, _) => false
+    HFinally(_) => false
+    _ => true
+
+-- The handled computation may answer with a scalar while its suspended
+-- rest still needs the token, so each resumption is a callable carrying it.
+fn flow_handle(
+  world : World,
+  frame : Frame,
+  body : Sp(Expr),
+  arms : List(HandlerArm)
+) : Reach ! {Writer(Note)} =
+  let input = flow(world, frame, body)
+  let saved = any(resumable, arms) && frame_captures(frame, body)
+  foldl(
+      \(acc, arm) -> reach_join(acc, flow_clause(world, frame, (input, saved), arm)),
+      ReachNone,
+      arms,
+    )
+
+-- Calling the token uses it. The result is unrelated when its type has no
+-- room for a function.
+fn flow_applied(
+  world : World,
+  function : Reach,
+  count : Int,
+  at : Span
+) : Reach ! {Writer(Note)} =
+  if not(reach_holds(function)) then
+    function
+  elif function == ReachCallable then
+    ReachNone
+  elif function == ReachAlias then
+    match world.call of
+      Some((arity, ret)) if count == arity && plain(world, ret) => ReachNone
+      _ => ReachUnknown
+  else
+    keep("a function that holds it is called and cannot be followed", at)
+    ReachUnknown
+
+fn builds(world : World, frame : Frame, head : Sp(Expr)) : Bool =
+  match head.node of
+    EVar(name) =>
+      not(map_member(name, frame.values)) && named(name, world.ctors)
+    _ => false
+
+fn entry_at(world : World, name : String, index : Int, input : Reach) : Entry =
+  match map_lookup(entry_key(name, index, input), world.known) of
+    Some(entry) => entry
+    None =>
+      Entry {
+        name = name,
+        index = index,
+        input = input,
+        result = ReachNone,
+        kept = None
+      }
+
+-- A lambda at a scoped domain is checked for its own token where it is
+-- written. What it captures from outside still travels with the callable.
+fn flow_callback(
+  world : World,
+  frame : Frame,
+  param : Param,
+  arg : Sp(Expr),
+  input : Reach
+) : (Reach, Reach) ! {Writer(Note)} =
+  match arg.node of
+    ELam(params, body) if scoped_param(param) =>
+      let names = map(\(p : Param) -> p.name, params)
+      (flow(world, frame_binds(frame, names, ReachNone), body), ReachCallable)
+    _ => (ReachNone, input)
+
+fn flow_entered(
+  world : World,
+  frame : Frame,
+  place : (String, Int),
+  arg : Sp(Expr),
+  input : Reach
+) : Reach ! {Writer(Note)} =
+  let (name, position) = place
+  match nth(position, params_of(world, name)) of
+    None =>
+      keep("it is passed to `{name}`, which takes no such argument", arg.span)
+      ReachUnknown
+    Some(param) =>
+      let (through, sent) = flow_callback(world, frame, param, arg, input)
+      let entry = entry_at(world, name, position, sent)
+      tell(Asked(name, position, sent))
+      match entry.kept of
+        Some(inner) =>
+          keep("it is passed to `{name}`, where {inner.how}", arg.span)
+        None => ()
+      -- A helper that only computes plain data has finished with the token.
+      if entry.result == ReachPlain then
+        through
+      else
+        reach_join(through, entry.result)
+
+fn callee_text(head : Sp(Expr)) : String =
+  match head.node of
+    EVar(name) => "`{name}`, which cannot be followed"
+    EAnn(inner, _) | EInst(inner, _) => callee_text(inner)
+    _ => "a function that cannot be followed"
+
+-- A complete call of a parameter whose domain makes the same promise.
+fn lent(frame : Frame, site : Site, index : Int) : Bool =
+  match site.head.node of
+    EVar(name) =>
+      match map_lookup(name, frame.lends) of
+        Some(lend) => elem(index, lend.domains) && site.count >= lend.arity
+        None => false
+    _ => false
+
+fn flow_arg(
+  world : World,
+  frame : Frame,
+  site : Site,
+  returned : Reach,
+  pair : (Int, Sp(Expr))
+) : Reach ! {Writer(Note)} =
+  let (i, arg) = pair
+  let input = flow(world, frame, arg)
+  let built = builds(world, frame, site.head)
+  if not(reach_holds(input)) then
+    -- A function given plain data has finished with the token.
+    if built then
+      reach_join(returned, input)
+    else
+      returned
+  elif lent(frame, site, i) then
+    returned
+  elif built then
+    reach_join(returned, ReachInside)
+  else
+    match site.target of
+      None =>
+        keep("it is passed to {callee_text(site.head)}", arg.span)
+        ReachUnknown
+      Some((name, offset)) =>
+        if offset + site.count < length(params_of(world, name)) then
+          reach_join(returned, ReachInside)
+        else
+          let place = (name, offset + i)
+          reach_join(returned, flow_entered(world, frame, place, arg, input))
+
+fn flow_call(
+  world : World,
+  frame : Frame,
+  head : Sp(Expr),
+  args : List(Sp(Expr))
+) : Reach ! {Writer(Note)} =
+  let start =
+    flow_applied(world, flow(world, frame, head), length(args), head.span)
+  let site = Site {
+    head = head,
+    target = helper_of(world, frame, head),
+    count = length(args)
+  }
+  foldl(
+      \(acc, pair) -> flow_arg(world, frame, site, acc, pair),
+      start,
+      zip(range(0, length(args)), args),
+    )
+
+-- A `return` and a `throw` arrive as calls of the operations they perform.
+fn flow_wired(
+  world : World,
+  frame : Frame,
+  name : String,
+  head : Sp(Expr),
+  args : List(Sp(Expr))
+) : Reach ! {Writer(Note)} =
+  match raised_error(name) of
+    Some(raised) =>
+      let _raised = map(
+          \(arg) -> flow_stored(world, frame, "the error `{raised}` carries it", arg),
+          args,
+        )
+      ReachNone
+    None if name == leave_operation =>
+      let _left =
+        map(\(arg) -> tell(Left(flow(world, frame, arg), arg.span)), args)
+      ReachNone
+    None => flow_call(world, frame, head, args)
+
+-- How the value of an expression relates to the token.
+fn flow(world : World, frame : Frame, e : Sp(Expr)) : Reach ! {Writer(Note)} =
+  match e.node of
+    EVar(name) => reach_of(frame, name)
+    ELam(_, _) =>
+      if frame_captures(frame, e) then
+        ReachInside
+      else
+        ReachNone
+    EVarDecl(name, value, body) =>
+      let stored = flow_stored(world, frame, "it is stored in `{name}`", value)
+      flow(world, frame_bind(frame, name, stored), body)
+    EAssign(name, value) =>
+      let _stored = flow_stored(world, frame, "it is stored in `{name}`", value)
+      ReachNone
+    EIndexAssign(base, key, value) =>
+      let _place = flow_all(world, frame, [base, key])
+      let _stored =
+        flow_stored(world, frame, "it is stored in a collection", value)
+      ReachNone
+    EFor(name, source, quals, body) =>
+      let start = flow_binding(world, frame, name, source)
+      let _body = flow(world, flow_quals(world, start, quals), body)
+      ReachNone
+    EComp(out, name, source, quals) =>
+      let start = flow_binding(world, frame, name, source)
+      flow_parts([flow(world, flow_quals(world, start, quals), out)])
+    EWhile(cond, body) =>
+      let _parts = flow_all(world, frame, [cond, body])
+      ReachNone
+    ELoop(body) =>
+      let _body = flow(world, frame, body)
+      ReachNone
+    EField(value, name) =>
+      let whole = flow(world, frame, value)
+      if part_of(world, ".{name}", whole) == ReachPlain then
+        ReachPlain
+      else
+        flow_parts([whole])
+    ELet(name, value, body) =>
+      let result = flow(world, frame, value)
+      flow(world, let_frame(world, frame, name, value, result), body)
+    EIf(cond, yes, no) =>
+      let _cond = flow(world, frame, cond)
+      let taken = flow(world, frame, yes)
+      reach_join(taken, flow(world, frame, no))
+    EMatch(scrutinee, arms) =>
+      let input = flow(world, frame, scrutinee)
+      foldl(
+          \(acc, arm) -> reach_join(acc, flow_arm(world, frame, input, arm)),
+          ReachNone,
+          arms,
+        )
+    EHandle(body, arms, _) => flow_handle(world, frame, body, arms)
+    ENamedHandle(name, body, arms) =>
+      flow_handle(world, frame_bind(frame, name, ReachNone), body, arms)
+    ECall(head, args) =>
+      match head.node of
+        EDefinitionScope(Sp { node = EVar(name), .. }) =>
+          flow_wired(world, frame, name, head, args)
+        _ => flow_call(world, frame, head, args)
+    EPipe(value, head) => flow_call(world, frame, head, [value])
+    EAnn(inner, ty) => at_type(world, ty, flow(world, frame, inner))
+    EInst(inner, _) => flow(world, frame, inner)
+    EMask(_, inner) => flow(world, frame, inner)
+    _ => flow_parts(flow_all(world, frame, expr_children(e)))
+
+-- A value built from parts holds the token when one of them does.
+fn flow_parts(parts : List(Reach)) : Reach =
+  if any(reach_holds, parts) then
+    ReachInside
+  else
+    foldl(reach_join, ReachNone, parts)
+
+-- An iteration binds each element, a part of its source.
+fn flow_binding(
+  world : World,
+  frame : Frame,
+  name : String,
+  source : Sp(Expr)
+) : Frame ! {Writer(Note)} =
+  frame_bind(frame, name, part_of(world, "", flow(world, frame, source)))
+
+fn flow_quals(
+  world : World,
+  frame : Frame,
+  quals : List(Qual)
+) : Frame ! {Writer(Note)} =
+  match quals of
+    [] => frame
+    QGuard(cond) :: rest =>
+      let _cond = flow(world, frame, cond)
+      flow_quals(world, frame, rest)
+    QBind(name, source) :: rest =>
+      flow_quals(world, flow_binding(world, frame, name, source), rest)
+
+fn note_kept(notes : List(Note)) : Option(Escape) =
+  match notes of
+    [] => None
+    Kept(escape) :: _ => Some(escape)
+    _ :: rest => note_kept(rest)
+
+-- The first `return` that hands the token out.
+fn note_return(notes : List(Note)) : Option(Span) =
+  match notes of
+    [] => None
+    Left(r, at) :: _ if reach_holds(r) => Some(at)
+    _ :: rest => note_return(rest)
+
+fn note_left(acc : Reach, note : Note) : Reach =
+  match note of
+    Left(r, _) => reach_join(acc, r)
+    _ => acc
+
+fn note_entry(known : Map(String, Entry), note : Note) : Map(String, Entry) =
+  match note of
+    Kept(_) | Left(_, _) => known
+    Asked(name, index, input) =>
+      let key = entry_key(name, index, input)
+      if map_member(key, known) then
+        known
+      else
+        map_insert(
+            key,
+            Entry {
+              name = name,
+              index = index,
+              input = input,
+              result = ReachNone,
+              kept = None
+            },
+            known,
+          )
+
+fn entry_frame(
+  world : World,
+  frame : Frame,
+  entry : Entry,
+  pair : (Int, Param)
+) : Frame =
+  if fst(pair) == entry.index then
+    bind_param(world, frame, snd(pair), entry.input)
+  else
+    bind_param(world, frame, snd(pair), ReachNone)
+
+-- Walk a helper's body at one input and grow what is known of it.
+fn refine(
+  world : World,
+  known : Map(String, Entry),
+  entry : Entry
+) : Map(String, Entry) =
+  match map_lookup(entry.name, world.fns) of
+    None => known
+    Some(decl) =>
+      let frame = foldl(
+          \(acc, pair) -> entry_frame(world, acc, entry, pair),
+          empty_frame,
+          zip(range(0, length(decl.params)), decl.params),
+        )
+      let current = { world | known = known }
+      let (result, notes) = run_writer(\() -> flow(current, frame, decl.body))
+      let left = at_result(world, decl.ret, foldl(note_left, result, notes))
+      let kept =
+        match entry.kept of
+          None => note_kept(notes)
+          found => found
+      let grown =
+        { entry | result = reach_join(entry.result, left), kept = kept }
+      let key = entry_key(entry.name, entry.index, entry.input)
+      foldl(note_entry, map_insert(key, grown, known), notes)
+
+-- How the token leaves a body, if it does. Helpers are entered at the
+-- inputs the walk reaches, and each summary only grows, so the loop ends.
+fn token_flow(world : World, subject : Subject) : Outcome =
+  let (result, notes) =
+    run_writer(\() -> flow(world, subject.root, subject.body))
+  let asked = foldl(note_entry, world.known, notes)
+  let grown =
+    foldl(\(acc, entry) -> refine(world, acc, entry), asked, map_values(asked))
+  if map_values(grown) == map_values(world.known) then
+    let left = foldl(note_left, result, notes)
+    Outcome {
+      result = at_result(world, subject.ret, left),
+      kept = note_kept(notes),
+      site = note_return(notes)
+    }
+  else
+    token_flow({ world | known = grown }, subject)
+
+-- | Follow a scoped value through the body and its reachable helpers.
+pub fn audit_flow(world : World, subject : Subject) : Outcome =
+  let inner =
+    { world | shape = shape_of(world, subject.ty), call = call_of(subject.ty) }
+  token_flow(inner, subject)

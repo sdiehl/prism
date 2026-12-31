@@ -1,0 +1,13 @@
+-- | A lexing failure, mirroring the compiler's five `LexError` variants one for
+-- one: an invalid token, an empty interpolation hole, an unterminated hole, an
+-- unterminated string, and a misplaced numeric separator. Each carries the byte
+-- offset where scanning stuck. The variant, its stable code, and its rendered
+-- message travel as data (see `lex_offset`/`lex_code`/`lex_message`), never
+-- encoded into a message string.
+pub type LexError
+  = LxInvalid(Int)
+  | LxEmptyHole(Int)
+  | LxUntermHole(Int)
+  | LxUntermStr(Int)
+  | LxNumberSep(Int)
+  deriving (Eq, Show)

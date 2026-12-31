@@ -41,13 +41,18 @@ import Infer.Annotation (
 import Infer.Certificates (add_declarations, declaration_table, resolved_claims)
 import Infer.Instance (Inferred, project)
 import Infer.Declaration (SourceDecl, support_nodes, publish_solution)
-import Infer.Module (
-  Export, forwarded, imported_names, imported_scope, module_instances,
-  imported_instance, instance_items, instance_issues, with_instances,
-  infer_modules, library_pass, MethodScope, check_methods, library_audit,
-  module_index, import_errors, class_methods, primitive_env, with_failure,
-  method_bodies
+import Infer.Module.Exports (
+  Export, forwarded, imported_names, imported_scope, import_errors
 )
+import Infer.Module.Instances (
+  module_instances, imported_instance, instance_items, instance_issues,
+  with_instances, class_methods
+)
+import Infer.Module (
+  infer_modules, library_pass, library_audit, module_index, primitive_env,
+  with_failure
+)
+import Infer.Module.Methods (MethodScope, check_methods, method_bodies)
 import Infer.ProjectTypes (
   Component, FilePlan, Kept, Observed, Project, Run, SessionLibrary, inputs_of
 )
@@ -669,6 +674,7 @@ fn solve_project(
       None => map_empty
   let context =
     GroupContext {
+      declared_effects = set_from_list(concat_map(module_effects, project.modules)),
       index = index,
       claims = resolved_claims(project.certificates, concat_map(inputs_of, sources)),
       mode = mode,
@@ -679,3 +685,12 @@ fn solve_project(
   let run =
     foldl(\(acc, group) -> check_group(acc, group, context), empty, groups)
   (selected, { run | extra = extra })
+
+-- A declaration outside the prelude cannot introduce a host capability.
+fn module_effects(m : ModuleSource) : List(String) =
+  concat_map(effect_decl, m.items)
+
+fn effect_decl(item : Item) =
+  match item of
+    IEffect { name = name, .. } => [name]
+    _ => []

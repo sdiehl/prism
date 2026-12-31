@@ -2,23 +2,25 @@
 -- Outgoing arguments, spills and callee saves sit below the frame record.
 -- lint: allow(L0106)
 import Machine.IR (..)
+import Runtime.ABI (retain_name, release_name, stats_symbol)
+import Runtime.Layout (static_bit, arena_bit)
 import Machine.Object (
   Item, Plain, Mark, Unwind, Pushed, Anchored, Saved, Popped, ResumeFrame, Far,
   Near, TableEntry, Linked, CallSite, JumpSite, AddressSite, PageOffset12,
   LoadOffset64
 )
 import Machine.Arm64 as A
-import Machine.Scan (Home, Hardware, Spill, Bank, home)
-import Machine.Select (Frame, layout, word_arguments, saved_depth)
+import Machine.Scan (Home, Hardware, Spill, Bank, Contiguous, home)
+import Machine.Select (
+  Frame, layout, word_arguments, saved_depth, simplify, local_only,
+  linear_cases, halves
+)
 import Common.Refusal (Refusal, reject, or_reject)
-import Data.List (sort_by, split_at, foldl, map, reverse, filter, range)
+import Data.List (sort_by, split_at, reverse, range)
 import Data.Foldable (length)
-import Data.Set (set_empty, set_member, set_insert)
-import Data.Map (map_lookup, map_empty, map_insert, map_lookup_default)
+import Data.Map (map_lookup, map_empty, map_insert)
 
 let first_temporary = 11
-
-let doubled_reads = 2
 
 let first_saved = 19
 
@@ -61,11 +63,6 @@ let first_argument = 0
 
 -- From the tag test past the zero test and the call.
 let guard_skip = 3
-
--- Below this many cases a chain of comparisons beats further halving.
-let linear_cases = 4
-
-let halves = 2
 
 let word_limit = 18446744073709551616
 
@@ -372,12 +369,6 @@ fn call(
 
 -- prism_internal.h: the count is word zero. Static cells may live in
 -- read-only memory. Arena cells belong to their region.
-let static_bit = 60
-
-let arena_bit = 62
-
-let stats_symbol = "prism_rc_stats"
-
 -- Instruction offsets within the straight-line guard, in words.
 let stats_test = 5
 
@@ -457,8 +448,8 @@ fn inst(out : Code, frame : Frame, i : Inst) : Emission =
     Call(d, name, xs, kind) => call(out, frame, d, callee_name(name), xs, kind)
     Guard(name, a) =>
       let code = value(out, frame, first_argument, a)?
-      if name == "prism_rc_inc" || name == "prism_rc_dec" then
-        Ok(count_guard(code, name, name == "prism_rc_dec"))
+      if name == retain_name || name == release_name then
+        Ok(count_guard(code, name, name == release_name))
       else
         let tag = word(code, A.tbnz_low(first_argument, guard_skip))
         let check = word(tag, A.cbz(first_argument, skip_branch))
@@ -628,102 +619,6 @@ fn jump(out : Code, l, next) : Code =
   else
     Far(A.b(0), l) :: out
 
--- A value may be read in a successor, even if its definition is directly
--- beside the branch. Only discard the materialization for a sole use.
-type Uses = Uses { reads: Int, guards: Int, defs: Int }
-
-let unused = Uses { reads = 0, guards = 0, defs = 0 }
-
-fn usage(counts, r : Int) = map_lookup_default(r, unused, counts)
-
-fn read_count(counts, v : Value) =
-  match v of
-    Reg(r) =>
-      let u = usage(counts, r)
-      map_insert(r, { u | reads = u.reads + 1 }, counts)
-    _ => counts
-
-fn define(counts, r) =
-  let u = usage(counts, r)
-  map_insert(r, { u | defs = u.defs + 1 }, counts)
-
-fn record(counts, i : Inst) =
-  match i of
-    Guard(_, Reg(r)) =>
-      let u = usage(counts, r)
-      map_insert(r, { u | guards = u.guards + 1 }, counts)
-    _ =>
-      let reads = foldl(read_count, counts, inputs(i))
-      match defined(i) of
-        Some(d) => define(reads, d)
-        None => reads
-
-fn uses(counts, b : Block) =
-  foldl(read_count, foldl(record, counts, b.body), term_inputs(b.term))
-
-fn local_only(counts, r, n) =
-  let u = usage(counts, r)
-  u.defs == 1 && u.reads == n && u.guards == 0
-
--- Lower turns a comparison into 2 * bit + 1, then tests it against 3.
--- Only the odd tagged word may have extra RC guards. Those guards cannot
--- call, so erase them together with their unique definition before scan.
-fn untag(counts, b : Block) =
-  match b.term of
-    Branch(Reg(r), _, _) =>
-      match reverse(b.body) of
-        Compare(
-          d,
-          Equal,
-          Reg(tag),
-          Imm(3)
-        ) :: Binary(
-          t,
-          Add,
-          Reg(twice),
-          Imm(1)
-        ) :: Binary(
-          x,
-          Add,
-          Reg(y),
-          Reg(z)
-        ) :: Compare(bit, op, left, right) :: rest =>
-          let u = usage(counts, tag)
-          if (d == r
-              && tag == t
-              && twice == x
-              && y == bit
-              && z == bit
-              && local_only(counts, bit, doubled_reads)
-              && local_only(counts, twice, 1)
-              && u.defs == 1
-              && u.reads == 1) then
-            let body = reverse(Compare(d, op, left, right) :: rest)
-            ({ b | body = body }, Some(tag))
-          else
-            (b, None)
-        _ => (b, None)
-    _ => (b, None)
-
-fn remember(acc, pair : (Block, Option(Int))) =
-  match snd(pair) of
-    Some(tag) => set_insert(tag, acc)
-    None => acc
-
-fn needed(removed, i : Inst) =
-  match i of
-    Guard(_, Reg(r)) => not(set_member(r, removed))
-    _ => true
-
-fn clean(removed, b : Block) =
-  { b | body = filter(\(i) -> needed(removed, i), b.body) }
-
-fn simplify(f : Function, counts) =
-  let pairs = map(\(b) -> untag(counts, b), f.blocks)
-  let removed = foldl(remember, set_empty, pairs)
-  let blocks = map(\(pair) -> clean(removed, fst(pair)), pairs)
-  { f | blocks = blocks }
-
 fn fused(out : Code, c : A.Condition, yes, no, next) : Code =
   if next == Some(yes) then
     Near(A.b_inverse(c, 0), A.b_cond(c, skip_branch), no) :: out
@@ -814,15 +709,13 @@ pub fn select_function(
   input : Function,
   scan : Bool
 ) : (String, List(Item)) ! {Refusal} =
-  let counts = foldl(uses, foldl(define, map_empty, input.params), input.blocks)
-  let f = simplify(input, counts)
+  let (f, counts) = simplify(input)
   let (frame, bytes) = layout(
       f,
       scan,
       register_arguments,
       Bank {
-        first = first_saved,
-        last = last_saved,
+        preserved = Contiguous(first_saved, last_saved),
         temporaries = range(first_temporary, far_base)
       },
     )

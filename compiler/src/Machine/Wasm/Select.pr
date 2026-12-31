@@ -1,7 +1,7 @@
 -- | Translate a verified machine module into a WebAssembly module.
 -- Reuse locals in large functions to stay within engine limits.
 -- lint: allow-file(L0108)
-import Machine.Scan (Bank, Home, Hardware, Spill, allocate, home)
+import Machine.Scan (Bank, Contiguous, Home, Hardware, Spill, allocate, home)
 import Machine.IR (
   Value, Reg, Imm, Symbol, Class, Word, Double, Void, UnOp, FloatNeg, FloatAbs,
   FloatSqrt, FloatFloor, FloatCeil, FloatRound, FloatTrunc, IntToFloat,
@@ -364,7 +364,8 @@ fn compact(f : Function, bs : List(Block), direct : Map(Int, Int)) =
   if count < compact_threshold then
     (direct, count)
   else
-    let bank = Bank { first = 0, last = local_limit - 1, temporaries = [] }
+    let bank =
+      Bank { preserved = Contiguous(0, local_limit - 1), temporaries = [] }
     let plan = allocate({ f | blocks = bs }, count, bank)
     if plan.spills > 0 then
       (direct, count)

@@ -1,0 +1,178 @@
+import Control.Fresh (Fresh)
+import Control.Writer (Writer, run_writer, tell, tells)
+import Control.Solve (Solve)
+import Data.Foldable (length)
+import Data.List (..)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Solve (..)
+import Infer.Environment (InferScope)
+import Infer.Instance (Evidence, Performed, DefaultInt, DefaultNeg)
+import Infer.Expression.Types (
+  subsume, open_poly, link_call_row, link_declared, Checking
+)
+
+-- | Check each argument against its corresponding domain.
+pub fn check_vector(
+  recur : Checking,
+  args : List(Sp(Expr)),
+  domains : List(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  match (args, domains) of
+    ([], []) => ()
+    (arg :: rest, t :: ts) =>
+      (recur.check)(arg, t, ambient, scope)
+      check_vector(recur, rest, ts, ambient, scope)
+    _ => tc_fail(Mismatch("argument count", "arity"))
+
+-- Concrete siblings can constrain a lambda's parameter types. Check them
+-- first, then emit the buffered evidence in syntax order for trace parity.
+fn check_arguments(
+  recur : Checking,
+  args : List(Sp(Expr)),
+  domains : List(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  match (args, domains) of
+    ([], []) => ()
+    (arg :: rest, t :: ts) =>
+      match arg.node of
+        ELam(_, _) =>
+          let pending = prepare_args(recur, rest, ts, ambient, scope)
+          (recur.check)(arg, t, ambient, scope)
+          finish_args(recur, pending, ambient, scope)
+        _ =>
+          (recur.check)(arg, t, ambient, scope)
+          check_arguments(recur, rest, ts, ambient, scope)
+    _ => tc_fail(Mismatch("argument count", "arity"))
+
+type PendingArg = Deferred(Sp(Expr), VTy) | CheckedArg(List(Evidence))
+
+-- | Buffer the evidence for an argument while publishing defaults immediately.
+pub fn checked_events(
+  recur : Checking,
+  arg : Sp(Expr),
+  expected : VTy,
+  ambient : Solve.Row,
+  scope : InferScope
+) : List(Evidence) ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  -- Defaulting waits for the full declaration, even when source
+  -- evidence is buffered for a deferred lambda or duplicated alternative.
+  let events =
+    snd(run_writer(\() -> (recur.check)(arg, expected, ambient, scope)))
+  let (required, ordered) = partition(
+      \(event) -> match event of { DefaultInt(_) | DefaultNeg(_) => true, _ => false },
+      events,
+    )
+  tells(required)
+  ordered
+
+fn prepare_args(
+  recur : Checking,
+  args : List(Sp(Expr)),
+  domains : List(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : List(PendingArg) ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  match (args, domains) of
+    ([], []) => []
+    (arg :: rest, t :: ts) =>
+      let pending =
+        match arg.node of
+          ELam(_, _) => Deferred(arg, t)
+          _ => CheckedArg(checked_events(recur, arg, t, ambient, scope))
+      Cons(pending, prepare_args(recur, rest, ts, ambient, scope))
+    _ => tc_fail(Mismatch("argument count", "arity"))
+
+fn finish_args(
+  recur : Checking,
+  pending : List(PendingArg),
+  ambient : Solve.Row,
+  scope : InferScope
+) : Unit ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  match pending of
+    [] => ()
+    arg :: rest =>
+      match arg of
+        Deferred(sp, t) => (recur.check)(sp, t, ambient, scope)
+        CheckedArg(events) => tells(events)
+      finish_args(recur, rest, ambient, scope)
+
+-- | A saturated call can solve its result before checking arguments. Partial
+-- applications retain their latent row until the last argument is supplied.
+pub fn apply_expr(
+  recur : Checking,
+  ty : VTy,
+  call : (Span, List(Sp(Expr))),
+  expected : Option(VTy),
+  context : (Solve.Row, InferScope)
+) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let (ambient, scope) = context
+  let (span, args) = call
+  match open_poly(ty) of
+    VUsage(body, _) => apply_expr(recur, body, call, expected, context)
+    VThunk(CFun(domains, CRet(ret, effects))) =>
+      let count = length(args)
+      if count < length(domains) then
+        check_arguments(recur, args, take(count, domains), ambient, scope)
+        v_fun(drop(count, domains), c_ret(ret, effects))
+      else
+        match expected of
+          Some(t) => subsume(ret, t)
+          None => ()
+        check_arguments(recur, args, domains, ambient, scope)
+        if (not(is_nil(scope.inputs.rows)) && not(is_nil(effects.labels))) then
+          tell(Performed(span, effects.labels))
+        link_call_row(effects, scope.env)
+        handle link_declared(ambient, effects, scope.inputs) with
+          never tc_abort(err) =>
+            let at =
+              match args of
+                [x] => x.span
+                _ => span
+            fail_at(if is_nil(args) then "E5006" else "E1022", at, show(err))
+          return _ => ()
+        handle row_absorb(ambient, effects) with
+          never tc_abort(err) =>
+            match err of
+              RowMismatch(a, b) if not(is_nil(scope.inputs.rows)) =>
+                tc_fail(RowMismatchAt(span.lo, span.hi, a, b))
+              Mismatch(_, _) =>
+                match args of
+                  [arg] => fail_at("E1022", arg.span, show(err))
+                  _ => fail_at("E5006", span, show(err))
+              _ => tc_fail(err)
+          return _ => ()
+        ret
+    other =>
+      let arg_tys = infer_exprs(recur, args, ambient, scope)
+      let result = fresh_ty_meta()
+      let performed = row_open([], fresh_row_meta())
+      handle unify_v(other, v_fun(arg_tys, c_ret(result, performed))) with
+        never tc_abort(err) =>
+          match err of
+            Mismatch(_, _) =>
+              fail_at("E1017", span, "cannot call a non-function")
+            _ => tc_fail(err)
+        return _ => ()
+      link_call_row(performed, scope.env)
+      row_absorb(ambient, performed)
+      result
+
+-- | Synthesize types for a sequence in source order.
+pub fn infer_exprs(
+  recur : Checking,
+  items : List(Sp(Expr)),
+  ambient : Solve.Row,
+  scope : InferScope
+) : List(VTy) ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  match items of
+    [] => []
+    item :: rest =>
+      Cons(
+          (recur.synth)(item, ambient, scope),
+          infer_exprs(recur, rest, ambient, scope),
+        )

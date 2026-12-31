@@ -1,0 +1,7 @@
+type Hold = Hold { b: Int }
+fn scoped(f : (Hold @ noescape) -> Int) = f(Hold(42))
+fn main() =
+  let v = scoped() fn (h)
+    match h of
+      Hold(b) => b
+  println(v)

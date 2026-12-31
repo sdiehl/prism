@@ -66,11 +66,11 @@ fn advance(out, delta) =
   else
     put32(buf_push(out, 4), delta)
 
-fn restore(out, first, n) =
-  if n == 0 then
-    out
-  else
-    restore(buf_push(out, 192 + first), first + 1, n - 1)
+-- Restore the actual saved registers, including noncontiguous ABI banks.
+fn restore(out, saved : List(Int)) =
+  match saved of
+    [] => out
+    reg :: rest => buf_push(restore(out, rest), 192 + reg)
 
 fn change(out, rule, x86, saved) =
   match rule of
@@ -84,9 +84,9 @@ fn change(out, rule, x86, saved) =
     Popped =>
       -- Remember the body state. A different block can follow a return.
       if x86 then
-        restore(emit(out, [10, 12, 7, 8, 198]), 12, saved)
+        restore(emit(out, [10, 12, 7, 8, 198]), saved)
       else
-        restore(emit(out, [10, 12, 31, 0, 221, 222]), 19, saved)
+        restore(emit(out, [10, 12, 31, 0, 221, 222]), saved)
     ResumeFrame => buf_push(out, 11)
 
 fn instructions(rows : List((Int, Rule)), pc, end, state, out) =
@@ -94,11 +94,11 @@ fn instructions(rows : List((Int, Rule)), pc, end, state, out) =
     (at, rule) :: rest if at <= end =>
       let (x86, saved) = state
       let code = change(advance(out, at - pc), rule, x86, saved)
-      let n =
+      let updated =
         match rule of
-          Saved(_, _) => saved + 1
+          Saved(reg, _) => reg :: saved
           _ => saved
-      instructions(rest, at, end, (x86, n), code)
+      instructions(rest, at, end, (x86, updated), code)
     _ => (rows, out)
 
 fn entries(target, fs : List(Extent), rules, out, refs) =
@@ -115,7 +115,7 @@ fn entries(target, fs : List(Extent), rules, out, refs) =
         else
           put32(put32(cie, 0), size)
       let (remaining, data) =
-        instructions(rules, f.start, f.end, (x86, 0), buf_push(span, 0))
+        instructions(rules, f.start, f.end, (x86, []), buf_push(span, 0))
       entries(
           target,
           rest,
