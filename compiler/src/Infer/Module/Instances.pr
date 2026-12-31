@@ -1,0 +1,491 @@
+import Frontend.Deriving.Build (ctor_field_types)
+import Frontend.Resolve (ModuleSource)
+import Control.Fresh (Fresh)
+import Control.Solve (Solve)
+import Data.Foldable (length, any)
+import Data.List (..)
+import Data.Name (bound_name)
+import Data.String (to_lower)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (
+  CtorInfo, Global, EnvEntry, BValue, BScope, ClassScope, class_items, scoped,
+  index_classes, scope_items, ctor_get, string_member, Goal, type_scope
+)
+import Infer.Annotation (
+  names_of_params, nominal_name, ty_of, annot_ty_of, row_names_of_params,
+  tyvars_of, rowvars_of, unique_strings
+)
+import Infer.Instance (solve_goal)
+import Infer.Module.Exports (
+  MethodExport, Export, nominal_names, exported_entries, module_names
+)
+import Infer.Module.Diagnostics (diagnostic)
+
+-- | Module-local type names refer to the declaring module even when the
+-- constructor itself is private. Only opened names enter the caller's scope.
+pub fn method_exports(
+  path : String,
+  scope : List((String, VTy)),
+  item : Item
+) : List(Export) ! {Fresh} =
+  match item of
+    IClass { name = cls, param = param, methods = methods, .. } =>
+      map(
+          \(e) -> { e | kind = MethodExport(cls) },
+          exported_entries(
+              path,
+              fst(method_entries(scope, cls, param, methods)),
+            ),
+        )
+    _ => []
+
+-- | Collect instance declarations for the module.
+pub fn module_instances(
+  m : ModuleSource,
+  dependencies : List(ModuleSource)
+) : List(Item) =
+  let local = module_names(m, dependencies)
+  concat_map(\(item) -> imported_instance(local, item), m.items)
+
+-- | Translate an instance into the importing scope.
+pub fn imported_instance(local : List((String, VTy)), item : Item) : List(Item) =
+  match item of
+    IInstance { head = TyCon(n, _), .. } if not(nominal_name(n, local) == n) =>
+      instance_items(local, item)
+    IInstance { .. } => [resolved_header(local, item)]
+    _ => instance_items(local, item)
+
+-- | A class is one declaration however a module spells it. The names
+-- table of the module that writes a class, an instance or a constraint
+-- gives the symbol every other module knows that class by.
+pub fn resolved_header(names : List((String, VTy)), item : Item) : Item =
+  match item of
+    IClass {
+      name = n,
+      param = p,
+      supers = ss,
+      methods = ms,
+      span = at,
+      vis = v,
+      dep = d,
+    } =>
+      IClass {
+        name = nominal_name(n, names),
+        param = p,
+        supers = map(\(s) -> nominal_name(s, names), ss),
+        methods = ms,
+        span = at,
+        vis = v,
+        dep = d
+      }
+    IInstance {
+      name = n,
+      cls = cls,
+      head = head,
+      context = ctx,
+      decls = ds,
+      span = at,
+    } =>
+      IInstance {
+        name = n,
+        cls = nominal_name(cls, names),
+        head = head,
+        context = resolved_context(names, ctx),
+        decls = ds,
+        span = at
+      }
+    ICanonical { cls = cls, head = head, name = n, span = at } =>
+      ICanonical {
+        cls = nominal_name(cls, names),
+        head = resolved_head(names, head),
+        name = n,
+        span = at
+      }
+    _ => item
+
+fn resolved_context(
+  names : List((String, VTy)),
+  ctx : List(Constraint)
+) : List(Constraint) =
+  map(\(c : Constraint) -> { c | cls = nominal_name(c.cls, names) }, ctx)
+
+fn resolved_head(names : List((String, VTy)), head : Ty) : Ty =
+  match head of
+    TyCon(n, args) => TyCon(nominal_name(n, names), args)
+    _ => head
+
+-- | Expand the instances contributed by a data declaration.
+pub fn instance_items(local : List((String, VTy)), item : Item) : List(Item) =
+  match item of
+    IInstance {
+      name = name,
+      cls = cls,
+      head = TyCon(head, args),
+      context = ctx,
+      span = span,
+      decls = methods,
+    } =>
+      [
+          IInstance {
+            name = name,
+            cls = nominal_name(cls, local),
+            head = TyCon(nominal_name(head, local), args),
+            context = resolved_context(local, ctx),
+            decls = filter(\(d) -> d.is_bounded_stack, methods),
+            span = span
+          },
+        ]
+    IData { name = name, params = params, ctors = ctors, derivs = derivs, .. } =>
+      let head = nominal_name(name, local)
+      let fields = concat_map(ctor_field_types, ctors)
+      let used =
+        append(concat_map(tyvars_of, fields), concat_map(rowvars_of, fields))
+      let required = filter(\(param) -> string_member(param, used), params)
+      concat_map(
+          \(d) -> derived_instance(head, params, required, (d, nominal_name(d.name, local))),
+          derive_classes(derivs),
+        )
+    _ => []
+
+-- | Identifiable is the identity bundle. An explicit member and the bundle
+-- must produce just one dictionary for the class.
+pub fn derive_classes(derivs : List(Deriving)) : List(Deriving) =
+  foldr(add_class, [], concat_map(expand_derive, derivs))
+
+fn add_class(d : Deriving, rest : List(Deriving)) : List(Deriving) =
+  Cons(d, filter(\(other) -> not(other.name == d.name), rest))
+
+fn expand_derive(d : Deriving) : List(Deriving) =
+  if d.name == "Identifiable" then
+    map(\(n) -> { d | name = n }, ["Eq", "Ord", "Hash", "Show"])
+  elif d.name == "Portable" then
+    []
+  else
+    [d]
+
+-- | Classes for which a datatype supplies a structural instance.
+pub fn structural_class(cls : String) =
+  traversal_class(cls) || field_class(cls) || cls == "Identifiable"
+
+fn traversal_class(cls : String) : Bool = cls == "Plate" || cls == "Traverse"
+
+fn field_class(cls : String) : Bool =
+  string_member(cls, [
+      "Eq",
+      "Ord",
+      "Show",
+      "Hash",
+      "Serialize",
+      "ToJson",
+      "FromJson",
+      "Arbitrary",
+    ])
+
+-- | Register recursive headers first, then check the dictionary calls that
+-- generated methods would make on their fields. A well-formed instance head
+-- alone says nothing about a concrete field's ability to implement Eq.
+pub fn instance_issues(
+  items : List(Item),
+  local : List(CtorInfo),
+  scope : List(EnvEntry),
+  dependencies : List(ModuleSource)
+) : List(String) ! {Fresh} =
+  let evidence = index_classes(class_scope(scope, dependencies))
+  let names = type_scope(scope)
+  concat_map(\(i) -> data_issues(i, local, (names, evidence)), items)
+
+-- | Combine classes in scope with the dependency classes.
+pub fn class_scope(
+  scope : List(EnvEntry),
+  dependencies : List(ModuleSource)
+) : List(Item) =
+  append(scope_items(scope), module_classes(dependencies))
+
+-- | The public classes of a set of modules, each under its own symbol.
+pub fn module_classes(modules : List(ModuleSource)) : List(Item) =
+  concat_map(\(m) -> homed_classes(m, modules), modules)
+
+fn homed_class(
+  m : ModuleSource,
+  own : List(String),
+  names : List((String, VTy)),
+  i : Item
+) : List(Item) =
+  match i of
+    IClass {
+      name = n,
+      param = p,
+      supers = ss,
+      methods = ms,
+      span = at,
+      vis = Some(v),
+      dep = d,
+    } =>
+      let homed =
+        map(\(x : Method) -> { x | ty = homed_type(x.ty, m.path, own) }, ms)
+      [
+          IClass {
+            name = nominal_name(n, names),
+            param = p,
+            supers = map(\(s) -> nominal_name(s, names), ss),
+            methods = homed,
+            span = at,
+            vis = Some(v),
+            dep = d
+          },
+        ]
+    _ => []
+
+-- A class read from another module names that module's types by their
+-- short spelling. The file that writes an instance may not open them, so
+-- they are spelled in full before a method is checked there.
+fn homed_classes(m : ModuleSource, modules : List(ModuleSource)) : List(Item) =
+  if any(\(i) -> not(is_nil(public_class(i))), m.items) then
+    let own = nominal_names(m.items)
+    let names = module_names(m, modules)
+    concat_map(\(i) -> homed_class(m, own, names, i), m.items)
+  else
+    []
+
+-- | Collect the name of an exported class.
+pub fn public_class(item : Item) : List(String) =
+  match item of
+    IClass { name = n, vis = Some(_), .. } => [n]
+    _ => []
+
+fn homed_name(n : String, path : String, own : List(String)) : String =
+  if string_member(n, own) then
+    "{path}.{n}"
+  else
+    n
+
+fn homed_type(t : Ty, path : String, own : List(String)) : Ty =
+  let visit = \(a) -> homed_type(a, path, own)
+  match t of
+    TyCon(n, args) => TyCon(homed_name(n, path, own), map(visit, args))
+    TyApp(n, args) => TyApp(n, map(visit, args))
+    TyTuple(ts) => TyTuple(map(visit, ts))
+    TyUnboxedTuple(ts) => TyUnboxedTuple(map(visit, ts))
+    TyUnboxedRecord(fs) =>
+      TyUnboxedRecord(map(\(f : CField) -> { f | ty = visit(f.ty) }, fs))
+    TyUsage(body, facts) => TyUsage(visit(body), facts)
+    TyFun(ps, r, ret) =>
+      TyFun(map(visit, ps), homed_row(r, path, own), visit(ret))
+    TyForall(vs, body) => TyForall(vs, visit(body))
+    TyRowLit(r) => TyRowLit(homed_row(r, path, own))
+    TyShape(r) => TyShape(homed_row(r, path, own))
+    _ => t
+
+fn homed_row(
+  r : Syntax.Ast.Row,
+  path : String,
+  own : List(String)
+) : Syntax.Ast.Row =
+  { r
+  | labels = map(
+        \(l : EffLabel) -> EffLabel { name = homed_name(l.name, path, own), args = map(\(a) -> homed_type(a, path, own), l.args) },
+        r.labels,
+      )
+  }
+
+-- | Test whether a declaration introduces the requested class.
+pub fn declares_class(cls : String, item : Item) : Bool =
+  match item of
+    IClass { name = n, .. } => cls == n
+    _ => false
+
+fn data_issues(
+  i : Item,
+  local : List(CtorInfo),
+  known : (List((String, VTy)), ClassScope)
+) : List(String) ! {Fresh} =
+  let (names, evidence) = known
+  match i of
+    IData { name = name, ctors = cs, derivs = ds, .. } =>
+      concat_map(
+          \(d) -> class_issues((d.name, nominal_name(d.name, names)), name, cs, local, evidence),
+          derive_classes(ds),
+        )
+    IInstance { name = name, cls = cls, decls = ds, head = head, .. } =>
+      let key = nominal_name(cls, names)
+      match (filter(\(c) -> declares_class(key, c), class_items(evidence, key))) of
+        IClass { methods = ms, .. } :: _ =>
+          let method_names = map(\(d) -> d.name, ds)
+          let missing =
+            filter(\(m) -> not(string_member(m.name, method_names)), ms)
+          let errors = map(\(m) -> "missing method {name}.{m.name}", missing)
+          if (not(length(method_names) == length(unique_strings(method_names)))) then
+            Cons("duplicate method in {name}", errors)
+          elif not(valid_head(head)) then
+            Cons("invalid instance head for {name}", errors)
+          else
+            errors
+        _ => ["unknown instance class {cls}"]
+    _ => []
+
+fn valid_head(head : Ty) : Bool =
+  match head of
+    TyCon(_, args) | TyTuple(args) =>
+      let vars =
+        concat_map(\(arg) -> match arg of { TyVar(n) => [n], _ => [] }, args)
+      length(args) == length(unique_strings(vars))
+    TyVar(_) | TyApp(_, _) => false
+    _ => true
+
+fn class_issues(
+  derived : (String, String),
+  name : String,
+  cs : List(Ctor),
+  local : List(CtorInfo),
+  evidence : ClassScope
+) : List(String) ! {Fresh} =
+  let (cls, symbol) = derived
+  if (not(any(\(i) -> declares_class(symbol, i), class_items(evidence, symbol)))) then
+    ["unknown class in deriving: {cls}"]
+  elif traversal_class(cls) then
+    []
+  elif not(field_class(cls)) then
+    ["unsupported deriving {cls} for {name}"]
+  else
+    concat_map(\(c) -> check_derived_ctor(symbol, c.name, local, evidence), cs)
+
+fn check_derived_ctor(
+  cls : String,
+  name : String,
+  local : List(CtorInfo),
+  evidence : ClassScope
+) : List(String) ! {Fresh} =
+  match ctor_get(name, local) of
+    None => ["missing constructor {name} for derived {cls}"]
+    Some(info) =>
+      match info.refusal of
+        Some((_, msg)) => ["cannot derive {cls} for {name}: {msg}"]
+        None =>
+          let scheme = info.scheme
+          let assumptions = map(
+              \(b) -> Goal { cls = cls, arg = VVar(bound_name(b)) },
+              scheme.tyvars,
+            )
+          match scheme.body of
+            VThunk(CFun(fields, _)) =>
+              concat_map(
+                  \(ty) -> field_issues(cls, name, ty, assumptions, evidence),
+                  fields,
+                )
+            _ => []
+
+fn field_issues(
+  cls : String,
+  name : String,
+  ty : VTy,
+  assumptions : List(Goal),
+  evidence : ClassScope
+) : List(String) ! {Fresh} =
+  handle (solve_goal(evidence, assumptions, Goal { cls = cls, arg = ty }, [])) with
+    never tc_abort(err) =>
+      ["cannot derive {cls} for {name}: {show_vty(ty)}: {show(err)}"]
+    return _ => []
+
+-- A structural dictionary requires evidence for the parameters that
+-- actually occur in stored fields. Phantom parameters have no obligations.
+fn derived_instance(
+  head : String,
+  params : List(String),
+  required : List(String),
+  derived : (Deriving, String)
+) : List(Item) =
+  let (d, cls) = derived
+  let structural = traversal_class(d.name)
+  if structural_class(d.name) then
+    let context = map(
+        \(p) -> Constraint { cls = cls, ty = TyVar(p), span = d.span },
+        if structural then [] else required,
+      )
+    [
+        IInstance {
+          name = concat(to_lower(d.name), head),
+          cls = cls,
+          head = TyCon(head, map(TyVar, params)),
+          context = context,
+          decls = [],
+          span = d.span
+        },
+      ]
+  else
+    []
+
+-- | Raw instance heads still have source-local type names. Only their
+-- resolved headers may participate in dictionary search across modules.
+pub fn scope_header(item : Item) : Bool @ noalloc =
+  match item of
+    IData { .. } | IEffect { .. } | IClass { .. } | ICanonical { .. } => true
+    _ => false
+
+-- | Extend the scope with available class instances.
+pub fn with_instances(
+  env : List(EnvEntry),
+  evidence : List(Item)
+) : List(EnvEntry) =
+  match env of
+    [] => [scoped(evidence)]
+    BScope(index) :: rest =>
+      Cons(scoped(append(evidence, index.declarations)), rest)
+    entry :: rest => Cons(entry, with_instances(rest, evidence))
+
+-- The methods of a class as environment entries, beside the reasons a
+-- signature has no scheme.
+fn method_entries(
+  scope : List((String, VTy)),
+  cls : String,
+  param : String,
+  methods : List(Method)
+) : (List(EnvEntry), List(String)) ! {Fresh} =
+  match methods of
+    [] => ([], [])
+    m :: rest =>
+      let (names, binders) =
+        names_of_params(unique_strings(Cons(param, tyvars_of(m.ty))))
+      let arg = ty_of(TyVar(param), names)
+      let (more, faults) = method_entries(scope, cls, param, rest)
+      match run_tc(\() -> method_scheme(m.ty, append(names, scope))) of
+        Err(e) =>
+          (
+              more,
+              Cons("method {m.name} of class {cls}: {diagnostic(e)}", faults),
+            )
+        Ok(scheme) =>
+          let goal = Goal { cls = nominal_name(cls, scope), arg = arg }
+          let entry = BValue(m.name, { scheme | tyvars = append(binders, scheme.tyvars) }, Global(m.name), [
+              goal,
+            ])
+          (Cons(entry, more), faults)
+
+fn method_scheme(
+  ty : Ty,
+  names : List((String, VTy))
+) : Scheme ! {Solve(Sol), TcFail, Fresh} =
+  let rows = row_names_of_params(unique_strings(rowvars_of(ty)))
+  generalize([], [], annot_ty_of(ty, names, rows))
+
+-- | The class method schemes of `items` over `base`, beside the methods
+-- whose signatures have none.
+pub fn class_signatures(
+  items : List(Item),
+  base : List(EnvEntry)
+) : (List(EnvEntry), List(String)) ! {Fresh} =
+  match items of
+    [] => (base, [])
+    IClass { name = cls, param = param, methods = methods, .. } :: rest =>
+      let (entries, faults) =
+        method_entries(type_scope(base), cls, param, methods)
+      let (more, others) = class_signatures(rest, base)
+      (append(entries, more), append(faults, others))
+    _ :: rest => class_signatures(rest, base)
+
+-- | Extend the environment with class method schemes.
+pub fn class_methods(
+  items : List(Item),
+  base : List(EnvEntry)
+) : List(EnvEntry) ! {Fresh} =
+  fst(class_signatures(items, base))

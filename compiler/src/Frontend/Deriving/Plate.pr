@@ -1,0 +1,392 @@
+-- | One-layer traversal and reconstruction of recursive data.
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Data.List (map, filter, append, concat_map, foldr, zip)
+import Data.Foldable (any, length)
+import Desugar.Place (minted, minted_pat, minted_var, minted_call)
+import Frontend.Deriving.Positions (
+  derived_plate, derived_plate_rebuild, derived_plate_take, derived_plate_kids,
+  plate_shape_limit, derived_plate_fill, derived_placed
+)
+import Frontend.Deriving.Build (
+  derived_decl, helper_decl, derive_indices, ctor_field_types, minted_arm,
+  minted_binders, type_named, derived_param, helper_item
+)
+
+-- What one derivation knows: the type derived, its own occurrence, the
+-- declarations it can look inside, and the types that can lead back to it.
+type PlateTarget = PlateTarget {
+  name: String,
+  whole: Ty,
+  decls: List(Item),
+  reaching: List(String)
+}
+
+-- What a component gives the children list: itself, the children inside a
+-- walked type, or nothing.
+type PlatePart = PlateNode | PlateInside(Int) | PlateLeaf
+
+-- One way a walked type is built: its constructor, or none for a tuple, and
+-- the types it holds.
+type PlateArm = PlateArm { ctor: Option(String), holds: List(Ty) }
+
+fn plate_declared(
+  decls : List(Item),
+  name : String
+) : List((List(String), List(Ctor))) =
+  concat_map(
+      \(i) -> match i of { IData { name = n, params = ps, ctors = cs, .. } if n == name => [(ps, cs)], _ => [] },
+      decls,
+    )
+
+fn plate_bound(sub : List((String, Ty)), name : String, otherwise : Ty) : Ty =
+  match filter(\(p : (String, Ty)) -> fst(p) == name, sub) of
+    p :: _ => snd(p)
+    [] => otherwise
+
+fn plate_applied(sub : List((String, Ty)), t : Ty) : Ty =
+  match t of
+    TyVar(n) => plate_bound(sub, n, t)
+    TyCon(n, args) => TyCon(n, map(\(a) -> plate_applied(sub, a), args))
+    TyApp(n, args) => TyApp(n, map(\(a) -> plate_applied(sub, a), args))
+    TyTuple(args) => TyTuple(map(\(a) -> plate_applied(sub, a), args))
+    _ => t
+
+fn plate_reaches(found : List(String), i : Item) : List(String) =
+  match i of
+    IData { name = n, ctors = cs, .. } =>
+      let fields = concat_map(ctor_field_types, cs)
+      let leads = any(\(t) -> any(\(m) -> type_named(m, t), found), fields)
+      if leads && not(any(\(m) -> m == n, found)) then
+        [n]
+      else
+        []
+    _ => []
+
+-- The declared types from which the derived type can be reached.
+fn plate_reaching(decls : List(Item), found : List(String)) : List(String) =
+  let more = concat_map(\(i) -> plate_reaches(found, i), decls)
+  if length(more) == 0 then
+    found
+  else
+    plate_reaching(decls, append(found, more))
+
+fn plate_ctor_arm(sub : List((String, Ty)), c : Ctor) : PlateArm =
+  PlateArm {
+    ctor = Some(c.name),
+    holds = map(\(t) -> plate_applied(sub, t), ctor_field_types(c))
+  }
+
+-- How a type is taken apart, when the traversal can see inside it.
+fn plate_arms(env : PlateTarget, t : Ty) : List(PlateArm) =
+  match t of
+    TyTuple(ts) => [PlateArm { ctor = None, holds = ts }]
+    TyCon(n, [u]) if n == "List" =>
+      [
+          PlateArm { ctor = Some("Nil"), holds = [] },
+          PlateArm { ctor = Some("Cons"), holds = [u, t] },
+        ]
+    TyCon(n, [u]) if n == "Option" =>
+      [
+          PlateArm { ctor = Some("None"), holds = [] },
+          PlateArm { ctor = Some("Some"), holds = [u] },
+        ]
+    TyCon(n, args) =>
+      match plate_declared(env.decls, n) of
+        (ps, cs) :: _ => map(\(c) -> plate_ctor_arm(zip(ps, args), c), cs)
+        [] => []
+    _ => []
+
+-- A type is walked when a child can sit inside it and it can be taken apart.
+fn plate_walked(env : PlateTarget, t : Ty) : Bool =
+  let holds = any(\(m) -> type_named(m, t), env.reaching)
+  holds && not(t == env.whole) && not(length(plate_arms(env, t)) == 0)
+
+fn plate_shapes(
+  env : PlateTarget,
+  pending : List(Ty),
+  done : List(Ty)
+) : List(Ty) =
+  match pending of
+    [] => done
+    t :: rest =>
+      let seen = any(\(d) -> d == t, done)
+      if seen || not(plate_walked(env, t)) then
+        plate_shapes(env, rest, done)
+      elif length(done) > plate_shape_limit then
+        -- [] cannot be a successful traversal. Even a leaf has a root.
+        []
+      else
+        let inside = concat_map(\(a : PlateArm) -> a.holds, plate_arms(env, t))
+        plate_shapes(env, append(rest, inside), append(done, [t]))
+
+fn plate_index(shapes : List(Ty), t : Ty, i : Int) : PlatePart =
+  match shapes of
+    [] => PlateLeaf
+    s :: rest =>
+      if s == t then
+        PlateInside(i)
+      else
+        plate_index(rest, t, i + 1)
+
+fn plate_part(env : PlateTarget, shapes : List(Ty), t : Ty) : PlatePart =
+  if t == env.whole then
+    PlateNode
+  else
+    plate_index(shapes, t, 0)
+
+fn plate_parts(
+  env : PlateTarget,
+  shapes : List(Ty),
+  a : PlateArm
+) : List((Int, PlatePart)) =
+  zip(
+      derive_indices(length(a.holds)),
+      map(\(t) -> plate_part(env, shapes, t), a.holds),
+    )
+
+fn plate_kids_name(env : PlateTarget, i : Int) : String =
+  "plate_kids_{env.name}_{i}"
+
+fn plate_fill_name(env : PlateTarget, i : Int) : String =
+  "plate_fill_{env.name}_{i}"
+
+fn plate_take_name(env : PlateTarget) : String = "plate_take_{env.name}"
+
+fn plate_pattern(a : PlateArm, prefix : String) : Pat =
+  let binders = minted_binders(prefix, length(a.holds))
+  match a.ctor of
+    Some(name) => PCtor(name, binders)
+    None => PTuple(binders)
+
+fn plate_built(a : PlateArm, args : List(Sp(Expr))) : Sp(Expr) =
+  match (a.ctor, args) of
+    (None, _) => minted(ETuple(args))
+    (Some(name), []) => minted_var(name)
+    (Some(name), _) => minted_call(name, args)
+
+-- The children of one component, ahead of those already gathered.
+fn plate_gathered(
+  env : PlateTarget,
+  p : (Int, PlatePart),
+  rest : Sp(Expr)
+) : Sp(Expr) =
+  let held = minted_var("_a{fst(p)}")
+  match snd(p) of
+    PlateNode => minted_call("Cons", [held, rest])
+    PlateInside(k) => minted_call(plate_kids_name(env, k), [held, rest])
+    PlateLeaf => rest
+
+fn plate_kids_arm(env : PlateTarget, shapes : List(Ty), a : PlateArm) : Arm =
+  minted_arm(
+      plate_pattern(a, "_a"),
+      foldr(
+          \(p, rest) -> plate_gathered(env, p, rest),
+          minted_var("_acc"),
+          plate_parts(env, shapes, a),
+        ),
+    )
+
+fn plate_put(p : (Int, PlatePart)) : Sp(Expr) =
+  match snd(p) of
+    PlateLeaf => minted_var("_a{fst(p)}")
+    _ => minted_var("_b{fst(p)}")
+
+-- Put each component back in order, passing along the replacements left.
+fn plate_threaded(
+  env : PlateTarget,
+  parts : List((Int, PlatePart)),
+  k : Int,
+  finish : Sp(Expr)
+) : Sp(Expr) =
+  match parts of
+    [] => minted(ETuple([finish, minted_var("_r{k}")]))
+    p :: rest =>
+      let held = minted_var("_a{fst(p)}")
+      let left = minted_var("_r{k}")
+      let after =
+        PTuple([minted_pat(PVar("_b{fst(p)}")), minted_pat(PVar("_r{k + 1}"))])
+      match snd(p) of
+        PlateLeaf => plate_threaded(env, rest, k, finish)
+        PlateNode =>
+          minted(EMatch(minted_call(plate_take_name(env), [left]), [
+              minted_arm(after, plate_threaded(env, rest, k + 1, finish)),
+            ]))
+        PlateInside(j) =>
+          minted(EMatch(minted_call(plate_fill_name(env, j), [held, left]), [
+              minted_arm(after, plate_threaded(env, rest, k + 1, finish)),
+            ]))
+
+fn plate_fill_arm(env : PlateTarget, shapes : List(Ty), a : PlateArm) : Arm =
+  let parts = plate_parts(env, shapes, a)
+  minted_arm(
+      plate_pattern(a, "_a"),
+      plate_threaded(env, parts, 0, plate_built(a, map(plate_put, parts))),
+    )
+
+fn plate_fails() : Option(Syntax.Ast.Row) =
+  Some(Row { labels = [EffLabel { name = "Fail", args = [] }], tail = None })
+
+fn plate_helper(
+  name : String,
+  params : List(Param),
+  sig : (Option(Ty), Option(Syntax.Ast.Row)),
+  body : Sp(Expr)
+) : Item =
+  let shell = helper_decl(name, params, fst(sig), body)
+  helper_item("fn", { shell | eff = snd(sig) })
+
+-- The two helpers of one walked type: gather its children, and put it back
+-- from replacements.
+fn plate_shape_items(
+  item : Int,
+  env : PlateTarget,
+  shapes : List(Ty),
+  p : (Int, Ty)
+) : List(Item) =
+  let (i, t) = p
+  let many = TyCon("List", [env.whole])
+  let arms = plate_arms(env, t)
+  let kids = minted(
+      EMatch(
+          minted_var("_x"),
+          map(\(a) -> plate_kids_arm(env, shapes, a), arms),
+        ),
+    )
+  let fill = minted(
+      EMatch(
+          minted_var("_x"),
+          map(\(a) -> plate_fill_arm(env, shapes, a), arms),
+        ),
+    )
+  [
+      plate_helper(
+          plate_kids_name(env, i),
+          [derived_param("_x", Some(t)), derived_param("_acc", Some(many))],
+          (Some(many), None),
+          derived_placed(item, derived_plate_kids + i, kids),
+        ),
+      plate_helper(
+          plate_fill_name(env, i),
+          [derived_param("_x", Some(t)), derived_param("_r0", Some(many))],
+          (Some(TyTuple([t, many])), plate_fails()),
+          derived_placed(item, derived_plate_fill + i, fill),
+        ),
+    ]
+
+-- Take the next replacement, which fails when none is left.
+fn plate_take(item : Int, env : PlateTarget) : Item =
+  let many = TyCon("List", [env.whole])
+  let some = PCtor("Cons", [minted_pat(PVar("_g")), minted_pat(PVar("_t"))])
+  let body = minted(EMatch(minted_var("_r"), [
+      minted_arm(some, minted(ETuple([minted_var("_g"), minted_var("_t")]))),
+      minted_arm(PWild, minted_call("fail", [])),
+    ]))
+  plate_helper(
+      plate_take_name(env),
+      [derived_param("_r", Some(many))],
+      (Some(TyTuple([env.whole, many])), plate_fails()),
+      derived_placed(item, derived_plate_take, body),
+    )
+
+fn plate_instance(item : Int, env : PlateTarget, at : Span) : Item =
+  let gathered =
+    minted_call(plate_kids_name(env, 0), [minted_var("_e"), minted(EList([]))])
+  let spent = minted(EMatch(minted_var("_left"), [
+      minted_arm(PCtor("Nil", []), minted_var("_y")),
+      minted_arm(PWild, minted_call("fail", [])),
+    ]))
+  let pair = PTuple([minted_pat(PVar("_y")), minted_pat(PVar("_left"))])
+  let put = minted(EMatch(minted_call(plate_fill_name(env, 0), [minted_var("_e"), minted_var("_ks")]), [
+      minted_arm(pair, spent),
+    ]))
+  IInstance {
+    name = "plate{env.name}",
+    cls = "Plate",
+    head = env.whole,
+    context = [],
+    decls = [
+        derived_decl(
+            "children",
+            "_e",
+            derived_placed(item, derived_plate, gathered),
+          ),
+        helper_decl(
+            "rebuild",
+            [derived_param("_e", None), derived_param("_ks", None)],
+            None,
+            derived_placed(item, derived_plate_rebuild, put),
+          ),
+      ],
+    span = at
+  }
+
+-- | The one-layer traversal of a type and its inverse, with a helper pair for
+-- each type the traversal looks inside.
+pub fn plate_items(item : Int, decls : List(Item), i : Item) : List(Item) =
+  match i of
+    IData { name = name, params = params, ctors = ctors, derivs = ds, .. } if not(length(ctors) == 0) =>
+      match filter(\(d : Deriving) -> d.name == "Plate", ds) of
+        [] => []
+        d :: _ =>
+          let env = plate_target(decls, name, params)
+          let shapes = plate_reached(env)
+          if incomplete(env, shapes) then
+            []
+          else
+            append(
+                Cons(plate_instance(item, env, d.span), [
+                    plate_take(item, env),
+                  ]),
+                concat_map(
+                    \(p) -> plate_shape_items(item, env, shapes, p),
+                    zip(derive_indices(length(shapes)), shapes),
+                  ),
+              )
+    _ => []
+
+fn plate_target(
+  decls : List(Item),
+  name : String,
+  params : List(String)
+) : PlateTarget =
+  PlateTarget {
+    name = name,
+    whole = TyCon(name, map(TyVar, params)),
+    decls = decls,
+    reaching = plate_reaching(decls, [name])
+  }
+
+-- The derived type and every type the traversal looks inside.
+fn plate_reached(env : PlateTarget) : List(Ty) =
+  plate_shapes(env, plate_held(env, [env.whole]), [env.whole])
+
+fn plate_held(env : PlateTarget, shapes : List(Ty)) : List(Ty) =
+  concat_map(
+      \(s) -> concat_map(\(a : PlateArm) -> a.holds, plate_arms(env, s)),
+      shapes,
+    )
+
+-- A component that may hold a child where no traversal can find it: the
+-- derived type at other arguments, or a type that leads back to it and
+-- cannot be taken apart. Deriving over one would silently drop subterms.
+fn plate_lost(env : PlateTarget, t : Ty) : Bool =
+  let leads = any(\(m) -> type_named(m, t), env.reaching)
+  let again =
+    match t of
+      TyCon(n, _) | TyApp(n, _) => n == env.name
+      _ => false
+  not(t == env.whole) && leads && (again || length(plate_arms(env, t)) == 0)
+
+fn incomplete(env, shapes : List(Ty)) =
+  length(shapes) == 0
+    || any(\(t) -> plate_lost(env, t), plate_held(env, shapes))
+
+-- | Whether a written `Plate` derivation is refused. It is then left on the
+-- declaration, which is how the refusal is reported.
+pub fn plate_refused(decls : List(Item), i : Item) : Bool =
+  match i of
+    IData { name = name, params = params, .. } =>
+      let env = plate_target(decls, name, params)
+      incomplete(env, plate_reached(env))
+    _ => false

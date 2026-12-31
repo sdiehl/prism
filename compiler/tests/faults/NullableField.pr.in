@@ -1,0 +1,2 @@
+type Bad = Bad(OrNull(Unit))
+fn main() = println(1)

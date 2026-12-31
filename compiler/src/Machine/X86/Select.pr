@@ -4,13 +4,13 @@
 -- lint: allow-file(L0108)
 import Machine.IR (..)
 import Machine.Object (
-  Mark, Item, Unwind, Pushed, Anchored, Saved, Popped, ResumeFrame
+  Mark, TableEntry, Item, Unwind, Pushed, Anchored, Saved, Popped, ResumeFrame
 )
 import Machine.X86 as X
-import Machine.Scan (Hardware, Spill, Bank, home)
+import Machine.Scan (Hardware, Spill, Bank, Registers, home, saved_register)
 import Machine.Select (
   Asm, Frame, issue_item, collect, layout, saved_depth, float_registers,
-  word_arguments
+  word_arguments, simplify, local_only, linear_cases, halves
 )
 import Common.Refusal (Refusal, reject)
 import Data.List (sort_by, split_at, map)
@@ -28,7 +28,29 @@ let word = 8
 
 let gp_count = 6
 
-let bank = Bank { first = 12, last = 15, temporaries = [] }
+-- | R10 and R11 are outside both the argument and scratch banks.
+-- Save R12-R15 and RBX only as needed, including across libm calls.
+pub let bank =
+  Bank { preserved = Registers([12, 13, 14, 15, 3]), temporaries = [10, 11] }
+
+-- SSE2 lacks scalar rounding. Make these calls visible to both the
+-- interval walk and the leaf-frame decision.
+fn lower(i : Inst) =
+  match i of
+    Unary(d, op, a) =>
+      let name =
+        match op of
+          FloatFloor => Some("floor")
+          FloatCeil => Some("ceil")
+          FloatRound => Some("round")
+          FloatTrunc => Some("trunc")
+          _ => None
+      match name of
+        Some(n) => Call(Some(d), External(n), [(Double, a)], Double)
+        None => i
+    _ => i
+
+fn lower_block(b : Block) = { b | body = map(lower, b.body) }
 
 -- RDI, RSI, RDX, RCX, R8, R9.
 fn gp_register(i : Int) =
@@ -42,13 +64,7 @@ fn gp_register(i : Int) =
 fn slot(frame : Frame, index : Int) = word * (frame.outgoing + index)
 
 fn value(frame : Frame, dst : Int, v : Value) : Unit ! {Asm, Refusal} =
-  match v of
-    Imm(n) => X.constant(dst, n)
-    Symbol(name) => X.address(dst, name)
-    Reg(r) =>
-      match home(frame.plan, r) of
-        Hardware(src) => X.mov(dst, src)
-        Spill(index) => X.memory(true, dst, rsp, slot(frame, index))
+  X.mov(dst, operand(frame, dst, v))
 
 fn bind_word(frame : Frame, d : Int, src : Int) : Unit ! {Asm, Refusal} =
   match home(frame.plan, d) of
@@ -57,15 +73,23 @@ fn bind_word(frame : Frame, d : Int, src : Int) : Unit ! {Asm, Refusal} =
 
 fn saved(frame : Frame, i : Int, restore : Bool) : Unit ! {Asm, Refusal} =
   if i < frame.plan.saved then
-    X.memory(restore, bank.first + i, rsp, slot(frame, frame.plan.spills + i))
-    if not(restore) then
-      issue_item(Unwind(Saved(bank.first + i, saved_depth(frame, i))))
-    saved(frame, i + 1, restore)
+    match saved_register(bank, i) of
+      None => reject("invalid callee save slot")
+      Some(r) =>
+        X.memory(restore, r, rsp, slot(frame, frame.plan.spills + i))
+        if not(restore) then
+          issue_item(Unwind(Saved(r, saved_depth(frame, i))))
+        saved(frame, i + 1, restore)
 
 fn leave(frame : Frame) : Unit ! {Asm, Refusal} =
-  saved(frame, 0, true)
-  X.bytes([0xc9])
-  issue_item(Unwind(Popped))
+  if not(frame.frameless) then
+    saved(frame, 0, true)
+    X.bytes([0xc9])
+    issue_item(Unwind(Popped))
+
+fn resume_frame(frame : Frame) : Unit ! {Asm} =
+  if not(frame.frameless) then
+    issue_item(Unwind(ResumeFrame))
 
 -- The integer and SSE banks fill independently. Neither bank overlaps
 -- virtual register homes. RAX stages each stack word and each SSE move.
@@ -95,30 +119,87 @@ fn operands(frame : Frame, a : Value, b : Value) : Unit ! {Asm, Refusal} =
   value(frame, rax, a)
   value(frame, rcx, b)
 
+fn operand(frame : Frame, scratch : Int, v : Value) : Int ! {Asm, Refusal} =
+  match v of
+    Reg(r) =>
+      match home(frame.plan, r) of
+        Hardware(src) => src
+        Spill(index) =>
+          X.memory(true, scratch, rsp, slot(frame, index))
+          scratch
+    Imm(n) =>
+      X.constant(scratch, n)
+      scratch
+    Symbol(name) =>
+      X.address(scratch, name)
+      scratch
+
+fn destination(frame : Frame, d : Int) =
+  match home(frame.plan, d) of
+    Hardware(dst) => dst
+    Spill(_) => rax
+
+fn right_operand(
+  frame : Frame,
+  group : Int,
+  dst : Int,
+  b : Value
+) : Unit ! {Asm, Refusal} =
+  match b of
+    Imm(n) => right_operand_constant(group, dst, n)
+    _ => X.registers(group, dst, operand(frame, rcx, b))
+
+-- The allocator may reuse a dying right input as the destination.
+-- Consume it before overwriting its home, including for subtraction.
+fn arithmetic(frame : Frame, d, group, a, b) : Unit ! {Asm, Refusal} =
+  let target = destination(frame, d)
+  let dst =
+    match b of
+      Reg(r) if home(frame.plan, r) == Hardware(target) => rax
+      _ => target
+  value(frame, dst, a)
+  right_operand(frame, group, dst, b)
+  bind_word(frame, d, dst)
+
+fn compare(frame : Frame, a, b) : Unit ! {Asm, Refusal} =
+  let src = operand(frame, rax, a)
+  match b of
+    Imm(0) => X.test_word(src)
+    _ => right_operand(frame, X.cmp_group, src, b)
+
 fn instruction(frame : Frame, i : Inst) : Unit ! {Asm, Refusal} =
   match i of
     Copy(d, a) =>
-      value(frame, rax, a)
-      bind_word(frame, d, rax)
+      let dst = destination(frame, d)
+      value(frame, dst, a)
+      bind_word(frame, d, dst)
     Binary(d, op, a, b) =>
-      operands(frame, a, b)
-      X.binary(op)
-      bind_word(frame, d, rax)
+      match X.arithmetic(op) of
+        Some(group) => arithmetic(frame, d, group, a, b)
+        None =>
+          operands(frame, a, b)
+          X.binary(op)
+          bind_word(frame, d, rax)
     Unary(d, op, a) =>
       value(frame, rax, a)
       X.unary(op)
       bind_word(frame, d, rax)
     Compare(d, t, a, b) =>
-      operands(frame, a, b)
-      X.compare(t)
+      match X.condition(t) of
+        Some(cc) =>
+          compare(frame, a, b)
+          X.boolean(cc)
+        None =>
+          operands(frame, a, b)
+          X.compare_double(t)
       bind_word(frame, d, rax)
     Load(d, base, offset) =>
-      value(frame, rax, base)
-      X.memory(true, rax, rax, offset)
-      bind_word(frame, d, rax)
+      let dst = destination(frame, d)
+      X.memory(true, dst, operand(frame, rax, base), offset)
+      bind_word(frame, d, dst)
     Store(a, base, offset) =>
-      operands(frame, a, base)
-      X.memory(false, rax, rcx, offset)
+      let src = operand(frame, rax, a)
+      X.memory(false, src, operand(frame, rcx, base), offset)
     Call(d, name, xs, kind) =>
       arguments(frame, xs, 0, 0, 0)
       X.transfer(callee_name(name), false)
@@ -131,22 +212,41 @@ fn instruction(frame : Frame, i : Inst) : Unit ! {Asm, Refusal} =
         (Some(_), Void) => reject("a void call has a result")
     Guard(name, a) =>
       value(frame, gp_register(0), a)
-      -- TEST DIL,1 / JNZ past the zero check and five-byte CALL.
-      X.bytes([0x40, 0xf6, 0xc7, 1, 0x75, 10])
-      X.bytes([0x48, 0x85, 0xff, 0x74, 5])
-      X.transfer(name, false)
-
-fn instructions(frame : Frame, code : List(Inst)) : Unit ! {Asm, Refusal} =
-  match code of
-    [] => ()
-    i :: rest =>
-      instruction(frame, i)
-      instructions(frame, rest)
+      X.guarded_call(name)
 
 fn pivot(n : Int, cc : Int, label : String) : Unit ! {Asm, Refusal} =
-  X.constant(rcx, n)
-  X.cmp_words()
+  right_operand_constant(X.cmp_group, rax, n)
   X.branch(cc, label)
+
+fn right_operand_constant(group, dst, n) =
+  if X.immediate(n) then
+    X.literal(group, dst, n)
+  else
+    X.constant(rcx, n)
+    X.registers(group, dst, rcx)
+
+fn entries(cs : List((Int, String)), slot_index : Int) : Unit ! {Asm} =
+  match cs of
+    [] => ()
+    (_, target) :: rest =>
+      issue_item(TableEntry(slot_index, target))
+      entries(rest, slot_index + 1)
+
+fn switch_code(
+  prefix,
+  cs : List((Int, String)),
+  other
+) : Unit ! {Asm, Refusal} =
+  let sorted = sort_by(\(x, y) -> cmp(fst(x), fst(y)), cs)
+  let count = length(sorted)
+  match sorted of
+    (first, _) :: _ if count > linear_cases && consecutive(sorted, first) =>
+      if first /= 0 then
+        right_operand_constant(X.sub_group, rax, first)
+      pivot(count, X.unsigned_at_least, other)
+      X.table_jump()
+      entries(sorted, 0)
+    _ => dispatch(prefix, sorted, other)
 
 fn dispatch(
   prefix : String,
@@ -155,16 +255,16 @@ fn dispatch(
 ) : Unit ! {Asm, Refusal} =
   match cs of
     [] => X.jump(other)
-    (n, target) :: rest if length(cs) <= 4 =>
-      pivot(n, 4, target)
+    (n, target) :: rest if length(cs) <= linear_cases =>
+      pivot(n, X.equal, target)
       dispatch(prefix, rest, other)
     _ =>
-      let (left, right) = split_at(length(cs) / 2, cs)
+      let (left, right) = split_at(length(cs) / halves, cs)
       match right of
         [] => reject("empty upper half of a switch")
         (key, _) :: _ =>
           let label = "{prefix}.from.{key}"
-          pivot(key, 13, label)
+          pivot(key, X.greater_equal, label)
           dispatch(prefix, left, other)
           issue_item(Mark(label))
           dispatch(prefix, right, other)
@@ -186,22 +286,32 @@ fn stage(frame : Frame, xs : List(Value), i : Int) : Unit ! {Asm, Refusal} =
 fn finish(frame : Frame) : Unit ! {Asm, Refusal} =
   leave(frame)
   X.bytes([0xc3])
-  issue_item(Unwind(ResumeFrame))
+  resume_frame(frame)
 
-fn end_block(frame : Frame, b : Block) : Unit ! {Asm, Refusal} =
+fn jump(label : String, next : Option(String)) : Unit ! {Asm} =
+  if next /= Some(label) then
+    X.jump(label)
+
+fn branch(cc : Int, yes, no, next) : Unit ! {Asm} =
+  if next == Some(yes) then
+    let pair = 2
+    X.branch(if cc % pair == 0 then cc + 1 else cc - 1, no)
+  else
+    X.branch(cc, yes)
+    jump(no, next)
+
+fn end_block(frame : Frame, b : Block, next) : Unit ! {Asm, Refusal} =
   match b.term of
     Return(a) =>
       value(frame, rax, a)
       finish(frame)
-    Jump(label) => X.jump(label)
+    Jump(label) => jump(label, next)
     Branch(a, yes, no) =>
-      value(frame, rax, a)
-      X.bytes([0x48, 0x85, 0xc0])
-      X.branch(5, yes)
-      X.jump(no)
+      X.test_word(operand(frame, rax, a))
+      branch(X.not_equal, yes, no, next)
     Switch(a, other, cs) =>
       value(frame, rax, a)
-      dispatch(b.label, sort_by(\(x, y) -> cmp(fst(x), fst(y)), cs), other)
+      switch_code(b.label, cs, other)
     Recur(xs) =>
       if length(xs) > gp_count + frame.incoming then
         reject("recursive arguments exceed the incoming area")
@@ -212,7 +322,7 @@ fn end_block(frame : Frame, b : Block) : Unit ! {Asm, Refusal} =
         stage(frame, xs, 0)
         leave(frame)
         X.transfer(name, true)
-        issue_item(Unwind(ResumeFrame))
+        resume_frame(frame)
       elif mode == MustTail then
         reject("guaranteed tail call to {name} exceeds incoming area")
       else
@@ -221,14 +331,38 @@ fn end_block(frame : Frame, b : Block) : Unit ! {Asm, Refusal} =
         finish(frame)
     Unreachable => X.bytes([0x0f, 0x0b])
 
-fn blocks(frame : Frame, bs : List(Block)) : Unit ! {Asm, Refusal} =
+fn instructions(
+  frame : Frame,
+  counts,
+  code : List(Inst),
+  b : Block,
+  next
+) : Unit ! {Asm, Refusal} =
+  match code of
+    [] => end_block(frame, b, next)
+    [Compare(d, t, a, right)] =>
+      match (b.term, X.condition(t)) of
+        (Branch(Reg(r), yes, no), Some(cc)) if d == r && local_only(counts, d, 1) =>
+          compare(frame, a, right)
+          branch(cc, yes, no, next)
+        _ =>
+          instruction(frame, Compare(d, t, a, right))
+          end_block(frame, b, next)
+    i :: rest =>
+      instruction(frame, i)
+      instructions(frame, counts, rest, b, next)
+
+fn blocks(frame : Frame, counts, bs : List(Block)) : Unit ! {Asm, Refusal} =
   match bs of
     [] => ()
     b :: rest =>
+      let next =
+        match rest of
+          [] => None
+          h :: _ => Some(h.label)
       issue_item(Mark(b.label))
-      instructions(frame, b.body)
-      end_block(frame, b)
-      blocks(frame, rest)
+      instructions(frame, counts, b.body, b, next)
+      blocks(frame, counts, rest)
 
 fn parameters(frame : Frame, ps : List(Int), i : Int) : Unit ! {Asm, Refusal} =
   match ps of
@@ -241,17 +375,20 @@ fn parameters(frame : Frame, ps : List(Int), i : Int) : Unit ! {Asm, Refusal} =
         bind_word(frame, p, rax)
       parameters(frame, rest, i + 1)
 
-fn body(f : Function, scan : Bool) : Unit ! {Asm, Refusal} =
+fn body(input : Function, scan : Bool) : Unit ! {Asm, Refusal} =
+  let (f, counts) =
+    simplify({ input | blocks = map(lower_block, input.blocks) })
   let (frame, size) = layout(f, scan, gp_count, bank)
-  X.bytes([0x55])
-  issue_item(Unwind(Pushed))
-  X.bytes([0x48, 0x89, 0xe5])
-  issue_item(Unwind(Anchored))
-  X.reserve(size)
-  saved(frame, 0, false)
+  if not(frame.frameless) then
+    X.bytes([0x55])
+    issue_item(Unwind(Pushed))
+    X.bytes([0x48, 0x89, 0xe5])
+    issue_item(Unwind(Anchored))
+    X.reserve(size)
+    saved(frame, 0, false)
   issue_item(Mark(""))
   parameters(frame, f.params, 0)
-  blocks(frame, f.blocks)
+  blocks(frame, counts, f.blocks)
 
 -- | Select each function independently, retaining symbolic block references.
 pub fn select_functions(

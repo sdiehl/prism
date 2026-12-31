@@ -1,0 +1,45 @@
+import Data.Map (map_insert, map_lookup, map_empty, map_from_list)
+
+instance backwards : Ord(Int)
+  fn cmp(a, b) =
+    if a < b then
+      1
+    elif a > b then
+      -1
+    else
+      0
+
+canonical Ord(Int) = ordInt
+
+fn ints(k : Int, xs : Map(Int, Int)) = map_lookup(k, xs)
+
+fn descending(k : Int, xs : Map(Int, Int)) = map_lookup(k, xs, using backwards)
+
+fn pairs(k : (Int, Int), xs : Map((Int, Int), Int)) = map_lookup(k, xs)
+
+fn nested(xs : Map(String, Int)) = \(k) -> map_lookup(k, xs)
+
+fn main() =
+  let middle = 2
+  let last_key = 3
+  let first_value = 10
+  let middle_value = 20
+  let last_value = 30
+  let values =
+    [(middle, middle_value), (1, first_value), (last_key, last_value)]
+  println(show(ints(1, map_from_list(values))))
+  println(show(descending(last_key, map_from_list(values, using backwards))))
+  let same_first = 12
+  let left = 11
+  let right = 21
+  let table = map_from_list([
+      ((1, middle), same_first),
+      ((1, 1), left),
+      ((middle, 1), right),
+    ])
+  println(show(pairs((1, 1), table)))
+  println(show(pairs((middle, 1), table)))
+  println(show(pairs((1, last_key), table)))
+  let payload = 7
+  let get_key = nested(map_insert("a", payload, map_empty))
+  println(show(get_key("a")))

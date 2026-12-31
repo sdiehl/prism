@@ -1,0 +1,739 @@
+import Data.Foldable (length)
+import Data.List (append, map)
+import Data.Maybe (..)
+import Data.Char (is_upper)
+import Data.String (split)
+import Syntax.Source (..)
+import Syntax.Token (..)
+import Syntax.Cursor (..)
+import Syntax.Ast (..)
+import Syntax.Parse.Support (..)
+import Syntax.Parse.Build (..)
+import Syntax.Parse.Type (parse_type)
+import Syntax.Parse.Expr.Support (made, fail_run, note_expr, split_int, Parsers)
+import Syntax.Parse.Expr.Assignment (compound_op, note_compound)
+
+-- | Parse one expression before postfix and infix operators.
+pub fn parse_atom(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  match cursor_peek(c) of
+    None => PStuck(note_expr(c))
+    Some(t) =>
+      match t.kind of
+        TInt =>
+          let pair = split_int(token_text(t))
+          match pair of
+            (digits, suffix) =>
+              let c1 = cursor_advance(c)
+              PTook(made(c, c1, EInt(digits, suffix)), c1)
+        TFloat =>
+          let c1 = cursor_advance(c)
+          PTook(made(c, c1, EFloat(surface_float(token_text(t)))), c1)
+        TChar =>
+          let c1 = cursor_advance(c)
+          PTook(made(c, c1, EChar(token_text(t))), c1)
+        TStr =>
+          let c1 = cursor_advance(c)
+          PTook(made(c, c1, EStr(token_text(t))), c1)
+        TIStart => parse_interpolation(parse, c, depth)
+        TIdent =>
+          let c1 = cursor_advance(c)
+          PTook(made(c, c1, EVar(token_text(t))), c1)
+        TUid => parse_uid_atom(parse, c, depth)
+        TQual =>
+          let c1 = cursor_advance(c)
+          PTook(made(c, c1, EVar(token_text(t))), c1)
+        TFixed(s) => parse_fixed_atom(parse, c, depth, s)
+        _ => PStuck(note_expr(c))
+
+-- lint: allow(L0101)
+fn parse_fixed_atom(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  s : String
+) : Parsed(Sp(Expr)) =
+  if s == "true" then
+    let c1 = cursor_advance(c)
+    PTook(made(c, c1, EBool(true)), c1)
+  elif s == "false" then
+    let c1 = cursor_advance(c)
+    PTook(made(c, c1, EBool(false)), c1)
+  elif s == "break" then
+    let c1 = cursor_advance(c)
+    PTook(made(c, c1, EBreak), c1)
+  elif s == "continue" then
+    let c1 = cursor_advance(c)
+    PTook(made(c, c1, EContinue), c1)
+  elif s == "(" then
+    parse_paren(parse, c, depth)
+  elif s == "[" then
+    parse_list_atom(parse, c, depth)
+  elif s == "#" then
+    parse_unboxed_atom(parse, c, depth)
+  elif s == "\{" then
+    parse_path_update_atom(parse, c, depth)
+  elif s == "?" then
+    parse_hole(c)
+  elif s == "mask" then
+    parse_mask(parse, c, depth)
+  elif s == "error" then
+    parse_error_call(parse, c, depth)
+  else
+    PStuck(note_expr(c))
+
+fn parse_hole(c : Cursor) : Parsed(Sp(Expr)) =
+  let p1 = take_word(cursor_advance(c), TIdent)
+  let PTook(name, c1) = p1 else parsed_refused(p1)
+  PTook(made(c, c1, EHole(name)), c1)
+
+fn parse_uid_atom(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  match cursor_peek(c) of
+    None => PStuck(cursor_note(c, TUid))
+    Some(t) =>
+      let name = token_text(t)
+      let c1 = cursor_advance(c)
+      if at_fixed(c1, "\{") then
+        parse_record_atom(parse, c, name, c1, depth)
+      else
+        PTook(made(c, c1, EVar(name)), c1)
+
+fn parse_paren(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  let c1 = cursor_advance(c)
+  if at_fixed(c1, ")") then
+    let c2 = cursor_advance(c1)
+    PTook(made(c, c2, EUnit), c2)
+  else
+    let p2 = (parse.expr)(c1, depth)
+    let PTook(first, c2) = p2 else parsed_refused(p2)
+    if at_fixed(c2, ":") then
+      let p3 = parse_type(cursor_advance(c2), depth)
+      let PTook(ty, c3) = p3 else parsed_refused(p3)
+      let p4 = take_fixed(c3, ")")
+      let PTook(_, c4) = p4 else parsed_refused(p4)
+      PTook(made(c, c4, EAnn(first, ty)), c4)
+    elif at_fixed(c2, ",") then
+      let p1 = parse_expr_comma(parse, cursor_advance(c2), depth, ")", [first])
+      let PTook(items, c3) = p1 else parsed_refused(p1)
+      let p5 = take_fixed(c3, ")")
+      let PTook(_, c4) = p5 else parsed_refused(p5)
+      PTook(made(c, c4, ETuple(items)), c4)
+    else
+      let p6 = take_fixed(c2, ")")
+      let PTook(_, c3) = p6 else parsed_refused(p6)
+      let s = cursor_since(c, c3)
+      PTook(widened(first, s.lo, s.hi), c3)
+
+-- | Parse the tail of an ordinary comma list. `acc` is kept in source order
+-- because these lists are generally short and their artifact order matters.
+pub fn parse_expr_comma(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  close : String,
+  acc : List(Sp(Expr))
+) : Parsed(List(Sp(Expr))) =
+  if at_fixed(c, close) then
+    PTook(acc, c)
+  else
+    let p1 = (parse.expr)(c, depth)
+    let PTook(e, c1) = p1 else parsed_refused(p1)
+    let next = append(acc, [e])
+    if at_fixed(c1, ",") then
+      parse_expr_comma(parse, cursor_advance(c1), depth, close, next)
+    else
+      PTook(next, c1)
+
+fn parse_interpolation(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  match cursor_peek(c) of
+    None => PStuck(cursor_note(c, TIStart))
+    Some(first) =>
+      let lo = first.span.lo
+      let initial = [zero_width(EStr(token_text(first)), lo)]
+      parse_interp_hole(parse, c, cursor_advance(c), depth, initial)
+
+fn parse_interp_hole(
+  parse : Parsers,
+  saved : Cursor,
+  c : Cursor,
+  depth : Int,
+  acc : List(Sp(Expr))
+) : Parsed(Sp(Expr)) =
+  let p1 = (parse.expr)(c, depth)
+  let PTook(hole, c1) = p1 else parsed_refused(p1)
+  let with_hole = append(acc, [hole])
+  match cursor_peek(c1) of
+    None => PStuck(cursor_note(c1, TIEnd))
+    Some(seg) =>
+      if seg.kind == TIMid then
+        let part = zero_width(EStr(token_text(seg)), cursor_span(saved).lo)
+        parse_interp_hole(parse, saved, cursor_advance(c1), depth, append(with_hole, [
+            part,
+          ]))
+      elif seg.kind == TIEnd then
+        let last = zero_width(EStr(token_text(seg)), cursor_span(saved).lo)
+        let c2 = cursor_advance(c1)
+        let marker = zero_width(EMarker("interp"), cursor_span(saved).lo)
+        PTook(made(saved, c2, ECall(marker, append(with_hole, [last]))), c2)
+      else
+        let noted = cursor_note(cursor_note(c1, TIMid), TIEnd)
+        PStuck(noted)
+
+fn parse_mask(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  let c1 = cursor_advance(c)
+  let p2 = take_fixed(c1, "<")
+  let PTook(_, c2) = p2 else parsed_refused(p2)
+  let p3 = take_word(c2, TUid)
+  let PTook(eff, c3) = p3 else parsed_refused(p3)
+  let p4 = take_fixed(c3, ">")
+  let PTook(_, c4) = p4 else parsed_refused(p4)
+  let p5 = take_fixed(c4, "(")
+  let PTook(_, c5) = p5 else parsed_refused(p5)
+  let p6 = (parse.expr)(c5, depth)
+  let PTook(body, c6) = p6 else parsed_refused(p6)
+  let p7 = take_fixed(c6, ")")
+  let PTook(_, c7) = p7 else parsed_refused(p7)
+  PTook(made(c, c7, EMask(eff, body)), c7)
+
+fn parse_error_call(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let c1 = cursor_advance(c)
+  if at_fixed(c1, "(") then
+    let callee = authored(EVar("error"), cursor_span(c).lo, cursor_span(c).hi)
+    (parse.call_tail)(callee, c1, depth)
+  else
+    PStuck(cursor_note(c1, TFixed("(")))
+
+fn parse_unboxed_atom(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let c1 = cursor_advance(c)
+  if at_fixed(c1, "(") then
+    let c2 = cursor_advance(c1)
+    let p3 = parse_expr_comma(parse, c2, depth, ")", Nil)
+    let PTook(items, c3) = p3 else parsed_refused(p3)
+    let p4 = take_fixed(c3, ")")
+    let PTook(_, c4) = p4 else parsed_refused(p4)
+    PTook(made(c, c4, EUnboxedTuple(items)), c4)
+  elif at_fixed(c1, "\{") then
+    let p2 = parse_named_fields(parse, cursor_advance(c1), depth, "\}", Nil)
+    let PTook(fields, c2) = p2 else parsed_refused(p2)
+    let p1 = take_fixed(c2, "\}")
+    let PTook(_, c3) = p1 else parsed_refused(p1)
+    PTook(made(c, c3, EUnboxedRecord(fields)), c3)
+  elif at_kind(c1, TIdent) then
+    parse_path_literal(parse, c, c1, depth)
+  else
+    let noted = cursor_note(
+        cursor_note(cursor_note(c1, TFixed("(")), TFixed("\{")),
+        TIdent,
+      )
+    PStuck(noted)
+
+-- The optic literal's reserved binders and the constructor it expands to. A lens
+-- names a whole structure and the one part it focuses; neither binder is
+-- spellable in source, so no name an author writes can collide with them.
+fn path_word() : String @ bounded_stack = "path"
+
+fn path_whole() : String @ bounded_stack = "whole@"
+
+fn path_part() : String @ bounded_stack = "part@"
+
+fn path_lens() : String @ bounded_stack = "lens"
+
+-- The binder a compound path write reads its focus through.
+fn path_focus() : String @ bounded_stack = "focus@"
+
+-- Refused when the sigil is followed by some other word. The `#` has already
+-- committed the expression to this form, so a different word is a misspelling
+-- rather than a new construct.
+fn path_expected_msg() : String @ bounded_stack =
+  "expected `path` after `#` here"
+
+-- Refused when a step focuses more than one place. The literal denotes a lens,
+-- which names exactly one focus, so admitting a fan-out step would change what
+-- the literal is rather than extend it.
+fn path_fields_only_msg() : String =
+  "a path literal takes field steps only (`#path a.b.c`): `each`, `[i]`, `?Ctor` and `where` focus more than one place, so build those with `traversal` instead of a path literal"
+
+-- Refused when an anchored literal names a type and then stops: the anchor only
+-- says what the whole is, so without a field there is nothing to focus.
+fn path_anchor_msg() : String @ bounded_stack =
+  "an anchored path literal needs at least one field after the type: `#path Type.field`"
+
+-- `#path a.b.c` denotes a lens over one field chain. The sigil leads because no
+-- other expression begins with `#` followed by a name, so one token past the `#`
+-- decides this form and `path` stays an ordinary identifier everywhere else. The
+-- chain is an ordinary field-access expression, parsed by the same rules as any
+-- other, so the literal shares one spelling of a field path with the grammar
+-- instead of introducing a second.
+fn parse_path_literal(
+  parse : Parsers,
+  saved : Cursor,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let p1 = take_word(c, TIdent)
+  let PTook(word, c1) = p1 else parsed_refused(p1)
+  let p2 = (parse.postfix)(c1, depth)
+  let PTook(operand, c2) = p2 else parsed_refused(p2)
+  if word /= path_word() then
+    fail_run(saved, c2, path_expected_msg())
+  else
+    match path_fields(operand, Nil) of
+      None => fail_run(saved, c2, path_fields_only_msg())
+      Some(all) => finish_path_literal(all, cursor_since(saved, c2), c2)
+
+-- The field names the operand denotes, outermost first. The operand is whatever
+-- the ordinary expression rules made of the chain, so its root is the first
+-- field rather than a value. Anything focusing something other than one field
+-- chain is refused.
+fn path_fields(e : Sp(Expr), acc : List(String)) : Option(List(String)) =
+  match e.node of
+    -- A qualified head lexes as one dotted token, so the root may carry several
+    -- segments; the caller decides whether the first of them is a type anchor.
+    EVar(root) => Some(append(acc, split(char_at(".", 0), root)))
+    EField(base, field) =>
+      match path_fields(base, acc) of
+        None => None
+        Some(fields) => Some(append(fields, [field]))
+    -- The bracketed read spelling is the same path written another way and
+    -- flattens to the same steps.
+    EReadPath(base, steps) =>
+      match path_fields(base, acc) of
+        None => None
+        Some(fields) => path_step_fields(steps, fields)
+    _ => None
+
+fn path_step_fields(
+  steps : List(PathStep),
+  acc : List(String)
+) : Option(List(String)) =
+  match steps of
+    [] => Some(acc)
+    step :: rest =>
+      match step of
+        PSField(field) => path_step_fields(rest, append(acc, [field]))
+        _ => None
+
+fn finish_path_literal(
+  all : List(String),
+  span : Span,
+  c : Cursor
+) : Parsed(Sp(Expr)) =
+  match all of
+    [] => PFault(refuse(span, path_anchor_msg()))
+    head :: rest =>
+      -- An uppercase head is a root-type anchor rather than a field, since
+      -- fields are lowercase. It rides both binders as an ordinary annotation,
+      -- which is what lets the literal sit inline where nothing else names the
+      -- whole type.
+      if str_len(head) > 0 && is_upper(char_at(head, 0)) then
+        match rest of
+          [] => PFault(refuse(span, path_anchor_msg()))
+          _ => PTook(path_lens_expr(rest, Some(TyCon(head, Nil)), span), c)
+      else
+        PTook(path_lens_expr(all, None, span), c)
+
+fn path_param(name : String, ty : Option(Ty)) : Param @ bounded_stack =
+  Param {
+    name = name,
+    pat = None,
+    ty = ty,
+    is_borrow = false,
+    dflt = None
+  }
+
+-- Read the chain out of the whole, one field at a time.
+fn path_read(
+  fields : List(String),
+  acc : Sp(Expr),
+  span : Span
+) : Sp(Expr) @ bounded_stack =
+  match fields of
+    [] => acc
+    field :: rest =>
+      path_read(rest, authored(EField(acc, field), span.lo, span.hi), span)
+
+-- The lens the literal expands to: a getter that reads the chain and a setter
+-- that writes it back. Every piece stands for the one form the author wrote, so
+-- all of them carry the literal's own extent; only the call itself is
+-- synthesized, since that is the node the formatter restores the surface from.
+fn path_lens_expr(
+  fields : List(String),
+  whole_ty : Option(Ty),
+  span : Span
+) : Sp(Expr) =
+  let read =
+    path_read(fields, authored(EVar(path_whole()), span.lo, span.hi), span)
+  let getter =
+    authored(ELam([path_param(path_whole(), whole_ty)], read), span.lo, span.hi)
+  let update = PathUpdate {
+    path = map(\(field) -> PSField(field), fields),
+    op = POSet(authored(EVar(path_part()), span.lo, span.hi))
+  }
+  let write = authored(
+      EPathUpdate(authored(EVar(path_whole()), span.lo, span.hi), [update]),
+      span.lo,
+      span.hi,
+    )
+  let setter = authored(
+      ELam(
+          [path_param(path_whole(), whole_ty), path_param(path_part(), None)],
+          write,
+        ),
+      span.lo,
+      span.hi,
+    )
+  synthesized(
+      ECall(authored(EVar(path_lens()), span.lo, span.hi), [getter, setter]),
+      span.lo,
+      span.hi,
+    )
+
+fn parse_named_fields(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  close : String,
+  acc : List(NamedExpr)
+) : Parsed(List(NamedExpr)) =
+  if at_fixed(c, close) then
+    PTook(acc, c)
+  else
+    let p1 = take_word(c, TIdent)
+    let PTook(name, c1) = p1 else parsed_refused(p1)
+    let p2 = take_fixed(c1, "=")
+    let PTook(_, c2) = p2 else parsed_refused(p2)
+    let p3 = (parse.expr)(c2, depth)
+    let PTook(value, c3) = p3 else parsed_refused(p3)
+    let next = append(acc, [NamedExpr { name = name, value = value }])
+    if at_fixed(c3, ",") then
+      parse_named_fields(parse, cursor_advance(c3), depth, close, next)
+    else
+      PTook(next, c3)
+
+fn parse_record_atom(
+  parse : Parsers,
+  saved : Cursor,
+  name : String,
+  brace : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let c = cursor_advance(brace)
+  if at_fixed(c, "..") then
+    let p1 = (parse.expr)(cursor_advance(c), depth)
+    let PTook(base, c1) = p1 else parsed_refused(p1)
+    if at_fixed(c1, ",") then
+      let p2 = parse_named_fields(parse, cursor_advance(c1), depth, "\}", Nil)
+      let PTook(fields, c2) = p2 else parsed_refused(p2)
+      let p3 = take_fixed(c2, "\}")
+      let PTook(_, c3) = p3 else parsed_refused(p3)
+      PTook(made(saved, c3, ERecordUpdate(base, name, fields)), c3)
+    else
+      let p4 = take_fixed(c1, "\}")
+      let PTook(_, c2) = p4 else parsed_refused(p4)
+      PTook(made(saved, c2, ERecordUpdate(base, name, Nil)), c2)
+  else
+    let p5 = parse_named_fields(parse, c, depth, "\}", Nil)
+    let PTook(fields, c1) = p5 else parsed_refused(p5)
+    let p6 = take_fixed(c1, "\}")
+    let PTook(_, c2) = p6 else parsed_refused(p6)
+    PTook(made(saved, c2, ERecord(name, fields)), c2)
+
+fn parse_list_atom(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let c1 = cursor_advance(c)
+  if at_fixed(c1, "]") then
+    let c2 = cursor_advance(c1)
+    PTook(made(c, c2, EList(Nil)), c2)
+  else
+    let p2 = (parse.expr)(c1, depth)
+    let PTook(first, c2) = p2 else parsed_refused(p2)
+    if at_fixed(c2, "for") then
+      parse_comp_tail(parse, c, first, cursor_advance(c2), depth)
+    else
+      parse_list_more(parse, c, c2, depth, [first])
+
+fn parse_list_more(
+  parse : Parsers,
+  saved : Cursor,
+  c : Cursor,
+  depth : Int,
+  acc : List(Sp(Expr))
+) : Parsed(Sp(Expr)) =
+  if at_fixed(c, "..") then
+    let p1 = (parse.expr)(cursor_advance(c), depth)
+    let PTook(hi, c1) = p1 else parsed_refused(p1)
+    let p2 = take_fixed(c1, "]")
+    let PTook(_, c2) = p2 else parsed_refused(p2)
+    PTook(made(saved, c2, ERange(acc, hi)), c2)
+  elif at_fixed(c, ",") then
+    let c1 = cursor_advance(c)
+    if at_fixed(c1, "]") then
+      let c2 = cursor_advance(c1)
+      PTook(made(saved, c2, EList(acc)), c2)
+    elif at_fixed(c1, "..") then
+      let p3 = (parse.expr)(cursor_advance(c1), depth)
+      let PTook(hi, c2) = p3 else parsed_refused(p3)
+      let p4 = take_fixed(c2, "]")
+      let PTook(_, c3) = p4 else parsed_refused(p4)
+      PTook(made(saved, c3, ERange(acc, hi)), c3)
+    else
+      let p5 = (parse.expr)(c1, depth)
+      let PTook(e, c2) = p5 else parsed_refused(p5)
+      parse_list_more(parse, saved, c2, depth, append(acc, [e]))
+  else
+    let p6 = take_fixed(c, "]")
+    let PTook(_, c1) = p6 else parsed_refused(p6)
+    PTook(made(saved, c1, EList(acc)), c1)
+
+fn parse_comp_tail(
+  parse : Parsers,
+  saved : Cursor,
+  head : Sp(Expr),
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let p1 = take_word(c, TIdent)
+  let PTook(binder, c1) = p1 else parsed_refused(p1)
+  let p2 = take_fixed(c1, "in")
+  let PTook(_, c2) = p2 else parsed_refused(p2)
+  let p3 = (parse.expr)(c2, depth)
+  let PTook(seq, c3) = p3 else parsed_refused(p3)
+  let p4 = parse_quals(parse, c3, depth, Nil, "]")
+  let PTook(qs, c4) = p4 else parsed_refused(p4)
+  let p5 = take_fixed(c4, "]")
+  let PTook(_, c5) = p5 else parsed_refused(p5)
+  PTook(made(saved, c5, EComp(head, binder, seq, qs)), c5)
+
+-- | Parse the qualifiers of a comprehension or loop.
+pub fn parse_quals(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  acc : List(Qual),
+  close : String
+) : Parsed(List(Qual)) =
+  if at_fixed(c, close) then
+    PTook(acc, c)
+  elif at_fixed(c, ",") then
+    let c1 = cursor_advance(c)
+    if at_fixed(c1, "let") then
+      let p2 = take_word(cursor_advance(c1), TIdent)
+      let PTook(name, c2) = p2 else parsed_refused(p2)
+      let p3 = take_fixed(c2, "=")
+      let PTook(_, c3) = p3 else parsed_refused(p3)
+      let p4 = (parse.expr)(c3, depth)
+      let PTook(e, c4) = p4 else parsed_refused(p4)
+      parse_quals(parse, c4, depth, append(acc, [QBind(name, e)]), close)
+    elif at_fixed(c1, "if") then
+      let p1 = (parse.expr)(cursor_advance(c1), depth)
+      let PTook(e, c2) = p1 else parsed_refused(p1)
+      parse_quals(parse, c2, depth, append(acc, [QGuard(e)]), close)
+    else
+      let noted = cursor_note(cursor_note(c1, TFixed("let")), TFixed("if"))
+      PStuck(noted)
+  else
+    PTook(acc, c)
+
+-- -------------------------------------------------------------------------
+-- Optic paths
+-- -------------------------------------------------------------------------
+
+fn parse_path_update_atom(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let c1 = cursor_advance(c)
+  let p2 = (parse.expr)(c1, depth)
+  let PTook(base, c2) = p2 else parsed_refused(p2)
+  let p3 = take_fixed(c2, "|")
+  let PTook(_, c3) = p3 else parsed_refused(p3)
+  let p4 = parse_path_updates(parse, c3, depth, Nil)
+  let PTook(ups, c4) = p4 else parsed_refused(p4)
+  let p5 = take_fixed(c4, "\}")
+  let PTook(_, c5) = p5 else parsed_refused(p5)
+  PTook(made(c, c5, EPathUpdate(base, ups)), c5)
+
+fn parse_path_updates(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  acc : List(PathUpdate)
+) : Parsed(List(PathUpdate)) =
+  let p1 = parse_path_steps(parse, c, depth)
+  let PTook(path, c1) = p1 else parsed_refused(p1)
+  let p2 = parse_path_write(parse, c, c1, depth)
+  let PTook(op, c2) = p2 else parsed_refused(p2)
+  let next = append(acc, [PathUpdate { path = path, op = op }])
+  if at_fixed(c2, ",") then
+    let c3 = cursor_advance(c2)
+    if at_fixed(c3, "\}") then
+      PTook(next, c3)
+    else
+      parse_path_updates(parse, c3, depth, next)
+  else
+    PTook(next, c2)
+
+-- The write at the end of one path: set it, modify it by a function, or apply
+-- one of the statement layer's compound terminals at the focus. `saved` is where
+-- the update's own steps began, since a compound write stands for the whole
+-- update rather than for its right-hand side.
+fn parse_path_write(
+  parse : Parsers,
+  saved : Cursor,
+  c : Cursor,
+  depth : Int
+) : Parsed(PathOp) =
+  if at_fixed(c, "=") || at_fixed(c, "~") then
+    let modify = at_fixed(c, "~")
+    let p1 = (parse.expr)(cursor_advance(c), depth)
+    let PTook(value, c1) = p1 else parsed_refused(p1)
+    if modify then
+      PTook(POModify(value), c1)
+    else
+      PTook(POSet(value), c1)
+  else
+    match compound_op(c) of
+      None =>
+        PStuck(
+            note_compound(
+                cursor_note(cursor_note(c, TFixed("=")), TFixed("~")),
+              ),
+          )
+      Some(op) =>
+        let p1 = (parse.expr)(cursor_advance(c), depth)
+        let PTook(value, c1) = p1 else parsed_refused(p1)
+        PTook(compound_path_op(op, value, cursor_since(saved, c1)), c1)
+
+-- `p <op>= e` at a path focus: a modifier that reads the focus, applies the
+-- operator, and writes the result back. The lambda is a node the parser invents
+-- and it stands for the whole update, so it carries the update's extent.
+fn compound_path_op(op : String, value : Sp(Expr), span : Span) : PathOp =
+  let focus = authored(EVar(path_focus()), span.lo, span.hi)
+  let body = synthesized(EBin(op, focus, value), span.lo, span.hi)
+  POModify(
+      synthesized(
+          ELam([path_param(path_focus(), None)], body),
+          span.lo,
+          span.hi,
+        ),
+    )
+
+-- | Parse the segments of a path in source order.
+pub fn parse_path_steps(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(List(PathStep)) =
+  let p1 = parse_path_segment(parse, c, depth)
+  let PTook(first, c1) = p1 else parsed_refused(p1)
+  parse_path_rest(parse, c1, depth, first)
+
+fn parse_path_rest(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  acc : List(PathStep)
+) : Parsed(List(PathStep)) =
+  if at_fixed(c, ".") then
+    let p1 = parse_path_segment(parse, cursor_advance(c), depth)
+    let PTook(seg, c1) = p1 else parsed_refused(p1)
+    parse_path_rest(parse, c1, depth, append(acc, seg))
+  else
+    PTook(acc, c)
+
+fn parse_path_segment(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(List(PathStep)) =
+  match cursor_peek(c) of
+    None =>
+      let c1 = cursor_note(cursor_note(c, TIdent), TFixed("each"))
+      PStuck(cursor_note(c1, TFixed("[")))
+    Some(t) =>
+      if t.kind == TIdent then
+        parse_path_indexes(parse, cursor_advance(c), depth, [
+            PSField(token_text(t)),
+          ])
+      elif t.kind == TFixed("each") then
+        parse_path_indexes(parse, cursor_advance(c), depth, [PSEach])
+      elif t.kind == TFixed("?") then
+        parse_case_segment(parse, cursor_advance(c), depth)
+      elif t.kind == TFixed("(") then
+        parse_filtered_segment(parse, c, depth)
+      elif t.kind == TFixed("[") then
+        parse_path_indexes(parse, c, depth, Nil)
+      else
+        let c1 = cursor_note(cursor_note(c, TIdent), TFixed("each"))
+        PStuck(cursor_note(c1, TFixed("[")))
+
+fn parse_case_segment(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(List(PathStep)) =
+  match cursor_peek(c) of
+    None => PStuck(cursor_note(cursor_note(c, TUid), TQual))
+    Some(t) =>
+      if t.kind == TUid then
+        parse_path_indexes(parse, cursor_advance(c), depth, [
+            PSCase(token_text(t)),
+          ])
+      elif t.kind == TQual then
+        let pieces = split(char_at(".", 0), token_text(t))
+        match pieces of
+          [] => PStuck(cursor_note(c, TQual))
+          ctor :: fields =>
+            let steps =
+              Cons(PSCase(ctor), map(\(field) -> PSField(field), fields))
+            parse_path_indexes(parse, cursor_advance(c), depth, steps)
+      else
+        PStuck(cursor_note(cursor_note(c, TUid), TQual))
+
+fn parse_filtered_segment(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(List(PathStep)) =
+  let c1 = cursor_advance(c)
+  let p2 = parse_path_steps(parse, c1, depth)
+  let PTook(inner, c2) = p2 else parsed_refused(p2)
+  let p3 = take_fixed(c2, "where")
+  let PTook(_, c3) = p3 else parsed_refused(p3)
+  let p4 = (parse.expr)(c3, depth)
+  let PTook(pred, c4) = p4 else parsed_refused(p4)
+  let p5 = take_fixed(c4, ")")
+  let PTook(_, c5) = p5 else parsed_refused(p5)
+  parse_path_indexes(parse, c5, depth, append(inner, [PSWhere(pred)]))
+
+fn parse_path_indexes(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  acc : List(PathStep)
+) : Parsed(List(PathStep)) =
+  if at_fixed(c, "[") then
+    let p1 = (parse.expr)(cursor_advance(c), depth)
+    let PTook(index, c1) = p1 else parsed_refused(p1)
+    let p2 = take_fixed(c1, "]")
+    let PTook(_, c2) = p2 else parsed_refused(p2)
+    parse_path_indexes(parse, c2, depth, append(acc, [PSIndex(index)]))
+  elif length(acc) > 0 then
+    PTook(acc, c)
+  else
+    PStuck(cursor_note(c, TFixed("[")))

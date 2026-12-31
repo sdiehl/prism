@@ -16,7 +16,7 @@ SCRIPTS = re.compile(r"(?:scripts|tests|benches)/[\w./-]+\.(?:py|sh)")
 def category(file, line):
     if file.startswith("src/") or file == "scripts/prism":
         return "installed-review"
-    if "core-native" in line or file == "scripts/bootstrap.sh":
+    if "core-native" in line:
         return "compatibility-bridge"
     if file == "scripts/rebuild.py":
         return "host-monitor"
@@ -30,13 +30,17 @@ def category(file, line):
     return "seed-or-build"
 
 
+def justfiles(root):
+    return sorted((root.parent / "dev/just/compiler").glob("*.just"))
+
+
 def findings(root):
-    inputs = [root / "justfile", root / "scripts/prism"]
+    inputs = [*justfiles(root), root / "scripts/prism"]
     for folder in ("src", "scripts", "tests", "benches", ".github/workflows"):
         inputs.extend(p for p in (root / folder).rglob("*")
                       if p.suffix in (".py", ".sh", ".pr", ".yml", ".yaml"))
     for path in sorted(inputs):
-        file = path.relative_to(root).as_posix()
+        file = path.relative_to(root if path.is_relative_to(root) else root.parent).as_posix()
         if path.name == "dependencies.py":
             continue
         for number, line in enumerate(path.read_text().splitlines(), 1):
@@ -63,7 +67,7 @@ def recipes(text):
 
 def audit(root):
     hits = list(findings(root))
-    graph = recipes((root / "justfile").read_text())
+    graph = recipes("\n".join(path.read_text() for path in justfiles(root)))
     rows = {}
     for name in sorted(graph):
         queue, visited, tools, files = [name], set(), set(), set()

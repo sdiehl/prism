@@ -10,13 +10,7 @@ Run `PRISM_HOST=/absolute/path/to/bin/prism python3 scripts/behavior.py` with an
 - [Controls](toolchain/controls.jsonl) deliberately corrupt observations. [Rebuilds](bootstrap/rebuild.jsonl) compare LLVM from two isolated directories.
 - [Campaigns](properties/campaigns.jsonl) use seeded generation and mutation. Replay reduced cases with `compare replay "$driver" "$driver" target/behavior/reduced`.
 
-The [template inventory](toolchain/templates.jsonl) runs under `--group check --full`. It checks the output of fusion and performance examples at fixed small inputs, including the two heat solvers assembled from examples. It also checks individual test outcomes and expected CLI rejections. These are behavior checks, not timing budgets.
-
-All 254 interpreter snapshots are checked against live observations. Nine [example paths](programs/examples.jsonl) supply the missing source links. The 30 historical formatter cases now check output, parsed structure and idempotence in [SyntaxLaws](../compiler/tests/positive/SyntaxLaws.pr).
-
-The 163 former Rust pipeline dumps map to 119 rejections and 44 accepted inputs. We test these decisions directly. The old renderings, four certificate reports, four source diffs, five internal dumps and one export listing remain in Git history at `0cb28e1c`. No coverage is claimed for their exact formatting.
-
-Add one row per source. Review expected outcomes independently of the compiler under test. The inventory rejects duplicate, missing and unclassified files.
+Add one row per source and review expected results independently. The [inventory](toolchain/retained.tsv) records the coverage inherited from the [Rust suite](https://github.com/sdiehl/prism/tree/v0.39.0/tests).
 
 ## CI
 
@@ -35,10 +29,9 @@ Scheduled and manually dispatched runs add legacy comparisons, mutations and col
 
 ## Comparing a replacement runner
 
-Run `python3 scripts/reference_corpus.py "$PRISM" target/reference-corpus.json` to check every pinned example against the reference CLI. Its interpreter prints the return value after guest output. Compiler warnings must match a separate check of the same source. The invalid UTF-8 fixture pins the legacy fatal prefix separately from the native runtime prefix.
+Set `PRISM` to the reference CLI and `PRISM_HOST` to the candidate. Check the examples and [paired controls](toolchain/faults.jsonl) separately.
 
-Run `python3 scripts/fault_parity.py "$PRISM" "$PRISM_HOST" target/faults.json` to exercise the [paired controls](toolchain/faults.jsonl). A repair must turn a pinned rejection into an acceptance. For an execution fault each route must reproduce both the original and altered outputs and reject the altered program against the original expectation. Count only the named discrepancy.
-
-The [Rust reference suite](https://github.com/sdiehl/prism/tree/v0.39.0/tests) remains available at the final Rust release. The [inventory](toolchain/retained.tsv) pins its six test binaries.
-
-The compiler regression gate runs [generated closure cases](../compiler/tests/faults/Closures.pr) through both checking and Core construction. It pairs permitted calls with aliasing, storage and forwarding violations and compares the accepted programs with independent outputs on the evaluator and both backends. To replay, run `python3 compiler/tests/faults.py path/to/image`.
+```sh
+python3 scripts/reference_corpus.py "$PRISM" target/reference-corpus.json
+python3 scripts/fault_parity.py "$PRISM" "$PRISM_HOST" target/faults.json
+```

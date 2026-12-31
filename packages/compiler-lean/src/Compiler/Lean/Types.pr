@@ -14,6 +14,8 @@ let apostrophe = 39
 
 let dot = 46
 
+let at_sign = 64
+
 let minimum_tuple = 2
 
 fn valid(s : String, i : Int) : Bool =
@@ -23,13 +25,26 @@ fn valid(s : String, i : Int) : Bool =
     let c = byte_at(s, i)
     (is_alnum(c) || c == underscore || c == apostrophe) && valid(s, i + 1)
 
-fn component(s) =
+fn validate(s) =
   if s == "" || s == "_root_" || not(valid(s, 0)) then
     reject("unsupported identifier {s}")
+
+fn component(s) =
+  validate(s)
   "«{s}»"
 
 -- | Escape each component of a qualified Prism symbol.
 pub fn qualified(s) = str_join(".", map(component, split(dot, s)))
+
+-- Core spells a private type Module@Type. Keep the marker inside the
+-- quoted leaf so it can never alias the public Module.Type.
+fn datatype(s) =
+  match split(at_sign, s) of
+    [_] => qualified(s)
+    [owner, leaf] =>
+      validate(leaf)
+      "{qualified(owner)}.«@{leaf}»"
+    _ => reject("unsupported identifier {s}")
 
 fn short_name(s) =
   let x :: _ = reverse(split(dot, s)) else reject("missing name")
@@ -56,7 +71,7 @@ fn type_name(name) =
   if name == "List" || name == "Option" then
     "_root_.{name}"
   else
-    "PrismExtract.{qualified(name)}"
+    "PrismExtract.{datatype(name)}"
 
 -- | Translate a first-order type in its parameter scope.
 pub fn type_text(vs : List(String), t : Ty) : String ! {Refusal} =
@@ -94,7 +109,7 @@ pub fn ctor_name(owner, key) =
     else
       reject("unknown Option constructor {key}")
   else
-    "PrismExtract.{qualified(owner)}.{short_name(key)}"
+    "PrismExtract.{datatype(owner)}.{short_name(key)}"
 
 fn check_builtin(d : Layout) =
   let [v] = d.variables else reject("unexpected parameter count")
@@ -110,8 +125,7 @@ fn check_builtin(d : Layout) =
 fn variant_line(d : Layout, pair) =
   let (key, fields) = pair
   let parts = map(\(ty) -> type_text(d.variables, ty), fields)
-  let result =
-    application(qualified(d.name), map(snd, type_params(d.variables)))
+  let result = application(datatype(d.name), map(snd, type_params(d.variables)))
   let arrows = str_join(" → ", append(parts, [result]))
   "  | {short_name(key)} : {arrows}"
 
@@ -129,4 +143,4 @@ pub fn inductive_text(d : Layout) : List(String) ! {Refusal} =
       else
         " ({variables(d.variables)} : Type)"
     let lines = map(\(v) -> variant_line(d, v), d.variants)
-    ["inductive {qualified(d.name)}{params} where\n{str_join("\n", lines)}"]
+    ["inductive {datatype(d.name)}{params} where\n{str_join("\n", lines)}"]

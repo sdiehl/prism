@@ -8,7 +8,7 @@ prism src/Main.pr -o compiler-clones
 ./compiler-clones ../../lib/std 12 30
 ```
 
-The scanner takes a file or directory, followed by an optional minimum node count and result limit (defaults 12 and 30). Directories are recursive. Pass only source trees you want analyzed. Reports use one-based lines and byte columns. Parse or file errors exit 2.
+The scanner takes a file or directory, followed by an optional minimum node count and result limit (defaults 12 and 30). A fourth argument, `exact`, `alpha` or `near`, prints only that kind from the ranked results. Directories are recursive. Pass only source trees you want analyzed. Reports use one-based lines and byte columns. Parse or file errors exit 2.
 
 - **exact** groups identical surface subtrees, retaining binder spellings.
 - **alpha** also accepts changes to binder names. Lexical distance distinguishes a shadowed variable from its outer binding. Mixed groups appear once as alpha.

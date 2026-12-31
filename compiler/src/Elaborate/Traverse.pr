@@ -2,6 +2,7 @@
 -- can contain itself, so discover the graph before generating workers.
 import Control.Fresh (Fresh, fresh)
 import Core (..)
+import Core.Substitute (field_types)
 import Data.Foldable (any, elem, length)
 import Data.List (..)
 import Elaborate.Build (comp, operands)

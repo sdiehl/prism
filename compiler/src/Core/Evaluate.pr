@@ -3,6 +3,7 @@
 -- Configuration rejects IO. Pinned execution accepts only trace-backed
 -- console operations. Neither policy gives the program access to the host.
 
+-- Keep frame transitions and their step and trace accounting together.
 -- lint: allow-file(L0110)
 import Execution.Trace (
   ConsoleRequest, HostInput, HostRequest, host_label, Input, LineInput,
@@ -25,7 +26,7 @@ import Data.List (..)
 import Data.Map (map_empty, map_insert, map_lookup, map_member, map_delete)
 import Data.Name (bound_name, name_id)
 import Core.Locals (Locals, empty_locals, extend_local, local_value)
-import Data.String (str_join, starts_with, split)
+import Data.String (str_join, split)
 
 -- | A value at run time. Types are erased: a constructor is its tag, and a
 -- character or a sized integer is its number.
@@ -487,7 +488,7 @@ fn perform_clause(
       -- resumes once when applied, so ownership stays with its frames.
       -- Returning the transformer is not abandonment of the resumption.
       let owed =
-        if (starts_with("get@", op.name) || starts_with("set@", op.name)) then
+        if op.private_cell then
           []
         else
           concat_map(\(frame) -> pending(at, frame), captured)

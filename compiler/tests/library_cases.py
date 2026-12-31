@@ -52,6 +52,7 @@ def contracts(tmp, driver, env):
             assert result.returncode == 1 and error in result.stderr, result
 
     run("Contracts", b"true\n" * 14)
+    run("MapInsert", b"720\ntrue\n")
     run("CancelRoot", b"cleanup\ncancelled\n")
     run("Cache", b"50331648\n" * 3)
     cache = tmp / "memo-store"

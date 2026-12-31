@@ -30,7 +30,11 @@ def write_archive(binary, output, version):
     name = f"prism-{version}-{target}"
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"{name}.tar.gz"
-    files = {"prism": binary, "LICENSE": ROOT / "LICENSE", "README.md": ROOT / "README.md",
+    # An unpacked standalone distribution carries the license beside its README.
+    license_file = ROOT / "LICENSE"
+    if not license_file.is_file():
+        license_file = ROOT.parent / "LICENSE"
+    files = {"prism": binary, "LICENSE": license_file, "README.md": ROOT / "README.md",
              "LICENSE.linenoise": ROOT / "vendor/linenoise/LICENSE"}
     with TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp) / archive.name

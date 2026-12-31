@@ -7,3 +7,4 @@
 {"file": "examples/fixtures/compiler/stream_fuse.pr", "stdout": "9\n25\n49\n81\n100\n"}
 {"file": "examples/streams.pr", "stdout": "220\nlo\nhi\n0\n3\n6\n"}
 {"file": "examples/var_pure.pr", "stdout": "55\n6765\n385\n21\n"}
+{"file": "examples/same_fringe.pr", "stdout": "true\nfalse\nfalse\n", "snapshot": false}

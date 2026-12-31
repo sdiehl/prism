@@ -1,5 +1,6 @@
 -- | Seed, check and generalize mutually recursive declarations.
 
+import Infer.Nullable (check_nullable)
 import Infer.Scoped (check_once)
 import Control.Fresh (Fresh)
 import Control.Writer (run_writer)
@@ -34,7 +35,8 @@ import Infer.Instance (
   evidence_rule, default_int, Inferred, goal_of, constraint_key, publish,
   insert_use, prove
 )
-import Infer.Expression (remove_layer, in_context, infer_annot_params)
+import Infer.Expression.Types (remove_layer, infer_annot_params)
+import Infer.Expression (in_context)
 
 -- Named universals must survive solving as distinct, unconstrained tails.
 -- Inference holes may share or close, and never consume a rigid identity.
@@ -280,6 +282,14 @@ pub fn strict(d : Decl) = starts_with("fip", unwrap_or("", d.fip_word))
 -- | Claims that require every call to have a stack bound.
 pub fn stacked(d : Decl) = strict(d) || d.is_bounded_stack
 
+fn check_obligations(events : List(Evidence)) : Unit ! {Solve(Sol), TcFail} =
+  match events of
+    [] => ()
+    NodeType(node, ty) :: rest =>
+      check_nullable(node.span, ty)
+      check_obligations(rest)
+    _ :: rest => check_obligations(rest)
+
 fn finish_defaulted(
   seed : Seed,
   evidence : List(Evidence),
@@ -314,7 +324,10 @@ fn finish_defaulted(
         )) of
       [] => ()
       bad :: _ => fail_at("E1998", decl.span, "unrecordable effect {bad.name}")
-  check_lent(decl, zonk_row(ambient), zonk_v(VTuple(Cons(seed.result, params))))
+  let signature = zonk_v(VTuple(Cons(seed.result, params)))
+  check_lent(decl, zonk_row(ambient), signature)
+  check_nullable(decl.span, signature)
+  check_obligations(evidence)
   mobility_check(decl, evidence, ctors, env, annotation.tys)
   let written = written_row_residuals(annotation.rows)
   let callbacks = free_row_metas_v(zonk_v(VTuple(params)))

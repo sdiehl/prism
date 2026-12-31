@@ -2,6 +2,7 @@
 from pathlib import Path
 import shutil
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,14 @@ import successor
 
 
 class Successor(unittest.TestCase):
+    def test_runtime_cell_flags_match_the_bundled_header(self):
+        layout = (ROOT / "src/Runtime/Layout.pr").read_text()
+        with tarfile.open(ROOT / "vendor/release/seed.tar.gz") as archive:
+            header = archive.extractfile("runtime/prism_internal.h").read().decode()
+        for name, macro in (("static_bit", "PRISM_STATIC_CELL"), ("arena_bit", "PRISM_ARENA_OWNED")):
+            line = next(row for row in layout.splitlines() if row.startswith(f"pub let {name} = "))
+            self.assertIn(f"#define {macro} (1L << {int(line.split()[-1])})", header)
+
     def test_no_compiler_needed_for_source(self):
         with TemporaryDirectory() as tmp:
             out = Path(tmp) / "Stage0.pr"
@@ -88,15 +97,14 @@ class Successor(unittest.TestCase):
             self.assertFalse((root / "unused").exists())
 
     def test_predecessor_after_version_bump(self):
-        current = "0.42.0"
-        for version in ("0.38.0", "0.39.0", "0.40.0", "0.41.0", current):
+        current = "0.43.0"
+        for version in ("0.38.0", "0.39.0", "0.40.0", "0.41.0", "0.42.0", current):
             stamp = f"prism {version}\n".encode()
             self.assertEqual(successor.predecessor_version(stamp, current), version)
-        for stamp in (b"prism 0.37.0\n", b"prism 0.43.0\n", b"prism 0.41.0-rc1\n",
+        for stamp in (b"prism 0.37.0\n", b"prism 0.44.0\n", b"prism 0.41.0-rc1\n",
                       b"prism 0.41.0", b"prism 0.41.0\nextra\n"):
             with self.assertRaisesRegex(ValueError, "unsupported predecessor"):
                 successor.predecessor_version(stamp, current)
-        self.assertEqual(successor.predecessor_version(b"prism 0.43.0\n", "0.43.0"), "0.43.0")
 
     def test_predecessor_layouts(self):
         with TemporaryDirectory() as tmp:
@@ -198,7 +206,7 @@ class Successor(unittest.TestCase):
     def test_no_implicit_reference(self):
         report = dependencies.audit(ROOT)
         self.assertFalse([h for h in report["findings"] if h["category"] == "installed-review"])
-        self.assertIn("core-backend", report["recipes"]["bootstrap"]["recipes"])
+        self.assertIn("core-backend", report["recipes"]["optimizer-check"]["recipes"])
         self.assertNotIn("stage0", report["recipes"]["successor"]["recipes"])
         self.assertNotIn("cargo", report["recipes"]["successor"]["tools"])
 

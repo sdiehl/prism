@@ -5,6 +5,7 @@
 #include "prism_int.h"
 #include "prism_mem.h"
 #include "prism_string.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -307,10 +308,39 @@ long prism_probe_enabled(long name) {
  * of its bytes. Faults loudly on any IO error and caps the size. Shared by
  * read_file (which then enforces UTF-8) and read_bytes (which reinterprets the
  * cell as a byte buffer), so neither path duplicates the open/size/cap/read. */
+static long prism_read_stream(FILE *f, long path) {
+    size_t size = BUFSIZ, used = 0;
+    char *data = malloc(size);
+    if (!data) prism_read_fatal("cannot allocate", path);
+    for (;;) {
+        if (used == size) {
+            if (size == PRISM_READ_CAP) {
+                if (fgetc(f) != EOF) prism_read_fatal("exceeds 1GB cap", path);
+                break;
+            }
+            size = size > PRISM_READ_CAP / 2 ? PRISM_READ_CAP : 2 * size;
+            char *next = realloc(data, size);
+            if (!next) prism_read_fatal("cannot allocate", path);
+            data = next;
+        }
+        size_t got = fread(data + used, 1, size - used, f);
+        if (!got) break;
+        used += got;
+    }
+    if (ferror(f) || fclose(f)) prism_read_fatal("incomplete read", path);
+    long result = prism_str_lit(data, (long)used);
+    free(data);
+    return result;
+}
+
 static long prism_slurp_string(long path) {
     FILE *f = prism_fopen_path(path, "rb");
     if (!f) prism_read_fatal("cannot open", path);
-    if (fseek(f, 0, SEEK_END)) prism_read_fatal("cannot seek", path);
+    if (fseek(f, 0, SEEK_END)) {
+        if (errno != ESPIPE) prism_read_fatal("cannot seek", path);
+        clearerr(f);
+        return prism_read_stream(f, path);
+    }
     long n = ftell(f);
     if (n < 0 || fseek(f, 0, SEEK_SET)) prism_read_fatal("cannot size", path);
     if (n > PRISM_READ_CAP) prism_read_fatal("exceeds 1GB cap", path);
@@ -424,8 +454,16 @@ long prism_eprint(long s) {
     return 0;
 }
 
+static int prism_output_status(int status) {
+    if (fflush(stdout) || ferror(stdout)) {
+        fputs("prism: stdout write failed\n", stderr);
+        if (!status) return EXIT_FAILURE;
+    }
+    return status;
+}
+
 long prism_exit(long code) {
-    exit((int)code);
+    exit(prism_output_status((int)code));
 }
 
 /* The user's entry point, emitted by codegen. It carries the `prismfn_` prefix
@@ -470,5 +508,5 @@ int main(int argc, char **argv) {
      * return word, so mirroring that keeps the two tiers' exit codes identical.
      * A heap cell returned by main is still freed so the leak audit stays exact. */
     if (!(r & 1) && r) prism_rc_dec(r);
-    return 0;
+    return prism_output_status(0);
 }

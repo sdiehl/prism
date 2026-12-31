@@ -1,0 +1,46 @@
+import Data.List (append, replicate)
+
+fn candidate(xs : List(a), ys : List(a)) : List(a) = append(xs, ys)
+
+let suffix = 7
+
+let first_choice = 2
+
+effect Choose
+  choose() : Int
+
+fn branch(n : Int, m : Int) =
+  var state := 0
+  let x = choose()
+  state := state + x
+  let joined = candidate(replicate(n, state), replicate(m, suffix))
+  println("branch {state}")
+  println(joined)
+  state
+
+fn trial(n : Int, m : Int) =
+  if n < 0 || m < 0 then
+    Err("negative length")
+  else
+    let total =
+      handle branch(n, m) with
+        choose() resume k =>
+          let left = k(first_choice)
+          let right = k(1)
+          left + right
+        return result => result
+    Ok(total)
+
+fn main() =
+  let n = read_int()
+  let m = read_int()
+  let answer =
+    handle (handle trial(n, m) with {
+        return result => result,
+        finally => println("inner")
+      }) with
+      return result => result
+      finally => println("outer")
+  match answer of
+    Ok(value) => println(value)
+    Err(message) => eprintln(message)

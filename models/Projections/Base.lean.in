@@ -1,0 +1,16 @@
+import Std
+set_option maxRecDepth 12000
+set_option maxHeartbeats 4000000
+inductive V where
+  | n (i : Int)
+  | p (a b : V)
+  deriving DecidableEq, Repr
+open V
+def z := n 0
+def node (k : Int) (a b : V) := p (n k) (p a b)
+def dyn := node 2 z z
+def lit (x : V) := node 0 x z
+def hd : V → V | p a _ => a | _ => n (-1)
+def tl : V → V | p _ b => b | _ => n (-1)
+def same (x y : V) := if x = y then n 1 else z
+def isPair : V → V | p .. => n 1 | _ => z

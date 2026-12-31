@@ -1,7 +1,7 @@
 effect Tick
   tick() : Int
 
-fn run_both(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! { | e} =
+fn run_both(a : () -> Int ! {Tick | e}, b : () -> Int ! {| e}) : Int ! { | e} =
   let x =
     handle a() with
       tick() resume k => k(1) + k(2)

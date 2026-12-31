@@ -1,0 +1,493 @@
+import Control.Fresh (Fresh)
+import Core (..)
+import Core.Substitute (field_types)
+import Infer.IntegerRange (fits_signed, fits_unsigned)
+import Data.Map (map_lookup, map_from_list)
+import Elaborate.Traverse (traversal_for)
+import Data.List (..)
+import Data.Foldable (any)
+import Elaborate.Effects (perform_call, matches_op, lookup_op)
+import Elaborate.Dictionary (
+  DictMethod, Display, Need, EvidenceScope, named_method, invoke, method_call
+)
+import Elaborate.Build (
+  comp, bind_result, operands, widen_closure, generalized, pure_bool, pure_int
+)
+import Infer.HIR (Term)
+import Elaborate.Types (layouts_named, variant_named, bound_at)
+import Common.Refusal (Refusal, invariant, unsupported_at)
+import Reports.Problem (Site)
+import Solve (..)
+import Syntax.Ast (..)
+import Core.Unboxed (unboxed_fields)
+import Elaborate.Headers (Context, local_in, known)
+
+-- | Resolve an integer operator at its source site.
+pub fn primitive(site : Site, symbol : String) : IntOp ! {Refusal} =
+  let Some(op) = primitive_operator(symbol)
+  else
+    unsupported_at(site, "unsupported Core operator {symbol}")
+  op
+
+-- | Apply a binary primitive to its evaluated operands.
+pub fn binary(site : Site, op : IntOp, vs : List(Value)) : Comp ! {Refusal} =
+  match vs of
+    [x, y] => comp(op_result(op), IntPrim(op, x, y))
+    _ => invariant(site, "invalid binary operands")
+
+-- | Build a constructor application from checked operands.
+pub fn construct(
+  site : Site,
+  v : Variant,
+  ty : CoreType,
+  args : List(Value)
+) : Comp ! {Refusal} =
+  let TData(owner, types) = ty
+  else
+    unsupported_at(site, "unsaturated constructor {v.name}")
+  if not(owner == v.parent) then
+    invariant(site, "wrong constructor family")
+  comp(ty, Return(Packed(v, types, args)))
+
+-- | Constructor fields accept closures that perform fewer effects than
+-- the field declares.
+pub fn packed(
+  site : Site,
+  v : Variant,
+  ty : CoreType,
+  inputs : List(Comp)
+) : Comp ! {Fresh, Refusal} =
+  let TData(_, types) = ty
+  else
+    unsupported_at(site, "unsaturated constructor {v.name}")
+  let fields = field_types(v, types)
+  let checked = zip_with(generalized, fields, inputs)
+  operands(zip_with(widen_closure, fields, checked)) fn(vs)
+    construct(site, v, ty, vs)
+
+-- | An operation of these effects that reaches the entry point unhandled
+-- stops the program with the runtime's fault.
+pub fn root_effect(name : String) = name == "IO" || name == "Fail" || name == "Exn"
+
+-- | Recognize the length-indexed vector type.
+pub fn vector_type(ty : CoreType) =
+  match ty of
+    TData(n, [_, _]) => n == "Data.Vec.Vec"
+    _ => false
+
+-- | Unwrap a single type argument when present.
+pub fn element_type(ty : CoreType) : CoreType @ noalloc =
+  match ty of
+    TData(_, [t]) => t
+    _ => ty
+
+-- | Construct a list from its elements in source order.
+pub fn list_literal(
+  site : Site,
+  data : List(DataDef),
+  ty : CoreType,
+  args : List(Value)
+) : Comp ! {Refusal} =
+  let TData(_, types) = ty else unsupported_at(site, "expected list")
+  let Some(empty) = variant_named(data, ty, "Nil")
+  else
+    invariant(site, "missing Nil")
+  let Some(link) = variant_named(data, ty, "Cons")
+  else
+    invariant(site, "missing Cons")
+  let xs = foldr(
+      \(x, rest) -> Packed(link, types, [x, rest]),
+      Packed(empty, types, []),
+      args,
+    )
+  comp(ty, Return(xs))
+
+-- | Lower a projection from a pair.
+pub fn pair_projection(
+  site : Site,
+  key : String,
+  first : Comp,
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  let TTuple([a, b]) = first.result else unsupported_at(site, "expected pair")
+  let x = local("first", a)
+  let y = local("second", b)
+  let pair = local("pair", first.result)
+  let result = comp(ty, Return(use_local(if key == "fst" then x else y)))
+  bind_result(first, pair, comp(ty, Switch(use_local(pair), [
+      (Split([x, y]), result),
+    ])))
+
+-- An Int or a String goes straight to the runtime printer. Every other
+-- value is rendered by its type first, without consulting Show.
+fn print_value(
+  ctx : Context,
+  head : Term,
+  first : Comp,
+  newline : Bool
+) : Comp ! {Fresh, Refusal} =
+  let env = ctx.evidence
+  if performs_output(head.ty) then
+    output_call(ctx, first, newline)
+  else
+    direct_print(env, first, newline)
+
+fn performs_output(ty : VTy) : Bool =
+  match ty of
+    VThunk(CFun(_, CRet(_, row))) => any(\(l) -> l.name == "Output", row.labels)
+    _ => false
+
+-- An intercepted printer renders its operand and performs the operation a
+-- handler may drop or capture.
+fn output_call(
+  ctx : Context,
+  first : Comp,
+  newline : Bool
+) : Comp ! {Fresh, Refusal} =
+  let x = local("printed", first.result)
+  let shown = local("shown", TString)
+  let text =
+    if x.ty == TString then
+      comp(TString, Return(use_local(x)))
+    else
+      invoke(ctx.evidence, Need(Display, x.ty), [use_local(x)])
+  let op = lookup_op(ctx.ops, if newline then "out_println" else "out_print")
+  let r = Request { op = op, types = [] }
+  bind_result(first, x, bind_result(text, shown, comp(TUnit, Perform(r, [
+      use_local(shown),
+    ]))))
+
+-- | Emit a value using its primitive representation or Display evidence.
+pub fn direct_print(
+  env : EvidenceScope,
+  first : Comp,
+  newline : Bool
+) : Comp ! {Fresh, Refusal} =
+  let x = local("printed", first.result)
+  let write =
+    if first.result == TInt then
+      comp(TUnit, PrintInt(use_local(x)))
+    elif first.result == TString then
+      comp(TUnit, PrintText(use_local(x)))
+    else
+      let shown = local("shown", TString)
+      bind_result(
+          invoke(env, Need(Display, first.result), [use_local(x)]),
+          shown,
+          comp(TUnit, PrintText(use_local(shown))),
+        )
+  if newline then
+    let done = local("done", TUnit)
+    bind_result(first, x, bind_result(write, done, comp(TUnit, Newline)))
+  else
+    bind_result(first, x, write)
+
+-- | Resolve a type parameter, defaulting an unused parameter to Unit.
+pub fn opened_at(id : Int, pairs : List((CoreType, CoreType))) : CoreType =
+  match bound_at(id, pairs) of
+    Some(t) => t
+    None => TUnit
+
+-- | Apply a closure held in a local to operands already evaluated.
+pub fn apply_closure(site : Site, x : Local, vs : List(Value)) : Comp ! {Refusal} =
+  let TThunk(fn_ty) = x.ty else invariant(site, "expected a callable closure")
+  let TFunction(_, _, answer, _) = fn_ty
+  else
+    unsupported_at(site, "expected a function")
+  comp(answer, App(comp(fn_ty, Force(use_local(x))), vs))
+
+-- | Index the runtime primitives by surface name. The flag marks a
+-- primitive instantiated at a type argument.
+-- An array primitive is instantiated at its element type, a primitive
+-- given a computation at that computation's answer, and exit at the answer
+-- its context expects.
+fn type_argument(params : List(CoreType), ty : CoreType) : CoreType =
+  match (params, ty) of
+    (TData(n, [t]) :: _, _) if n == "Array" => t
+    (_, TData(n, [t])) if n == "Array" => t
+    (TThunk(TFunction([], [], t, _)) :: _, _) => t
+    _ => ty
+
+fn hidden(ctx : Context, key : String) : Bool =
+  match (local_in(ctx.locals, key), map_lookup(key, ctx.functions)) of
+    (None, None) => false
+    _ => true
+
+-- | A declaration or a local with the same spelling hides a class method.
+pub fn is_method(ctx : Context, key : String) : Bool =
+  match named_method(ctx.methods, key) of
+    None => false
+    Some(_) => not(hidden(ctx, key))
+
+-- | Look up a dictionary method by key.
+pub fn method_named(ctx : Context, key : String) : Option(DictMethod) =
+  match named_method(ctx.methods, key) of
+    Some(m) if not(hidden(ctx, key)) => Some(m)
+    _ => None
+
+-- | A declaration or a local with the same spelling hides a primitive.
+pub fn builtin_op(
+  ctx : Context,
+  key : String,
+  params : List(CoreType),
+  ty : CoreType
+) : Option(BuiltinOp) =
+  match map_lookup(key, ctx.runtime) of
+    None => None
+    Some((name, convention, generic)) =>
+      if hidden(ctx, key) then
+        None
+      else
+        Some(
+            BuiltinOp {
+              name = name,
+              convention = convention,
+              types = if generic then [type_argument(params, ty)] else [],
+              params = params,
+              result = ty
+            },
+          )
+
+-- | Require a unique write for the requested label.
+pub fn record_field(
+  site : Site,
+  writes : List((String, a)),
+  label : String
+) : a ! {Refusal} =
+  let [(_, v)] = filter(\(p) -> fst(p) == label, writes)
+  else
+    unsupported_at(site, "missing field {label}")
+  v
+
+fn record_variant(
+  site : Site,
+  data : List(DataDef),
+  ty : CoreType
+) : (Variant, List(CoreType)) ! {Refusal} =
+  let TData(owner, ts) = ty else unsupported_at(site, "expected a record")
+  let [d] = layouts_named(data, owner)
+  else
+    unsupported_at(site, "missing record {owner}")
+  let [v] = d.variants else unsupported_at(site, "ambiguous projection {owner}")
+  (v, ts)
+
+-- | Project a field from a record value.
+pub fn project_field(
+  ctx : Context,
+  first : Comp,
+  label : String,
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  let (v, ts) = record_variant(ctx.site, ctx.data, first.result)
+  let x = local("record", first.result)
+  let picked = local(label, ty)
+  let fields = map(\(l) -> if l == label then Some(picked) else None, v.labels)
+  let branch = (Unpack(v, ts, fields), comp(ty, Return(use_local(picked))))
+  bind_result(first, x, comp(ty, Switch(use_local(x), [branch])))
+
+-- | An unboxed record is taken apart by position, like a tuple.
+pub fn unboxed_projection(
+  site : Site,
+  first : Comp,
+  label : String,
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  let TData(name, ts) = first.result
+  else
+    unsupported_at(site, "expected an unboxed record")
+  let Some(labels) = unboxed_fields(name)
+  else
+    unsupported_at(site, "expected an unboxed record")
+  let x = local("record", first.result)
+  let slots = map(
+      \(p : (String, CoreType)) -> (fst(p), local(fst(p), snd(p))),
+      zip(labels, ts),
+    )
+  let (_, picked) :: _ =
+    filter(\(p : (String, Local)) -> fst(p) == label, slots)
+  else
+    unsupported_at(site, "unknown unboxed field {label}")
+  let branch = (Split(map(snd, slots)), comp(ty, Return(use_local(picked))))
+  bind_result(first, x, comp(ty, Switch(use_local(x), [branch])))
+
+fn rebuild_record(
+  site : Site,
+  v : Variant,
+  ty : CoreType,
+  xs : List(Local),
+  writes : List((String, Value))
+) : Comp ! {Refusal} =
+  let values = map(
+      \(p) -> match filter(\(w) -> fst(w) == fst(p), writes) of { [] => use_local(snd(p)), [(_, a)] => a, _ => unsupported_at(site, "duplicate field") },
+      zip(v.labels, xs),
+    )
+  construct(site, v, ty, values)
+
+-- | Require a direct assignment to a single field.
+pub fn update_label(site : Site, u : PathUpdate) : String ! {Refusal} =
+  match (u.path, u.op) of
+    ([PSField(label)], POSet(_)) => label
+    _ => unsupported_at(site, "unsupported update path")
+
+-- | Type each write in source order. Only the final values can be permuted.
+pub fn record_inputs(
+  site : Site,
+  v : Variant,
+  types : List(CoreType),
+  labels : List(String),
+  inputs : List(Comp)
+) : List(Comp) ! {Fresh, Refusal} =
+  let schema = zip(v.labels, field_types(v, types))
+  let fields = map(\(l) -> record_field(site, schema, l), labels)
+  zip_with(widen_closure, fields, zip_with(generalized, fields, inputs))
+
+-- | Evaluate the receiver once before applying field updates.
+pub fn update_fields(
+  ctx : Context,
+  first : Comp,
+  fields : List(String),
+  args : List(Comp)
+) : Comp ! {Fresh, Refusal} =
+  let (v, ts) = record_variant(ctx.site, ctx.data, first.result)
+  let x = local("record", first.result)
+  let xs = map(\(t) -> local("old", t), field_types(v, ts))
+  let body = operands(
+      record_inputs(ctx.site, v, ts, fields, args),
+      \(vs) -> rebuild_record(ctx.site, v, first.result, xs, zip(fields, vs)),
+    )
+  bind_result(first, x, comp(first.result, Switch(use_local(x), [
+      (Unpack(v, ts, map(Some, xs)), body),
+    ])))
+
+-- The functions the compiler answers itself rather than calls.
+type Intrinsic
+  = Scalar
+  | Shown(Bool)
+  | Halved
+  | Faulted
+  | Negated
+  deriving (Eq)
+
+let intrinsics : Map(String, Intrinsic) =
+  map_from_list([
+      ("chr", Scalar),
+      ("ord", Scalar),
+      ("println", Shown(true)),
+      ("prim_println", Shown(true)),
+      ("print", Shown(false)),
+      ("prim_print", Shown(false)),
+      ("fst", Halved),
+      ("snd", Halved),
+      ("error", Faulted),
+      ("not", Negated),
+    ])
+
+-- | A declaration or a local of the same spelling hides an intrinsic, as it
+-- hides a class method.
+pub fn intrinsic(ctx : Context, key : String) : Option(Intrinsic) =
+  if hidden(ctx, key) then
+    None
+  else
+    map_lookup(key, intrinsics)
+
+-- | Lower a call to a recognized compiler intrinsic.
+pub fn intrinsic_call(
+  ctx : Context,
+  named : (String, Intrinsic),
+  head : Term,
+  first : Comp,
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  let (key, known) = named
+  match known of
+    Scalar =>
+      let x = local("scalar", first.result)
+      bind_result(
+          first,
+          x,
+          comp(
+              ty,
+              Return(
+                  if key == "chr" then AsChar(use_local(x)) else AsInt(use_local(x)),
+                ),
+            ),
+        )
+    Shown(line) => print_value(ctx, head, first, line)
+    Halved => pair_projection(ctx.site, key, first, ty)
+    Faulted =>
+      let x = local("fault", first.result)
+      bind_result(first, x, comp(ty, Trap(use_local(x))))
+    Negated =>
+      let b = local("flag", TBool)
+      bind_result(
+          first,
+          b,
+          comp(
+              TBool,
+              IfThenElse(use_local(b), pure_bool(false), pure_bool(true)),
+            ),
+        )
+
+-- | Find the derived traversal for a Core type.
+pub fn derived_traversal(plans, t : CoreType) =
+  match t of
+    TData(owner, _) => not(is_nil(traversal_for(plans, owner)))
+    _ => false
+
+-- | Resolve a visible effect operation or report its use site.
+pub fn operation_named(ctx : Context, key : String) : Operation ! {Refusal} =
+  let [op] = filter(\(op) -> matches_op(op, key), ctx.ops)
+  else
+    unsupported_at(ctx.site, "ambiguous operation")
+  op
+
+-- | A literal takes the lane inference chose for it. An integer too wide
+-- for an immediate is rebuilt from its digits at runtime, as a float is.
+pub fn literal(
+  site : Site,
+  env : EvidenceScope,
+  ty : CoreType,
+  n : Int
+) : Comp ! {Fresh, Refusal} =
+  if ty == TInt then
+    pure_int(n)
+  elif ty == TFloat then
+    comp(TFloat, BuiltinCall(parse_float(), [TextVal(show(n))]))
+  elif ty == long_type && fits_signed(n) then
+    comp(ty, Return(LongVal(n)))
+  elif ty == word_type && fits_unsigned(n) then
+    comp(ty, Return(WordVal(n)))
+  elif ty == long_type || ty == word_type then
+    unsupported_at(site, "unsupported literal {show(n)} at {show(ty)}")
+  else
+    let x = local("literal", TInt)
+    bind_result(literal(site, env, TInt, n), x, method_call(env, "Num", "from_int", ty, [
+        use_local(x),
+      ]))
+
+-- | Read an integer literal at its source site.
+pub fn integer(site : Site, text : String) : Int ! {Refusal} =
+  let Some(n) = parse_int(text)
+  else
+    unsupported_at(site, "unsupported integer {text}")
+  n
+
+-- | The remainder of two floats is a runtime call. Every other float
+-- operator is primitive.
+pub fn float_binary(site : Site, op : IntOp, vs : List(Value)) : Comp ! {Refusal} =
+  match (op, vs) of
+    (IntRem, _) =>
+      comp(TFloat, BuiltinCall(runtime("Fmod", [TFloat, TFloat], TFloat), vs))
+    (_, [x, y]) =>
+      comp(if is_comparison(op) then TBool else TFloat, FloatPrim(op, x, y))
+    _ => invariant(site, "invalid binary operands")
+
+-- | Construct a control transfer for a loop exit.
+pub fn exit_call(
+  ctx : Context,
+  name : String,
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  let op = lookup_op(ctx.ops, name)
+  let row = [NamedEffect(op.owner, [])]
+  perform_call(op, [], ty, TThunk(TFunction([], [], ty, row)))

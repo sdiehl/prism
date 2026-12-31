@@ -35,3 +35,4 @@
 0.40.0 self-hosted
 0.41.0 self-hosted
 0.42.0 self-hosted
+0.43.0 self-hosted

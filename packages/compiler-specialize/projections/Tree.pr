@@ -1,0 +1,66 @@
+-- Values and programs use the same representation.
+pub type V = N(Int) | P(V, V) deriving (Eq, Show)
+
+pub fn hd(v : V) : V =
+  let P(a, _) = v else panic("head of atom")
+  a
+
+pub fn tl(v : V) : V =
+  let P(_, b) = v else panic("tail of atom")
+  b
+
+pub fn number(v : V) : Int =
+  let N(n) = v else panic("not an integer")
+  n
+
+pub fn same(a : V, b : V) =
+  if a == b then
+    N(1)
+  else
+    N(0)
+
+pub fn node(k : Int, a : V, b : V) = P(N(k), P(a, b))
+
+pub fn left(v) = hd(tl(v))
+
+pub fn right(v) = tl(tl(v))
+
+pub fn tag(v) = number(hd(v))
+
+pub let zero = N(0)
+
+pub let dyn = node(2, zero, zero)
+
+pub fn lit(v) = node(0, v, zero)
+
+pub fn panic(msg : String) =
+  println(msg)
+  exit(2)
+
+pub fn is_pair(v) =
+  match v of
+    P(_, _) => N(1)
+    _ => N(0)
+
+-- Total projections for object-language patterns.
+pub fn field(v) =
+  match v of
+    P(a, _) => a
+    _ => N(-1)
+
+pub fn rest_of(v) =
+  match v of
+    P(_, b) => b
+    _ => N(-1)
+
+-- Avoid materializing a numeric boolean and a boxed literal on each test.
+pub fn head_equals(x, i) =
+  match x of
+    N(_) => i == -1
+    P(N(c), _) => c == i
+    P(_, _) => false
+
+pub fn branch_value(x) =
+  match x of
+    N(_) => false
+    P(_, _) => true

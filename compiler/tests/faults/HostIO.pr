@@ -1,0 +1,9 @@
+import Proc (..)
+
+fn main() =
+  let input = read_file("/dev/stdin")
+  if input == "deadline" then
+    let c = command("/bin/sh", ["-c", "(sleep 1 && touch late) & wait"])
+    let _r = run_proc(\() -> collect({ c | deadline_ms = Some(150) }))
+    ()
+  println(input)

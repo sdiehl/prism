@@ -425,7 +425,10 @@ fn extend_frame(
     Some(op) =>
       let (scheme, label) = op_scheme_label(op, env)
       match (label.args, assoc_get(frame, label.name)) of
-        ([], _) | (_, Some(_)) => frame
+        (_, Some(_)) => frame
+        -- An enclosing handler still discharges a forwarded operation
+        -- when its effect has no type arguments.
+        ([], None) => Cons((label.name, []), frame)
         -- Private cells already carry the shared monomorphic payload.
         (args, None) if is_nil(scheme.tyvars) => Cons((label.name, args), frame)
         (args, None) => Cons((label.name, fresh_effect_args(args)), frame)

@@ -24,10 +24,10 @@ compaction, above it is not.
 
 | component        | Rust raw | Rust code | Prism raw | Prism code | ratio |
 | ---------------- | -------: | --------: | --------: | ---------: | ----: |
-| lexer and layout |    1,820 |     1,462 |     1,773 |      1,327 |  0.91 |
-| parser           |    2,724 |     2,046 |     7,850 |      6,755 |  3.30 |
+| lexer and layout |    1,820 |     1,462 |     1,465 |      1,135 |  0.78 |
+| parser           |    2,724 |     2,046 |     8,056 |      6,932 |  3.39 |
 | surface AST      |    2,153 |     1,493 |       366 |        208 |  0.14 |
-| syntax codecs    |     none |      none |     3,072 |      2,528 |   n/a |
+| syntax codecs    |     none |      none |     3,212 |      2,537 |   n/a |
 | lint             |     none |      none |     1,227 |        893 |   n/a |
 | checker          |   14,207 |    11,310 |     6,841 |      5,742 |  0.51 |
 
@@ -35,7 +35,9 @@ What each row counts:
 
 - **lexer and layout**: Rust `crates/prism-syntax/src/lex/highlight.rs`,
   `crates/prism-syntax/src/lex/mod.rs`, `crates/prism-syntax/src/lex/token.rs`;
-  Prism `lib/std/Syntax/Lex.pr`, `lib/std/Syntax/Layout.pr`.
+  Prism `lib/std/Syntax/Lex.pr`, `lib/std/Syntax/Lex/Error.pr`,
+  `lib/std/Syntax/Lex/Literals.pr`, `lib/std/Syntax/Lex/Scan.pr`,
+  `lib/std/Syntax/Lex/Vocabulary.pr`, `lib/std/Syntax/Layout.pr`.
 - **parser**: Rust `crates/prism-syntax/src/grammar.lalrpop`,
   `crates/prism-syntax/src/sugar.rs`; Prism `lib/std/Syntax/Parse.pr`,
   `lib/std/Syntax/Parse/Build.pr`, `lib/std/Syntax/Parse/Decl.pr`,
@@ -44,10 +46,17 @@ What each row counts:
   `lib/std/Syntax/Parse/GeneratedPattern.pr`,
   `lib/std/Syntax/Parse/GeneratedType.pr`, `lib/std/Syntax/Parse/Pattern.pr`,
   `lib/std/Syntax/Parse/PatternSemantics.pr`, `lib/std/Syntax/Parse/Support.pr`,
-  `lib/std/Syntax/Parse/Type.pr`, `lib/std/Syntax/Parse/TypeSemantics.pr`.
+  `lib/std/Syntax/Parse/Type.pr`, `lib/std/Syntax/Parse/TypeSemantics.pr`,
+  `lib/std/Syntax/Parse/Expr/Assignment.pr`,
+  `lib/std/Syntax/Parse/Expr/Atoms.pr`, `lib/std/Syntax/Parse/Expr/Blocks.pr`,
+  `lib/std/Syntax/Parse/Expr/Support.pr`.
 - **surface AST**: Rust `crates/prism-syntax/src/ast.rs`; Prism
   `lib/std/Syntax/Ast.pr`.
-- **syntax codecs**: Rust none; Prism `lib/std/Syntax/Codec.pr`.
+- **syntax codecs**: Rust none; Prism `lib/std/Syntax/Codec.pr`,
+  `lib/std/Syntax/Codec/Declarations.pr`, `lib/std/Syntax/Codec/Encode.pr`,
+  `lib/std/Syntax/Codec/Error.pr`, `lib/std/Syntax/Codec/Nodes.pr`,
+  `lib/std/Syntax/Codec/Read.pr`, `lib/std/Syntax/Codec/Render.pr`,
+  `lib/std/Syntax/Codec/Tags.pr`.
 - **lint**: Rust none; Prism `packages/lint/src/Findings.pr`,
   `packages/lint/src/Limits.pr`, `packages/lint/src/Lint.pr`,
   `packages/lint/src/Pragma.pr`, `packages/lint/src/Rules.pr`.
@@ -65,10 +74,10 @@ What each row counts:
 ## Verdicts
 
 - **lexer and layout**, threshold control, recorded rather than judged: recorded
-  at 0.91. The Prism side was deliberately written to track the Rust side token
+  at 0.78. The Prism side was deliberately written to track the Rust side token
   for token so the two can be diffed, so what this row measures is that decision
   and not the language.
-- **parser**, threshold ratio 0.50 or lower: FAILED at 3.30. The pre-registered
+- **parser**, threshold ratio 0.50 or lower: FAILED at 3.39. The pre-registered
   bet was that the library floor had absorbed the plumbing. The first judgment
   decomposed the gap into three named causes, and the two that were compiler
   work have landed: the sequencing rewrite and the `let ... else` early-return

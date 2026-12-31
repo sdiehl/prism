@@ -1,0 +1,732 @@
+import Data.List (append)
+import Data.Maybe (..)
+import Syntax.Source (..)
+import Syntax.Token (..)
+import Syntax.Cursor (..)
+import Syntax.Ast (..)
+import Syntax.Parse.Support (..)
+import Syntax.Parse.Build (..)
+import Syntax.Parse.Type (parse_type)
+import Syntax.Parse.Pattern (parse_pattern, parse_let_pattern)
+import Syntax.Parse.Expr.Support (
+  fixed_at, kind_at, made, remade, fail_at, fail_run, note_expr, Parsers
+)
+
+fn parse_brace_open(c : Cursor) : Parsed(Bool) =
+  if at_fixed(c, "\{") then
+    PTook(false, cursor_advance(c))
+  elif at_kind(c, TVOpen) then
+    PTook(true, cursor_advance(c))
+  else
+    let c1 = cursor_note(cursor_note(c, TFixed("\{")), TVOpen)
+    PStuck(c1)
+
+fn at_brace_close(c : Cursor, layout : Bool) : Bool =
+  if layout then
+    at_kind(c, TVClose)
+  else
+    at_fixed(c, "\}")
+
+fn take_brace_close(c : Cursor, layout : Bool) : Parsed(Token) =
+  if layout then
+    take_kind(c, TVClose)
+  else
+    take_fixed(c, "\}")
+
+-- Arms is nullable. Preserve that close alternative only when Pattern failed
+-- without consuming input; a deeper Pattern failure owns its later position.
+fn note_arm_close_if_same(
+  start : Cursor,
+  failed : Cursor,
+  layout : Bool
+) : Cursor =
+  if failed.pos == start.pos then
+    if layout then
+      cursor_note(failed, TVClose)
+    else
+      cursor_note(failed, TFixed("\}"))
+  else
+    failed
+
+fn skip_arm_sep(c : Cursor) : (Bool, Cursor) =
+  if at_fixed(c, ",") || at_kind(c, TVSemi) then
+    (true, cursor_advance(c))
+  else
+    (false, c)
+
+-- | Parse a match expression and its arms.
+pub fn parse_match(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  let saved = c
+  let p1 = (parse.expr)(cursor_advance(c), depth)
+  let PTook(scrutinee, c1) = p1 else parsed_refused(p1)
+  let p2 = take_fixed(c1, "of")
+  let PTook(_, c2) = p2 else parsed_refused(p2)
+  let p3 = parse_brace_open(c2)
+  let PTook(layout, c3) = p3 else parsed_refused(p3)
+  let p4 = parse_match_arms(parse, c3, depth, layout, Nil)
+  let PTook(arms, c4) = p4 else parsed_refused(p4)
+  let p5 = take_brace_close(c4, layout)
+  let PTook(_, c5) = p5 else parsed_refused(p5)
+  PTook(made(saved, c5, EMatch(scrutinee, arms)), c5)
+
+-- lint: allow(L0101)
+fn parse_match_arms(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  layout : Bool,
+  acc : List(Arm)
+) : Parsed(List(Arm)) =
+  if at_brace_close(c, layout) then
+    PTook(acc, c)
+  else
+    match parse_pattern(c, depth) of
+      PStuck(c1) => PStuck(note_arm_close_if_same(c, c1, layout))
+      PFault(d) => PFault(d)
+      PTook(pat, c1) =>
+        let p2 = parse_guard(parse, c1, depth)
+        let PTook(guard, c2) = p2 else parsed_refused(p2)
+        let p3 = take_fixed(c2, "=>")
+        let PTook(_, c3) = p3 else parsed_refused(p3)
+        let p4 = (parse.body)(c3, depth)
+        let PTook(body, c4) = p4 else parsed_refused(p4)
+        let next = append(acc, [Arm { pat = pat, guard = guard, body = body }])
+        let sep = skip_arm_sep(c4)
+        match sep of
+          (true, c5) => parse_match_arms(parse, c5, depth, layout, next)
+          (false, c5) =>
+            if at_brace_close(c5, layout) then
+              PTook(next, c5)
+            else
+              let c6 = cursor_note(cursor_note(c5, TFixed(",")), TVSemi)
+              PStuck(c6)
+
+fn parse_guard(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(Option(Sp(Expr))) =
+  if at_fixed(c, "if") then
+    let p1 = (parse.expr)(cursor_advance(c), depth)
+    let PTook(g, c1) = p1 else parsed_refused(p1)
+    PTook(Some(g), c1)
+  else
+    PTook(None, c)
+
+-- | Parse a protected expression and its catch arms.
+pub fn parse_try(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  let saved = c
+  let p1 = (parse.body)(cursor_advance(c), depth)
+  let PTook(body, c1) = p1 else parsed_refused(p1)
+  let c2 =
+    if at_kind(c1, TVSemi) then
+      cursor_advance(c1)
+    else
+      c1
+  let p3 = take_fixed(c2, "catch")
+  let PTook(_, c3) = p3 else parsed_refused(p3)
+  let p4 = parse_brace_open(c3)
+  let PTook(layout, c4) = p4 else parsed_refused(p4)
+  let p5 = parse_catch_arms(parse, c4, depth, layout, Nil)
+  let PTook(arms, c5) = p5 else parsed_refused(p5)
+  let p6 = take_brace_close(c5, layout)
+  let PTook(_, c6) = p6 else parsed_refused(p6)
+  PTook(made(saved, c6, ETryCatch(body, arms)), c6)
+
+-- lint: allow(L0101)
+fn parse_catch_arms(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  layout : Bool,
+  acc : List(CatchArm)
+) : Parsed(List(CatchArm)) =
+  if at_brace_close(c, layout) then
+    PTook(acc, c)
+  else
+    let saved = c
+    let p1 = take_word(c, TUid)
+    let PTook(name, c1) = p1 else parsed_refused(p1)
+    let p2 = parse_binders_maybe(c1)
+    let PTook(binders, c2) = p2 else parsed_refused(p2)
+    let p3 = take_fixed(c2, "=>")
+    let PTook(_, c3) = p3 else parsed_refused(p3)
+    let p4 = (parse.body)(c3, depth)
+    let PTook(body, c4) = p4 else parsed_refused(p4)
+    let arm = CatchArm {
+      name = name,
+      binders = binders,
+      body = body,
+      span = cursor_since(saved, c4)
+    }
+    let next = append(acc, [arm])
+    let sep = skip_arm_sep(c4)
+    match sep of
+      (true, c5) => parse_catch_arms(parse, c5, depth, layout, next)
+      (false, c5) =>
+        if at_brace_close(c5, layout) then
+          PTook(next, c5)
+        else
+          PStuck(cursor_note(cursor_note(c5, TFixed(",")), TVSemi))
+
+fn parse_binders_maybe(c : Cursor) : Parsed(List(String)) =
+  if at_fixed(c, "(") then
+    parse_binders(cursor_advance(c), Nil)
+  else
+    PTook(Nil, c)
+
+fn parse_binders(c : Cursor, acc : List(String)) : Parsed(List(String)) =
+  if at_fixed(c, ")") then
+    PTook(acc, cursor_advance(c))
+  else
+    let p1 = take_word(c, TIdent)
+    let PTook(name, c1) = p1 else parsed_refused(p1)
+    let next = append(acc, [name])
+    if at_fixed(c1, ",") then
+      parse_binders(cursor_advance(c1), next)
+    else
+      let p2 = take_fixed(c1, ")")
+      let PTook(_, c2) = p2 else parsed_refused(p2)
+      PTook(next, c2)
+
+-- | Parse the handled expression and its handler clauses.
+pub fn parse_handle(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  let saved = c
+  let p1 = (parse.expr)(cursor_advance(c), depth)
+  let PTook(body, c1) = p1 else parsed_refused(p1)
+  let p2 = take_fixed(c1, "with")
+  let PTook(_, c2) = p2 else parsed_refused(p2)
+  let partial = peek_word(c2) == "partial"
+  let c3 =
+    if partial then
+      cursor_advance(c2)
+    else
+      c2
+  if at_kind(c3, TIdent) then
+    fail_at(c3, "unknown handler mode (expected `partial`)")
+  else
+    let p4 = parse_brace_open(c3)
+    let PTook(layout, c4) = p4 else parsed_refused(p4)
+    let p5 = parse_handler_arms(parse, c4, depth, layout, Nil)
+    let PTook(arms, c5) = p5 else parsed_refused(p5)
+    let p6 = take_brace_close(c5, layout)
+    let PTook(_, c6) = p6 else parsed_refused(p6)
+    PTook(made(saved, c6, EHandle(body, arms, partial)), c6)
+
+fn parse_handler_arms(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int,
+  layout : Bool,
+  acc : List(HandlerArm)
+) : Parsed(List(HandlerArm)) =
+  if at_brace_close(c, layout) then
+    PTook(acc, c)
+  else
+    let p1 = parse_handler_arm(parse, c, depth)
+    let PTook(arm, c1) = p1 else parsed_refused(p1)
+    let next = append(acc, [arm])
+    let sep = skip_arm_sep(c1)
+    match sep of
+      (true, c2) => parse_handler_arms(parse, c2, depth, layout, next)
+      (false, c2) =>
+        if at_brace_close(c2, layout) then
+          PTook(next, c2)
+        else
+          PStuck(cursor_note(cursor_note(c2, TFixed(",")), TVSemi))
+
+fn parse_handler_arm(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(HandlerArm) =
+  if at_fixed(c, "return") then
+    let p1 = take_word(cursor_advance(c), TIdent)
+    let PTook(name, c1) = p1 else parsed_refused(p1)
+    let p2 = take_fixed(c1, "=>")
+    let PTook(_, c2) = p2 else parsed_refused(p2)
+    let p3 = (parse.body)(c2, depth)
+    let PTook(body, c3) = p3 else parsed_refused(p3)
+    PTook(HReturn(name, body), c3)
+  elif at_fixed(c, "val") then
+    let p4 = take_word(cursor_advance(c), TIdent)
+    let PTook(name, c1) = p4 else parsed_refused(p4)
+    let p5 = take_fixed(c1, "=")
+    let PTook(_, c2) = p5 else parsed_refused(p5)
+    let p6 = (parse.body)(c2, depth)
+    let PTook(body, c3) = p6 else parsed_refused(p6)
+    PTook(HVal(name, body), c3)
+  elif at_kind(c, TIdent) && kind_at(c, 1, TIdent) then
+    parse_graded_arm(parse, c, depth)
+  elif at_kind(c, TIdent) && fixed_at(c, 1, "=>") then
+    parse_finally_arm(parse, c, depth)
+  else
+    parse_operation_arm(parse, c, depth)
+
+-- The cleanup clause `finally => body`. The word is contextual, so any other
+-- bare word before `=>` is refused with the clause shapes it could have been.
+fn parse_finally_arm(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(HandlerArm) =
+  let p1 = take_word(c, TIdent)
+  let PTook(word, c1) = p1 else parsed_refused(p1)
+  if word /= "finally" then
+    fail_run(
+        c,
+        c1,
+        "`{word}` is not a handler clause: write `finally => ...` for the cleanup clause, `return x => ...`, `op(params) resume k => ...`, `once op(params) => ...`, `never op(params) => ...`, or `val name = ...`",
+      )
+  else
+    let p2 = take_fixed(c1, "=>")
+    let PTook(_, c2) = p2 else parsed_refused(p2)
+    let p3 = (parse.body)(c2, depth)
+    let PTook(body, c3) = p3 else parsed_refused(p3)
+    PTook(HFinally(body), c3)
+
+-- lint: allow(L0101)
+fn parse_graded_arm(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(HandlerArm) =
+  let p1 = take_word(c, TIdent)
+  let PTook(grade, c1) = p1 else parsed_refused(p1)
+  let p2 = take_word(c1, TIdent)
+  let PTook(name, c2) = p2 else parsed_refused(p2)
+  if grade == "many" then
+    fail_run(
+        c,
+        c2,
+        "a `many` clause binds a continuation after `resume` and takes no leading grade",
+      )
+  elif grade /= "once" && grade /= "never" then
+    fail_run(c, c2, "unknown handler grade (expected `once` or `never`)")
+  else
+    let p3 = take_fixed(c2, "(")
+    let PTook(_, c3) = p3 else parsed_refused(p3)
+    let p4 = parse_binders(c3, Nil)
+    let PTook(params, c4) = p4 else parsed_refused(p4)
+    let p5 = take_fixed(c4, "=>")
+    let PTook(_, c5) = p5 else parsed_refused(p5)
+    let p6 = (parse.body)(c5, depth)
+    let PTook(body, c6) = p6 else parsed_refused(p6)
+    if grade == "once" then
+      PTook(HOnce(name, params, body), c6)
+    else
+      PTook(HNever(name, params, body), c6)
+
+-- lint: allow(L0101)
+fn parse_operation_arm(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(HandlerArm) =
+  let saved = c
+  let p1 = take_word(c, TIdent)
+  let PTook(name, c1) = p1 else parsed_refused(p1)
+  let p2 = take_fixed(c1, "(")
+  let PTook(_, c2) = p2 else parsed_refused(p2)
+  let p3 = parse_binders(c2, Nil)
+  let PTook(params, c3) = p3 else parsed_refused(p3)
+  if peek_word(c3) /= "resume" then
+    fail_run(
+        saved,
+        c3,
+        "a multishot clause names its continuation after `resume`",
+      )
+  else
+    let p4 = take_word(cursor_advance(c3), TIdent)
+    let PTook(resume, c4) = p4 else parsed_refused(p4)
+    let p5 = take_fixed(c4, "=>")
+    let PTook(_, c5) = p5 else parsed_refused(p5)
+    let p6 = (parse.body)(c5, depth)
+    let PTook(body, c6) = p6 else parsed_refused(p6)
+    PTook(HOp(name, params, resume, body), c6)
+
+-- -------------------------------------------------------------------------
+-- Layout blocks and statement sugar
+-- -------------------------------------------------------------------------
+
+-- | A layout block spends one budget unit at entry: blocks nest through
+-- statement forms (an open `if` body holding another open `if`) without
+-- passing any other spending production, so the block door is where the
+-- depth contract must collect.
+pub fn parse_block(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  let p1 = descend(depth, c)
+  let PTook(spent, _c0) = p1 else parsed_refused(p1)
+  parse_block_at(parse, c, spent)
+
+fn parse_block_at(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  let saved = c
+  let p1 = take_kind(c, TVOpen)
+  let PTook(_, c1) = p1 else parsed_refused(p1)
+  let p2 = parse_stmts(parse, c1, depth)
+  let PTook(body, c2) = p2 else parsed_refused(p2)
+  match take_kind(c2, TVClose) of
+    PStuck(c3) =>
+      -- A completed Stmts can either continue through its separator
+      -- or let BlockExpr consume the close. Do not merge an older
+      -- position if the close primitive ever gains consuming failure.
+      if c3.pos == c2.pos then
+        PStuck(cursor_note(c3, TVSemi))
+      else
+        PStuck(c3)
+    PFault(d) => PFault(d)
+    PTook(_, c3) =>
+      let span = cursor_since(saved, c3)
+      PTook(Sp { node = body.node, span = span, synth = body.synth }, c3)
+
+fn parse_stmts(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  if at_fixed(c, "let") then
+    parse_let_stmt(parse, c, depth)
+  elif at_fixed(c, "var") then
+    parse_var_stmt(parse, c, depth)
+  elif at_fixed(c, "with") then
+    parse_with_stmt(parse, c, depth)
+  elif at_fixed(c, "if") then
+    let p1 = (parse.conditional)(c, depth, true)
+    let PTook(e, c1) = p1 else parsed_refused(p1)
+    parse_stmt_rest(parse, c, e, c1, depth)
+  elif at_kind(c, TVClose) then
+    PStuck(note_expr(c))
+  else
+    let p2 = (parse.expr)(c, depth)
+    let PTook(e, c1) = p2 else parsed_refused(p2)
+    parse_stmt_rest(parse, c, e, c1, depth)
+
+fn parse_stmt_rest(
+  parse : Parsers,
+  saved : Cursor,
+  e : Sp(Expr),
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  if at_kind(c, TVSemi) then
+    let p1 = parse_stmts(parse, cursor_advance(c), depth)
+    let PTook(rest, c1) = p1 else parsed_refused(p1)
+    match try_scrutinee(e) of
+      Some(scrutinee) =>
+        PTook(build_try_stmt(None, scrutinee, rest, cursor_span(saved).lo), c1)
+      None => PTook(made(saved, c1, ELet("_", e, rest)), c1)
+  else
+    PTook(e, c)
+
+fn try_scrutinee(e : Sp(Expr)) : Option(Sp(Expr)) =
+  match e.node of
+    ECall(head, args) =>
+      match head.node of
+        EMarker(marker) =>
+          if marker == "try" then
+            match args of
+              [scrutinee] => Some(scrutinee)
+              _ => None
+          else
+            None
+        _ => None
+    _ => None
+
+fn build_try_stmt(
+  binder : Option(Sp(Pat)),
+  scrutinee : Sp(Expr),
+  rest : Sp(Expr),
+  lo : Int
+) : Sp(Expr) @ bounded_stack =
+  let span = scrutinee.span
+  let ok_value =
+    match binder of
+      None => authored(PWild, span.lo, span.hi)
+      Some(pat) => pat
+  let ok = authored(PCtor("Ok", [ok_value]), span.lo, span.hi)
+  let err_value = authored(PVar("e@"), span.lo, span.hi)
+  let err = authored(PCtor("Err", [err_value]), span.lo, span.hi)
+  let err_ctor = authored(EVar("Err"), span.lo, span.hi)
+  let err_var = authored(EVar("e@"), span.lo, span.hi)
+  let rethrow = authored(ECall(err_ctor, [err_var]), span.lo, span.hi)
+  let arms = [
+      Arm { pat = ok, guard = None, body = rest },
+      Arm { pat = err, guard = None, body = rethrow },
+    ]
+  synthesized(EMatch(scrutinee, arms), lo, lo)
+
+fn build_pattern_let_stmt(
+  pat : Sp(Pat),
+  value : Sp(Expr),
+  rest : Sp(Expr),
+  lo : Int
+) : Sp(Expr) =
+  match try_scrutinee(value) of
+    Some(scrutinee) => build_try_stmt(Some(pat), scrutinee, rest, lo)
+    None =>
+      let arm = Arm { pat = pat, guard = None, body = rest }
+      synthesized(EMatch(value, [arm]), lo, lo)
+
+-- A plain `let name = value` statement continuation: a `try` value routes
+-- through the try desugar with the name as its binder, anything else is a
+-- direct let.
+fn finish_ident_let_stmt(
+  saved : Cursor,
+  c : Cursor,
+  name : String,
+  value : Sp(Expr),
+  rest : Sp(Expr)
+) : Sp(Expr) =
+  match try_scrutinee(value) of
+    Some(scrutinee) =>
+      let at = cursor_span(cursor_advance(saved))
+      let binder = authored(PVar(name), at.lo, at.hi)
+      build_try_stmt(Some(binder), scrutinee, rest, cursor_span(saved).lo)
+    None => made(saved, c, ELet(name, value, rest))
+
+-- `let pat = value else fallback`: a two-arm match whose first arm binds the
+-- rest of the block and whose wildcard arm is the fallback. The wildcard
+-- carries the fallback's span so a pattern that cannot fail reports its dead
+-- arm there.
+fn build_let_else_stmt(
+  pat : Sp(Pat),
+  value : Sp(Expr),
+  fallback : Sp(Expr),
+  rest : Sp(Expr),
+  lo : Int
+) : Sp(Expr) @ bounded_stack =
+  let wild = authored(PWild, fallback.span.lo, fallback.span.hi)
+  let arms = [
+      Arm { pat = pat, guard = None, body = rest },
+      Arm { pat = wild, guard = None, body = fallback },
+    ]
+  synthesized(EMatch(value, arms), lo, lo)
+
+-- The fallback and continuation of a `let`-`else` binding, entered with the
+-- cursor just past the `else` keyword.
+fn parse_let_else(
+  parse : Parsers,
+  saved : Cursor,
+  binding : (Sp(Pat), Sp(Expr)),
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let (pat, value) = binding
+  let p1 = (parse.body)(c, depth)
+  let PTook(fallback, c1) = p1 else parsed_refused(p1)
+  let p2 = take_kind(c1, TVSemi)
+  let PTook(_, c2) = p2 else parsed_refused(p2)
+  let p3 = parse_stmts(parse, c2, depth)
+  let PTook(rest, c3) = p3 else parsed_refused(p3)
+  PTook(
+      build_let_else_stmt(pat, value, fallback, rest, cursor_span(saved).lo),
+      c3,
+    )
+
+-- The `with` family owns the remainder of its enclosing statement block.  A
+-- present virtual semicolon introduces that remainder; without one, preserve
+-- the authored statement as the `with` marker so desugaring can report the
+-- single "nothing to wrap" diagnostic.
+fn parse_with_rest(
+  parse : Parsers,
+  saved : Cursor,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  if at_kind(c, TVSemi) then
+    parse_stmts(parse, cursor_advance(c), depth)
+  else
+    let s = cursor_since(saved, c)
+    PTook(authored(EMarker("with"), s.lo, s.hi), c)
+
+fn parse_with_stmt(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let c1 = cursor_advance(c)
+  if at_kind(c1, TIdent) && fixed_at(c1, 1, "<-") then
+    let p2 = take_word(c1, TIdent)
+    let PTook(name, c2) = p2 else parsed_refused(p2)
+    let p3 = take_fixed(c2, "<-")
+    let PTook(_, c3) = p3 else parsed_refused(p3)
+    if at_fixed(c3, "handler") then
+      parse_named_with_handler(parse, c, name, cursor_advance(c3), depth)
+    else
+      let p4 = (parse.postfix)(c3, depth)
+      let PTook(call, c4) = p4 else parsed_refused(p4)
+      finish_with_call(parse, c, (Some(name), call), c4, depth)
+  elif at_fixed(c1, "handler") then
+    parse_anonymous_with_handler(parse, c, cursor_advance(c1), depth)
+  else
+    let p1 = (parse.postfix)(c1, depth)
+    let PTook(call, c2) = p1 else parsed_refused(p1)
+    finish_with_call(parse, c, (None, call), c2, depth)
+
+fn finish_with_call(
+  parse : Parsers,
+  saved : Cursor,
+  invocation : (Option(String), Sp(Expr)),
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let (binder, call) = invocation
+  let p1 = parse_with_rest(parse, saved, c, depth)
+  let PTook(rest, c1) = p1 else parsed_refused(p1)
+  let params =
+    match binder of
+      None => Nil
+      Some(name) =>
+        [
+            Param {
+              name = name,
+              pat = None,
+              ty = None,
+              is_borrow = false,
+              dflt = None
+            },
+          ]
+  let lo = cursor_span(saved).lo
+  let lam = synthesized(ELam(params, rest), lo, lo)
+  let node =
+    match call.node of
+      ECall(head, args) => ECall(head, append(args, [lam]))
+      _ => ECall(call, [lam])
+  PTook(authored(node, lo, cursor_since(saved, c1).hi), c1)
+
+fn parse_with_handler_arms(
+  parse : Parsers,
+  c : Cursor,
+  depth : Int
+) : Parsed(List(HandlerArm)) =
+  let p1 = parse_brace_open(c)
+  let PTook(layout, c1) = p1 else parsed_refused(p1)
+  let p2 = parse_handler_arms(parse, c1, depth, layout, Nil)
+  let PTook(arms, c2) = p2 else parsed_refused(p2)
+  let p3 = take_brace_close(c2, layout)
+  let PTook(_, c3) = p3 else parsed_refused(p3)
+  PTook(arms, c3)
+
+fn parse_named_with_handler(
+  parse : Parsers,
+  saved : Cursor,
+  name : String,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let p1 = parse_with_handler_arms(parse, c, depth)
+  let PTook(arms, c1) = p1 else parsed_refused(p1)
+  let p2 = parse_with_rest(parse, saved, c1, depth)
+  let PTook(rest, c2) = p2 else parsed_refused(p2)
+  PTook(made(saved, c2, ENamedHandle(name, rest, arms)), c2)
+
+fn parse_anonymous_with_handler(
+  parse : Parsers,
+  saved : Cursor,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  let p1 = parse_with_handler_arms(parse, c, depth)
+  let PTook(arms, c1) = p1 else parsed_refused(p1)
+  let p2 = parse_with_rest(parse, saved, c1, depth)
+  let PTook(rest, c2) = p2 else parsed_refused(p2)
+  let lo = cursor_span(saved).lo
+  PTook(synthesized(EHandle(rest, arms, false), lo, lo), c2)
+
+-- lint: allow(L0101)
+fn parse_let_stmt(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  let saved = c
+  let c1 = cursor_advance(c)
+  if at_kind(c1, TIdent) && not(at_fixed(cursor_advance(c1), "::")) then
+    let p2 = take_word(c1, TIdent)
+    let PTook(name, c2) = p2 else parsed_refused(p2)
+    let p3 = take_fixed(cursor_note(c2, TFixed("::")), "=")
+    let PTook(_, c3) = p3 else parsed_refused(p3)
+    let p4 = (parse.body)(c3, depth)
+    let PTook(value, c4) = p4 else parsed_refused(p4)
+    let c5 =
+      if at_fixed(c4, "in") then
+        cursor_advance(c4)
+      else
+        cursor_note(c4, TFixed("in"))
+    let p6 = take_kind(c5, TVSemi)
+    let PTook(_, c6) = p6 else parsed_refused(p6)
+    let p7 = parse_stmts(parse, c6, depth)
+    let PTook(rest, c7) = p7 else parsed_refused(p7)
+    PTook(finish_ident_let_stmt(saved, c7, name, value, rest), c7)
+  else
+    let p1 = parse_let_pattern(c1, depth)
+    let PTook(pat, c2) = p1 else parsed_refused(p1)
+    let p5 = take_fixed(c2, "=")
+    let PTook(_, c3) = p5 else parsed_refused(p5)
+    let p8 = (parse.body)(c3, depth)
+    let PTook(value, c4) = p8 else parsed_refused(p8)
+    if at_fixed(c4, "else") then
+      parse_let_else(parse, saved, (pat, value), cursor_advance(c4), depth)
+    elif at_fixed(c4, "in") then
+      let p9 = take_kind(cursor_advance(c4), TVSemi)
+      let PTook(_, c6) = p9 else parsed_refused(p9)
+      let p10 = parse_stmts(parse, c6, depth)
+      let PTook(rest, c7) = p10 else parsed_refused(p10)
+      PTook(build_pattern_let_stmt(pat, value, rest, cursor_span(saved).lo), c7)
+    else
+      let p9 = take_kind(
+          cursor_note(cursor_note(c4, TFixed("else")), TFixed("in")),
+          TVSemi,
+        )
+      let PTook(_, c6) = p9 else parsed_refused(p9)
+      if at_fixed(c6, "else") then
+        parse_let_else(parse, saved, (pat, value), cursor_advance(c6), depth)
+      else
+        let p10 = parse_stmts(parse, c6, depth)
+        let PTook(rest, c7) = p10 else parsed_refused(p10)
+        PTook(
+            build_pattern_let_stmt(pat, value, rest, cursor_span(saved).lo),
+            c7,
+          )
+
+-- An optional `: Type` between a mutable binder and its `:=`. The annotation
+-- describes the initializer rather than the binding, so it is returned here and
+-- applied to the value.
+fn parse_var_ann(c : Cursor, depth : Int) : Parsed(Option(Ty)) =
+  if at_fixed(c, ":") then
+    let p1 = parse_type(cursor_advance(c), depth)
+    let PTook(ty, c1) = p1 else parsed_refused(p1)
+    PTook(Some(ty), c1)
+  else
+    PTook(None, c)
+
+fn parse_var_stmt(parse : Parsers, c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
+  let saved = c
+  let p1 = take_word(cursor_advance(c), TIdent)
+  let PTook(name, c1) = p1 else parsed_refused(p1)
+  let p2 = parse_var_ann(c1, depth)
+  let PTook(ann, c2) = p2 else parsed_refused(p2)
+  let p3 = take_fixed(c2, ":=")
+  let PTook(_, c3) = p3 else parsed_refused(p3)
+  let p4 = (parse.expr)(c3, depth)
+  let PTook(value, c4) = p4 else parsed_refused(p4)
+  finish_var_stmt(parse, VarHead(saved, name, ann, value), c4, depth)
+
+-- Everything a mutable declaration's head settled, carried to its tail as one
+-- value: the cursor the statement opened at, the binder, the optional annotation
+-- on the initializer, and the initializer itself.
+type VarHead = VarHead(Cursor, String, Option(Ty), Sp(Expr))
+
+-- The tail of a mutable declaration: the statement separator, the statements the
+-- binder scopes over, and the declaration node itself. Split from the head so
+-- that neither half carries the whole chain's nesting.
+fn finish_var_stmt(
+  parse : Parsers,
+  head : VarHead,
+  c : Cursor,
+  depth : Int
+) : Parsed(Sp(Expr)) =
+  match head of
+    VarHead(saved, name, ann, value) =>
+      let p1 = take_kind(c, TVSemi)
+      let PTook(_, c1) = p1 else parsed_refused(p1)
+      let p2 = parse_stmts(parse, c1, depth)
+      let PTook(rest, c2) = p2 else parsed_refused(p2)
+      -- The annotation is a node the parser invents, and it stands for the whole
+      -- statement, so it carries the declaration's own extent.
+      let init =
+        match ann of
+          None => value
+          Some(ty) => remade(saved, c2, EAnn(value, ty))
+      PTook(made(saved, c2, EVarDecl(name, init, rest)), c2)

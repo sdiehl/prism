@@ -62,13 +62,54 @@ fn update(initial : Int, delta : Int) : Int =
       k(())
     return v => v
 
+fn raise_and_read(initial : Int, next : Int) : Int ! {State(Int)} =
+  if initial < next then
+    put(next)
+  get()
+
+-- The write lasts only until the resumed computation returns.
+fn scoped_write(initial : Int, next : Int) : (Int, Int) =
+  var cell := initial
+  let result =
+    handle raise_and_read(initial, next) with
+      get() resume k => k(cell)
+      put(value) resume k =>
+        let saved = cell
+        cell := value
+        let answer = k(())
+        cell := saved
+        answer
+      return v => v
+  (result, cell)
+
+-- Run the same computation with a recording handler. Each digit marks
+-- one event. The read returns the prefix visible when it resumes.
+fn resume_trace(initial : Int, next : Int) : (Int, Int) =
+  var events := 0
+  let prefix =
+    handle raise_and_read(initial, next) with
+      get() resume k =>
+        events := events * 10 + 2
+        k(events)
+      put(_value) resume k =>
+        events := events * 10 + 1
+        let answer = k(())
+        events := events * 10 + 4
+        answer
+      return v =>
+        events := events * 10 + 3
+        v
+  (prefix, events)
+
 fn observe(a : Int, b : Int) =
   let (x, y) = exchange(a, b)
   let (s, t) = write_read(a, b)
   let (u, v) = adjusted(a, b)
   let next = update(a, b)
   let result = recover(a, b)
-  "{x} {y} {s} {t} {u} {v} {next} {result}"
+  let (seen, restored) = scoped_write(a, b)
+  let (prefix, events) = resume_trace(a, b)
+  "{x} {y} {s} {t} {u} {v} {next} {result} {seen} {restored} {prefix} {events}"
 
 fn number(s) =
   let Some(n) = parse_int(s) else exit(1)

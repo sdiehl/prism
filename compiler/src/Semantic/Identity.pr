@@ -1,6 +1,8 @@
 -- | Definition addresses from verified, pre-optimization Core. Decline
 -- missing source contracts and unsupported calling conventions explicitly.
 import Core (..)
+import Core.Substitute (type_parameters)
+import Core.Verify (FunctionIndex, function_index, verify_indexed)
 import Common.Distinct (distinct)
 import Semantic.Shape (constructor_names)
 import Store.Tags (builtin_tags, float_tags)

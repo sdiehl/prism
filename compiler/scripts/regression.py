@@ -13,11 +13,45 @@ PACKAGE = PRISM / "packages/compiler-differential"
 CORPUS = PRISM / "tests/fixtures/compiler-differential"
 TARGET = ROOT / "target"
 
+# The legacy fixtures put handled effects in the caller's residual row.
+# Compare both compilers on the same corrected signature, with the original
+# bodies intact. Each entry names the callback labels in parameter order.
+HANDLED_ROWS = {
+    "branch_forwarded_resume": ("Tick",),
+    "foreign_choice": ("Tick",),
+    "foreign_pair": ("Tick",),
+    "reified_after_handle": ("Tick",),
+    "reified_inside_handle": ("Tick", "Tick"),
+    "reified_mixed_instantiations": ("Tick",),
+    "reified_separate_handlers": ("Tick", "Tock"),
+    "reified_stream_consumer": ("Gen",),
+    "stored_resume_consumer": ("Feed",),
+}
+
+
+def handled_source(path, labels):
+    if not labels:
+        return path
+    current = ROOT.parent / path.relative_to(PRISM)
+    old, new = path.read_text(), current.read_text()
+    if old == new:
+        return path
+    for label in labels:
+        old = old.replace("! {| e}", f"! {{{label} | e}}", 1)
+    if len(labels) == 2:
+        # Only the two longer parameter lists wrap after formatting.
+        new = new.replace("(\n  a :", "(a :", 1).replace(",\n  b :", ", b :", 1)
+        new = new.replace("\n) : Int !", ") : Int !", 1)
+    if old != new:
+        raise ValueError(f"unexpected legacy fixture difference: {path.name}")
+    return current
+
 
 def execution_cases():
     # The entropy and Quickcheck fixtures print invariants, never random samples.
     tier = PRISM / "tests/fixtures/tier_cross"
-    yield from sorted(tier.glob("*.pr"))
+    for path in sorted(tier.glob("*.pr")):
+        yield handled_source(path, HANDLED_ROWS.get(path.stem))
     for name in ("num_int_div", "num_fixed_wrap", "num_float_ieee", "shadow_prelude",
                  "shadowed_field_binder", "fixed_ints", "str_view", "bytes_view",
                  "float_prec", "string_edges"):
@@ -63,6 +97,9 @@ def main():
             for tool in ("compiler-differential", "compiler-clones"):
                 src = Path("packages") / tool / "src"
                 shutil.copytree(PRISM / src, work / src)
+            # The legacy clone scanner exhaustively matches its own syntax
+            # tree. Both compilers must see the same historical constructors.
+            shutil.copytree(PRISM / "lib/std/Syntax", work / "packages/compiler-clones/src/Syntax")
             script = work / "packages/compiler-differential/tests/dogfood.sh"
             script.parent.mkdir()
             shutil.copyfile(PACKAGE / "tests/dogfood.sh", script)

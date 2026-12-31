@@ -1,0 +1,60 @@
+import Read (read_rules)
+import Tree (..)
+import Input (..)
+import Rules (rules)
+import Guest (encode)
+import Generated (compile_tree)
+import Data.Foldable (length)
+
+fn print_expr(e, nrules) =
+  let a = left(e)
+  let b = right(e)
+  let go = \(sub) -> print_expr(sub, nrules)
+  match tag(e) of
+    0 => "N({number(a)})"
+    2 => "x"
+    11 => "P({go(a)}, {go(b)})"
+    14 => "same({go(a)}, {go(b)})"
+    15 =>
+      let test =
+        if tag(a) == 22 then
+          "branch_value({go(left(a))})"
+        elif tag(a) == 14 && tag(left(a)) == 23 && tag(right(a)) == 0 then
+          "head_equals({go(left(left(a)))}, {number(left(right(a)))})"
+        else
+          "not(number({go(a)}) == 0)"
+      "(if {test} then {go(hd(b))} else {go(tl(b))})"
+    21 =>
+      let i = number(left(a))
+      if i < 0 || i >= nrules then
+        panic("unknown function")
+      else
+        "(let y = {go(b)} in if fuel == 0 then panic(\"call limit\") else rule_{i}(y, fuel - 1))"
+    22 => "is_pair({go(a)})"
+    23 => "field({go(a)})"
+    24 => "rest_of({go(a)})"
+    _ => panic("unexpected residual")
+
+fn functions(xs, i, nrules) =
+  match xs of
+    [] => ()
+    e :: more =>
+      let code = compile_tree(P(encode(e), dyn))
+      let body = print_expr(code, nrules)
+      println("fn rule_{i}(x : V, fuel : Int) : V = {body}")
+      functions(more, i + 1, nrules)
+
+fn main() =
+  let name :: lines = args() else exit(2)
+  let xs =
+    if name == "source" then
+      read_rules(lines)
+    else
+      rules(name)
+  println("import Tree (..)")
+  println("import Input (..)")
+  functions(xs, 0, length(xs))
+  if name == "mirror" then
+    println("fn main() = println(show(rule_0(sample(), limit)))")
+  else
+    println("fn main() = feed(rule_0, args())")

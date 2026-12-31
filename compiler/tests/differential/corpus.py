@@ -15,6 +15,9 @@ from tempfile import TemporaryDirectory
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from regression import handled_source
+
 RUST = ROOT.parent / "prism"
 FRONTEND = ROOT / "target/prism-in-prism"
 TABLE = Path(__file__).with_name("corpus.tsv")
@@ -148,6 +151,8 @@ def last_line(text):
 def measure(entry, tools, folder):
     compiler = tools[0]
     path = RUST / entry
+    if entry == "examples/same_fringe.pr":
+        path = handled_source(path, ("Gen",))
     row = dict.fromkeys(COLUMNS[3:9], 0)
     reasons = Counter()
     names = Counter()

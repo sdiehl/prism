@@ -6,8 +6,7 @@ set_option relaxedAutoImplicit true
 /-
 Syntax and declarative judgments for the typechecker model. The executable
 fragment covers kind checking and first-order unification with closed rows.
-Expression inference, the subsystem assumptions and the historical Rust
-boundary are unfinished. See Tc/README.md for the scope of the theorems.
+Expression typing is declarative. See Tc/README.md for the proof scope.
 -/
 namespace Prism
 namespace Tc
@@ -229,54 +228,6 @@ inductive HasType : TermEnv → Expr → Ty → Row → Prop where
           (rowUnionLabels (rowUnionLabels (rowLabels effC) (rowLabels effT))
             (rowLabels effE))
           .empty)
-
-/-- Abstract enough to state the full typechecker theorem without reifying the
-whole surface AST yet. Later work should replace these string lists with a real
-resolved/desugared `Program<CorePhase>` representation. -/
-structure Program where
-  decls : List String
-  effects : List String
-  classes : List String
-  instances : List String
-deriving Repr
-
-/-- The Lean analogue of Rust's `tc::Checked`: initially abstract, but the final
-proof must refine each field to match Rust's side tables (`env`, `data`, `ctors`,
-`field_res`, `path_res`, `span_types`, `dicts`, and so on). -/
-structure Checked where
-  env : TermEnv
-  kinds : KindEnv
-  spanTypes : List (Nat × Ty)
-  dictSites : List (Nat × String)
-  fieldRes : List (Nat × String)
-  pathRes : List (Nat × String)
-  opGrades : List (String × String)
-
-structure RustProgram where
-  payload : String
-deriving Repr
-
-structure RustChecked where
-  payload : String
-deriving Repr
-
-inductive InputWellFormed : Program → Prop where
-  | assumed : InputWellFormed p
-
-inductive CheckedValid : Program → Checked → Prop where
-  | assumed : CheckedValid p c
-
-inductive ProgramWellTyped : Program → Checked → Prop where
-  | checked :
-      InputWellFormed p →
-      CheckedValid p c →
-      ProgramWellTyped p c
-
-inductive RepresentsProgram : RustProgram → Program → Prop where
-  | assumed : RepresentsProgram rp p
-
-inductive RepresentsChecked : RustChecked → Checked → Prop where
-  | assumed : RepresentsChecked rc c
 
 end Tc
 end Prism

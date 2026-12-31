@@ -4,9 +4,8 @@ import Syntax.Source (Span)
 import Syntax.Walk (expr_children, expr_rebuild)
 import Data.List (map, zip)
 
--- A use is identified by where it stands, so a generated node needs a
--- position no source node and no derived node holds. A rewrite builds its
--- nodes unplaced and numbers them once it is whole.
+-- Rewrites construct unplaced nodes before attaching locations. Written
+-- subtrees, including defaults copied into generated code, keep their spans.
 let minted_nowhere : Int = 17592186044415
 
 -- | How many generated positions one rewrite may take.
@@ -45,63 +44,83 @@ pub fn minted_param(name : String) : Param =
     dflt = None
   }
 
--- | Number the unplaced nodes of a rewrite from `next`, in the order they are
--- met, and answer the first position left over. A node that has a position
--- keeps it and is not entered, because nothing beneath it is unplaced.
+type Placement = Numbered(Int) | Located(Span)
+
+fn location(place) =
+  match place of
+    Numbered(n) => Span { lo = n, hi = n + 1 }
+    Located(at) => at
+
+fn advance(place) =
+  match place of
+    Numbered(n) => Numbered(n + 1)
+    Located(_) => place
+
+-- | Attribute generated nodes to the source construct that produced them.
+pub fn located_body(e : Sp(Expr), at : Span) : Sp(Expr) =
+  fst(place_expr(e, Located(at)))
+
+-- | Number a rewrite that still uses positional keys.
 pub fn settled(e : Sp(Expr), next : Int) : (Sp(Expr), Int) =
+  let (body, after) = place_expr(e, Numbered(next))
+  (body, location(after).lo)
+
+-- | Number the unplaced nodes of a generated pattern.
+pub fn settled_pat(p : Sp(Pat), next : Int) : (Sp(Pat), Int) =
+  let (pat, after) = place_pat(p, Numbered(next))
+  (pat, location(after).lo)
+
+fn place_expr(e : Sp(Expr), next : Placement) : (Sp(Expr), Placement) =
   if not(e.span.lo == minted_nowhere) then
     (e, next)
   else
     let (node, after) =
       match e.node of
         EMatch(scrutinee, arms) =>
-          let (pats, used) = settled_arms(arms, next + 1)
+          let (pats, used) = settled_arms(arms, advance(next))
           (EMatch(scrutinee, pats), used)
-        other => (other, next + 1)
-    let here =
-      Sp {
-        node = node,
-        span = Span { lo = next, hi = next + 1 },
-        synth = false
-      }
+        other => (other, advance(next))
+    let here = Sp { node = node, span = location(next), synth = false }
     let (children, last) = settled_all(expr_children(here), after)
     (expr_rebuild(here, children), last)
 
-fn settled_all(es : List(Sp(Expr)), next : Int) : (List(Sp(Expr)), Int) =
+fn settled_all(
+  es : List(Sp(Expr)),
+  next : Placement
+) : (List(Sp(Expr)), Placement) =
   match es of
     [] => ([], next)
     e :: rest =>
-      let (first, after) = settled(e, next)
+      let (first, after) = place_expr(e, next)
       let (others, last) = settled_all(rest, after)
       (Cons(first, others), last)
 
-fn settled_arms(arms : List(Arm), next : Int) : (List(Arm), Int) =
+fn settled_arms(arms : List(Arm), next : Placement) : (List(Arm), Placement) =
   match arms of
     [] => ([], next)
     arm :: rest =>
-      let (pat, after) = settled_pat(arm.pat, next)
+      let (pat, after) = place_pat(arm.pat, next)
       let (others, last) = settled_arms(rest, after)
       (
           Cons(Arm { pat = pat, guard = arm.guard, body = arm.body }, others),
           last,
         )
 
--- | Number the unplaced nodes of a generated pattern.
-pub fn settled_pat(p : Sp(Pat), next : Int) : (Sp(Pat), Int) =
+fn place_pat(p : Sp(Pat), next : Placement) : (Sp(Pat), Placement) =
   if not(p.span.lo == minted_nowhere) then
     (p, next)
   else
-    let at = Span { lo = next, hi = next + 1 }
+    let at = location(next)
     match p.node of
       PCtor(name, pats) =>
-        let (inner, last) = settled_pats(pats, next + 1)
+        let (inner, last) = settled_pats(pats, advance(next))
         (Sp { node = PCtor(name, inner), span = at, synth = false }, last)
       PTuple(pats) =>
-        let (inner, last) = settled_pats(pats, next + 1)
+        let (inner, last) = settled_pats(pats, advance(next))
         (Sp { node = PTuple(inner), span = at, synth = false }, last)
       PRecord(name, fields, more) =>
         let (inner, last) =
-          settled_pats(map(\(f : PatField) -> f.pat, fields), next + 1)
+          settled_pats(map(\(f : PatField) -> f.pat, fields), advance(next))
         let named = map(
             \(q : (PatField, Sp(Pat))) -> PatField { name = fst(q).name, pat = snd(q) },
             zip(fields, inner),
@@ -110,13 +129,16 @@ pub fn settled_pat(p : Sp(Pat), next : Int) : (Sp(Pat), Int) =
             Sp { node = PRecord(name, named, more), span = at, synth = false },
             last,
           )
-      other => (Sp { node = other, span = at, synth = false }, next + 1)
+      other => (Sp { node = other, span = at, synth = false }, advance(next))
 
-fn settled_pats(ps : List(Sp(Pat)), next : Int) : (List(Sp(Pat)), Int) =
+fn settled_pats(
+  ps : List(Sp(Pat)),
+  next : Placement
+) : (List(Sp(Pat)), Placement) =
   match ps of
     [] => ([], next)
     p :: rest =>
-      let (first, after) = settled_pat(p, next)
+      let (first, after) = place_pat(p, next)
       let (others, last) = settled_pats(rest, after)
       (Cons(first, others), last)
 

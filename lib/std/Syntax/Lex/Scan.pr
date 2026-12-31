@@ -1,0 +1,134 @@
+-- lint: allow-file(L0108)
+
+import Data.List (..)
+import Data.Maybe (..)
+import Data.Result (..)
+import Data.Char (is_alnum, is_alpha, is_digit)
+import Syntax.Source (..)
+import Syntax.Token (..)
+import Syntax.Lex.Error (LexError)
+
+-- | One classification step: a comment ending at the given offset, a real token of
+-- a kind ending at the given offset, or a hard error.
+pub type LxStep = LxComment(Int) | LxTok(TokenKind, Int) | LxErr(LexError)
+
+-- | The sentinel returned by `lx_at` past end of input: outside the 0..255 byte
+-- range so every byte comparison against it is false.
+pub fn lx_eof() : Int @ {bounded_stack, noalloc} = 256
+
+-- | Byte at `i`, or the end sentinel when `i` is at or past the end.
+pub fn lx_at(text : String, i : Int) : Int @ bounded_stack =
+  if i < byte_len(text) then
+    byte_at(text, i)
+  else
+    lx_eof()
+
+-- | The single byte of a one-byte ASCII string, for naming punctuation.
+pub fn lx_b(s : String) : Int @ bounded_stack = byte_at(s, 0)
+
+-- | Whitespace bytes logos skips between tokens: space, tab, form feed, CR, LF.
+-- Form feed (12) matters here because logos skips it but `Data.Char.is_space`
+-- omits it.
+pub fn lx_ws(c : Int) : Bool @ {bounded_stack, noalloc} =
+  c == 32 || c == 9 || c == 12 || c == 13 || c == 10
+
+-- A word-continuation byte: [A-Za-z0-9_].
+fn lx_word(c : Int) : Bool = is_alnum(c) || c == lx_b("_")
+
+-- | A segment-start byte for a qualified path component: [A-Za-z_].
+pub fn lx_seg_start(c : Int) : Bool @ bounded_stack = is_alpha(c) || c == lx_b("_")
+
+-- | A digit-or-separator byte inside a number run: [0-9_].
+pub fn lx_digit_us(c : Int) : Bool = is_digit(c) || c == lx_b("_")
+
+-- | Skip a run of whitespace from `i`, returning the first non-whitespace offset.
+pub fn lx_skip_ws(text : String, i : Int, n : Int) : Int @ bounded_stack =
+  if i < n && lx_ws(byte_at(text, i)) then
+    lx_skip_ws(text, i + 1, n)
+  else
+    i
+
+-- | Scan a [A-Za-z0-9_]* run from `i`, returning the offset just past it.
+pub fn lx_scan_word(text : String, i : Int, n : Int) : Int =
+  if i < n && lx_word(byte_at(text, i)) then
+    lx_scan_word(text, i + 1, n)
+  else
+    i
+
+-- | Scan a [0-9_]* run from `i`, returning the offset just past it.
+pub fn lx_scan_digits(text : String, i : Int, n : Int) : Int =
+  if i < n && lx_digit_us(byte_at(text, i)) then
+    lx_scan_digits(text, i + 1, n)
+  else
+    i
+
+-- | Find the first newline in [i, n), returning n if there is none.
+pub fn lx_find_lf(text : String, i : Int, n : Int) : Int @ bounded_stack =
+  if i < n && byte_at(text, i) /= 10 then
+    lx_find_lf(text, i + 1, n)
+  else
+    i
+
+-- | Scan an optional exponent `[eE][+-]?[0-9_]+` starting at `k`. Returns the
+-- offset past a well-formed exponent, or `k` unchanged when there is none.
+pub fn lx_scan_exp(text : String, k : Int, n : Int) : Int =
+  let c = lx_at(text, k)
+  if c == lx_b("e") || c == lx_b("E") then
+    let m0 = k + 1
+    let s = lx_at(text, m0)
+    let m1 =
+      if s == lx_b("+") || s == lx_b("-") then
+        m0 + 1
+      else
+        m0
+    if lx_digit_us(lx_at(text, m1)) then
+      lx_scan_digits(text, m1, n)
+    else
+      k
+  else
+    k
+
+-- | Scan a qualified-path tail `(\.[A-Za-z_][A-Za-z0-9_]*)+` starting at `j` (a
+-- `.` whose next byte is a segment start), returning the offset past the path.
+pub fn lx_scan_qual(text : String, j : Int, n : Int) : Int =
+  if (lx_at(text, j) == lx_b(".") && lx_seg_start(lx_at(text, j + 1))) then
+    lx_scan_qual(text, lx_scan_word(text, j + 2, n), n)
+  else
+    j
+
+-- | The byte length of the UTF-8 codepoint led by byte `b`.
+pub fn lx_cp_len(b : Int) : Int @ {bounded_stack, noalloc} =
+  if b < 128 then
+    1
+  elif b >= 240 then
+    4
+  elif b >= 224 then
+    3
+  elif b >= 192 then
+    2
+  else
+    1
+
+-- | Skip one UTF-8 codepoint starting at `p`, returning the offset past it.
+pub fn lx_skip_cp(text : String, p : Int, n : Int) : Int @ bounded_stack =
+  let b = lx_at(text, p)
+  if b == lx_eof() then
+    p
+  else
+    p + lx_cp_len(b)
+
+-- | Whether text[i ..] begins with the exact bytes of `s`.
+pub fn lx_matches(text : String, i : Int, s : String) : Bool =
+  lx_matches_go(text, i, s, 0, byte_len(s))
+
+fn lx_matches_go(text : String, i : Int, s : String, k : Int, m : Int) : Bool =
+  if k >= m then
+    true
+  elif lx_at(text, i + k) == byte_at(s, k) then
+    lx_matches_go(text, i, s, k + 1, m)
+  else
+    false
+
+-- | Whether the run [lo, hi) equals `s` exactly (same length, same bytes).
+pub fn lx_run_eq(text : String, lo : Int, hi : Int, s : String) : Bool =
+  hi - lo == byte_len(s) && lx_matches(text, lo, s)

@@ -24,13 +24,16 @@
 -- at the boundary where the type is known. A node handle `Incr(a)` is a
 -- phantom-typed key, so `get` on it round-trips back to `a`.
 
--- lint: allow-file(L0110)
-
+import Incr.Snapshot (
+  Warm, bytes_str, SnapEntry, snap_load, snap_save, store_load, store_save,
+  Frame, TraceLog, t_trace_encode, TWarm, TSnapEntry, t_snap_load, t_snap_save,
+  t_store_load, t_store_save, FPrint, FPrintln
+)
 import Data.Map (..)
 import Data.List (..)
 import Data.Foldable (..)
 import Data.String (..)
-import Wire (Bytes, Serialize, bytes_of_list, bytes_to_list, wire_empty)
+import Wire (Bytes, Serialize, wire_empty)
 
 -- | The engine's own effect, over erased nodes: create an input, read a node,
 -- write a node, and register a memo thunk. The typed `Incr(a)` surface below is
@@ -69,12 +72,6 @@ fn after(
 type Node(e : Row)
   = InputN(Bytes, String)
   | MemoN(() -> Bytes ! {IncrRaw | e}, List((String, String)), Option((Bytes, String)))
-
--- A durable snapshot entry: a memo's recorded dep set and its cached result
--- bytes, loaded from a prior run's snapshot file. The result hash is recomputed
--- from the bytes on load (`vhash`), so a snapshot never stores a bytes/hash pair
--- that could disagree.
-type Warm = Warm(List((String, String)), Bytes)
 
 -- The threaded state. The first three fields are the live engine: the node table
 -- keyed by node key, the demander stack (the memo nodes currently being
@@ -125,13 +122,6 @@ fn st_close_prefix(s : St(e)) : St(e) @ bounded_stack =
 
 fn st_add_persist(s : St(e), key : String) : St(e) @ bounded_stack =
   St { ..s, persist_keys = Cons(key, s.persist_keys) }
-
--- An injective string rendering of a byte string (decimal bytes, comma
--- delimited), hashed by `blake3`. Equal values serialize to equal `Bytes` (the
--- `Serialize` instances are canonical, notably `Map` over its sorted key list),
--- so equal values share a hash and cutoff is exact.
-fn bytes_str(bs) =
-  concat_all(map(\(b) -> concat(show_int(b), ","), bytes_to_list(bs)))
 
 fn vhash(bs) = blake3(bytes_str(bs))
 
@@ -382,69 +372,6 @@ pub fn set(node : Incr(a), v : a) : Unit given Serialize(a) =
 pub fn memo(thunk : () -> a ! {IncrRaw | e}) : Incr(a) given Serialize(a) =
   IncrRef(incr_memo(after(thunk, encode)))
 
--- ---------- durable snapshot: warm the graph across process restarts ----------
-
--- A snapshot is a list of complete memo records. Keeping each key, dependency
--- set, and value together makes mismatched parallel-list lengths impossible and
--- lets the derived codec own the positional wire layout.
-type SnapEntry = SnapEntry {
-  key: String,
-  deps: List((String, String)),
-  value: Bytes
-} deriving (Serialize)
-
-type Snap = Snap(List(SnapEntry)) deriving (Serialize)
-
-let snap_name : String = "prism-incr-snapshot"
-
--- Version 2 is the entry-record format. Version 1 snapshots used four parallel
--- lists; the header mismatch intentionally turns those into a safe cold start.
-let snap_version : String = "2"
-
-let snap_sep : String = "\t"
-
--- Build a snapshot header: the format name, its version, the caller tag, and a
--- `blake3` digest of the body, joined by `snap_sep`. Both snapshot formats (the
--- result-only one below and the trace-replay one further down) frame their body
--- with this, differing only in the name and version they pass, so one rule
--- decides what a header is.
-fn snap_header_of(nm, ver, tag, body) =
-  concat(
-      nm,
-      concat(
-          snap_sep,
-          concat(
-              ver,
-              concat(snap_sep, concat(tag, concat(snap_sep, blake3(body)))),
-            ),
-        ),
-    )
-
--- The inverse of `snap_header_of`: true when `header` frames exactly this
--- format, version, tag, and body. A header of the wrong shape is false, never an
--- error, so every caller can treat it as a cold start.
-fn snap_header_ok_of(nm, ver, header, tag, body) =
-  match split(char_at(snap_sep, 0), header) of
-    [hnm, hver, htg, hdg] =>
-      str_eq(hnm, nm)
-        && str_eq(hver, ver)
-        && str_eq(htg, tag)
-        && str_eq(hdg, blake3(body))
-    _ => false
-
--- Parse the decimal-comma byte rendering (`bytes_str`) back to a body, skipping
--- any piece that is not an integer (notably the trailing empty piece after the
--- final comma), so a padded or truncated tail cannot inject a stray byte.
-fn snap_ints(pieces) =
-  match pieces of
-    [] => Nil
-    p :: rest =>
-      match parse_int(p) of
-        Some(n) => Cons(n, snap_ints(rest))
-        None => snap_ints(rest)
-
-fn snap_parse_bytes(s) = bytes_of_list(snap_ints(split(char_at(",", 0), s)))
-
 -- Gather eligible prefix memos that have a computed result. A memo without a
 -- result yet is dropped.
 fn snap_collect(s : St(e), keys : List(String)) : List(SnapEntry) =
@@ -456,91 +383,6 @@ fn snap_collect(s : St(e), keys : List(String)) : List(SnapEntry) =
         Some(MemoN(_, deps, Some((bytes, _h)))) =>
           Cons(SnapEntry { key = key, deps = deps, value = bytes }, entries)
         _ => entries
-
-fn snap_encode(s : St(e)) : Bytes =
-  encode(Snap(snap_collect(s, s.persist_keys)))
-
-fn snap_build(entries : List(SnapEntry)) : Map(String, Warm) =
-  match entries of
-    [] => map_empty
-    entry :: rest =>
-      map_insert(entry.key, Warm(entry.deps, entry.value), snap_build(rest))
-
--- Decode complete entries and rebuild the cache. Runs under a Fail handler at
--- the call site, so a truncated or malformed body cold-starts wholesale.
-fn snap_decode(body : String) : Map(String, Warm) =
-  match decode(snap_parse_bytes(body)) of
-    (Snap(entries), _rest) => snap_build(entries)
-
-fn snap_try(body) =
-  handle snap_decode(body) with
-    never fail() => map_empty
-    return m => m
-
--- The header pins the format name, version, caller tag, and a `blake3` digest of
--- the body. The digest is what makes corruption a cold start rather than a wrong
--- answer: a warm hit returns cached bytes without re-running the thunk, so a body
--- tampered into a still-decodable but different value would otherwise flow through
--- silently. The content store's production path gets this for free (an entry is
--- addressed by its content hash); the file substrate reconstructs it here.
-fn snap_header_ok(header, tag, body) =
-  snap_header_ok_of(snap_name, snap_version, header, tag, body)
-
-fn snap_body(content, tag) =
-  let nl = index_of_from(char_at("\n", 0), content, 0)
-  if nl < 0 then
-    map_empty
-  else
-    let body = substring(content, nl + 1, str_len(content) - nl - 1)
-    if snap_header_ok(substring(content, 0, nl), tag, body) then
-      snap_try(body)
-    else
-      map_empty
-
--- Load the warm cache from `path`. A missing, corrupt, foreign, wrong-`tag`, or
--- wrong-version snapshot is a silent cold start (an empty cache), never an error
--- and never a partial load: the header (name, version, tag, body digest) is
--- checked before the body, and the body decodes under a Fail handler.
---
--- The trace-replay format further down has its own load/save family under the
--- `t_` prefix. The two share the header framing (`snap_header_of`) and nothing
--- else: a traced snapshot stores a fifth list per memo and answers to a
--- different format name, so neither family can read the other's file.
-fn snap_load(path, tag) =
-  if prim_file_exists(path) then
-    snap_body(prim_read_file(path), tag)
-  else
-    map_empty
-
-fn snap_header(tag, body) = snap_header_of(snap_name, snap_version, tag, body)
-
-fn snap_save(path, tag, s) =
-  let body = bytes_str(snap_encode(s))
-  let _w = write_file(path, concat(snap_header(tag, body), concat("\n", body)))
-  ()
-
--- The store substrate: the same reduced table, the same header, but the blob
--- rides the content-addressed store at `root` keyed by `tag` (a git-style ref
--- onto an immutable object) instead of a snapshot file. The header/body logic is
--- shared with the file path verbatim; only exists/read/write are swapped, so a
--- warm hit is byte-identical whichever substrate persisted it. The store already
--- addresses the object by its content hash, so corruption reads as a cold start
--- for free; the header digest stays as belt-and-suspenders, identical to the file
--- form.
-fn store_load(root, tag) =
-  if prim_store_has(root, tag) then
-    snap_body(prim_store_get(root, tag), tag)
-  else
-    map_empty
-
-fn store_save(root, tag, s) =
-  let body = bytes_str(snap_encode(s))
-  let _u = prim_store_put(
-      root,
-      tag,
-      concat(snap_header(tag, body), concat("\n", body)),
-    )
-  ()
 
 -- | Discharge the `Incr` effect with a durable snapshot at `path`, tagged by
 -- `tag` (the caller-named program identity: a snapshot written under a different
@@ -581,7 +423,7 @@ pub fn run_incr_durable(
       },
       action,
     )
-  snap_save(path, tag, sfin)
+  snap_save(path, tag, snap_collect(sfin, sfin.persist_keys))
   result
 
 -- | Discharge the `Incr` effect with a durable snapshot on the content-addressed
@@ -620,7 +462,7 @@ pub fn run_incr_store(
       },
       action,
     )
-  store_save(root, tag, sfin)
+  store_save(root, tag, snap_collect(sfin, sfin.persist_keys))
   result
 
 -- ---------- trace-replay durable: effectful memos across restarts ----------
@@ -653,52 +495,6 @@ pub fn run_incr_store(
 -- strictly-nested helpers) never does this, and the differential oracle stays
 -- within it.
 
--- One recorded output frame: the payload of a `print` or `println` a memo body
--- performed, tagged by which one so the replay reproduces it exactly.
-type Frame = FPrint(String) | FPrintln(String)
-
-alias TraceLog = List(Frame)
-
--- Self-delimiting frame codec, the Wire/Replay discipline: a tag byte (`p`/`l`),
--- the payload's decimal byte length, a `:` delimiter, then the payload. The
--- length prefix lets a payload carry any character (newlines, `:`) and round-trip.
--- Byte lengths on both sides, so decoding a frame costs its own size rather
--- than its distance from the start of the log.
-fn t_enc_frame(f) =
-  match f of
-    FPrint(s) => concat("p", concat(show_int(byte_len(s)), concat(":", s)))
-    FPrintln(s) => concat("l", concat(show_int(byte_len(s)), concat(":", s)))
-
-fn t_trace_encode(frames) = str_join("", map(t_enc_frame, frames))
-
-fn t_un_int(o) =
-  match o of
-    Some(x) => x
-    None => 0
-
--- Parse frames from byte offset `i`: one tag byte, a decimal length up to `:`,
--- then that many payload bytes; advance and continue. Total over hostile input:
--- a missing delimiter or a malformed length stops the walk rather than faulting.
-fn t_dec_go(s, i) =
-  if i >= byte_len(s) then
-    Nil
-  else
-    let tag = str_slice(s, i, i + 1)
-    let c = index_of_go(":", s, i + 1)
-    if c < 0 then
-      Nil
-    else
-      let len = t_un_int(parse_int(str_slice(s, i + 1, c)))
-      let payload = str_slice(s, c + 1, c + 1 + len)
-      let frame =
-        if str_eq(tag, "l") then
-          FPrintln(payload)
-        else
-          FPrint(payload)
-      Cons(frame, t_dec_go(s, c + 1 + len))
-
-fn t_trace_decode(s) = t_dec_go(s, 0)
-
 -- A traced node. `TMemo` extends the pure memo with its recorded output trace
 -- (stored newest-first, reversed) and an `emitted` flag: false for a warm-loaded
 -- or freshly recomputed memo whose output has not been replayed yet this demand,
@@ -707,9 +503,6 @@ fn t_trace_decode(s) = t_dec_go(s, 0)
 type TNode(e : Row)
   = TInput(Bytes, String)
   | TMemo(() -> Bytes ! {IncrRaw, Output | e}, List((String, String)), Option((Bytes, String)), TraceLog, Bool)
-
--- A warm entry carries the pure fields plus the recorded trace to replay on a hit.
-type TWarm = TWarm(List((String, String)), Bytes, TraceLog)
 
 -- The seventh field is the root observer's output trace: output produced with no
 -- memo on the demander stack (the root action's own prints) lands here rather than
@@ -982,24 +775,6 @@ fn t_emit_root(s : TSt(e)) = t_emit_frames(reverse(s.root_trace))
 
 -- The initial state: an empty graph with the creation prefix open and an empty
 -- root trace.
--- ---------- trace-replay snapshot ----------
-
--- The traced format extends each complete memo record with its encoded output
--- trace. As in the pure format, there are no parallel lists to get out of sync.
-type TSnapEntry = TSnapEntry {
-  key: String,
-  deps: List((String, String)),
-  value: Bytes,
-  trace: String
-} deriving (Serialize)
-
-type TSnap = TSnap(List(TSnapEntry)) deriving (Serialize)
-
-let t_snap_name : String = "prism-incr-trace-snapshot"
-
--- Version 2 is the entry-record format; version 1 safely cold-starts.
-let t_snap_version : String = "2"
-
 -- Gather eligible memos with a computed result. Each trace is reversed back to
 -- call order before encoding, so the snapshot stores it forward. The `reverse`
 -- here flips one entry's trace field, not the recursion's own accumulator.
@@ -1021,92 +796,6 @@ fn t_snap_collect(s : TSt(e), keys : List(String)) : List(TSnapEntry) =
               entries,
             )
         _ => entries
-
-fn t_snap_encode(s : TSt(e)) : Bytes =
-  encode(TSnap(t_snap_collect(s, s.persist_keys)))
-
--- Rebuild the warm cache. A stored trace is decoded to call order then reversed to
--- the engine's newest-first storage, so a warm memo's trace matches a live one.
--- The `reverse` flips that decoded trace, not the map being built.
--- lint: allow(L0105)
-fn t_snap_build(entries : List(TSnapEntry)) : Map(String, TWarm) =
-  match entries of
-    [] => map_empty
-    entry :: rest =>
-      map_insert(
-          entry.key,
-          TWarm(entry.deps, entry.value, reverse(t_trace_decode(entry.trace))),
-          t_snap_build(rest),
-        )
-
--- Decode the five lists and rebuild the warm cache, the traced counterpart of
--- `snap_decode`. It is a separate function because the traced entries carry a
--- trace and build `TWarm`; its own name and version ensure the two snapshot
--- formats cannot be confused. A malformed body cold-starts wholesale.
-fn t_snap_decode(body : String) : Map(String, TWarm) =
-  match decode(snap_parse_bytes(body)) of
-    (TSnap(entries), _rest) => t_snap_build(entries)
-
-fn t_snap_try(body) =
-  handle t_snap_decode(body) with
-    never fail() => map_empty
-    return m => m
-
--- The header and its check are the shared framing under the traced format's own
--- name and version, so corruption is a cold start here for the same reason it is
--- for the result-only format, and a snapshot written by one format fails the
--- other's name check on the first field.
-fn t_snap_header(tag, body) =
-  snap_header_of(t_snap_name, t_snap_version, tag, body)
-
-fn t_snap_header_ok(header, tag, body) =
-  snap_header_ok_of(t_snap_name, t_snap_version, header, tag, body)
-
--- Split content into header and body and decode under the traced format, the
--- counterpart of `snap_body`: the header is checked before the body is looked
--- at, and a missing newline, a failed header, or a failed decode is an empty
--- cache, never an error and never a partial load.
-fn t_snap_body(content, tag) =
-  let nl = index_of_from(char_at("\n", 0), content, 0)
-  if nl < 0 then
-    map_empty
-  else
-    let body = substring(content, nl + 1, str_len(content) - nl - 1)
-    if t_snap_header_ok(substring(content, 0, nl), tag, body) then
-      t_snap_try(body)
-    else
-      map_empty
-
--- Load the traced warm cache from `path`, or from the content-addressed store at
--- `root` keyed by `tag`. The two substrates differ only in exists/read/write, as
--- they do for the result-only format, so a warm hit is byte-identical whichever
--- one persisted it.
-fn t_snap_load(path, tag) =
-  if prim_file_exists(path) then
-    t_snap_body(prim_read_file(path), tag)
-  else
-    map_empty
-
-fn t_snap_save(path, tag, s) =
-  let body = bytes_str(t_snap_encode(s))
-  let _w =
-    write_file(path, concat(t_snap_header(tag, body), concat("\n", body)))
-  ()
-
-fn t_store_load(root, tag) =
-  if prim_store_has(root, tag) then
-    t_snap_body(prim_store_get(root, tag), tag)
-  else
-    map_empty
-
-fn t_store_save(root, tag, s) =
-  let body = bytes_str(t_snap_encode(s))
-  let _u = prim_store_put(
-      root,
-      tag,
-      concat(t_snap_header(tag, body), concat("\n", body)),
-    )
-  ()
 
 -- | Discharge the `Incr` effect with a durable, trace-replay snapshot at `path`,
 -- tagged by `tag`. Unlike `run_incr_durable`, the memo thunks may perform any
@@ -1141,7 +830,7 @@ pub fn run_incr_durable_replay(
       action,
     )
   let _e = t_emit_root(sfin)
-  let _s = t_snap_save(path, tag, sfin)
+  let _s = t_snap_save(path, tag, t_snap_collect(sfin, sfin.persist_keys))
   result
 
 -- | The content-addressed-store form of `run_incr_durable_replay`: the traced
@@ -1175,5 +864,5 @@ pub fn run_incr_store_replay(
       action,
     )
   let _e = t_emit_root(sfin)
-  let _s = t_store_save(root, tag, sfin)
+  let _s = t_store_save(root, tag, t_snap_collect(sfin, sfin.persist_keys))
   result

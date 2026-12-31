@@ -1,0 +1,89 @@
+import Control.Fresh (Fresh, gensym)
+import Data.List (..)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Solve (..)
+import Json (JStr)
+import Infer.Environment (EnvEntry, BCells)
+import Infer.Instance (Evidence, NodeType)
+
+-- | Synthetic calls have no source occurrence. Their operands retain their
+-- original spans, so dictionary evidence still points at the written use.
+pub fn generated(node : Expr) : Sp(Expr) =
+  Sp {
+    node = node,
+    span = Span { lo = 0, hi = 0 },
+    synth = true
+  }
+
+-- | Build a call introduced by desugaring.
+pub fn generated_call(name : String, args : List(Sp(Expr))) : Sp(Expr) =
+  generated(ECall(generated(EVar(name)), args))
+
+-- | Collect the expressions in an interpolated string.
+pub fn interpolation_parts(
+  args : List(Sp(Expr)),
+  display : String
+) : List(Sp(Expr)) =
+  match args of
+    [] => []
+    text :: rest =>
+      let more =
+        match rest of
+          [] => []
+          hole :: tail =>
+            Cons(
+                generated_call(display, [hole]),
+                interpolation_parts(tail, display),
+              )
+      match text.node of
+        EStr(literal) =>
+          if literal == "" then
+            more
+          else
+            Cons(text, more)
+        _ => Cons(text, more)
+
+-- | Combine the rendered parts into one string expression.
+pub fn join_parts(parts : List(Sp(Expr)), join : String) : Sp(Expr) ! {TcFail} =
+  match parts of
+    [] => tc_fail(Mismatch("interpolation", "empty"))
+    [part] => part
+    part :: rest => generated_call(join, [part, join_parts(rest, join)])
+
+-- | The private helpers exist only in the inference scope. Replace their
+-- checked occurrences with the resolved primitives, leaving holes alone.
+pub fn interpolation_event(ev : Evidence, display : String, join : String) =
+  match ev of
+    NodeType(sp, t) =>
+      match sp.node of
+        EVar(n) if n == display =>
+          NodeType({ sp | node = EMarker("interp") }, t)
+        EVar(n) if n == join => NodeType({ sp | node = EVar("concat") }, t)
+        _ => ev
+    _ => ev
+
+-- | The solver owns the cell type. The declaration packet only identifies
+-- its private effect, which can also occur in an open callback argument.
+pub fn cell_label(name : String, env : List(EnvEntry)) : String ! {Fresh} =
+  match env of
+    [] => gensym("Var@{name}@")
+    BCells(cells) :: _ =>
+      match filter(\(pair) -> fst(pair) == name, cells) of
+        [(_, JStr(label))] => label
+        -- A fresh local label keeps distinct bindings disjoint. An
+        -- escaping label still has to pass the structural comparison.
+        _ => gensym("Var@{name}@")
+    _ :: rest => cell_label(name, rest)
+
+-- | Wrap a body in a lambda with one state parameter.
+pub fn state_lambda(state : String, body : Sp(Expr)) : Sp(Expr) =
+  let p =
+    Param {
+      name = state,
+      pat = None,
+      ty = None,
+      is_borrow = false,
+      dflt = None
+    }
+  generated(ELam([p], body))

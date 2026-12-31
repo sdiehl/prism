@@ -1,0 +1,12 @@
+type Token = Token(Int)
+
+error Bad(Token)
+
+fn check(t : Token @ local) =
+  let _ = if true then throw Bad(t) else ()
+  3
+
+fn main() =
+  let n = try check(Token(1)) catch
+    Bad(_t) => 0
+  println(n)

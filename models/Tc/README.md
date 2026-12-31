@@ -10,4 +10,4 @@ For example, unifying `{State(?0), IO}` with `{IO, State(Int)}` binds `?0` to `I
 
 [Soundness.lean](Soundness.lean) proves that every successful result equates the inputs after substitution. `unifyRow_labels` also gives a permutation of the substituted labels, including their arguments and multiplicities. These results concern successful calls. They establish neither completeness nor most general solutions.
 
-The directory also covers kind checking and substitution. Expression inference still always rejects. The subsystem predicates and historical Rust boundary remain placeholders. The proofs do not establish soundness of the production compiler.
+The model also covers kind checking and substitution. Expression typing is declarative. These proofs do not establish soundness of the production compiler.

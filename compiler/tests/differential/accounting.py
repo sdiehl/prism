@@ -24,8 +24,8 @@ def stage_sources(dest):
     # The worker, inventory and reference must see the same pinned packages.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
     try:
-        from build import stage
-        stage(dest)
+        from build import stage_reference
+        stage_reference(dest)
         copyfile(Path(__file__).with_name("CoreWire.pr"), dest / "CoreWire.pr")
     finally:
         sys.path.pop(0)

@@ -8,8 +8,6 @@ name: Release
 # Homebrew tap. A `gate` job asserts ci.yml already passed for the tagged commit, so the
 # release only builds + smokes (no full test re-run) and stays fast.
 #
-# After the compiler import, promote the exact qualified CI tarballs. The
-# pinned Rust compiler toolchain applies only to historical source trees.
 on:
   push:
     tags: ['v*']
@@ -22,9 +20,7 @@ concurrency:
 
 permissions:
   actions: read       # download the qualified build for this exact commit
-  contents: write      # create the release and upload assets
-  id-token: write      # provenance attestation (OIDC)
-  attestations: write  # provenance attestation
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,7 +36,9 @@ jobs:
       version: ${{ steps.compiler.outputs.version }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Check main before publication
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -53,17 +51,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ -f compiler/compiler-version ]]; then
-            version=$(cat compiler/compiler-version)
-            # Never promote fork or pull request artifacts. A missing or
-            # expired qualification requires another run on this commit.
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&status=success&per_page=100" \
-              --jq '.workflow_runs | map(select(.head_branch == "main" and .head_repository.full_name == .repository.full_name)) | .[0].id // empty')
-            [[ "$run" =~ ^[0-9]+$ ]] || { echo "Dispatch CI on main for $GITHUB_SHA first"; exit 1; }
-            echo "run=$run" >> "$GITHUB_OUTPUT"
-          else
-            version=$(awk -F'"' '/^version *=/ {print $2; exit}' Cargo.toml)
-          fi
+          version=$(cat compiler/compiler-version)
+          run=$(python3 compiler/scripts/promotion.py)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             test "$GITHUB_REF_NAME" = "v$version"
@@ -88,19 +78,20 @@ jobs:
           - os: ubuntu-24.04-arm  # GitHub public ARM64 runner
             target: aarch64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Restore the qualified compiler archive
-        if: needs.gate.outputs.run != ''
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           github-token: ${{ github.token }}
           run-id: ${{ needs.gate.outputs.run }}
+          digest-mismatch: error
           name: qualified-${{ matrix.os }}
           path: qualified
 
       - name: Verify the archive and stage its executable for native packages
-        if: needs.gate.outputs.run != ''
         run: |
           python3 compiler/scripts/verify_archive.py qualified --version "$VERSION" \
             --target "${{ matrix.target }}" --stage target/release
@@ -113,73 +104,18 @@ jobs:
         run: rustup show
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: tools/prismup
 
-      # macOS: llvm@22 pins the major inkwell links against (llvm22-1); the bare
-      # `llvm` formula would drift to 23+ and break the build. It also provides
-      # the clang the binary compiles with.
-      - name: Install LLVM 22 (macOS)
-        if: runner.os == 'macOS' && needs.gate.outputs.run == ''
-        # Silence the runner's preinstalled aws/tap trust warning (unrelated to us).
-        env:
-          HOMEBREW_NO_REQUIRE_TAP_TRUST: "1"
-        run: |
-          brew install llvm@22
-          prefix="$(brew --prefix llvm@22)"
-          echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "PRISM_CC=$prefix/bin/clang" >> "$GITHUB_ENV"
-
-      # Linux: the same LLVM 22 from the apt.llvm.org snapshot CI builds against.
-      - name: Install LLVM 22 (Linux)
-        if: runner.os == 'Linux' && needs.gate.outputs.run == ''
-        run: |
-          bash .github/actions/setup-llvm/apt.sh
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
-          echo "PRISM_CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
-
-      # No test run here: the `gate` job already confirmed ci.yml passed for this
-      # commit, and the parity oracle is platform-independent, so re-running the
-      # full suite per platform is redundant. Just build + smoke.
-      - name: Build the legacy compiler
-        if: needs.gate.outputs.run == ''
-        run: cargo build --release
-
-      # The standard library's content-addressed Merkle root is platform
-      # independent, so compute it once (on the Linux runner, which has the
-      # binary and its LLVM runtime) and ship it as a standalone release asset:
-      # a flat file recording the fingerprint this release was cut from, for
-      # byte-for-byte verification against the docs badge and the store. The
-      # file argument is an ignored CLI placeholder (`dump stdlib-hash` reads the
-      # embedded stdlib, not the file), so any readable `.pr` serves.
-      - name: Record stdlib Merkle root
-        if: matrix.target == 'x86_64-unknown-linux-gnu' && needs.gate.outputs.run == ''
-        run: |
-          set -euo pipefail
-          root="$(target/release/prism dump stdlib-hash examples/accum.pr | awk '/^root/{print $2}')"
-          [ -n "$root" ] || { echo "empty stdlib Merkle root"; exit 1; }
-          printf '%s\n' "$root" > stdlib-merkle-root.txt
-          echo "stdlib Merkle root: $root"
-
       - name: Upload stdlib Merkle root
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: stdlib-merkle-root
           path: stdlib-merkle-root.txt
           if-no-files-found: error
 
-      # macOS only: assert the artifact loads nothing from the runner's Homebrew
-      # tree. Homebrew's LLVM is built against z3 and zstd, so a plain link bakes
-      # a hard dependency on the build machine's prefix into the binary and every
-      # user without that exact prefix (no brew, or Intel's /usr/local) gets a
-      # dyld abort before main, on `prism --version` as much as on a compile. The
-      # root build script discharges both at link time (see build.rs); this step
-      # is the gate that keeps it discharged, since the failure is invisible on a
-      # runner that has brew. Only /usr/lib and /System are permitted: those ship
-      # with macOS. Linux's soname/ldconfig handling makes this unnecessary there.
       - name: Artifact loads no Homebrew dylibs (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -193,35 +129,6 @@ jobs:
             echo "$strays"
             exit 1
           fi
-
-      - name: Package the legacy compiler
-        if: needs.gate.outputs.run == ''
-        run: |
-          set -euo pipefail
-          pkg="prism-${VERSION}-${{ matrix.target }}"
-          mkdir "$pkg"
-          cp target/release/prism "$pkg/prism"
-          cp LICENSE README.md "$pkg/" 2>/dev/null || true
-          tar -czf "$pkg.tar.gz" "$pkg"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$pkg.tar.gz" | tee "$pkg.tar.gz.sha256"
-          else
-            shasum -a 256 "$pkg.tar.gz" | tee "$pkg.tar.gz.sha256"
-          fi
-          echo "PKG=$pkg" >> "$GITHUB_ENV"
-
-      # Smoke-test the packaged binary (not target/release/prism): compile and
-      # run a program end to end, so a broken artifact fails here, not later.
-      # main returns Unit so the process exits 0 (a program whose main returns an
-      # Int would exit with that value); assert the printed output instead.
-      - name: Smoke test packaged legacy binary
-        if: needs.gate.outputs.run == ''
-        run: |
-          printf 'fn main() : Unit ! {IO} =\n  println(42)\n' > /tmp/hello.pr
-          "./${PKG}/prism" /tmp/hello.pr -o /tmp/hello
-          out="$(/tmp/hello)"
-          echo "output: $out"
-          [ "$out" = "42" ] || { echo "unexpected output: $out"; exit 1; }
 
       # The toolchain installer ships beside the compiler from the same matrix
       # job. Linux builds are static musl (each runner targets its own arch, so
@@ -292,7 +199,7 @@ jobs:
       # Hand the tarball + checksum (and Linux packages) to the single publish job,
       # which uploads every platform to one release.
       - name: Upload build artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.target }}
           path: |
@@ -307,18 +214,25 @@ jobs:
 
   publish:
     name: Publish release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+    needs: [gate, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Version from tag
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
       # Collect every platform's tarball/checksum into dist/.
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true
@@ -332,6 +246,28 @@ jobs:
           find dist -mindepth 1 -type d -empty -delete
           ls -1 dist
 
+      - name: Restore the qualified project graphs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.gate.outputs.run }}
+          digest-mismatch: error
+          pattern: project-graph-*
+          path: graphs
+
+      - name: Stage one portable graph after comparing the three platforms
+        run: |
+          set -euo pipefail
+          for runner in ubuntu-24.04 ubuntu-24.04-arm macos-15; do
+            # Compression can vary with the runner's zstd version.
+            zstd -dc "graphs/project-graph-$runner/project-graph.tar.zst" | sha256sum > "$runner.digest"
+          done
+          cmp ubuntu-24.04.digest ubuntu-24.04-arm.digest
+          cmp ubuntu-24.04.digest macos-15.digest
+          graph="prism-$VERSION-graph.tar.zst"
+          cp graphs/project-graph-ubuntu-24.04/project-graph.tar.zst "dist/$graph"
+          (cd dist && sha256sum "$graph" > "$graph.sha256")
+
       # Stamp the Arch PKGBUILD with this version and the real tarball sha256s,
       # into dist/ so it ships as an asset and is covered by SHA256SUMS below.
       - name: Generate PKGBUILD
@@ -341,9 +277,11 @@ jobs:
         run: ./scripts/release-hashes.sh dist
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/prism-*-graph.tar.zst
 
       # The release body is the matching CHANGELOG.md section, header included,
       # so every release reads "## VERSION - Colour" followed by the notes that
@@ -359,14 +297,21 @@ jobs:
             echo "## ${VERSION}" > RELEASE_NOTES.md
           fi
 
+      - name: Refuse a moved main after packaging
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           body_path: RELEASE_NOTES.md
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/prism-*-graph.tar.zst
+            dist/prism-*-graph.tar.zst.sha256
             dist/*.deb
             dist/*.rpm
             dist/*.pkg.tar.zst
@@ -390,7 +335,7 @@ jobs:
 
       - name: Bump Homebrew formula
         if: steps.tap.outputs.enabled == 'true'
-        uses: mislav/bump-homebrew-formula-action@v4
+        uses: mislav/bump-homebrew-formula-action@f865c8b0dbebd6e263cc06782a0e974c61cf12d2 # v4
         with:
           formula-name: prism
           homebrew-tap: sdiehl/homebrew-prism
@@ -413,15 +358,15 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Restore the verified Linux archive
-        if: needs.gate.outputs.run != ''
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: x86_64-unknown-linux-gnu
           path: packages-linux
       - name: Stage the same executable for the container
-        if: needs.gate.outputs.run != ''
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
@@ -431,28 +376,28 @@ jobs:
           cd packages-linux
           sha256sum -c "$pkg.tar.gz.sha256"
           tar -xzf "$pkg.tar.gz" --strip-components=1 -C ../container "$pkg/prism"
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v6
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         id: meta
         with:
           images: ghcr.io/sdiehl/prism
           tags: |
             type=semver,pattern={{version}}
             type=raw,value=latest
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         # Don't upload the buildx build-record (.dockerbuild) artifact: the publish
         # job downloads *all* artifacts and choked trying to fetch that stray record.
         env:
           DOCKER_BUILD_RECORD_UPLOAD: "false"
           DOCKER_BUILD_SUMMARY: "false"
         with:
-          context: ${{ needs.gate.outputs.run != '' && './container' || '.' }}
+          context: ./container
           load: ${{ !startsWith(github.ref, 'refs/tags/v') }}
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}

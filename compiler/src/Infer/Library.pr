@@ -19,10 +19,9 @@ import Infer.Annotation (item_decls)
 import Infer.Eligibility (variable_names)
 import Infer.Instance (project)
 import Infer.Declaration (SourceDecl)
-import Infer.Module (
-  Export, imports_of, MethodScope, ModuleIndex, indexed_imports,
-  canonical_import
-)
+import Infer.Module.Exports (Export, imports_of, canonical_import)
+import Infer.Module.Methods (MethodScope)
+import Infer.Module (ModuleIndex, indexed_imports)
 import Infer.ProjectTypes (FilePlan, Project, SessionLibrary, inputs_of)
 import Infer.MethodPlan (constructor_classes, inherited_calls, lifted_method)
 import Infer.FileScope (checked_library, library_modules, plan_file)

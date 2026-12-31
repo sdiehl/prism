@@ -1,8 +1,8 @@
 -- | Snapshot the help and error text of the installed tools beside the
 -- reference compiler's, and audit the heap balance of every installed run.
 --
--- Run from the repository root with absolute paths:
--- `surface IMAGE REFERENCE [accept]`.
+-- Run `surface IMAGE` from compiler/ to check the installed tools alone.
+-- Pass absolute paths to `surface IMAGE REFERENCE [accept]` for both sides.
 import Filesystem (
   Fs, FsError, run_filesystem, fresh_dir, remove_all, write_text, explain
 )
@@ -46,7 +46,7 @@ let shared : List((String, List(String))) =
 
 type Tools = Tools {
   image: String,
-  reference: String,
+  reference: Option(String),
   mode: Mode,
   search: String,
   compiler: String
@@ -185,13 +185,16 @@ fn compared(
     [] => true
     (name, arguments) :: rest =>
       let ours = installed(tools, work, name, ("compiler", []), arguments)
-      let o = observe(
-          within(tools, work, tools.reference, arguments, []),
-          deadline_ms,
-          kept_bytes,
-        )
       let theirs =
-        kept(tools, name, "rust", record("reference", arguments, o, []))
+        match tools.reference of
+          None => true
+          Some(reference) =>
+            let o = observe(
+                within(tools, work, reference, arguments, []),
+                deadline_ms,
+                kept_bytes,
+              )
+            kept(tools, name, "rust", record("reference", arguments, o, []))
       let later = compared(tools, work, rest)
       ours && theirs && later
 
@@ -265,7 +268,7 @@ fn concluded(held : Bool) =
   else
     exit(1)
 
-fn started(image : String, reference : String, mode : Mode) =
+fn started(image : String, reference : Option(String), mode : Mode) =
   match path(getenv("PWD")) of
     Ok(here) =>
       let tools =
@@ -283,9 +286,10 @@ fn started(image : String, reference : String, mode : Mode) =
 
 fn main() =
   match args() of
-    [image, reference] => started(image, reference, Verify)
+    [image] => started(image, None, Verify)
+    [image, reference] => started(image, Some(reference), Verify)
     [image, reference, word] if word == "accept" =>
-      started(image, reference, Accept)
+      started(image, Some(reference), Accept)
     _ =>
-      eprintln("usage: surface IMAGE REFERENCE [accept]")
+      eprintln("usage: surface IMAGE [REFERENCE [accept]]")
       exit(usage_error)

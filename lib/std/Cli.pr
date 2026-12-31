@@ -31,15 +31,14 @@
 -- the `.replay` trace like any other observation: CLI parsing is inside the
 -- determinism contract, argv and all.
 
--- lint: allow-file(L0110)
-
-import Data.List (map, append, reverse, nth, filter, foldl, range, last)
+import Data.List (map, append, reverse, nth, filter)
 import Data.Maybe (..)
 import Data.Result (..)
 import Data.String (
   starts_with, str_join, pad_right, index_of, contains, str_slice
 )
 import Data.Char (is_digit)
+import Cli.Suggestions (alternatives, near, strip_dashes, tip_lines)
 
 -- | ASCII byte of `-`, the flag sigil.
 pub let dash : Int = 45
@@ -66,10 +65,6 @@ pub let exit_usage : Int = 2
 -- | The hidden first word a completion script passes: what follows it is the
 -- command line typed so far, and `run_main` answers with candidates.
 pub let complete_command : String = "__complete"
-
--- A suggestion is offered when a third of the typed word, rounded up, covers the
--- edits that separate it from a known name.
-let near_divisor : Int = 3
 
 -- | A parse failure, carrying enough to name the offending token and the form
 -- expected. Rendered to a message by `describe`.
@@ -327,14 +322,6 @@ fn member(x, xs) =
     [] => false
     y :: rest => str_eq(x, y) || member(x, rest)
 
--- `a`, `a or b`, `a, b or c`: the last two joined by "or", the rest by commas.
-fn alternatives(xs) =
-  match xs of
-    [] => ""
-    [x] => x
-    [x, y] => concat_all([x, " or ", y])
-    x :: rest => concat_all([x, ", ", alternatives(rest)])
-
 -- | An optional integer flag with a default; a non-integer value is an error.
 pub fn opt_int(long, short, meta, help, default) =
   Parser {
@@ -505,11 +492,12 @@ fn lex_eq(specs, name, rest, opts_acc, pos_acc) =
     None => Err(UnknownFlag(concat("--", k)))
     Some(spec) =>
       if spec.takes_value then
-        record_value(specs, k, v, rest, opts_acc, pos_acc)
+        record_value(specs, (k, v), rest, opts_acc, pos_acc)
       else
         Err(Invalid("flag '--{k}' takes no value"))
 
-fn record_value(specs, name, value, rest, opts, pos) =
+fn record_value(specs, pair, rest, opts, pos) =
+  let (name, value) = pair
   match lookup_opt(name, opts) of
     Some(_) => Err(Invalid("flag '--{name}' provided more than once"))
     None => lex_go(specs, rest, Cons((name, value), opts), pos)
@@ -520,7 +508,7 @@ fn record_value(specs, name, value, rest, opts, pos) =
 fn lex_valued(specs, name, rest, opts_acc, pos_acc, tok) =
   match rest of
     [] => Err(NeedsValue(tok))
-    v :: rest2 => record_value(specs, name, v, rest2, opts_acc, pos_acc)
+    v :: rest2 => record_value(specs, (name, v), rest2, opts_acc, pos_acc)
 
 fn lex_short(specs, tok, rest, opts_acc, pos_acc) =
   let name = substring(tok, 1, str_len(tok) - 1)
@@ -654,59 +642,7 @@ pub fn exit_status(outcome : Outcome(a)) : Int =
     BadUsage(_) => exit_usage
     _ => exit_ok
 
--- Suggestions -----------------------------------------------------------------
-
--- One row of the edit-distance table from the row above it. `diag` and `left`
--- are the cells up-left and left of the one being filled.
-fn distance_row(ca, bs, diag, left, above) =
-  match (bs, above) of
-    (cb :: more, up :: rest) =>
-      let step =
-        if cb == ca then
-          0
-        else
-          1
-      let cell = min(min(up + 1, left + 1), diag + step)
-      Cons(cell, distance_row(ca, more, up, cell, rest))
-    _ => Nil
-
-fn next_row(a, bs, above, i) =
-  match above of
-    [] => Nil
-    diag :: rest =>
-      Cons(i + 1, distance_row(byte_at(a, i), bs, diag, i + 1, rest))
-
--- Byte edit distance: insertions, deletions and substitutions turning `a` into
--- `b`. Names on a command line are short, so the quadratic table is small.
-fn edit_distance(a, b) =
-  let bs = map(\(j) -> byte_at(b, j), range(0, byte_len(b)))
-  let top = range(0, byte_len(b) + 1)
-  let bottom =
-    foldl(\(row, i) -> next_row(a, bs, row, i), top, range(0, byte_len(a)))
-  match last(bottom) of
-    Some(d) => d
-    None => 0
-
--- The known names a typed word plausibly meant, in declaration order: those it
--- abbreviates and those a few edits away. A single letter suggests nothing.
-fn near(word, names) =
-  let budget = (byte_len(word) + near_divisor - 1) / near_divisor
-  filter(\(n) -> is_near(word, budget, n), names)
-
--- A prefix always qualifies. Otherwise each edit changes length by at most one.
-fn is_near(word, budget, name) =
-  byte_len(word) > 1
-    && (starts_with(word, name)
-      || abs(byte_len(word) - byte_len(name)) <= budget
-        && edit_distance(word, name) <= budget)
-
 fn opt_long(s : OptSpec) = s.long
-
-fn strip_dashes(tok) =
-  if starts_with("-", tok) then
-    strip_dashes(str_slice(tok, 1, byte_len(tok)))
-  else
-    tok
 
 fn near_flags(e, specs : List(OptSpec)) =
   match e of
@@ -729,12 +665,9 @@ fn has_help(specs, argv) =
       else
         let spec =
           if is_long_flag(t) then
-            find_long(
-                specs,
-                substring(t, long_prefix_len, str_len(t) - long_prefix_len),
-              )
+            find_long(specs, str_slice(t, long_prefix_len, byte_len(t)))
           elif is_short_flag(t) then
-            find_short(specs, substring(t, 1, str_len(t) - 1))
+            find_short(specs, str_slice(t, 1, byte_len(t)))
           else
             None
         match (spec, rest) of
@@ -882,21 +815,6 @@ pub fn error_code(err) =
     UnknownFlag(_) => "unknown-flag"
     UnknownCommand(_) => "unknown-command"
     Invalid(_) => "invalid-value"
-
-fn quoted(s) = concat_all(["'", s, "'"])
-
-fn tip_lines(hints) =
-  match hints of
-    [] => Nil
-    _ :: _ =>
-      [
-          "",
-          concat_all([
-              "  tip: did you mean ",
-              alternatives(map(quoted, hints)),
-              "?",
-            ]),
-        ]
 
 fn render_usage(err, hints, usage) =
   str_join("\n", Cons(describe(err), append(tip_lines(hints), ["", usage])))

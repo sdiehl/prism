@@ -1,0 +1,193 @@
+import Control.Fresh (Fresh, gensym)
+import Control.Writer (Writer, tell)
+import Control.Solve (Solve)
+import Data.Foldable (length, elem, find)
+import Data.List (..)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (mono, local_put, InferScope, with_bindings, CtorInfo)
+import Infer.Eligibility (
+  IndexCalls, index_list, index_array, index_hashmap, index_float_buf,
+  index_int_buf, index_matrix, index_matrix_pair, index_tensor, index_grid,
+  index_grid_pair, index_grid_path, index_static, index_static_path,
+  index_bytes, index_spelling
+)
+import Infer.Instance (Evidence, Applied, NodeType)
+import Infer.Expression.Types (Checking)
+import Infer.Expression.Sugar (generated, generated_call)
+
+-- How a container answers the index sugar: its key and element types and
+-- the function an access calls. A container that takes a literal coordinate
+-- pair names a second function for it.
+type Indexed = Indexed {
+  key: VTy,
+  elem: VTy,
+  access: String,
+  planar: Option(String)
+}
+
+fn index_plain(key : VTy, elem : VTy, access : String) : Indexed =
+  Indexed { key = key, elem = elem, access = access, planar = None }
+
+fn index_planar(access : String, planar : String) : Indexed =
+  Indexed {
+    key = VCon("List", [VInt]),
+    elem = VFloat,
+    access = access,
+    planar = Some(planar)
+  }
+
+fn indexed(t : VTy, writing : Bool) : Indexed ! {TcFail} =
+  let pick = \(c : IndexCalls) -> if writing then c.write else c.read
+  let hidden = \(c : IndexCalls) -> index_spelling(index_grid_path, pick(c))
+  match t of
+    VCon(n, [elem]) if n == "List" => index_plain(VInt, elem, pick(index_list))
+    VCon(n, [elem]) if n == "Array" =>
+      index_plain(VInt, elem, pick(index_array))
+    VCon(n, [elem]) if n == "HashMap" =>
+      index_plain(VString, elem, pick(index_hashmap))
+    VCon(n, []) if n == "FloatBuf" =>
+      index_plain(VInt, VFloat, pick(index_float_buf))
+    VCon(n, []) if n == "IntBuf" =>
+      index_plain(VInt, long_vty, pick(index_int_buf))
+    VCon(n, []) if n == "Data.Matrix.Matrix" =>
+      index_planar(pick(index_matrix), pick(index_matrix_pair))
+    VCon(n, [VFloat, _]) if n == "{index_static_path}.Tensor" =>
+      index_plain(
+          VCon("List", [VInt]),
+          VFloat,
+          index_spelling(index_static_path, pick(index_static)),
+        )
+    VCon(n, []) if n == "Data.Tensor.Tensor" =>
+      index_plain(VCon("List", [VInt]), VFloat, pick(index_tensor))
+    VCon(n, _) if n == grid_type && not(length(grid_extents(t)) == 0) =>
+      index_planar(hidden(index_grid), hidden(index_grid_pair))
+    VString =>
+      if writing then
+        tc_fail(Mismatch("writable container", "String"))
+      else
+        index_plain(VInt, VInt, index_bytes)
+    _ => tc_fail(Mismatch("indexable container", show_vty(t)))
+
+-- | Resolve an indexed read or write against the receiver type.
+pub fn infer_index(
+  recur : Checking,
+  base : Sp(Expr),
+  key : Sp(Expr),
+  value : Option(Sp(Expr)),
+  context : (Solve.Row, InferScope)
+) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let (ambient, scope) = context
+  let writing =
+    match value of
+      Some(_) => true
+      None => false
+  tell(Applied(if writing then "IndexSet" else "Index"))
+  let receiver = zonk_v((recur.synth)(base, ambient, scope))
+  let rule = indexed(receiver, writing)
+  if scope.record_types then
+    index_call(recur, (base, receiver, rule), key, value, (ambient, scope))
+  else
+    (recur.check)(key, rule.key, ambient, scope)
+    match value of
+      None =>
+        row_absorb(ambient, row_closed([label0("Fail")]))
+        rule.elem
+      Some(v) =>
+        (recur.check)(v, rule.elem, ambient, scope)
+        receiver
+
+let grid_type : String = "Data.Grid.Tensor"
+
+let extent_type : String = "Data.Grid.Dim"
+
+-- A square of the largest extent still addresses its cells in a signed
+-- byte offset.
+let extent_limit : Int = 1073741823
+
+-- | Whether a literal has an expected length-indexed vector type.
+pub fn vector_literal(expected : Option(VTy)) : Bool =
+  match expected of
+    Some(VCon(n, [_, _])) => n == "Data.Vec.Vec"
+    _ => false
+
+-- | Unify a dimension with the literal size at its source span.
+pub fn check_extent(dim, size, span) =
+  handle unify_v(dim, VNat(size)) with
+    never tc_abort(err) => fail_at("E1998", span, show(err))
+    return _ => ()
+
+-- | Whether the expected type describes a static dimension.
+pub fn extent_wanted(t : VTy) : Bool =
+  match t of
+    VCon(n, [_]) => n == extent_type
+    _ => false
+
+-- | A plain literal where an extent is wanted is that extent: the name of
+-- the constructor wrapping it, its size, and the dimension it fixes.
+pub fn extent_literal(
+  text : String,
+  suffix : Suffix,
+  expected : Option(VTy),
+  ctors : List(CtorInfo)
+) : Option((String, Int, VTy)) =
+  match (suffix, expected, parse_int(text)) of
+    (SufNone, Some(VCon(n, [dim])), Some(size)) if n == extent_type && size <= extent_limit =>
+      match (find(
+            \(c : CtorInfo) -> c.parent == extent_type && c.refusal == None,
+            ctors,
+          )) of
+        Some(c) => Some((c.name, size, dim))
+        None => None
+    _ => None
+
+fn grid_extent(labels : List(Label), axis : String) : List(Int) =
+  match labels of
+    [] => []
+    Label { name = n, args = [VNat(size)] } :: _ if n == axis => [size]
+    _ :: rest => grid_extent(rest, axis)
+
+-- The height and width a grid's shape fixes, or nothing when the shape
+-- leaves either open. Storage order is not the order of the labels.
+fn grid_extents(t : VTy) : List(Int) =
+  match t of
+    VCon(n, [VFloat, VRow(shape)]) if n == grid_type =>
+      match ((grid_extent(shape.labels, "y"), grid_extent(shape.labels, "x"))) of
+        ([h], [w]) => [h, w]
+        _ => []
+    _ => []
+
+-- An indexed access is a call of the container's accessor on the receiver,
+-- which is evaluated once and before the key. A literal coordinate pair of
+-- a matrix passes its two coordinates directly.
+fn index_call(
+  recur : Checking,
+  held : (Sp(Expr), VTy, Indexed),
+  key : Sp(Expr),
+  value : Option(Sp(Expr)),
+  context : (Solve.Row, InferScope)
+) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let (ambient, scope) = context
+  let (base, receiver, rule) = held
+  let (name, coordinates) =
+    match (rule.planar, key.node) of
+      (Some(planar), EList([row, column])) => (planar, [row, column])
+      _ => (rule.access, [key])
+  let slot = gensym("@indexed")
+  let written =
+    match value of
+      Some(v) => [v]
+      None => []
+  let extents =
+    map(\(n) -> generated(EInt(show(n), SufNone)), grid_extents(receiver))
+  let call = generated_call(
+      name,
+      Cons(
+          generated(EVar(slot)),
+          append(coordinates, append(written, extents)),
+        ),
+    )
+  let inner = with_bindings(scope, local_put(slot, mono(receiver), scope.env))
+  let ty = (recur.synth)(call, ambient, inner)
+  tell(NodeType(generated(ELet(slot, base, call)), ty))
+  ty

@@ -10,7 +10,7 @@ import Machine.Unwind (frames)
 import Machine.Arm64.Select as Arm
 import Machine.X86.Select as X86
 import Common.Refusal (attempt)
-import Data.List (map, filter_map)
+import Data.List (map, filter_map, range)
 
 -- Keep a parameter live across a call. Each successor leaves the frame,
 -- one through a tail jump and one through a normal return.
@@ -35,7 +35,7 @@ fn sample() =
   }
 
 fn describe(o : Object) =
-  let changes = filter_map(
+  let events = filter_map(
       \((at, rule)) -> match rule of { Pushed => Some(("push", at)), Anchored => Some(("anchor", at)), Popped => Some(("leave", 0)), ResumeFrame => Some(("resume", 0)), Saved(_, _) => None },
       o.rules,
     )
@@ -43,7 +43,7 @@ fn describe(o : Object) =
       \((_, rule)) -> match rule of { Saved(reg, depth) => Some((reg, depth)), _ => None },
       o.rules,
     )
-  (changes, slots)
+  (events, slots)
 
 fn changes(push, anchor) =
   [
@@ -65,7 +65,7 @@ test fn x86_rules_count_bytes_and_include_the_return_address() =
   let result = attempt(
       \() -> let o = assemble(X86.select_functions([sample()], true), []) in describe(o),
     )
-  expect_equal(result, Ok((changes(1, 4), [(12, 4), (13, 3)])))
+  expect_equal(result, Ok((changes(1, 4), [(12, 4)])))
 
 test fn a_frameless_leaf_still_gets_an_unwind_entry() =
   let leaf =
@@ -79,3 +79,20 @@ test fn a_frameless_leaf_still_gets_an_unwind_entry() =
       \() -> let o = assemble(Arm.select_functions([leaf, sample()], true), []) in map(snd, frames(o, false, false).refs),
     )
   expect_equal(result, Ok(["leaf", "choose"]))
+
+-- DW_CFA_restore RBX follows R15, not the return address (register 16).
+fn restores(buf : Buf, at : Int) : Bool =
+  if at + 5 > buf_len(buf) then
+    false
+  elif (map(\(i) -> buf_get(buf, at + i), range(0, 5)) == [204, 205, 206, 207, 195]) then
+    true
+  else
+    restores(buf, at + 1)
+
+test fn x86_unwind_restores_the_noncontiguous_saved_bank() =
+  let f = sample()
+  let wide = { f | params = range(0, 7), convention = ordinary(7), blocks = [Block { label = "entry", body = [], term = Return(Reg(6)) }] }
+  let result = attempt(
+      \() -> let o = assemble(X86.select_functions([wide], true), []) in restores(frames(o, true, false).bytes, 0),
+    )
+  expect_equal(result, Ok(true))

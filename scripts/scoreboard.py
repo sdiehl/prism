@@ -116,7 +116,7 @@ ROWS = [
     Row(
         name="lexer and layout",
         rust=["crates/prism-syntax/src/lex/*.rs"],
-        prism=["lib/std/Syntax/Lex.pr", "lib/std/Syntax/Layout.pr"],
+        prism=["lib/std/Syntax/Lex.pr", "lib/std/Syntax/Lex/*.pr", "lib/std/Syntax/Layout.pr"],
         threshold="control, recorded rather than judged",
         verdict=lambda ratio: (
             f"recorded at {ratio:.2f}. The Prism side was deliberately written to"
@@ -134,6 +134,7 @@ ROWS = [
         prism=[
             "lib/std/Syntax/Parse.pr",
             "lib/std/Syntax/Parse/*.pr",
+            "lib/std/Syntax/Parse/Expr/*.pr",
         ],
         threshold=f"ratio {PARSER_RATIO:.2f} or lower",
         verdict=lambda ratio: (
@@ -184,7 +185,7 @@ ROWS = [
     Row(
         name="syntax codecs",
         rust=[],
-        prism=["lib/std/Syntax/Codec.pr"],
+        prism=["lib/std/Syntax/Codec.pr", "lib/std/Syntax/Codec/*.pr"],
         threshold="derivable from the schema rather than written",
         verdict=lambda _ratio: (
             "FALSIFIED. Under the pinned wire schema the encoders and decoders"

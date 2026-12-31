@@ -1,0 +1,112 @@
+-- | Apply spelling and declaration-order changes only while printing.
+-- Each copy has a disjoint namespace, so all variants fit in one compilation.
+import Shapes.Model (
+  Family, Value, Variant, EmptyValue, UnitValue, NumberValue, PairValue, Nested,
+  Renamed, Plain, Alpha, Permuted, OptionNames
+)
+import Data.List (map, reverse)
+import Data.String (str_join)
+
+fn tag(v : Variant) =
+  match v of
+    Renamed => "R"
+    Plain => "P"
+    Alpha => "A"
+    Permuted => "D"
+    OptionNames => "O"
+
+fn empty_name(v) =
+  if v == Renamed then
+    "Null"
+  elif v == OptionNames then
+    "None"
+  else
+    "Zero{tag(v)}"
+
+fn box_name(v) =
+  if v == Renamed then
+    "This"
+  elif v == OptionNames then
+    "Some"
+  else
+    "Box{tag(v)}"
+
+fn expression(v, x : Value) =
+  match x of
+    EmptyValue => empty_name(v)
+    UnitValue => "{box_name(v)}(())"
+    NumberValue(n) => "{box_name(v)}({n})"
+    PairValue(a, b) => "Pair{tag(v)}({a}, {b})"
+    Nested(y) => "Wrap{tag(v)}({expression(v, y)})"
+
+fn declaration(f : Family, v : Variant) =
+  let s = tag(v)
+  let zero = empty_name(v)
+  let box = box_name(v)
+  let ty =
+    if f.unit_field then
+      "Unit"
+    else
+      "Int"
+  let nested =
+    if f.recursive then
+      ["Wrap{s}(Tree{s})"]
+    else
+      []
+  let extra =
+    if f.paired then
+      "Pair{s}(Int, Int)" :: nested
+    else
+      nested
+  let names = zero :: "{box}({ty})" :: extra
+  let order =
+    if v == Permuted then
+      reverse(names)
+    else
+      names
+  let x =
+    if v == Alpha then
+      "left_value"
+    else
+      "x"
+  let y =
+    if v == Alpha then
+      "right_value"
+    else
+      "y"
+  let unary =
+    if f.unit_field then
+      "{box}(_) => 1"
+    else
+      "{box}({x}) => {x} + 1"
+  let pair =
+    if f.paired && f.inverted then
+      "\n    Pair{s}({x}, {y}) if {x} <= {f.threshold} => {y}\n    Pair{s}({x}, {y}) => {x} + {y}"
+    elif f.paired then
+      "\n    Pair{s}({x}, {y}) if {x} > {f.threshold} => {x} + {y}\n    Pair{s}(_, {y}) => {y}"
+    else
+      ""
+  let nest =
+    if f.recursive then
+      "\n    Wrap{s}({zero}) => 2\n    Wrap{s}(Wrap{s}(_)) => 4\n    Wrap{s}(_) => 3"
+    else
+      ""
+  let subject =
+    if v == Alpha then
+      "subject"
+    else
+      "item"
+  let ctors = str_join(" | ", order)
+  "type Tree{s} = {ctors}\n\nfn score{s}({subject} : Tree{s}) : Int =\n  match {subject} of\n    {zero} => 0\n    {unary}{pair}{nest}\n"
+
+fn calls(f : Family, v) =
+  str_join(
+      "",
+      map(\(x) -> "  println(score{tag(v)}({expression(v, x)}))\n", f.inputs),
+    )
+
+-- | Each invocation prints one integer, in the order used by the oracle.
+pub fn source(f : Family) =
+  let defs = str_join("\n", map(\(v) -> declaration(f, v), f.variants))
+  let body = str_join("", map(\(v) -> calls(f, v), f.variants))
+  "{defs}\nfn main() =\n{body}"

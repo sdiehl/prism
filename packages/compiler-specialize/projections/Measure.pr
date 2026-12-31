@@ -1,0 +1,41 @@
+import Tree (..)
+import Generic (generic_mix)
+import Gen (compile_tree)
+import Machine (run, mixer)
+import Binding (analyze)
+import Wire (read_tree)
+
+fn size(v : V) : Int =
+  match v of
+    N(_) => 1
+    P(a, b) => size(a) + size(b) + 1
+
+fn main() =
+  let [mode, raw, iters] = args() else exit(2)
+  let Some(n) = parse_int(iters) else exit(2)
+  let i = read_tree(raw)
+  let d = P(i, dyn)
+  let m = analyze(mixer(), 20000)
+  let quick = mode == "generator"
+  let expected = run(m, m, d)
+  if (expected == compile_tree(d) && expected == generic_mix(m, m, d)) then
+    var count_down := n
+    var total := 0
+    let start = prim_mono_now()
+    while count_down > 0 do
+      let result =
+        if quick then
+          compile_tree(d)
+        elif mode == "generic" then
+          generic_mix(m, m, d)
+        else
+          run(m, m, d)
+      total := total + size(result)
+      count_down := count_down - 1
+    let stop = prim_mono_now()
+    if total == n * size(expected) then
+      println("{stop - start}")
+    else
+      exit(3)
+  else
+    exit(4)

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from textwrap import indent
 from tempfile import TemporaryDirectory
 
 
@@ -104,6 +105,15 @@ def exercise(prism, root):
     assert b"prismfn_LeafZdchoose" in saved and b"prismfn_main" in saved
     main.write_text("fn main() = println(7)\n")
     build(7, "bypass")
+
+    # Forced-general lowering expands each handler into dozens of JSON
+    # containers. The native worker must accept its own lowered packet.
+    body = "println(1)"
+    for i in range(12):
+        body = (f"handle ask() with\n  ask() resume k{i} =>\n    let x{i} =\n"
+                + indent(body, "      ") + f"\n    k{i}(x{i})\n  return r => r")
+    main.write_text("effect Ask\n  ask() : Unit\nfn main() =\n" + indent(body, "  ") + "\n")
+    build(1, "bypass", "--general")
 
 
 if __name__ == "__main__":

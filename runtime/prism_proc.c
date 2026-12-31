@@ -461,11 +461,15 @@ static pid_t prism_proc_spawn(const prism_proc_stage *q, const char *path, int i
     sigemptyset(&empty);
     sigemptyset(&defaults);
     sigaddset(&defaults, SIGPIPE);
+    /* Each child leads its own group. Its descendants can hold capture
+     * pipes open even after the immediate child has returned. */
+    if (rc == 0) rc = posix_spawnattr_setpgroup(&attr, 0);
     if (rc == 0) rc = posix_spawnattr_setsigmask(&attr, &empty);
     if (rc == 0) rc = posix_spawnattr_setsigdefault(&attr, &defaults);
     if (rc == 0) {
         rc = posix_spawnattr_setflags(&attr,
-                                      (short)(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
+                                      (short)(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF |
+                                              POSIX_SPAWN_SETPGROUP));
     }
     if (rc == 0) rc = posix_spawn(&pid, path, &fa, &attr, q->argv, q->env);
     posix_spawnattr_destroy(&attr);
@@ -493,9 +497,9 @@ static void prism_proc_halt(size_t n, const pid_t *pid, const int *reaped, prism
                             prism_proc_bytes *cap, int tag, uint64_t tag_n, size_t trigger) {
     for (size_t i = 0; i < n; i++) {
         if (pid[i] < 0) continue;
+        (void)kill(-pid[i], SIGKILL);
         if (!reaped[i]) {
             int status;
-            (void)kill(pid[i], SIGKILL);
             prism_proc_reap(pid[i], &status);
         }
         int own = tag != PRISM_PROC_OUTPUT_LIMIT || i == trigger;

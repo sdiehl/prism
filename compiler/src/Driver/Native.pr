@@ -141,7 +141,6 @@ fn for_lowering(level, route, chosen) =
 -- | Lower exactly the Core that a saved build records.
 pub fn native_module(
   options : (Level, Route, Bool, Option(SourceSnapshot)),
-  cells : List(String),
   ops : List(Operation),
   data : List(DataDef),
   original : Verified
@@ -155,7 +154,7 @@ pub fn native_module(
     else
       ""
   let selected = for_lowering(level, route, chosen)
-  let lowered = document(lower_module(route, cells, ops, data, selected), level /= Raw, history, (
+  let lowered = document(lower_module(route, ops, data, selected), level /= Raw, history, (
       map(fst, verified_entries(fst(selected))),
       snd(chosen),
     ))
@@ -170,9 +169,9 @@ pub fn native_module(
     encode(lowered)
 
 -- | Compile in memory. The worker carries the module over the text console.
-pub fn browser_module(cells, ops, data, entries) =
+pub fn browser_module(ops, data, entries) =
   let (chosen, _) = select_program(Standard, data, entries, false)
-  let lowered = lower_module(Bounded, cells, ops, data, chosen)
+  let lowered = lower_module(Bounded, ops, data, chosen)
   let raw = lift_terms(runtime_layout(), fst(lowered))
   let (checked, facts) = or_reject(with_conventions("reuse", raw, true))
   let m = or_reject(lower_program(checked, facts))
@@ -182,11 +181,11 @@ pub fn browser_module(cells, ops, data, entries) =
 
 -- | Native builds go directly from checked terms through verified ownership.
 -- Saved phase artifacts are side outputs and never become compiler inputs.
-pub fn machine_module(options, cells, ops, data, entries) =
+pub fn machine_module(options, ops, data, entries) =
   let (level, route, save) = options
   let (chosen, _) = select_program(level, data, entries, false)
   let lowered =
-    lower_module(route, cells, ops, data, for_lowering(level, route, chosen))
+    lower_module(route, ops, data, for_lowering(level, route, chosen))
   let raw = lift_terms(runtime_layout(), fst(lowered))
   let checked = or_reject(own_selected("reuse", raw, level /= Raw))
   let ir = render(or_reject(emit_module(checked)))

@@ -8,8 +8,8 @@ import Data.Graph (graph_reachable, graph_reverse)
 import Store.Index (Index, open_index)
 import Store.Object (scheme, valid_digest)
 import Store.Transaction (
-  within, put, set_ref, remove_ref, get_ref, get_object, replace_durable,
-  forget_journal, flush_generation
+  within, put_verified, set_ref, remove_ref, get_ref, get_verified,
+  replace_durable, forget_journal, flush_generation
 )
 import Common.Refusal (Refusal, reject, or_reject)
 import Json (Json, JObj, JStr, JArr, JNull, encode, decode)
@@ -20,7 +20,8 @@ import Syntax.Token (Token)
 import Syntax.Parse (parse_source)
 import Data.Blake3 (hash_bytes, digest_hex)
 import Semantic.Interface (framed_field, interface_digest, contract_parts)
-import Data.Bytes (string_to_bytes)
+import Data.Bytes (string_to_bytes, bytes_to_string)
+import Wire (bytes_of_buf)
 import Data.Foldable (elem)
 import Data.List (map, filter, foldl, reverse, append, is_nil)
 import Data.Map (
@@ -676,10 +677,25 @@ fn semantic_judgment(source : String, patch : Json, entry : String) =
     namespace = root
   }
 
+-- The digest field is not part of the signed-off address. Remove only the
+-- canonical header slot, preserving field order and every byte of the body.
+fn record_valid(tag, domain, h, bytes : Buf) =
+  let header = concat("\{", keyed(("format", string_json(tag))))
+  let prefix = "{header},{keyed(("digest", string_json(h)))},"
+  match bytes_to_string(bytes_of_buf(bytes)) of
+    Some(text) if starts_with(prefix, text) =>
+      let body = str_slice(text, byte_len(prefix), byte_len(text))
+      address(domain, "{header},{body}") == h
+    _ => false
+
+fn save_record(txn, tag, domain, r : RecordBytes) =
+  put_verified(txn, r.digest, buf_of_string(r.wire)) fn(bytes)
+    record_valid(tag, domain, r.digest, bytes)
+
 fn stage_judgment(root, key, j : Judgment) =
   within(root) fn(txn)
-    let held = put(txn, j.report.digest, buf_of_string(j.report.wire))
-    let full = put(held, j.stage.digest, buf_of_string(j.stage.wire))
+    let held = save_record(txn, delta_format, delta_domain, j.report)
+    let full = save_record(held, semantic_stage, semantic_stage_domain, j.stage)
     match get_ref(root, stage_ref(key)) of
       Some(current) if current /= j.stage.digest =>
         refuse("pending-stage", "commit or discard the existing stage first")
@@ -706,7 +722,15 @@ fn pending(root, key) =
     Some((text_at(record, "stage"), text_at(record, "original")))
 
 fn read_stage(root, digest) =
-  let raw = parsed_json(string_of_buf(get_object(root, digest)))
+  let raw = parsed_json(
+      string_of_buf(
+          get_verified(
+              root,
+              digest,
+              \(bytes) -> record_valid(semantic_stage, semantic_stage_domain, digest, bytes),
+            ),
+        ),
+    )
   if text_at(raw, "format") /= semantic_stage then
     refuse("foreign-artifact", "discard this stage and apply a semantic patch")
   raw

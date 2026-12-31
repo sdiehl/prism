@@ -1,0 +1,420 @@
+import Frontend.Resolve (ModuleSource)
+import Data.Foldable (elem)
+import Data.List (..)
+import Data.String (str_join)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (
+  CtorInfo, Global, EnvEntry, BValue, BOperation, operation_get, string_member,
+  Goal
+)
+import Infer.Eligibility (index_private, index_spelling)
+
+-- | The information needed to open each kind of exported name.
+pub type ExportKind
+  = ValueExport
+  | ConstructorExport(CtorInfo)
+  | OperationExport
+  | MethodExport(String)
+
+-- | The names and type information a module makes available.
+pub type Export = Export {
+  kind: ExportKind,
+  via: String,
+  path: String,
+  name: String,
+  scheme: Scheme,
+  goals: List(Goal)
+}
+
+-- | Collect the nominal types declared by this module.
+pub fn nominal_names(items : List(Item)) : List(String) =
+  match items of
+    [] => []
+    IData { name = name, .. } :: rest => Cons(name, nominal_names(rest))
+    IEffect { name = name, .. } :: rest => Cons(name, nominal_names(rest))
+    IClass { name = name, .. } :: rest => Cons(name, nominal_names(rest))
+    _ :: rest => nominal_names(rest)
+
+-- | Build the type namespace independently of value exports. A local data
+-- declaration hides the short spelling but leaves qualified access intact.
+pub fn imported_names(
+  items : List(Item),
+  modules : List(ModuleSource)
+) : List((String, VTy)) =
+  let local = nominal_names(items)
+  concat_map(\(item) -> opened_types(item, modules, local), items)
+
+fn public_nominal(item : Item) : List(String) =
+  match item of
+    IData { name = n, vis = Some(_), .. } => [n]
+    IEffect { name = n, vis = Some(_), .. } => [n]
+    IClass { name = n, vis = Some(_), .. } => [n]
+    _ => []
+
+-- | Collect the value names exported by one item.
+pub fn public_value(item : Item) : List(String) =
+  match item of
+    IDecl { decl = d, vis = Some(_), .. } => [d.name]
+    _ => []
+
+fn opens_name(names : Option(List(String)), glob : Bool, n : String) : Bool =
+  match names of
+    Some(selected) => string_member(n, selected)
+    None => glob
+
+-- Re-exports retain the identity of the declaring module.
+fn exported_types(
+  m : ModuleSource,
+  modules : List(ModuleSource)
+) : List((String, VTy)) =
+  let local = map(
+      \(n) -> (n, VCon("{m.path}.{n}", [])),
+      concat_map(public_nominal, m.items),
+    )
+  let public = filter(is_reexport, m.items)
+  if is_nil(public) then
+    local
+  else
+    let rest = filter(\(other) -> not(other.path == m.path), modules)
+    append(local, concat_map(\(item) -> opened_types(item, rest, []), public))
+
+fn is_reexport(item : Item) : Bool @ noalloc =
+  match item of
+    IImport { reexport = yes, .. } => yes
+    _ => false
+
+fn opened_types(
+  item : Item,
+  modules : List(ModuleSource),
+  local : List(String)
+) : List((String, VTy)) =
+  match item of
+    IImport {
+      path = path,
+      names = names,
+      glob = glob,
+      mod_alias = qualifier_opt,
+      ..
+    } =>
+      let key = str_join(".", path)
+      let qualifier =
+        match (qualifier_opt, last(path)) of
+          (Some(q), _) => q
+          (_, Some(q)) => q
+          _ => key
+      let selected = filter(\(m) -> m.path == key, modules)
+      let available = concat_map(\(m) -> exported_types(m, modules), selected)
+      let opened = filter(
+          \(p) -> opens_name(names, glob, fst(p)) && not(string_member(fst(p), local)),
+          available,
+        )
+      let relative = map(\(p) -> ("{qualifier}.{fst(p)}", snd(p)), available)
+      let absolute =
+        if key == qualifier then
+          []
+        else
+          map(\(p) -> ("{key}.{fst(p)}", snd(p)), available)
+      append(opened, append(relative, absolute))
+    _ => []
+
+-- | Compute the local spellings of an imported export.
+pub fn open_export(item : Item, export : Export) : List((String, Export)) =
+  if index_private(export.path, export.name) then
+    [(index_spelling(export.path, export.name), export)]
+  else
+    opened_export(item, export)
+
+fn opened_export(item : Item, export : Export) : List((String, Export)) =
+  let selector =
+    match export.kind of
+      MethodExport(cls) => cls
+      _ => export.name
+  map(
+      \(n) -> (n, export),
+      import_spellings(item, export.via, export.name, selector),
+    )
+
+-- | Names under which an imported symbol is visible.
+pub fn import_spellings(
+  item : Item,
+  owner : String,
+  name : String,
+  selector : String
+) : List(String) =
+  match item of
+    IImport {
+      path = parts,
+      mod_alias = nickname,
+      names = names,
+      glob = glob,
+      ..
+    } =>
+      let qualifier =
+        match (nickname, last(parts)) of
+          (Some(a), _) => a
+          (_, Some(q)) => q
+          _ => owner
+      let qualified = ["{qualifier}.{name}", "{owner}.{name}"]
+      if opens_name(names, glob, selector) then
+        Cons(name, qualified)
+      else
+        qualified
+    _ => []
+
+-- | Collect the module’s import declarations.
+pub fn imports_of(
+  items : List(Item),
+  exports : List(Export)
+) : List((String, Export)) =
+  concat_map(\(i) -> imported_exports(i, exports), items)
+
+-- Select the owner once per import, before expanding aliases and methods.
+fn imported_exports(
+  item : Item,
+  exports : List(Export)
+) : List((String, Export)) =
+  match item of
+    IImport { path = parts, .. } =>
+      let owner = str_join(".", parts)
+      let selected = filter(\(e) -> e.via == owner, exports)
+      concat_map(\(e) -> open_export(item, e), selected)
+    _ => []
+
+-- | Public imports provide another route to the original symbol. Only
+-- opened names cross the boundary. Qualified aliases stay local.
+pub fn forwarded(m : ModuleSource, exports : List(Export)) =
+  let opened = imports_of(filter(is_reexport, m.items), exports)
+  let visible = filter(\(p) -> fst(p) == snd(p).name, opened)
+  map(\(p) -> { snd(p) | via = m.path }, visible)
+
+-- | Imported records and patterns use the same qualified result type as
+-- positional constructor calls. Opaque exports expose only the type.
+pub fn imported_scope(
+  items : List(Item),
+  exports : List(Export)
+) : (List(EnvEntry), List(CtorInfo)) =
+  opened_scope(imports_of(items, exports), public_layouts(exports))
+
+-- | Keep public constructor layouts under their canonical names.
+pub fn public_layouts(exports : List(Export)) =
+  -- A helper may return a record declared in another module. Keep its
+  -- public layout under the canonical name without opening new bindings.
+  concat_map(
+      \(e) -> import_ctor(("{e.path}.{e.name}", e)),
+      filter(\(e) -> not(index_private(e.path, e.name)), exports),
+    )
+
+-- | Build bindings for both local spellings and re-exported names.
+pub fn opened_scope(opened : List((String, Export)), layouts) =
+  -- Resolved references use the declaring path even through a public import.
+  let original_bindings = map(
+      \(p) -> import_value((snd(canonical_import(p)), snd(p))),
+      filter(\(p) -> snd(p).via /= snd(p).path, opened),
+    )
+  (
+      append(map(import_value, opened), original_bindings),
+      append(concat_map(import_ctor, opened), layouts),
+    )
+
+-- | Bind an exported scheme under its imported name.
+pub fn import_value(entry : (String, Export)) : EnvEntry =
+  let (spelling, e) = entry
+  let symbol = "{e.path}.{e.name}"
+  match e.kind of
+    MethodExport(_) => BValue(spelling, e.scheme, Global(e.name), e.goals)
+    OperationExport => BOperation(spelling, symbol, e.scheme)
+    _ => BValue(spelling, e.scheme, Global(symbol), e.goals)
+
+fn import_ctor(entry : (String, Export)) : List(CtorInfo) =
+  let (spelling, e) = entry
+  match e.kind of
+    ConstructorExport(info) => [{ info | name = spelling }]
+    _ => []
+
+fn public_ctors(item : Item) : List(String) =
+  match item of
+    IData { vis = Some(vis), ctors = ctors, .. } =>
+      if vis == "pub" then
+        map(\(c) -> c.name, ctors)
+      else
+        []
+    _ => []
+
+fn ctor_visible(path : String, public : List(String), info : CtorInfo) : Bool =
+  string_member(info.name, public) || index_private(path, info.name)
+
+-- | Select constructors visible to importers.
+pub fn exported_ctors(m : ModuleSource, local : List(CtorInfo)) : List(Export) =
+  let public = concat_map(public_ctors, m.items)
+  let visible = filter(
+      \(info) -> ctor_visible(m.path, public, info) && info.refusal == None,
+      local,
+    )
+  map(\(info) -> export_ctor(m.path, info), visible)
+
+fn export_ctor(owner : String, info : CtorInfo) : Export =
+  Export {
+    via = owner,
+    path = owner,
+    name = info.name,
+    scheme = info.scheme,
+    goals = [],
+    kind = ConstructorExport(info)
+  }
+
+fn public_operations(item : Item) : List(String) =
+  match item of
+    IEffect { vis = Some(vis), ops = ops, .. } =>
+      if vis == "pub" then
+        map(\(op) -> op.name, ops)
+      else
+        []
+    _ => []
+
+-- | Select operations visible to importers.
+pub fn exported_operations(
+  m : ModuleSource,
+  scope : List(EnvEntry)
+) : List(Export) =
+  concat_map(
+      \(name) -> export_operation(m.path, name, scope),
+      concat_map(public_operations, m.items),
+    )
+
+fn export_operation(
+  path : String,
+  name : String,
+  scope : List(EnvEntry)
+) : List(Export) =
+  match operation_get(name, scope) of
+    None => []
+    Some(scheme) =>
+      [
+          Export {
+            via = path,
+            path = path,
+            name = name,
+            kind = OperationExport,
+            scheme = scheme,
+            goals = []
+          },
+        ]
+
+-- | Collect the value bindings published by a module.
+pub fn exported_entries(path : String, entries : List(EnvEntry)) : List(Export) =
+  match entries of
+    BValue(name, scheme, _, goals) :: rest =>
+      Cons(
+          Export {
+            via = path,
+            path = path,
+            name = name,
+            scheme = scheme,
+            goals = goals,
+            kind = ValueExport
+          },
+          exported_entries(path, rest),
+        )
+    _ => []
+
+-- | Build the name tables for a module.
+pub fn module_names(
+  m : ModuleSource,
+  dependencies : List(ModuleSource)
+) : List((String, VTy)) =
+  append(local_nominals(m), imported_names(m.items, dependencies))
+
+-- Types and their instance heads share the resolver's visibility boundary.
+fn local_nominals(m : ModuleSource) : List((String, VTy)) =
+  let exposed = concat_map(public_nominal, m.items)
+  map(
+      \(n) -> (n, VCon(if string_member(n, exposed) then "{m.path}.{n}" else "{m.path}@{n}", [])),
+      nominal_names(m.items),
+    )
+
+fn exported_synonym(i : Item) : List(String) =
+  match i of
+    ISynonym { name = name, vis = Some(_), .. } => [name]
+    _ => []
+
+-- | Check whether the frontend accepts this kind of module item.
+pub fn source_item(item : Item) : Bool =
+  match item of
+    IInstance { .. } | IClass { .. } | ISynonym { .. } | ICanonical { .. } =>
+      true
+    IDecl {
+      ..
+    } | IEffect {
+      ..
+    } | IEffAlias { vis = None, .. } | IData { .. } | IImport { .. } =>
+      true
+    _ => false
+
+fn visible_names(i : Item) : List(String) =
+  append(
+      public_value(i),
+      append(public_nominal(i), append(public_operations(i), public_ctors(i))),
+    )
+
+-- | A declaration may be public but have no inferred export.
+pub type ImportFailure
+  = MissingExport(String, String)
+  | UnsupportedExport(String, String)
+
+-- | Describe an import when no more specific declaration error is available.
+pub fn import_message(failure : ImportFailure) : String =
+  match failure of
+    MissingExport(key, n) => "no public export {key}.{n}"
+    UnsupportedExport(key, n) => "unsupported import {key}.{n}"
+
+-- | Collect unresolved or inaccessible imports for library audits.
+pub fn import_errors(i, done, exports, files) =
+  map(import_message, import_failures(i, done, exports, files))
+
+-- | Keep the origin and name until project diagnostics have been resolved.
+pub fn import_failures(
+  i : Item,
+  done : List(ModuleSource),
+  exports : List(Export),
+  files : List(ModuleSource)
+) : List(ImportFailure) =
+  match i of
+    IImport { path = parts, names = Some(selected), .. } =>
+      let key = str_join(".", parts)
+      let source = filter(\(m) -> m.path == key, done)
+      let public =
+        concat_map(visible_names, concat_map(\(m) -> m.items, source))
+      let types = append(
+          concat_map(\(m) -> concat_map(exported_synonym, m.items), source),
+          map(fst, concat_map(\(m) -> exported_types(m, done), source)),
+        )
+      -- A method is reached through its class, never named in an import.
+      let exported = map(
+          \(e : Export) -> e.name,
+          filter(
+              \(e : Export) -> e.via == key && not(carried(("", e))),
+              exports,
+            ),
+        )
+      let available =
+        if elem(key, map(\(m) -> m.path, files)) then
+          append(public, append(types, exported))
+        else
+          append(types, exported)
+      map(
+          \(n) -> if elem(n, public) then UnsupportedExport(key, n) else MissingExport(key, n),
+          filter(\(n) -> not(elem(n, available)), selected),
+        )
+    _ => []
+
+-- | A method comes into scope with its class and is never imported by name.
+pub fn carried(pair : (String, Export)) : Bool =
+  match snd(pair).kind of
+    MethodExport(_) => true
+    _ => false
+
+-- | Resolve an imported spelling to its defining name.
+pub fn canonical_import(pair : (String, Export)) : (String, String) =
+  let (name, e) = pair
+  (name, "{e.path}.{e.name}")

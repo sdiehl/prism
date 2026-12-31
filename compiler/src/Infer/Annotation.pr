@@ -12,6 +12,7 @@ import Syntax.Ast (..)
 import Syntax.Walk (expr_children)
 import Solve (..)
 import Core.Unboxed (unboxed_tuple, unboxed_record)
+import Infer.Annotation.Variables (tyvars_free, rowvars_free)
 import Infer.Environment (
   want_annotation_row, CtorInfo, EnvEntry, mono, env_put, env_put_operation,
   string_member, int_member, type_scope
@@ -862,73 +863,6 @@ pub fn tyvars_of(ty : Ty) : List(String) = tyvars_free(ty, [])
 -- | Collect row variables referenced by an annotation.
 pub fn rowvars_of(ty : Ty) : List(String) = rowvars_free(ty, [])
 
--- Free variables only: a nested binder shadows the same spelling in its body.
-fn tyvars_free(ty : Ty, bound : List(String)) : List(String) =
-  match ty of
-    TyVar(name) =>
-      if string_member(name, bound) then
-        []
-      else
-        [name]
-    TyApp(name, args) =>
-      append(
-          if string_member(name, bound) then [] else [name],
-          concat_map(\(t) -> tyvars_free(t, bound), args),
-        )
-    TyCon(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
-      concat_map(\(t) -> tyvars_free(t, bound), args)
-    TyForall(vars, body) => tyvars_free(body, append(vars, bound))
-    TyShape(row) | TyRowLit(row) => label_tyvars(row, bound)
-    TyFun(params, row, ret) =>
-      append(
-          concat_map(\(t) -> tyvars_free(t, bound), params),
-          append(label_tyvars(row, bound), tyvars_free(ret, bound)),
-        )
-    TyUsage(body, _) => tyvars_free(body, bound)
-    TyUnboxedRecord(fields) =>
-      concat_map(\(field) -> tyvars_free(field.ty, bound), fields)
-    _ => []
-
-fn label_tyvars(row : Syntax.Ast.Row, bound : List(String)) : List(String) =
-  concat_map(
-      \(l) -> concat_map(\(t) -> tyvars_free(t, bound), l.args),
-      row.labels,
-    )
-
-fn rowvars_free(ty : Ty, bound : List(String)) : List(String) =
-  match ty of
-    TyApp(_, args) | TyCon(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
-      concat_map(\(t) -> rowvars_free(t, bound), args)
-    TyForall(vars, body) => rowvars_free(body, append(vars, bound))
-    TyFun(params, row, ret) =>
-      append(
-          concat_map(\(t) -> rowvars_free(t, bound), params),
-          append(rowvars_free_row(row, bound), rowvars_free(ret, bound)),
-        )
-    TyUsage(body, _) => rowvars_free(body, bound)
-    TyUnboxedRecord(fields) =>
-      concat_map(\(field) -> rowvars_free(field.ty, bound), fields)
-    TyShape(row) => rowvars_free_row(row, bound)
-    TyRowLit(row) => rowvars_free_row(row, bound)
-    _ => []
-
-fn rowvars_free_row(row : Syntax.Ast.Row, bound : List(String)) : List(String) =
-  let tail =
-    match row.tail of
-      None => []
-      Some(name) =>
-        if string_member(name, bound) then
-          []
-        else
-          [name]
-  append(
-      concat_map(
-          \(label) -> concat_map(\(t) -> rowvars_free(t, bound), label.args),
-          row.labels,
-        ),
-      tail,
-    )
-
 -- | Remove duplicate names.
 pub fn unique_strings(xs : List(String)) : List(String) = distinct(xs)
 
@@ -983,12 +917,31 @@ pub fn binder_index(
 let checked_facts : List(String) =
   ["noalloc", "once", "many", "portable", "noescape", "bounded_stack", "linear"]
 
+-- | The refusal kind of a usage fact that has no meaning where it is written.
+pub let reserved_fact : String = "reserved-usage-fact"
+
+-- The fact that ties one binding to its scope. No other position has a scope
+-- to check, so it is refused there like a reserved name.
+let local_fact : String = "local"
+
+-- | The refusal for the type a parameter or a `let` ascription binds at.
+pub fn binding_refusal(ty : Ty) : Option((String, String)) =
+  match ty of
+    TyUsage(body, facts) =>
+      decl_ty_refusal(TyUsage(body, filter(\(f) -> f /= local_fact, facts)))
+    _ => decl_ty_refusal(ty)
+
 -- | The refusal for a usage row naming a fact no checker gives a meaning.
 pub fn usage_refusal(facts : List(String)) : Option((String, String)) =
   match filter(\(f) -> not(elem(f, checked_facts)), facts) of
     [] => None
+    fact :: _ if fact == local_fact =>
+      Some((
+          reserved_fact,
+          "`local` applies only to a parameter or a `let` binding",
+        ))
     fact :: _ =>
       Some((
-          "reserved-usage-fact",
+          reserved_fact,
           "usage fact `{fact}` is reserved but not implemented",
         ))

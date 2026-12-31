@@ -6,7 +6,7 @@ effect Peek
 
 fn run_either(
   c : Bool,
-  a : () -> Int ! {| e},
+  a : () -> Int ! {Tick | e},
   b : () -> Int ! {| e}
 ) : Int ! { | e} =
   if c then

@@ -15,11 +15,14 @@
 -- The reader works on raw bytes and compares against ASCII codes, digit widths
 -- and radix bounds directly; naming each one would obscure the grammar it is
 -- transcribing.
--- lint: allow-file(L0108, L0110)
+-- lint: allow-file(L0108)
 
+import Toml.Scan (
+  Src, size, at, cut, text_of, space, plus, minus, dot, colon, is_digit,
+  moment_end, looks_like_moment
+)
 import Data.Bytes (
-  Bytes, bytes_concat, bytes_index, bytes_length, bytes_slice, bytes_to_string,
-  string_to_bytes
+  Bytes, bytes_concat, bytes_index, bytes_length, string_to_bytes
 )
 import Data.List (map, reverse)
 import Data.String (str_of_char)
@@ -88,36 +91,8 @@ fn find_entry(entries : List((String, Toml)), key : String) : Option(Toml) =
       else
         find_entry(rest, key)
 
--- The scanner walks raw UTF-8 bytes. Every byte the grammar dispatches on is
--- ASCII, and a lead or continuation byte is at least 128, so a comparison
--- against an ASCII code never fires inside multi-byte text.
-type Src = Src(Bytes, Int)
-
 -- A failure before positions are resolved: the reason and its byte offset.
 type Fault = Fault(String, Int)
-
-fn size(s : Src) : Int @ {bounded_stack, noalloc} =
-  match s of
-    Src(_, n) => n
-
--- The byte at `i`, or -1 past the end, so one comparison covers both.
-fn at(s : Src, i : Int) : Int =
-  match s of
-    Src(b, n) =>
-      if i < n then
-        bytes_index(b, i)
-      else
-        0 - 1
-
-fn cut(s : Src, from : Int, to : Int) : Bytes =
-  match s of
-    Src(b, _) => bytes_slice(b, from, to - from)
-
--- A slice between ASCII delimiters of a valid string is itself valid UTF-8.
-fn text_of(b : Bytes) : String =
-  match bytes_to_string(b) of
-    Some(text) => text
-    None => ""
 
 fn fail(reason : String, i : Int) : Result(a, Fault) @ bounded_stack =
   Err(Fault(reason, i))
@@ -128,23 +103,13 @@ fn newline() : Int @ {bounded_stack, noalloc} = 10
 
 fn carriage() : Int @ {bounded_stack, noalloc} = 13
 
-fn space() : Int @ {bounded_stack, noalloc} = 32
-
 fn quote() : Int @ {bounded_stack, noalloc} = 34
 
 fn hash() : Int @ {bounded_stack, noalloc} = 35
 
 fn tick() : Int @ {bounded_stack, noalloc} = 39
 
-fn plus() : Int @ {bounded_stack, noalloc} = 43
-
 fn comma() : Int @ {bounded_stack, noalloc} = 44
-
-fn minus() : Int @ {bounded_stack, noalloc} = 45
-
-fn dot() : Int @ {bounded_stack, noalloc} = 46
-
-fn colon() : Int @ {bounded_stack, noalloc} = 58
 
 fn equals() : Int @ {bounded_stack, noalloc} = 61
 
@@ -161,8 +126,6 @@ fn brace() : Int @ {bounded_stack, noalloc} = 123
 fn brace_end() : Int @ {bounded_stack, noalloc} = 125
 
 fn delete() : Int @ {bounded_stack, noalloc} = 127
-
-fn is_digit(c : Int) : Bool @ {bounded_stack, noalloc} = c >= 48 && c <= 57
 
 fn is_letter(c : Int) : Bool @ {bounded_stack, noalloc} =
   c >= 65 && c <= 90 || c >= 97 && c <= 122
@@ -446,92 +409,6 @@ fn token_end(s : Src, i : Int) : Int =
     token_end(s, i + 1)
   else
     i
-
-fn digits_at(s : Src, i : Int, count : Int) : Bool =
-  count == 0 || is_digit(at(s, i)) && digits_at(s, i + 1, count - 1)
-
-fn two(s : Src, i : Int) : Int = (at(s, i) - 48) * 10 + at(s, i + 1) - 48
-
-fn digits_end(s : Src, i : Int) : Int =
-  if is_digit(at(s, i)) then
-    digits_end(s, i + 1)
-  else
-    i
-
--- A date `YYYY-MM-DD` at `i`, returning the offset past it or -1.
-fn date_end(s : Src, i : Int) : Int =
-  let shaped = digits_at(s, i, 4)
-    && at(s, i + 4) == minus()
-    && digits_at(s, i + 5, 2)
-    && at(s, i + 7) == minus()
-    && digits_at(s, i + 8, 2)
-  if (shaped
-      && two(s, i + 5) >= 1
-      && two(s, i + 5) <= 12
-      && two(s, i + 8) >= 1
-      && two(s, i + 8) <= 31) then
-    i + 10
-  else
-    0 - 1
-
--- A time `HH:MM:SS` with an optional fraction, returning the offset or -1.
-fn time_end(s : Src, i : Int) : Int =
-  let shaped = digits_at(s, i, 2)
-    && at(s, i + 2) == colon()
-    && digits_at(s, i + 3, 2)
-    && at(s, i + 5) == colon()
-    && digits_at(s, i + 6, 2)
-  if (shaped && two(s, i) < 24 && two(s, i + 3) < 60 && two(s, i + 6) <= 60) then
-    if at(s, i + 8) == dot() && is_digit(at(s, i + 9)) then
-      digits_end(s, i + 9)
-    else
-      i + 8
-  else
-    0 - 1
-
--- An offset `Z` or `+HH:MM` after a time, returning the offset past it. An
--- absent offset returns `i` unchanged and a malformed one returns -1.
-fn zone_end(s : Src, i : Int) : Int =
-  let c = at(s, i)
-  if c == 90 || c == 122 then
-    i + 1
-  elif c == plus() || c == minus() then
-    if (digits_at(s, i + 1, 2)
-        && at(s, i + 3) == colon()
-        && digits_at(s, i + 4, 2)
-        && two(s, i + 1) < 24
-        && two(s, i + 4) < 60) then
-      i + 6
-    else
-      0 - 1
-  else
-    i
-
--- The end of a date, time or date-time starting at `i`, or -1 when the text
--- there is not one. A date and its time are joined by `T`, `t` or one space.
-fn moment_end(s : Src, i : Int) : Int =
-  let day = date_end(s, i)
-  if day < 0 then
-    time_end(s, i)
-  else
-    let joint = at(s, day)
-    let joined = joint == 84
-      || joint == 116
-      || joint == space()
-        && digits_at(s, day + 1, 2)
-        && at(s, day + 3) == colon()
-    if joined then
-      let clock = time_end(s, day + 1)
-      if clock < 0 then
-        0 - 1
-      else
-        zone_end(s, clock)
-    else
-      day
-
-fn looks_like_moment(s : Src, i : Int) : Bool =
-  digits_at(s, i, 4) && at(s, i + 4) == minus()
-    || digits_at(s, i, 2) && at(s, i + 2) == colon()
 
 -- Digits with single underscores between them, from `i` to `end`. `ok` says
 -- which bytes count as digits. Returns the digits with underscores removed.

@@ -1,0 +1,4 @@
+fn main() =
+  match This(()) of
+    This(_) => println("present")
+    Null => println("missing")

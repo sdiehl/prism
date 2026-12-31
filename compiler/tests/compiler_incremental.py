@@ -35,6 +35,19 @@ def verify_report(path, subject):
     print(f"{len(affected)} explained definitions, {len(hits)} checked import hits")
 
 
+def reuse_stats(log):
+    stats = re.search(r"function groups (\d+) optimized hits (\d+) ownership hits (\d+)", log)
+    assert stats, log[-600:]
+    total, optimized, owned = map(int, stats.groups())
+    # A single rule should leave most groups reusable. Counting any hit
+    # at all let program-wide fresh counters evict nearly the entire cache.
+    assert total >= optimized >= owned > total // 2, stats.group()
+    obj = re.search(r"native object hit (\S+) \((\d+) functions\)", log)
+    assert obj, log[-600:]
+    print(stats.group(), obj.group())
+    return dict(total=total, optimized=optimized, ownership=owned), dict(key=obj[1], functions=int(obj[2]))
+
+
 def exercise(image, project, base, work):
     run = driver(image)
     if base is None:
@@ -53,14 +66,8 @@ def exercise(image, project, base, work):
     assert seed == base
     candidate, log = graph("build", base, edits, work / "frontend")
     verify_report(work / "frontend.rebuild.json", f"def {name}")
-    stats = re.search(r"function groups (\d+) optimized hits (\d+) ownership hits (\d+)", log)
-    assert stats, log[-600:]
-    total, optimized, owned = map(int, stats.groups())
-    # A single rule should leave most groups reusable. Counting any hit
-    # at all let program-wide fresh counters evict nearly the entire cache.
-    assert total >= optimized >= owned > total // 2, stats.group()
-    assert "native object hit" in log, log[-600:]
-    print(stats.group(), log.splitlines()[-1])
+    reuse_stats(log)
+    (work / "reuse.log").write_text(log)
     clean = work / "clean"
     restore(run, project, candidate, clean)
     # Preserve the split link shape, but start with no checked, group or object data.
@@ -74,6 +81,7 @@ def exercise(image, project, base, work):
     worker.unlink()
     shutil.copy2(work / "frontend", worker)
     compare(run, changed, work)
+    return candidate
 
 
 if __name__ == "__main__":

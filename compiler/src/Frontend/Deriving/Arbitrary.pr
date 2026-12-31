@@ -1,0 +1,76 @@
+-- | Size-bounded generators for derived Arbitrary instances.
+import Syntax.Ast (..)
+import Data.List (map, filter, foldr)
+import Data.Foldable (any, length)
+import Desugar.Place (minted, minted_var, minted_call, minted_param)
+import Frontend.Deriving.Positions (derived_arbitrary, derived_placed)
+import Frontend.Deriving.Build (
+  derived_decl, derive_indices, ctor_arity, ctor_field_types, minted_ctor,
+  minted_int, type_named
+)
+
+fn size_spent() : Sp(Expr) =
+  minted(EBin("<=", minted_var("size"), minted_int(0)))
+
+-- A field is generated one size down, and never below nothing.
+fn field_generator() : Sp(Expr) =
+  let smaller = minted(EBin("-", minted_var("size"), minted_int(1)))
+  let budget = minted(EIf(size_spent(), minted_int(0), smaller))
+  minted_call("Quickcheck.gen_resize", [
+      budget,
+      minted_call("Test.arb_gen", []),
+    ])
+
+fn generated_field(i : Int, rest : Sp(Expr)) : Sp(Expr) =
+  minted_call("Quickcheck.gen_bind", [
+      field_generator(),
+      minted(ELam([minted_param("_a{i}")], rest)),
+    ])
+
+-- Every recursive use sits inside a generator the runner forces, so the
+-- method never calls itself on an effectful path.
+fn ctor_generator(c : Ctor) : Sp(Expr) =
+  let n = ctor_arity(c)
+  let built =
+    minted_ctor(c, map(\(i) -> minted_var("_a{i}"), derive_indices(n)))
+  foldr(
+      generated_field,
+      minted_call("Quickcheck.gen_const", [built]),
+      derive_indices(n),
+    )
+
+fn chosen_generator(ctors : List(Ctor)) : Sp(Expr) =
+  match ctors of
+    [] => minted_call("fail", [])
+    [only] => ctor_generator(only)
+    first :: rest =>
+      minted_call("Quickcheck.gen_choose", [
+          ctor_generator(first),
+          minted(EList(map(ctor_generator, rest))),
+        ])
+
+-- | Once the size is spent only the constructors that do not recur are chosen
+-- from, so generation ends.
+pub fn arbitrary_method(item : Int, name : String, ctors : List(Ctor)) : Decl =
+  let ends = filter(
+      \(c) -> not(any(\(t) -> type_named(name, t), ctor_field_types(c))),
+      ctors,
+    )
+  let generator =
+    if length(ends) == length(ctors) then
+      chosen_generator(ctors)
+    else
+      let floor =
+        if length(ends) == 0 then
+          ctors
+        else
+          ends
+      minted(
+          EIf(size_spent(), chosen_generator(floor), chosen_generator(ctors)),
+        )
+  let body = minted_call("Quickcheck.gen_run", [generator, minted_var("size")])
+  derived_decl(
+      "arbitrary",
+      "size",
+      derived_placed(item, derived_arbitrary, body),
+    )

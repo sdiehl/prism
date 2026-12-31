@@ -2,8 +2,10 @@ import Common.Refusal (attempt)
 import Core (DataDef, Variant)
 import Data.List (map)
 import Elaborate.Types (layouts, coverage_layouts, layouts_named)
-import Infer.Environment (CtorInfo, mono, index_ctors, extend_ctors)
-import Solve (VCon, VThunk, CFun, CRet, row_closed)
+import Infer.Environment (
+  CtorInfo, mono, layout_names, index_ctors, extend_ctors
+)
+import Solve (Label, VCon, VTuple, VThunk, CFun, CRet, row_closed)
 import Test (expect_equal)
 
 fn ctor(owner : String, name : String, fields : List(String)) =
@@ -29,6 +31,16 @@ fn ctor(owner : String, name : String, fields : List(String)) =
 
 fn tags(d : DataDef) =
   (d.name, map(\(v : Variant) -> (v.symbol, v.tag), d.variants))
+
+test fn layout_names_preserve_result_arguments_and_label_order() =
+  let a = VCon("A", [])
+  let args = [VTuple([a, VCon("B", [])]), a]
+  let row = row_closed([
+      Label { name = "Read", args = [VCon("C", [a])] },
+      Label { name = "Write", args = [VCon("D", [])] },
+    ])
+  let t = VThunk(CFun(args, CRet(VCon("R", []), row)))
+  expect_equal(["R", "A", "B", "A", "C", "A", "D"], layout_names(t))
 
 test fn interleaved_families_keep_source_order_and_tags() =
   let z = ctor("Z", "Second", [])

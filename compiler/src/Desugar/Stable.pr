@@ -5,28 +5,20 @@ import Syntax.Ast (..)
 import Syntax.Source (Span)
 import Syntax.Walk (expr_children, expr_rebuild)
 import Data.List (
-  map, filter, append, concat_map, zip, range, reverse, foldl, foldr, drop
+  map, filter, append, concat_map, zip, reverse, foldl, foldr, drop
 )
 import Data.Foldable (any, all, length)
 import Data.String (to_lower)
 import Desugar.Place (
-  minted, minted_pat, minted_var, minted_call, minted_stride, settled,
-  redeclared, rebodied
+  minted, minted_pat, minted_var, minted_call, located_body, redeclared,
+  rebodied
 )
 import Desugar.Shape (shape_digest)
-
--- Generated nodes sit past the end of any source file and past the nodes
--- of every other rewrite, one region for each family.
-let stable_origin : Int = 70368744177664
-
--- The first positions of a region name the rungs and their derivations.
-let stable_bodies : Int = 8192
-
-let stable_rung_stride : Int = 8
 
 -- One rung with the fields it inherits written out: every field it holds,
 -- the defaults of the fields it adds, and the fields it gives a new type.
 type Tread = Tread {
+  span: Span,
   ver: String,
   held: List(CField),
   fresh: List(NamedExpr),
@@ -100,7 +92,13 @@ fn treads_of(rungs : List(Rung), prev : Option(Tread)) : Option(List(Tread)) =
         None => None
         Some(inherited) =>
           let empty =
-            Tread { ver = r.name, held = inherited, fresh = [], retyped = [] }
+            Tread {
+              span = r.span,
+              ver = r.name,
+              held = inherited,
+              fresh = [],
+              retyped = []
+            }
           match tread_fields(empty, extends, r.fields) of
             None => None
             Some(t) =>
@@ -122,8 +120,6 @@ fn flight_type(f : Flight, ver : String) : String =
 
 fn flight_ty(f : Flight, ver : String) : Ty = TyCon(flight_type(f, ver), [])
 
-fn stable_at(lo : Int) : Span = Span { lo = lo, hi = lo + 1 }
-
 -- The classes every rung derives. The generator is derived where the file
 -- opens the property library.
 fn tread_classes(testing : Bool) : List(String) =
@@ -132,23 +128,15 @@ fn tread_classes(testing : Bool) : List(String) =
   else
     ["Serialize", "Stable", "Eq", "Show"]
 
-fn tread_data(
-  name : String,
-  t : Tread,
-  classes : List(String),
-  first : Int
-) : Item =
+fn tread_data(name : String, t : Tread, classes : List(String)) : Item =
   IData {
     nt = false,
     name = name,
     params = [],
     param_kinds = [],
-    ctors = [Ctor { name = name, shape = CRecord(t.held), span = stable_at(first) }],
-    derivs = map(
-        \(p : (Int, String)) -> Deriving { name = snd(p), span = stable_at(first + 1 + fst(p)) },
-        zip(range(0, length(classes)), classes),
-      ),
-    span = stable_at(first),
+    ctors = [Ctor { name = name, shape = CRecord(t.held), span = t.span }],
+    derivs = map(\(cls) -> Deriving { name = cls, span = t.span }, classes),
+    span = t.span,
     vis = None,
     dep = None
   }
@@ -497,20 +485,11 @@ fn draft_decl(d : Draft, body : Sp(Expr)) : Decl =
     span = body.span
   }
 
-fn drafts_placed(drafts : List(Draft), next : Int) : List(Item) =
-  match drafts of
-    [] => []
-    d :: rest =>
-      let (body, after) = settled(d.body, next)
-      Cons(
-          IDecl {
-            decl = draft_decl(d, body),
-            declkind = "fn",
-            vis = None,
-            dep = None
-          },
-          drafts_placed(rest, after),
-        )
+fn drafts_placed(drafts : List(Draft), at : Span) : List(Item) =
+  map(
+      \(d) -> IDecl { decl = draft_decl(d, located_body(d.body, at)), declkind = "fn", vis = None, dep = None },
+      drafts,
+    )
 
 -- A migration row names two declared rungs in order, and a row written out
 -- by hand joins neighbours.
@@ -554,17 +533,14 @@ type Block = Block {
   rungs: List(Rung),
   converters: List(Converter),
   migrations: List(Migration),
-  first: Int,
+  span: Span,
   testing: Bool
 }
 
-fn rung_data(name, testing, first, treads) =
+fn rung_data(name, testing, treads) =
   let vers = map(\(t : Tread) -> t.ver, treads)
   let classes = tread_classes(testing)
-  map(
-      \(p : (Int, Tread)) -> tread_data(tread_type(name, vers, snd(p).ver), snd(p), classes, first + fst(p) * stable_rung_stride),
-      zip(range(0, length(treads)), treads),
-    )
+  map(\(t) -> tread_data(tread_type(name, vers, t.ver), t, classes), treads)
 
 -- | Structural facts shared with the migration manifest writer.
 pub type StepInfo = StepInfo { ver: String, shape: String, loss: List(String) }
@@ -572,7 +548,7 @@ pub type StepInfo = StepInfo { ver: String, shape: String, loss: List(String) }
 -- | Component names and structural rungs come from the same derivation.
 pub fn lock_steps(name, rungs) =
   let Some(ts) = treads_of(rungs, None) else Err("invalid stable family {name}")
-  let Some(ds) = digests_of(rung_data(name, false, stable_origin, ts))
+  let Some(ds) = digests_of(rung_data(name, false, ts))
   else
     Err("unknown stable shape")
   Ok(map(\((t, d)) -> step_info(t, d), zip(ts, ds)))
@@ -596,7 +572,7 @@ fn block_items(b : Block) : Option(List(Item)) =
     Some([]) => None
     Some(treads) =>
       let vers = map(\(t : Tread) -> t.ver, treads)
-      let datas = rung_data(b.name, b.testing, b.first, treads)
+      let datas = rung_data(b.name, b.testing, treads)
       match digests_of(datas) of
         None => None
         Some(digests) =>
@@ -613,7 +589,6 @@ fn block_items(b : Block) : Option(List(Item)) =
               zip(b.rungs, digests),
             )
             && all(\(m) -> row_sound(vers, m), b.migrations)
-            && length(treads) * stable_rung_stride < stable_bodies
           match ((sound, edge_drafts(f, treads), reverse(zip(vers, digests)))) of
             (true, Some(edges), (newest, digest) :: _) =>
               let routes = concat_map(
@@ -627,17 +602,14 @@ fn block_items(b : Block) : Option(List(Item)) =
                   name = "{b.name}.{newest}",
                   params = [],
                   ty = TyCon(b.name, []),
-                  span = stable_at(b.first + stable_bodies - 1),
+                  span = b.span,
                   vis = None,
                   dep = None
                 }
               Some(
                   append(
                       datas,
-                      Cons(
-                          newest_name,
-                          drafts_placed(drafts, b.first + stable_bodies),
-                        ),
+                      Cons(newest_name, drafts_placed(drafts, b.span)),
                     ),
                 )
             _ => None
@@ -658,7 +630,7 @@ fn stable_item(testing : Bool, item : Item) : List(Item) =
           rungs = rungs,
           converters = converters,
           migrations = migrations,
-          first = stable_origin + span.lo * minted_stride,
+          span = span,
           testing = testing
         }
       match block_items(b) of

@@ -1,0 +1,91 @@
+-- | A saved observation is independent of future generator changes.
+import Compare (Tools, compare_audited)
+import Routes (Route)
+import Proc (NoInput, Outcome, Exited)
+import Json (encode, decode, JStr, JArr, JInt)
+import Test.Differential (Verdict, Agree, Different, Inconclusive)
+
+-- Keep this route contract stable for old receipts.
+let schema = "shapes-v1"
+
+-- | Save the literal oracle so replay never needs to regenerate a program.
+pub fn relation(output : String, minimum : Option(Int)) =
+  match minimum of
+    None => encode(JArr([JStr(schema), JStr(output)]))
+    Some(n) => encode(JArr([JStr("audited-v1"), JStr(output), JInt(n)]))
+
+fn native_flags() = ["-O2", "--backend-opt", "0"]
+
+-- | The six executions covered by shapes-v1.
+pub fn routes() : List((String, Route)) =
+  [
+      ("evaluator", Route { name = "evaluator", flags = [] }),
+      (
+          "llvm-0",
+          Route { name = "llvm", flags = ["-O0", "--backend-opt", "0"] },
+        ),
+      (
+          "llvm-2",
+          Route { name = "llvm", flags = ["-O2", "--backend-opt", "2"] },
+        ),
+      (
+          "general",
+          Route { name = "llvm", flags = "--general" :: native_flags() },
+        ),
+      ("stack", Route { name = "native", flags = native_flags() }),
+      ("scan", Route { name = "native-scan", flags = native_flags() }),
+    ]
+
+-- Only direct optimized routes owe reuse evidence. General lowering
+-- also recycles unrelated machine frames, and O0 need not reuse at all.
+fn run(t, src, want, minimum, entry) =
+  let (label, route) = entry
+  let needed =
+    match minimum of
+      None => None
+      Some(_) if label == "evaluator" => None
+      Some(_) if label == "general" || label == "llvm-0" => Some(0)
+      _ => minimum
+  compare_audited(t, src, route, NoInput, (want, needed))
+
+fn visit(t, src, want, minimum, remaining : List((String, Route))) =
+  match remaining of
+    [] => Agree
+    (label, route) :: rest =>
+      match run(t, src, want, minimum, (label, route)) of
+        Agree => visit(t, src, want, minimum, rest)
+        Different(s) => Different("{label} {s}")
+        Inconclusive(s) => Inconclusive("{label} {s}")
+
+-- | Expected bytes, empty stderr and successful termination are mandatory.
+pub fn check_output(
+  t : Tools,
+  src : String,
+  output : String,
+  minimum : Option(Int)
+) : Verdict ! {IO} =
+  visit(t, src, observation(output), minimum, routes())
+
+fn observation(output) =
+  Outcome { status = Exited(0), out = buf_of_string(output), err = buf_empty() }
+
+-- | Diagnose every route on the reduced witness, even after the first mismatch.
+pub fn report(t, src, output, minimum) =
+  describe(t, src, observation(output), minimum, routes())
+
+fn describe(t, src, want, minimum, remaining : List((String, Route))) =
+  match remaining of
+    [] => ()
+    (label, route) :: rest =>
+      let result = run(t, src, want, minimum, (label, route))
+      eprintln("{label} {show(result)}")
+      describe(t, src, want, minimum, rest)
+
+-- | Replay the saved comparison with the selected host compiler.
+pub fn retry(t, name, src) =
+  match decode(name) of
+    Ok(JArr([JStr(tag), JStr(output)])) if tag == schema =>
+      check_output(t, src, output, None)
+    Ok(JArr([JStr(tag), JStr(output), JInt(n)])) if tag == "audited-v1" && n >= 0 =>
+      check_output(t, src, output, Some(n))
+    _ => Inconclusive("unknown comparison relation")

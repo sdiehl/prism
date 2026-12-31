@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+import build
 import seed
 import inputs
 
@@ -21,6 +22,16 @@ class Seed(unittest.TestCase):
             for module in ("Data/Provenance", "Data/TreeDiff", "Filesystem", "Temp", "Glob", "Toolchain"):
                 self.assertTrue((root / "lib/std" / (module + ".pr")).is_file())
                 self.assertFalse((root / "modules" / (module + ".pr")).exists())
+
+    def test_reference_syntax(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build.stage_reference(root / "src")
+            seed.sources("lib", root / "lib")
+            self.assertNotIn("EDefinitionScope", (root / "lib/std/Syntax/Ast.pr").read_text())
+            for module in ("Ast", "Walk", "Codec/Encode", "Codec/Nodes"):
+                source = root / "src/Syntax" / (module + ".pr")
+                self.assertIn("EDefinitionScope", source.read_text())
 
     def test_formatter_matches_current_library(self):
         with TemporaryDirectory() as tmp:

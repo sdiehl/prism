@@ -7,7 +7,7 @@ fn produce() : Int ! {Feed} =
   feed(5)
   8
 
-fn store(body : () -> Int ! {| e}) : Step(e) =
+fn store(body : () -> Int ! {Feed | e}) : Step(e) =
   handle body() with
     feed(n) resume k => More(n, \() -> k(()))
     return r => Done(r)

@@ -1,0 +1,51 @@
+type Token = Token(Int)
+
+type Point = Point { x: Int, y: Int }
+
+type Sources = Sources(List(Int))
+
+fn count(t) =
+  match t of
+    Token(n) => n
+
+-- An element of the list is unknown data, but the result is written `Int`.
+fn total(xs : List(Int) @ noescape) : Int =
+  match xs of
+    [] => 0
+    x :: rest => x + total(rest)
+
+-- A callback domain that makes the same promise may receive the value.
+fn lend(t : Token @ noescape, f : (Token @ noescape) -> Int) : Int = f(t)
+
+fn first(t : Token @ local) : Int =
+  if count(t) > 0 then
+    return count(t)
+  0
+
+-- A scoped value is used like any other value of its type.
+fn area(p : Point @ local, scaled : Bool @ noescape) : Int =
+  if scaled then
+    p.x * p.y
+  else
+    0
+
+-- A list of integers has no room for the value it was read out of.
+fn listed(s : Sources @ noescape) : List(Int) =
+  match s of
+    Sources(xs) => xs
+
+-- Calling a scoped function uses it.
+fn twice(f : ((Int) -> Int) @ noescape) : Int = f(f(1))
+
+fn main() =
+  let token = (Token(41) : Token @ local)
+  let same = id(token)
+  println(count(same) + 1)
+  println(total([1, 2, 3]))
+  println(lend(Token(7), count))
+  println(first(Token(9)))
+  let read = \(t : Token @ noescape) -> count(t)
+  println(read(Token(5)))
+  println(area(Point { x = 3, y = 4 }, true))
+  println(listed(Sources([1, 2])))
+  println(twice(\(n) -> n + 5))

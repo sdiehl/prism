@@ -12,9 +12,9 @@ import Infer.Environment (CtorInfo, Constructors, EnvEntry)
 import Infer.Certificates (CertificateTable)
 import Infer.Instance (Inferred)
 import Infer.Declaration (SourceDecl)
-import Infer.Module (
-  Export, MethodScope, ModuleContext, ModuleIndex, Implementation
-)
+import Infer.Module.Exports (Export)
+import Infer.Module.Methods (MethodScope, Implementation)
+import Infer.Module (ModuleContext, ModuleIndex)
 
 -- | Library bindings retained across interactive submissions.
 pub type SessionLibrary = SessionLibrary {

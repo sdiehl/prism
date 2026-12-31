@@ -9,16 +9,19 @@ from tempfile import TemporaryDirectory
 from project_roundtrip import COMPILER, driver, snapshot, record
 
 
+NAME = "Optimize.Simplify.identity"
+MATCH = "  match (op, a, b) of\n"
+RULE = ("    (IntSub, Var(left, _, []), Var(right, _, [])) if left == right =>\n"
+        "      Some({ c | node = Return(IntVal(0)) })\n")
+
+
 def optimizer_change(run, project, base, work):
-    name = "Optimize.Simplify.identity"
+    name = NAME
     shown = run("store", "show", base, name, cwd=project)
     original = shown[shown.index("fn identity("):]
-    match = "  match (op, a, b) of\n"
-    assert original.count(match) == 1
-    rule = ("    (IntSub, Var(left, _, []), Var(right, _, [])) if left == right =>\n"
-            "      Some({ c | node = Return(IntVal(0)) })\n")
+    assert original.count(MATCH) == 1
     change = work / "identity.pr"
-    change.write_text(original.replace(match, match + rule))
+    change.write_text(original.replace(MATCH, MATCH + RULE))
     edits = work / "proposal.jsonl"
     edits.write_text(run("patch", "propose", base, name, change, cwd=project))
     return name, edits

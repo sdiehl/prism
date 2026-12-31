@@ -1,0 +1,7 @@
+type Token = Token(Int)
+
+fn scoped(f : (Token @ {noescape, portable}) -> Token) : Token = f(Token(42))
+
+fn main() =
+  match scoped(\(t) -> t) of
+    Token(n) => println(n)

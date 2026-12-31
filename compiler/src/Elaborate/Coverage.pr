@@ -3,6 +3,7 @@
 -- always judged beside the other constructors of its own type.
 import Syntax.Source (Span)
 import Core (..)
+import Core.Substitute (field_types)
 import Elaborate.Types (layouts_named)
 import Data.List (map, filter, append, concat_map, replicate, foldl, is_nil)
 import Data.Foldable (length, any, elem)

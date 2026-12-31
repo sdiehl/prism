@@ -1,0 +1,75 @@
+-- | Bounded variable-length integers for the positional wire codec.
+
+-- | The varint radix (7 data bits per byte, the eighth a continuation flag) and the
+-- byte cap that bounds a single varint, so a hostile all-continuation run cannot
+-- read forever. Ten radix-128 groups cover a full 64-bit magnitude.
+pub let varint_radix : Int = 128
+
+-- | Maximum groups per integer.
+pub let varint_max_bytes : Int = 10
+
+-- Zigzag interleaves the negatives with the non-negatives, so both directions
+-- scale a magnitude by two and use the low bit as the sign.
+let zigzag_scale : Int = 2
+
+-- | The cursor a pure scan returns in place of a position when the bytes run out
+-- or a varint overruns its cap. No real cursor is negative, so the one caller
+-- can test for it and raise the same failure the fallible reader would have.
+pub let scan_bad : Int = -1
+
+-- The same reader as a total function over a raw cursor: it returns the value and
+-- the next position, or `scan_bad` when the window runs out. Both cases the
+-- fallible reader rejects are that one case, because the caller hands in a window
+-- already clamped to `varint_max_bytes`, so a hostile run ends exactly where an
+-- exhausted one does and the loop carries no separate counter. A bulk loop that
+-- accumulates into a buffer needs this, because a buffer threaded through an
+-- effectful bind is never uniquely owned and every push would copy the whole
+-- accumulation.
+fn scan_uvarint(
+  b : Buf,
+  i : Int,
+  end : Int,
+  mult : Int,
+  acc : Int
+) : (Int, Int) =
+  if i >= end then
+    (0, scan_bad)
+  else
+    let x = buf_get(b, i)
+    let acc2 = acc + mod(x, varint_radix) * mult
+    if x < varint_radix then
+      (acc2, i + 1)
+    else
+      scan_uvarint(b, i + 1, end, mult * varint_radix, acc2)
+
+-- | Zigzag a signed integer to a non-negative one so small negatives stay small
+-- under LEB128: `0, -1, 1, -2, 2 -> 0, 1, 2, 3, 4`.
+pub fn zigzag(x : Int) : Int @ bounded_stack =
+  if x >= 0 then
+    zigzag_scale * x
+  else
+    -1 - zigzag_scale * x
+
+-- | Recover the signed value.
+pub fn unzigzag(z : Int) : Int =
+  if mod(z, zigzag_scale) == 0 then
+    z / zigzag_scale
+  else
+    (-1 - z) / zigzag_scale
+
+-- | The loop is deliberately total: it reports a short or malformed run through the
+-- cursor and lets `dec_bytes` raise, so the accumulator stays uniquely owned and
+-- each push extends it in place instead of copying it. Each element is read from a
+-- window closed at whichever comes first, the end of the run or the varint cap, so
+-- an overlong run is refused by the same bounds check that catches a short one.
+pub fn dec_bytes_go(acc : Buf, b : Buf, i : Int, end : Int, n : Int) : (Buf, Int) =
+  if n <= 0 then
+    (acc, i)
+  else
+    let cap = i + varint_max_bytes
+    match scan_uvarint(b, i, if end < cap then end else cap, 1, 0) of
+      (z, j) =>
+        if j == scan_bad then
+          (acc, scan_bad)
+        else
+          dec_bytes_go(buf_push(acc, unzigzag(z)), b, j, end, n - 1)

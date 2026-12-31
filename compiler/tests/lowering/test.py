@@ -130,6 +130,30 @@ def list_engagement():
             raise RuntimeError("a tail fold should run directly only on the fast route")
 
 
+def order_allowance():
+    # Exhaust the shared worker budget with distinct String wrappers.
+    # The Int lookup can only reach its recursive walk through another wrapper.
+    pads = 85
+    lines = ["import Data.Map (map_lookup_default, map_empty)"]
+    for i in range(pads):
+        lines.extend([
+            f"fn wrap{i}(k : t, xs : Map(t, Int)) : Int given Ord(t) = map_lookup_default(k, {i}, xs)",
+            f"fn early{i}(k : String, xs : Map(String, Int)) = wrap{i}(k, xs)",
+        ])
+    lines.extend(["fn late(k : Int, xs : Map(Int, Int)) = map_lookup_default(k, 42, xs)",
+                  "fn main() ="])
+    lines.extend(f'  println(early{i}("a", map_empty))' for i in range(pads))
+    lines.append("  println(late(4, map_empty))")
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "OrderPressure.pr"
+        path.write_text("\n".join(lines) + "\n")
+        fs = {f["name"]: f for f in json.loads(dump("lowered", path, False))["core"]["fns"]}
+        wrapper, = calls(fs["late"]["body"])
+        lookup, = calls(fs[wrapper]["body"])
+        if len(fs[wrapper]["params"]) != 3 or len(fs[lookup]["params"]) != 2 or lookup not in calls(fs[lookup]["body"]):
+            raise RuntimeError("late map lookup retained its comparison callback")
+
+
 def recursive_allowance():
     # Fill the ordinary budget with nonrecursive calls before the two walks.
     # The last pad must fall back so the test actually reaches the reserve.
@@ -221,20 +245,56 @@ def ordering_engagement():
         fs = {f["name"]: f["body"] for f in data["core"]["fns"]}
         lookup, = calls(fs["numbers"])
         insert, = calls(fs["insert"])
-        if (lookup == "Data.Map.map_lookup" or list(calls(fs["texts"])) != [lookup]
-                or lookup not in calls(fs[lookup]) or insert == "Data.Map.map_insert"
-                or insert not in calls(fs[insert])):
-            raise RuntimeError("missing payload-polymorphic recursive map workers")
-        if ("Call" in fs["numbers"]) == general or "Return" not in fs["insert"]:
-            raise RuntimeError("lookup or non-tail insert lost its calling convention")
-        if "Data.Map.map_lookup" not in calls(fs["integers"]):
-            raise RuntimeError("unproved inline integer comparator")
+        # The historical library inserts recursively. The current wrapper
+        # starts a tail-recursive descent with an empty path.
+        path = "Data.Map.rebuild_insert" in fs
+
+        def recursive_worker(name):
+            if path and name not in calls(fs[name]):
+                name, = calls(fs[name])
+            if name not in calls(fs[name]) or name.startswith("Data.Map."):
+                raise RuntimeError("missing specialized recursive map worker")
+            return name
+
+        worker = recursive_worker(insert)
+        if list(calls(fs["texts"])) != [lookup] or recursive_worker(lookup) != lookup:
+            raise RuntimeError("missing payload-polymorphic lookup worker")
+        if ("Call" in fs["numbers"]) == general:
+            raise RuntimeError("lookup lost its calling convention")
+        if path:
+            if ("Call" in fs["insert"]) == general or "Data.Map.rebuild_insert" not in calls(fs[worker]):
+                raise RuntimeError("insert lost its tail-recursive path worker")
+        elif "Return" not in fs["insert"]:
+            raise RuntimeError("non-tail insert lost its calling convention")
+        integer, = calls(fs["integers"])
+        if integer in (lookup, "Data.Map.map_lookup") or integer not in calls(fs[integer]):
+            raise RuntimeError("inlined integer comparison stayed indirect")
         # A user-defined ordering can specialize only with its own comparator.
         # Its lookup and insert must never reuse the canonical String workers.
         reverse = set(calls(fs["descending"])) - {"Data.Map.map_empty"}
-        if (len(reverse) != 2 or reverse.intersection((lookup, insert))
-                or any("$instance.backwards.cmp" not in calls(fs[w]) for w in reverse)):
+        workers = {recursive_worker(w) for w in reverse}
+        if (len(reverse) != 2 or len(workers) != 2 or workers.intersection((lookup, worker))
+                or any("$instance.backwards.cmp" not in calls(fs[w]) for w in workers)):
             raise RuntimeError("custom ordering lost its named comparison")
+
+
+def key_order_engagement():
+    case = TESTS / "lowering/cases/MapKeys.pr"
+    for general in (False, True):
+        data = json.loads(dump("lowered", case, general))
+        fs = {f["name"]: f for f in data["core"]["fns"]}
+        workers = set()
+        for entry in ("ints", "descending", "pairs", "nested"):
+            worker, = calls(fs[entry]["body"])
+            if (worker in workers or len(fs[worker]["params"]) != 2
+                    or worker not in calls(fs[worker]["body"])):
+                raise RuntimeError(f"{entry} lost its distinct dictionary-free lookup")
+            workers.add(worker)
+            if not general and entry in ("ints", "pairs"):
+                comparison, = set(calls(fs[worker]["body"])) - {worker}
+                body = fs[comparison]["body"]
+                if contains(body, "App") or contains(body, "Thunk"):
+                    raise RuntimeError(f"{entry} still dispatches a comparison indirectly")
 
 
 def forwarded_order_engagement():
@@ -262,8 +322,11 @@ def forwarded_order_engagement():
         pairs = sole_call("from_pairs")
         nested = set(calls(fs[pairs]["body"])) - {"Data.List.foldl"}
         insert, = nested
+        path = "Data.Map.rebuild_insert" in fs
+        worker = sole_call(insert) if path else insert
         if (len(fs[pairs]["params"]) != 1 or len(fs[insert]["params"]) != 3
-                or insert not in calls(fs[insert]["body"])):
+                or len(fs[worker]["params"]) != (4 if path else 3)
+                or worker not in calls(fs[worker]["body"])):
             raise RuntimeError("captured comparison stayed indirect")
 
 
@@ -391,12 +454,14 @@ def engagement():
             raise RuntimeError("expected direct multishot sites only on the fast route")
     late_engagement()
     ordering_engagement()
+    key_order_engagement()
     forwarded_order_engagement()
     lookup_engagement()
     callback_engagement()
     callback_slots()
     list_engagement()
     recursive_allowance()
+    order_allowance()
     polymorphic_walks()
     fusion_engagement()
     constructor_engagement()

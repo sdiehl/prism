@@ -17,7 +17,6 @@
 {"file": "tests/cases/effect_rows.pr"}
 {"file": "tests/cases/effects.pr"}
 {"file": "tests/cases/eq_default.pr"}
-{"file": "tests/cases/errors_unhandled.pr"}
 {"file": "tests/cases/factorial.pr"}
 {"file": "tests/cases/fail_unhandled.pr"}
 {"file": "tests/cases/fbip.pr"}
@@ -85,7 +84,6 @@
 {"file": "tests/fixtures/language/finally/replayed.pr"}
 {"file": "tests/fixtures/language/finally/resumed_across.pr"}
 {"file": "tests/fixtures/language/finally/return_aborts.pr"}
-{"file": "tests/fixtures/language/finally/unhandled.pr"}
 {"file": "tests/fixtures/language/finally/well_typed.pr"}
 {"file": "tests/fixtures/language/soundness/abort_exit.pr"}
 {"file": "tests/fixtures/language/soundness/adjacent_partials.pr", "library": true}

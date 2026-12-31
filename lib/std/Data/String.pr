@@ -35,7 +35,7 @@ pub fn str_join(sep, xs) =
     x :: rest => concat_all(x :: map(\(part) -> concat(sep, part), rest))
 
 -- | `s` repeated `n` times (the empty string when `n <= 0`).
--- Time complexity: O(n^2 * |s|), because each immutable suffix is copied again.
+-- Time complexity: O(n * |s|) using repeated doubling.
 --
 -- ```prism
 -- str_repeat("ab", 3)
@@ -47,10 +47,16 @@ pub fn str_repeat(s, n) =
   if n <= 0 then
     ""
   else
-    concat(s, str_repeat(s, n - 1))
+    let radix = 2
+    let half = str_repeat(s, n / radix)
+    let twice = concat(half, half)
+    if mod(n, radix) == 0 then
+      twice
+    else
+      concat(twice, s)
 
 -- | Right-align `s` to width `w` by prepending spaces (unchanged if already wider).
--- Time complexity: O(|s| + p^2), where `p` is the padding width.
+-- Time complexity: O(|s| + p), where `p` is the padding width.
 --
 -- ```prism
 -- pad_left("42", 5)
@@ -66,7 +72,7 @@ pub fn pad_left(s, w) =
     concat(str_repeat(" ", pad), s)
 
 -- | Left-align `s` to width `w` by appending spaces (unchanged if already wider).
--- Time complexity: O(|s| + p^2), where `p` is the padding width.
+-- Time complexity: O(|s| + p), where `p` is the padding width.
 --
 -- ```prism
 -- pad_right("42", 5)

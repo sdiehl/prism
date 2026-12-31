@@ -1,0 +1,89 @@
+-- | Shared constructor queries and syntax builders for deriving.
+import Syntax.Ast (..)
+import Data.List (map, range)
+import Data.Foldable (any, length)
+import Desugar.Place (minted, minted_pat, minted_var, minted_call, minted_param)
+
+-- | A method with one unannotated parameter.
+pub fn derived_decl(name : String, param : String, body : Sp(Expr)) : Decl =
+  helper_decl(name, [minted_param(param)], None, body)
+
+-- | A generated declaration with an optional result annotation.
+pub fn helper_decl(
+  name : String,
+  params : List(Param),
+  ret : Option(Ty),
+  body : Sp(Expr)
+) : Decl =
+  Decl {
+    name = name,
+    params = params,
+    ret = ret,
+    eff = None,
+    constraints = [],
+    body = body,
+    wheres = [],
+    reqs = [],
+    enss = [],
+    measure = None,
+    is_test = false,
+    totality = None,
+    fip_word = None,
+    is_replayable = false,
+    is_no_alloc = false,
+    is_bounded_stack = false,
+    is_linear = false,
+    span = body.span
+  }
+
+-- | Zero-based field or constructor positions.
+pub fn derive_indices(n : Int) : List(Int) = range(0, n)
+
+-- | Number of fields in either constructor form.
+pub fn ctor_arity(c : Ctor) : Int =
+  match c.shape of
+    CPositional(args) => length(args)
+    CRecord(fields) => length(fields)
+
+-- | Constructor argument types in declaration order.
+pub fn ctor_field_types(c : Ctor) : List(Ty) =
+  match c.shape of
+    CPositional(args) => args
+    CRecord(fields) => map(\(f : CField) -> f.ty, fields)
+
+-- | An unguarded generated case.
+pub fn minted_arm(pat : Pat, body : Sp(Expr)) : Arm =
+  Arm { pat = minted_pat(pat), guard = None, body = body }
+
+-- | One pattern variable per field.
+pub fn minted_binders(prefix : String, n : Int) : List(Sp(Pat)) =
+  map(\(i) -> minted_pat(PVar("{prefix}{i}")), derive_indices(n))
+
+-- | A constructor applied to the values bound under one prefix.
+pub fn minted_ctor(c : Ctor, args : List(Sp(Expr))) : Sp(Expr) =
+  match args of
+    [] => minted_var(c.name)
+    _ => minted_call(c.name, args)
+
+-- | An unsuffixed integer literal.
+pub fn minted_int(n : Int) : Sp(Expr) = minted(EInt(show(n), SufNone))
+
+-- | Does the type mention this constructor at any depth?
+pub fn type_named(name : String, t : Ty) : Bool =
+  match t of
+    TyCon(n, args) => n == name || any(\(a) -> type_named(name, a), args)
+    TyApp(n, args) => n == name || any(\(a) -> type_named(name, a), args)
+    TyTuple(args) => any(\(a) -> type_named(name, a), args)
+    TyFun(args, _, ret) => any(\(a) -> type_named(name, a), Cons(ret, args))
+    TyForall(_, body) => type_named(name, body)
+    TyUsage(body, _) => type_named(name, body)
+    _ => false
+
+-- | An optionally annotated parameter.
+pub fn derived_param(name : String, ty : Option(Ty)) : Param =
+  let param = minted_param(name)
+  { param | ty = ty }
+
+-- | Wrap a generated declaration as a module item.
+pub fn helper_item(kind : String, d : Decl) : Item =
+  IDecl { decl = d, declkind = kind, vis = None, dep = None }

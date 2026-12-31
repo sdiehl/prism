@@ -9,6 +9,7 @@ import Data.Map (
 import Data.Index (group_by)
 import Test (expect_equal)
 import Data.List (..)
+import Data.Foldable (elem)
 import Syntax.Ast (..)
 import Solve (..)
 import Json (Json)
@@ -166,13 +167,27 @@ pub fn env_put(
 ) : List(EnvEntry) @ bounded_stack =
   Cons(BValue(name, scheme, Global(name), []), env)
 
+-- | The facts that tie a binding's own value to the scope of the binding.
+pub let scope_facts : List(String) = ["noescape", "local"]
+
+-- | The type of a value read inside its scope. The scope check owns the facts
+-- | that tie the value to it, and they restrict no operation on the value.
+pub fn scoped_type(ty : VTy) : VTy =
+  match ty of
+    VUsage(body, facts) =>
+      match filter(\(fact) -> not(elem(fact, scope_facts)), facts) of
+        [] => scoped_type(body)
+        kept => VUsage(body, kept)
+    _ => ty
+
 -- | Introduce a locally bound value.
 pub fn local_put(
   name : String,
   scheme : Scheme,
   env : List(EnvEntry)
 ) : List(EnvEntry) ! {Fresh} =
-  Cons(BValue(name, scheme, Bound(gensym(name)), []), env)
+  let read = { scheme | body = scoped_type(scheme.body) }
+  Cons(BValue(name, read, Bound(gensym(name)), []), env)
 
 -- | Declarations stay ordered. Each dictionary search sees only the
 -- instances, canonical choices and superclass edges for its class.
@@ -334,17 +349,27 @@ pub type Inputs = Inputs {
   declared: List(Label)
 }
 
--- | Type names that can make another layout reachable.
-pub fn layout_names(t : VTy) : List(String) =
+-- Build onto the suffix so a name is consed once even in nested types.
+fn layouts(ts : List(VTy), rest : List(String)) : List(String) =
+  match ts of
+    [] => rest
+    t :: more => layout(t, layouts(more, rest))
+
+fn label_layouts(labels : List(Label), rest : List(String)) : List(String) =
+  match labels of
+    [] => rest
+    l :: more => layouts(l.args, label_layouts(more, rest))
+
+fn layout(t : VTy, rest : List(String)) : List(String) =
   match t of
-    VTuple(xs) => concat_map(layout_names, xs)
-    VCon(n, args) => Cons(n, concat_map(layout_names, args))
+    VTuple(xs) => layouts(xs, rest)
+    VCon(n, args) => Cons(n, layouts(args, rest))
     VThunk(CFun(args, CRet(ret, row))) =>
-      concat_map(
-          layout_names,
-          Cons(ret, append(args, concat_map(\(l) -> l.args, row.labels))),
-        )
-    _ => []
+      layout(ret, layouts(args, label_layouts(row.labels, rest)))
+    _ => rest
+
+-- | Type names that can make another layout reachable.
+pub fn layout_names(t : VTy) : List(String) = layout(t, [])
 
 -- Within a parent, keep the last alias per symbol, then the last
 -- symbol per spelling. Both passes iterate in ascending key order.
@@ -355,8 +380,10 @@ fn distinct_family(cs : List(CtorInfo)) =
       let symbols = map_values(map_from_list(map(\(c) -> (c.symbol, c), cs)))
       map_values(map_from_list(map(\(c) -> (c.name, c), symbols)))
 
-fn dependencies_of(cs : List(CtorInfo)) =
-  concat_map(\(c) -> layout_names(c.scheme.body), cs)
+fn dependencies_of(cs : List(CtorInfo)) : List(String) =
+  match cs of
+    [] => []
+    c :: more => layout(c.scheme.body, dependencies_of(more))
 
 -- | Preserve visibility order including aliases and refused constructors.
 pub type Constructors = Constructors {

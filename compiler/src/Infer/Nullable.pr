@@ -1,0 +1,63 @@
+-- | A present OrNull carries its element directly. Its representation
+-- must be known to exclude the zero word after solving the declaration.
+import Core.Unboxed (unboxed_product)
+import Data.Foldable (any, find)
+import Data.List (concat_map)
+import Infer.Environment (CtorInfo)
+import Reports.Problem (located)
+import Syntax.Ast (Item, IData, Ctor)
+import Solve (..)
+
+fn admissible(t : VTy) =
+  match t of
+    VInt | VString | VBool | VTuple(_) => true
+    VCon(name, _) =>
+      name /= "OrNull" && name /= "Char" && not(unboxed_product(name))
+    _ => false
+
+fn inspect_c(c : CTy, solved : Bool) : Bool =
+  match c of
+    CRet(t, row) => inspect_type(t, solved) || inspect_type(VRow(row), solved)
+    CFun(ts, rest) =>
+      any(\(t) -> inspect_type(t, solved), ts) || inspect_c(rest, solved)
+
+-- Before solving, every nullable needs a check. Afterwards only a bad
+-- representation does. Follow the same type edges in both passes.
+fn inspect_type(t : VTy, solved : Bool) : Bool =
+  match t of
+    VCon(name, [element]) if name == "OrNull" =>
+      not(solved) || not(admissible(element)) || inspect_type(element, solved)
+    VCon(_, ts) | VTuple(ts) => any(\(x) -> inspect_type(x, solved), ts)
+    VApp(head, ts) =>
+      inspect_type(head, solved) || any(\(x) -> inspect_type(x, solved), ts)
+    VUsage(body, _) | VForall(_, body) | VRowForall(_, body) =>
+      inspect_type(body, solved)
+    VThunk(c) => inspect_c(c, solved)
+    VRow(r) =>
+      any(
+          \(l : Label) -> any(\(x) -> inspect_type(x, solved), l.args),
+          r.labels,
+        )
+    _ => false
+
+-- | Retain obligations when check omits expression evidence.
+pub fn mentions_nullable(t) = inspect_type(t, false)
+
+let message = "OrNull requires a known non-null element type"
+
+-- | Unused fields never produce expression evidence. Check their resolved
+-- schemes once, retaining the source constructor for the diagnostic.
+pub fn field_problems(items, ctors : List(CtorInfo)) =
+  let bad = \(c : CtorInfo) -> match c.scheme.body of { VThunk(CFun(fields, _)) => any(\(t) -> inspect_type(t, true), fields), _ => false }
+  match find(bad, ctors) of
+    None => []
+    Some(c) =>
+      let matches = \(item : Item) -> match item of { IData { ctors = cs, .. } => cs, _ => [] }
+      match (find(\(v : Ctor) -> v.name == c.name, concat_map(matches, items))) of
+        Some(v) => [located("E1019", message, "", v.span)]
+        None => []
+
+-- | Reject both explicit and inferred collisions before Core construction.
+pub fn check_nullable(at, ty) =
+  if mentions_nullable(ty) && inspect_type(zonk_v(ty), true) then
+    fail_at("E1019", at, message)

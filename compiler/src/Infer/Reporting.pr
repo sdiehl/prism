@@ -26,7 +26,7 @@ import Frontend.Parser (parse_written)
 import Infer.Written (written_problem, derive_problem)
 import Infer.Instance (Inferred)
 import Infer.Declaration (SourceDecl)
-import Infer.Module (resolve_method)
+import Infer.Module.Methods (resolve_method)
 import Infer.ProjectTypes (FilePlan, Run, accepted, inputs_of)
 import Infer.Emission (audit_errors, body_error)
 

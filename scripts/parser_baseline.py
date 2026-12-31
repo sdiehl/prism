@@ -143,7 +143,7 @@ LEDGER_B_PRISM_EXCLUDE = (
     ("lib/std/Syntax/{Token,Ast,Source,Diagnostic}.pr",
      "surface/token/diagnostic vocabulary, symmetric with Rust exclusions"),
     ("lib/std/Syntax/{Lex,Layout}.pr", "owned by the lexer/layout row"),
-    ("lib/std/Syntax/Codec.pr", "owned by the codec row"),
+    ("lib/std/Syntax/Codec{.pr,/*.pr}", "owned by the codec row"),
     ("lib/std/Syntax/{Walk,Query,Analysis,Edit,Rename,Flow,Report,"
      "Identity,Resolved}.pr", "parser consumers, not parser source"),
 )

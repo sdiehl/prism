@@ -46,6 +46,6 @@ fn main() =
       n,
       \(i, j) -> to_float(if i == j then n * 7 else (i * n + j) * 13 % 7),
     )
-  let r = lu(a, n)
+  let r = try lu(a, n) catch { Singular(_j) => fail() }
   let u = r.u
   println(u[n - 1][n - 1])

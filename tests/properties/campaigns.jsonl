@@ -1,3 +1,6 @@
+{"mode":"shapes","quick":4,"full":24,"seed":1}
+{"mode":"handlers","quick":2,"full":12,"seed":1}
+{"mode":"ownership","quick":2,"full":12,"seed":1}
 {"mode":"generate","quick":3,"full":24,"seed":1}
 {"mode":"mutate","file":"tests/regressions/ShadowCse.pr","budget":8}
 {"mode":"mutate","file":"tests/fixtures/tier_cross/masked_resume.pr","budget":8}

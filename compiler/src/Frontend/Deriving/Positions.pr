@@ -1,0 +1,74 @@
+-- | Disjoint source positions for generated declarations and their uses.
+import Syntax.Source (Span)
+import Desugar.Place (settled)
+import Syntax.Ast (Sp, Expr)
+
+-- Generated nodes sit past the end of any source file, one position each,
+-- because a use is identified by where it stands.
+let derived_origin : Int = 1073741824
+
+let derived_item_stride : Int = 134217728
+
+let derived_block_stride : Int = 16384
+
+-- | A derivation builds its bodies unplaced and numbers them in one pass, each
+-- from its own block of a declaration's positions. The lenses of a record
+-- start at the first.
+pub let derived_lenses : Int = 0
+
+-- | The getter, the setter and the pairing of one field, a block each.
+pub let lens_blocks : Int = 3
+
+-- | Setter offset within a field.
+pub let lens_setter : Int = 1
+
+-- | Lens value offset within a field.
+pub let lens_pairing : Int = 2
+
+-- | Serialization method block.
+pub let derived_encode : Int = 1000
+
+-- | Deserialization method block.
+pub let derived_decode : Int = 1500
+
+-- | JSON encoder block.
+pub let derived_to_json : Int = 2000
+
+-- | JSON decoder block.
+pub let derived_from_json : Int = 2500
+
+-- | Generator block.
+pub let derived_arbitrary : Int = 3000
+
+-- | Shape digest witness block.
+pub let derived_stable : Int = 3300
+
+-- | The instance, the helper that takes a replacement, and a block for each
+-- helper of each type the traversal looks inside.
+pub let derived_plate : Int = 3400
+
+-- | Root reconstruction block.
+pub let derived_plate_rebuild : Int = 3401
+
+-- | Replacement helper block.
+pub let derived_plate_take : Int = 3402
+
+-- | First child collection helper block.
+pub let derived_plate_kids : Int = 3500
+
+-- | Maximum number of carrier shapes.
+pub let plate_shape_limit : Int = 512
+
+-- | Reserve disjoint blocks for every carrier plus the derived root.
+pub let derived_plate_fill : Int = derived_plate_kids + plate_shape_limit + 1
+
+-- | Keep implicit printers in their own block of synthetic positions.
+pub fn display_span(index : Int) : Span =
+  let pos = derived_origin + derived_item_stride - 1 - index
+  Span { lo = pos, hi = pos + 1 }
+
+-- | Number a generated body from the start of one block of a declaration.
+pub fn derived_placed(item : Int, block : Int, body : Sp(Expr)) : Sp(Expr) =
+  let first =
+    derived_origin + item * derived_item_stride + block * derived_block_stride
+  fst(settled(body, first))

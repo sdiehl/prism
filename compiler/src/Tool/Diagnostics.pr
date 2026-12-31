@@ -599,7 +599,7 @@ fn middle_page(number : Int) : Option(String) =
         )
     6052 =>
       Some(
-          "E6052: reserved usage fact\n\nUsage facts are written `@ fact` on a type. The name here parses as a reserved fact that has no checker behind it yet. Accepting it would let a program claim a contract nothing enforces, so the reserved names are rejected rather than ignored.\n\nExample:\n\n    fn apply(f : ((Int) -> Int) @ unique, x : Int) : Int = f(x)\n    \n    fn main() = println(apply(\\(y) -> y + 1, 1))\n\nFix: Drop the annotation, or use one of the checked facts: `noalloc`, `once`, `portable`, or `noescape`.\n",
+          "E6052: reserved usage fact\n\nUsage facts are written `@ fact` on a type. The name here parses as a reserved fact that has no checker behind it yet. Accepting it would let a program claim a contract nothing enforces, so the reserved names are rejected rather than ignored. `local` is checked on a parameter or the value of a `let`, and is rejected anywhere else for the same reason.\n\nExample:\n\n    fn apply(f : ((Int) -> Int) @ unique, x : Int) : Int = f(x)\n    \n    fn main() = println(apply(\\(y) -> y + 1, 1))\n\nFix: Drop the annotation, or use one of the checked facts: `noalloc`, `once`, `portable`, `noescape`, or `local`.\n",
         )
     6053 =>
       Some(
@@ -635,7 +635,7 @@ fn middle_page(number : Int) : Option(String) =
         )
     6061 =>
       Some(
-          "E6061: scoped callback can lose its token\n\nA local alias can be consumed inside a callback. Returning the alias, storing it in a result, passing it to a child fiber or saving a resumption can extend its lifetime beyond cleanup. A call to an unknown helper also fails when the compiler cannot prove it consumes the token.\n\nExample:\n\n    fn with_tok(f : (Int @ noescape) -> Int) : Int = f(1)\n    \n    fn main() = println(with_tok(\\(t) -> t))\n\nFix: Return ordinary data. Resume inside the callback, give a child its own resource or use a helper whose body shows how it consumes the token.\n",
+          "E6061: scoped value can outlive its scope\n\nA value is scoped when a callback receives it at an `@ noescape` domain, or when a parameter or `let` binds it at `@ noescape` or `@ local`. A local alias can be consumed inside a callback. Returning the alias, storing it in a result, passing it to a child fiber or saving a resumption can extend its lifetime beyond cleanup. A call to an unknown helper also fails when the compiler cannot prove it consumes the token.\n\nExample:\n\n    fn with_tok(f : (Int @ noescape) -> Int) : Int = f(1)\n    \n    fn main() = println(with_tok(\\(t) -> t))\n\nFix: Return ordinary data. Resume inside the callback, give a child its own resource or use a helper whose body shows how it consumes the token.\n",
         )
     6062 =>
       Some(

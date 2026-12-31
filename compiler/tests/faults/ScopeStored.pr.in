@@ -1,0 +1,11 @@
+type Token = Token(Int)
+
+fn last(tokens : List(Token) @ local) : Token =
+  var kept := Token(0)
+  for token in tokens do
+    kept := token
+  kept
+
+fn main() =
+  match last([Token(1)]) of
+    Token(n) => println(n)

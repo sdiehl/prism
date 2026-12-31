@@ -11,4 +11,6 @@ def main (args : List String) : IO Unit := do
       let (u, v) := adjusted a b
       let next := update a b
       let result := recover a b
-      IO.println s!"{x} {y} {s} {t} {u} {v} {next} {result}"
+      let (seen, restored) := scoped_write a b
+      let (atRead, events) := resume_trace a b
+      IO.println s!"{x} {y} {s} {t} {u} {v} {next} {result} {seen} {restored} {atRead} {events}"

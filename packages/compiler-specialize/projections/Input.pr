@@ -1,0 +1,25 @@
+import Tree (..)
+
+pub let limit = 512
+
+fn bytes(s, i, xs) =
+  if i < 0 then
+    xs
+  else
+    bytes(s, i - 1, P(N(byte_at(s, i)), xs))
+
+pub fn read_input(s) =
+  if byte_len(s) > 96 then
+    panic("input too long")
+  else
+    bytes(s, byte_len(s) - 1, N(0))
+
+pub fn sample() = P(P(N(1), N(2)), P(N(3), N(4)))
+
+pub fn feed(f, ss) =
+  match ss of
+    [] => ()
+    s :: more =>
+      let result = (f(read_input(s), limit) : V)
+      println(show(result))
+      feed(f, more)

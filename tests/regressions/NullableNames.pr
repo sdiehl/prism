@@ -1,0 +1,8 @@
+type TreeR = Null | This(Unit)
+
+fn scoreR(item : TreeR) : Int =
+  match item of
+    Null => 0
+    This(_) => 1
+
+fn main() = println(scoreR(This(())))

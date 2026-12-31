@@ -1,0 +1,11 @@
+{
+  "rounds": 3,
+  "min_percent": 1,
+  "max_candidates": 3,
+  "seed": 1,
+  "training": [5, 8],
+  "held": [12, 15],
+  "full_edit": ["leaf", "driver", "frontend"],
+  "check": "output, diagnostics, normalized core and executable tests",
+  "promotion": "review only, no automatic promotion; speed on the nested suite never establishes a general compiler win"
+}

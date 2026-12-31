@@ -1,3 +1,4 @@
+import Semantic.Oracle as Shapes
 import Compare (
   Tools, Mode, CheckOnly, LLVM, Execute, Effects, Backends, GroupRef, GroupHost,
   compare_source
@@ -7,7 +8,6 @@ import Test.Corpus (insert_case, load_cases)
 import Test.Regression (
   Fixture, pack_case, unpack_case, regression, Fixed, Blocked
 )
-import Test.Differential (Inconclusive)
 import Path (path)
 import Filesystem (run_filesystem)
 
@@ -43,8 +43,11 @@ fn relation(m) =
 
 -- | Only persist a case after a successful reproduction.
 pub fn record_failure(dir, t : Tools, reason, source) =
-  let f =
-    Fixture { relation = relation(t.mode), reason = reason, source = source }
+  save_failure(dir, relation(t.mode), reason, source)
+
+-- | Store source together with the comparison needed to replay it.
+pub fn save_failure(dir, name, reason, source) =
+  let f = Fixture { relation = name, reason = reason, source = source }
   match path(dir) of
     Err(_) => Err("invalid corpus path")
     Ok(p) => run_filesystem(\() -> insert_case(p, pack_case(f)))
@@ -55,7 +58,7 @@ fn retry(t : Tools, name, src) =
     None =>
       match Config.restore(name) of
         Ok(rs) => compare_source({ t | mode = Backends(rs) }, src)
-        Err(e) => Inconclusive(e)
+        Err(_) => Shapes.retry(t, name, src)
 
 fn visit(t : Tools, cases : List((String, String)), code : Int) =
   match cases of

@@ -1,0 +1,216 @@
+import Core (..)
+import Data.Map (map_insert, map_lookup)
+import Elaborate.Traverse (Traversal)
+import Data.Name (bound_name, name_id)
+import Data.List (..)
+import Data.Foldable (any, elem)
+import Data.String (contains, ends_with, str_slice)
+import Infer.Environment (EnvEntry, BValue, Global, Goal, scope_items)
+import Elaborate.Dictionary (
+  DictMethod, Custom, Need, Rule, EvidenceScope, obligations
+)
+import Infer.HIR (Term, CheckedBody, HirDecl, checked_body)
+import Elaborate.Types (
+  checked_term, variables, effect_row, core_type, value_rows
+)
+import Infer.Instance (Inferred, parents)
+import Common.Refusal (Refusal, invariant)
+import Reports.Problem (Site)
+import Solve (..)
+import Syntax.Ast (..)
+
+-- | Core signature and evidence requirements of a checked declaration.
+pub type Header = Header {
+  constant: Bool,
+  predicates: List(Goal),
+  scope: List(EnvEntry),
+  row: List(CoreEffect),
+  rows: List(Int),
+  needs: List(Need),
+  groups: List(List(Need)),
+  key: String,
+  name: String,
+  params: List(CoreType),
+  result: CoreType,
+  decl: Decl,
+  variables: List(Int),
+  body: Term
+}
+
+-- | Bindings, layouts and evidence available while lowering a term.
+pub type Context = Context {
+  slots: Map(String, CoreSignature),
+  site: Site,
+  owner: Option(String),
+  origin: Option((String, Int, Int)),
+  methods: Map(String, DictMethod),
+  scope: List(EnvEntry),
+  visitors: List(Traversal),
+  ops: List(Operation),
+  evidence: EvidenceScope,
+  functions: Map(String, Header),
+  runtime: Map(String, (String, Convention, Bool)),
+  data: List(DataDef),
+  locals: List((String, Local))
+}
+
+-- The entry point is never instantiated, so a type variable its body
+-- leaves free is settled as Unit.
+fn settled_entry(info : Inferred) : Inferred =
+  let free = info.scheme.tyvars
+  let sub =
+    foldl(\(s, b) -> subst_ty(s, bound_name(b), VUnit), subst_empty, free)
+  let scheme =
+    { info.scheme | tyvars = [], body = apply_v(sub, info.scheme.body) }
+  if is_nil(free) || not(is_nil(info.qualified)) then
+    info
+  else
+    { info
+    | scheme = scheme
+    , nodes = map(\(p) -> (fst(p), apply_v(sub, snd(p))), info.nodes)
+    }
+
+-- | Translate a checked declaration and collect its dictionary requirements.
+pub fn header(rules : List(Rule), found : CheckedBody) : Header ! {Refusal} =
+  let body =
+    if found.name == "main" then
+      checked_body(found.source, settled_entry(found.info))
+    else
+      found
+  let input = body.source
+  let d = input.decl
+  let name = body.name
+  let info = body.info
+  let scheme = info.scheme
+  let row = body.row
+  let params = map(core_type, body.args)
+  let answer = core_type(body.result)
+  let used = value_rows(Cons(answer, params))
+  let rows = filter(
+      \(id) -> elem(id, used),
+      map(\(b) -> name_id(bound_name(b)), scheme.rowvars),
+    )
+  let groups =
+    match info.qualified of
+      [] => []
+      goals =>
+        let items = scope_items(input.scope)
+        map(\(g) -> evidence_needs(rules, items, g), goals)
+  Header {
+    constant = input.constant,
+    scope = input.scope,
+    row = filter(
+        \(l) -> match l of { OpenTail(id) => elem(id, rows), _ => true },
+        effect_row(row),
+      ),
+    rows = rows,
+    predicates = info.qualified,
+    needs = match groups of {
+      [] => [],
+      [single] => single,
+      _ => unique_needs(flatten(groups))
+    },
+    groups = groups,
+    key = d.name,
+    name = name,
+    params = params,
+    result = answer,
+    variables = variables(scheme),
+    body = checked_term(body, rows),
+    decl = d
+  }
+
+-- A class constraint entails the constraints of its superclasses.
+fn entailed(rules : List(Rule), items : List(Item), g : Goal) : List(Goal) =
+  Cons(
+      g,
+      concat_map(
+          \(p) -> entailed(rules, items, { g | cls = p }),
+          superclasses(rules, items, g.cls),
+        ),
+    )
+
+fn imported_parents(rules : List(Rule), key : String, i : Item) : List(String) =
+  match i of
+    IClass { name = n, supers = ps, .. } if ends_with(".{n}", key) =>
+      let prefix = str_slice(key, 0, str_len(key) - str_len(n))
+      map(\(p) -> qualified_class(rules, prefix, p), ps)
+    _ => []
+
+-- A class of another module is known by its qualified name, and the
+-- module's own items spell it and its superclasses bare.
+fn superclasses(
+  rules : List(Rule),
+  items : List(Item),
+  key : String
+) : List(String) =
+  match parents(items, key) of
+    [] if contains(".", key) =>
+      concat_map(\(i) -> imported_parents(rules, key, i), items)
+    found => found
+
+fn qualified_class(rules : List(Rule), prefix : String, p : String) : String =
+  if any(\(r : Rule) -> class_of(r.method) == "{prefix}{p}", rules) then
+    "{prefix}{p}"
+  else
+    p
+
+fn evidence_needs(
+  rules : List(Rule),
+  items : List(Item),
+  goal : Goal
+) : List(Need) ! {Refusal} =
+  unique_needs(
+      concat_map(\(e) -> obligations(rules, e), entailed(rules, items, goal)),
+    )
+
+fn unique_needs(needs : List(Need)) =
+  foldr(
+      \(n, rest) -> Cons(n, filter(\(other) -> not(n == other), rest)),
+      [],
+      needs,
+    )
+
+fn imported_key(scope : List(EnvEntry), key : String) : Option(String) =
+  match scope of
+    [] => None
+    BValue(n, _, Global(symbol), _) :: _ if n == key => Some(symbol)
+    _ :: rest => imported_key(rest, key)
+
+-- | Look up the checked signature of a function.
+pub fn lookup_header(ctx : Context, key : String) : Option(Header) =
+  match map_lookup(key, ctx.functions) of
+    Some(h) => Some(h)
+    None =>
+      match imported_key(ctx.scope, key) of
+        Some(name) => map_lookup(name, ctx.functions)
+        None => None
+
+-- | Earlier entries shadow imported helpers with the same spelling.
+pub fn index_headers(fs : List(Header), fallback : Map(String, Header)) =
+  foldr(\(h, acc) -> map_insert(h.key, h, acc), fallback, fs)
+
+-- | Find a binding in the current local environment.
+pub fn local_in(
+  xs : List((String, Local)),
+  key : String
+) : Option(Local) @ bounded_stack =
+  match xs of
+    [] => None
+    (n, x) :: rest =>
+      if n == key then
+        Some(x)
+      else
+        local_in(rest, key)
+
+-- | Require a checked body and report failure at its declaration site.
+pub fn known(d : HirDecl) : CheckedBody ! {Refusal} =
+  match d.checked of
+    Ok(body) => body
+    Err(msg) => invariant(d.site, msg)
+
+-- | The declaring class of a custom dictionary method.
+pub fn class_of(m : DictMethod) : String =
+  match m of
+    Custom(cls, _, _, _, _) => cls
+    _ => ""

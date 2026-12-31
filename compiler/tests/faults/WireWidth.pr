@@ -1,0 +1,11 @@
+import Wire (Serialize, wire_is_empty)
+import Data.String (str_repeat)
+
+fn round_trip(x : a) : Bool given Serialize(a), Eq(a) =
+  let (y, rest) = decode(encode(x))
+  x == y && wire_is_empty(rest)
+
+fn main() =
+  println(round_trip(2 ^ 70))
+  println(round_trip(-2 ^ 70))
+  println(round_trip(str_repeat("a", 2097152)))

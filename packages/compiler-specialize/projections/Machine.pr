@@ -1,0 +1,140 @@
+import Tree (..)
+import Binding (analyze)
+import Guest (at)
+
+-- A node is (opcode, (a, b)). Conditionals pack (yes, no) in b.
+-- 0 constant, 1 static input, 2 dynamic input, 3 lift a static value.
+-- 4..8 static pair/head/tail/equal/if. 11..15 are their dynamic twins.
+-- 9 unfold with new static and dynamic arguments, 10 recur at the root.
+-- 21 named call, 22 constructor test, 23 and 24 total projections.
+-- The only evaluator. S varies on unfold, reset invokes the original entry.
+fn ev(
+  world : List(V),
+  e : V,
+  root : V,
+  home : V,
+  s : V,
+  d : V,
+  depth : Int
+) : V =
+  if depth == 0 then
+    panic("specialization depth")
+  else
+    let k = tag(e)
+    let a = left(e)
+    let b = right(e)
+    let go = \(v) -> ev(world, v, root, home, s, d, depth - 1)
+    match k of
+      0 => a
+      1 => s
+      2 => d
+      3 => go(a)
+      4 | 11 => P(go(a), go(b))
+      5 | 12 => hd(go(a))
+      6 | 13 => tl(go(a))
+      7 | 14 => same(go(a), go(b))
+      8 | 15 =>
+        if number(go(a)) == 0 then
+          go(tl(b))
+        else
+          go(hd(b))
+      9 => ev(world, root, root, home, go(a), go(b), depth - 1)
+      10 => ev(world, root, root, home, home, go(a), depth - 1)
+      21 =>
+        ev(
+            world,
+            root,
+            root,
+            at(world, number(go(a))),
+            at(world, number(go(a))),
+            go(b),
+            depth - 1,
+          )
+      22 => is_pair(go(a))
+      23 => field(go(a))
+      24 => rest_of(go(a))
+      _ => panic("bad opcode")
+
+pub fn run(program, s, d) = ev([], program, program, s, s, d, 4096)
+
+-- Offline annotations are ordinary syntax. Unfold descends the fixed tree.
+-- Reset is a recursive call back to the entry with a new dynamic argument.
+let sarg = node(1, zero, zero)
+
+fn fst_s(a) = node(5, a, zero)
+
+fn snd_s(a) = node(6, a, zero)
+
+fn branch(c, a, b) = node(8, c, P(a, b))
+
+fn unfold(a) = node(9, a, dyn)
+
+fn reset_to(a) = node(10, a, zero)
+
+fn cons(a, b) = node(4, a, b)
+
+fn q(n) = lit(N(n))
+
+fn make(k, a, b) = cons(k, cons(a, b))
+
+fn arm(k, yes, no) = node(8, node(7, fst_s(sarg), lit(N(k))), P(yes, no))
+
+-- Build the partial evaluator as DATA, in the same language it transforms.
+-- Its static input is code. Its dynamic input is (static value, code for x).
+pub fn mixer() =
+  let a = fst_s(snd_s(sarg))
+  let b = snd_s(snd_s(sarg))
+  let u = unfold(a)
+  let v = unfold(b)
+  let yes = unfold(fst_s(b))
+  let no = unfold(snd_s(b))
+  let k = fst_s(sarg)
+  let binary = make(k, u, v)
+  let unary = make(k, u, q(0))
+  let conditional = make(k, u, cons(yes, no))
+  let residual = arm(
+      10,
+      unary,
+      arm(
+          12,
+          unary,
+          arm(
+              13,
+              unary,
+              arm(
+                  15,
+                  conditional,
+                  arm(22, unary, arm(23, unary, arm(24, unary, binary))),
+                ),
+            ),
+        ),
+    )
+  let calls = arm(9, reset_to(cons(u, v)), residual)
+  let choose = arm(8, branch(u, yes, no), calls)
+  let test = arm(7, node(7, u, v), choose)
+  let tail_case = arm(6, node(6, u, zero), test)
+  let head_case = arm(5, node(5, u, zero), tail_case)
+  let cons_case = arm(4, cons(u, v), head_case)
+  let quote_case = arm(3, make(q(0), u, q(0)), cons_case)
+  let dynamic_case = arm(2, node(6, dyn, zero), quote_case)
+  let static_case = arm(1, node(5, dyn, zero), dynamic_case)
+  arm(0, a, static_case)
+
+-- Dataflow chooses lifts and staging. Calls descend into subtrees.
+pub fn interpreter() =
+  let a = fst_s(snd_s(sarg))
+  let b = snd_s(snd_s(sarg))
+  let u = unfold(a)
+  let v = unfold(b)
+  let first = node(23, dyn, zero)
+  let second = node(24, dyn, zero)
+  let peek = branch(node(7, first, a), unfold(fst_s(b)), unfold(snd_s(b)))
+  let invoke = arm(6, node(21, a, v), peek)
+  let fields = arm(4, first, arm(5, second, invoke))
+  let split_case = arm(3, branch(node(22, dyn, zero), v, u), fields)
+  arm(0, dyn, arm(1, a, arm(2, cons(u, v), split_case)))
+
+pub fn prepare() =
+  let mix = analyze(mixer(), 20000)
+  let interp = analyze(interpreter(), 20000)
+  (mix, interp, run(mix, mix, P(interp, dyn)))

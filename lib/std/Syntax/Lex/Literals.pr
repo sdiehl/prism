@@ -1,0 +1,664 @@
+-- lint: allow-file(L0108)
+
+import Data.List (..)
+import Data.Maybe (..)
+import Data.Result (..)
+import Data.Char (is_alpha, is_digit)
+import Syntax.Source (..)
+import Syntax.Token (..)
+import Syntax.Lex.Error (
+  LexError, LxInvalid, LxUntermHole, LxUntermStr, LxNumberSep
+)
+import Syntax.Lex.Scan (
+  LxStep, LxTok, LxErr, lx_eof, lx_at, lx_b, lx_ws, lx_digit_us, lx_scan_digits,
+  lx_scan_exp, lx_cp_len, lx_skip_cp, lx_matches
+)
+
+-- An integer token, consuming an optional `i64` or `u64` suffix.
+fn lx_int_suffix(text : String, j : Int) : LxStep =
+  if lx_matches(text, j, "i64") || lx_matches(text, j, "u64") then
+    LxTok(TInt, j + 3)
+  else
+    LxTok(TInt, j)
+
+-- The byte offset of the first misplaced `_` in the numeric run text[lo, hi), or
+-- None when every separator sits between two digits. Mirrors the compiler's
+-- `bad_separator`: a `_` is admissible only flanked by an ASCII digit on each
+-- side, catching the leading, trailing, doubled, and adjacent-to-`.`/`e`/sign
+-- cases in one rule. The `i64`/`u64` suffix holds no `_`, so scanning the whole
+-- run rather than the digits-only slice reports the same first offset.
+fn lx_bad_sep(text : String, lo : Int, hi : Int) : Option(Int) =
+  lx_bad_sep_go(text, lo, lo, hi)
+
+-- Whether the `_` at `k` is flanked by an ASCII digit on each side within
+-- [lo, hi): the sole admissibility rule for a separator.
+fn lx_sep_flanked(text : String, k : Int, lo : Int, hi : Int) : Bool =
+  let left = k > lo && is_digit(byte_at(text, k - 1))
+  let right = k + 1 < hi && is_digit(byte_at(text, k + 1))
+  left && right
+
+fn lx_bad_sep_go(text : String, k : Int, lo : Int, hi : Int) : Option(Int) =
+  if k >= hi then
+    None
+  elif byte_at(text, k) == lx_b("_") then
+    if lx_sep_flanked(text, k, lo, hi) then
+      lx_bad_sep_go(text, k + 1, lo, hi)
+    else
+      Some(k)
+  else
+    lx_bad_sep_go(text, k + 1, lo, hi)
+
+-- Non-decimal runs are integers only. Keep the original span for
+-- diagnostics but give downstream parsers the usual decimal payload.
+fn lx_radix(text : String, i : Int) : Int @ bounded_stack =
+  if byte_at(text, i) /= lx_b("0") then
+    10
+  elif lx_at(text, i + 1) == lx_b("x") then
+    16
+  elif lx_at(text, i + 1) == lx_b("b") then
+    2
+  else
+    10
+
+fn lx_digit(c : Int, base : Int) : Int @ bounded_stack =
+  let d =
+    if is_digit(c) then
+      c - lx_b("0")
+    elif c >= lx_b("a") && c <= lx_b("f") then
+      c - lx_b("a") + 10
+    elif c >= lx_b("A") && c <= lx_b("F") then
+      c - lx_b("A") + 10
+    else
+      base
+  if d < base then
+    d
+  else
+    -1
+
+fn lx_based(text : String, start : Int, j : Int, base : Int) : LxStep =
+  let c = lx_at(text, j)
+  if lx_digit(c, base) >= 0 then
+    lx_based(text, start, j + 1, base)
+  elif c == lx_b("_") then
+    if j == start + 2 || lx_digit(lx_at(text, j + 1), base) < 0 then
+      LxErr(LxNumberSep(j))
+    else
+      lx_based(text, start, j + 1, base)
+  elif j == start + 2 then
+    LxErr(LxInvalid(start))
+  else
+    let result = lx_int_suffix(text, j)
+    match result of
+      LxTok(_, end) if lx_digit_us(lx_at(text, end)) || is_alpha(lx_at(text, end)) =>
+        LxErr(LxInvalid(start))
+      _ => result
+
+-- | Classify a number: a float when a `.[0-9_]+` fraction or a bare exponent
+-- follows the integer part, otherwise an integer. A separator out of place is a
+-- hard error at its offset, validated over the whole run once the extent is
+-- known.
+pub fn lx_number(text : String, i : Int, n : Int) : LxStep =
+  let base = lx_radix(text, i)
+  if base /= 10 then
+    lx_based(text, i, i + 2, base)
+  else
+    match lx_number_raw(text, i, n) of
+      LxTok(k, end) =>
+        match lx_bad_sep(text, i, end) of
+          Some(off) => LxErr(LxNumberSep(off))
+          None => LxTok(k, end)
+      other => other
+
+fn lx_number_raw(text : String, i : Int, n : Int) : LxStep =
+  let j = lx_scan_digits(text, i, n)
+  if lx_at(text, j) == lx_b(".") && lx_digit_us(lx_at(text, j + 1)) then
+    let k = lx_scan_digits(text, j + 1, n)
+    LxTok(TFloat, lx_scan_exp(text, k, n))
+  else
+    let e = lx_scan_exp(text, j, n)
+    if e > j then
+      LxTok(TFloat, e)
+    else
+      lx_int_suffix(text, j)
+
+-- | A char literal: `'` then one escaped or plain codepoint then `'`.
+pub fn lx_char(text : String, i : Int, n : Int) : LxStep =
+  let p = i + 1
+  let c = lx_at(text, p)
+  if c == lx_eof() then
+    LxErr(LxInvalid(i))
+  else
+    let e =
+      if c == lx_b("\\") then
+        lx_skip_cp(text, p + 1, n)
+      else
+        lx_skip_cp(text, p, n)
+    if lx_at(text, e) == lx_b("'") then
+      LxTok(TChar, e + 1)
+    else
+      LxErr(LxInvalid(i))
+
+-- Copy the raw bytes of [p, e) onto `buf`, byte for byte. Since token spans and
+-- codepoint boundaries always agree, the copied run is well-formed UTF-8.
+fn lx_push_bytes(
+  text : String,
+  p : Int,
+  e : Int,
+  buf : Buf
+) : Buf @ bounded_stack =
+  if p >= e then
+    buf
+  else
+    lx_push_bytes(text, p + 1, e, buf_push(buf, byte_at(text, p)))
+
+-- | Push the single UTF-8 codepoint at `p` onto `buf`, advancing past all its
+-- bytes.
+pub fn lx_push_cp(text : String, p : Int, buf : Buf) : Buf @ bounded_stack =
+  lx_push_bytes(text, p, p + lx_cp_len(byte_at(text, p)), buf)
+
+-- The byte-exact slice text[lo, hi) as a string. Byte-based rather than
+-- codepoint-based so the offsets match the compiler's byte spans directly.
+fn lx_slice(text : String, lo : Int, hi : Int) : String @ bounded_stack =
+  string_of_buf(lx_push_bytes(text, lo, hi, buf_empty()))
+
+-- A space or a tab: the two bytes a line's indentation is made of. A newline is
+-- not one, since it is the separator the lines are counted from.
+fn lx_hspace(c : Int) : Bool @ {bounded_stack, noalloc} = c == 32 || c == 9
+
+-- Whether the raw-string delimiter `"""` stands at `p`.
+fn lx_quote3(text : String, p : Int, n : Int) : Bool @ bounded_stack =
+  p + 3 <= n
+    && byte_at(text, p) == lx_b("\"")
+    && byte_at(text, p + 1) == lx_b("\"")
+    && byte_at(text, p + 2) == lx_b("\"")
+
+-- | Whether a raw multiline string opens at `i`, with `r"""`.
+pub fn lx_raw_opens(text : String, i : Int, n : Int) : Bool @ bounded_stack =
+  i + 4 <= n && byte_at(text, i) == lx_b("r") && lx_quote3(text, i + 1, n)
+
+-- | The offset of the delimiter closing a raw literal, the first `"""` at or
+-- after `p`. A raw body has no escape, so nothing inside it can be skipped.
+pub fn lx_raw_end(text : String, p : Int, n : Int) : Option(Int) @ bounded_stack =
+  if p + 3 > n then
+    None
+  elif lx_quote3(text, p, n) then
+    Some(p)
+  else
+    lx_raw_end(text, p + 1, n)
+
+-- The first offset in [p, e) holding neither a space nor a tab.
+fn lx_skip_h(text : String, p : Int, e : Int) : Int @ bounded_stack =
+  if p < e && lx_hspace(byte_at(text, p)) then
+    lx_skip_h(text, p + 1, e)
+  else
+    p
+
+-- The end of [p, e) with its trailing run of spaces and tabs dropped.
+fn lx_trim_h(text : String, p : Int, e : Int) : Int @ bounded_stack =
+  if e > p && lx_hspace(byte_at(text, e - 1)) then
+    lx_trim_h(text, p, e - 1)
+  else
+    e
+
+-- Where a raw body starts: past the newline the opening delimiter sits against,
+-- which belongs to the delimiter rather than to the text. A run of spaces or
+-- tabs may stand between the two; a body with no newline there starts at its
+-- first byte and keeps it.
+fn lx_raw_from(text : String, lo : Int, hi : Int) : Int @ bounded_stack =
+  let p = lx_skip_h(text, lo, hi)
+  if p < hi && byte_at(text, p) == 10 then
+    p + 1
+  else
+    lo
+
+-- Where a raw body ends, by the same rule read backwards.
+fn lx_raw_upto(text : String, lo : Int, hi : Int) : Int @ bounded_stack =
+  let e = lx_trim_h(text, lo, hi)
+  if e > lo && byte_at(text, e - 1) == 10 then
+    e - 1
+  else
+    hi
+
+-- The end of the line starting at `p`, which is the next newline or `e`.
+fn lx_line_end(text : String, p : Int, e : Int) : Int @ bounded_stack =
+  if p < e && byte_at(text, p) /= 10 then
+    lx_line_end(text, p + 1, e)
+  else
+    p
+
+-- Whether [p, q) holds nothing but whitespace, so it contributes no margin of
+-- its own and comes back from the dedent empty.
+fn lx_blank(text : String, p : Int, q : Int) : Bool @ bounded_stack =
+  if p >= q then
+    true
+  elif lx_ws(byte_at(text, p)) then
+    lx_blank(text, p + 1, q)
+  else
+    false
+
+-- How many leading bytes the indents at `a` and `b` share, so a body mixing
+-- spaces and tabs is stripped only as far as the two agree rather than by a
+-- count that would cut one line's tab off against another's space.
+fn lx_common(
+  text : String,
+  a : Int,
+  b : Int,
+  k : Int,
+  lim : Int
+) : Int @ bounded_stack =
+  if k < lim && byte_at(text, a + k) == byte_at(text, b + k) then
+    lx_common(text, a, b, k + 1, lim)
+  else
+    k
+
+-- The indentation every nonblank line of [p, e) shares, carried as the offset
+-- of one such indent and its length. A body with no nonblank line has none.
+fn lx_margin(
+  text : String,
+  p : Int,
+  e : Int,
+  m : Option((Int, Int))
+) : Option((Int, Int)) @ bounded_stack =
+  let q = lx_line_end(text, p, e)
+  let m2 =
+    if lx_blank(text, p, q) then
+      m
+    else
+      let ind = lx_skip_h(text, p, q) - p
+      match m of
+        None => Some((p, ind))
+        Some(prev) =>
+          let (mo, ml) = prev
+          Some((mo, lx_common(text, mo, p, 0, if ml < ind then ml else ind)))
+  if q >= e then
+    m2
+  else
+    lx_margin(text, q + 1, e, m2)
+
+-- The lines of [p, e) with `ml` bytes of shared indentation removed from each,
+-- rejoined by the newlines that separated them.
+-- lint: allow(L0103)
+fn lx_raw_lines(
+  text : String,
+  p : Int,
+  e : Int,
+  ml : Int,
+  first : Bool,
+  buf : Buf
+) : Buf @ bounded_stack =
+  let q = lx_line_end(text, p, e)
+  let sep =
+    if first then
+      buf
+    else
+      buf_push(buf, 10)
+  let out =
+    if lx_blank(text, p, q) then
+      sep
+    else
+      lx_push_bytes(text, p + ml, q, sep)
+  if q >= e then
+    out
+  else
+    lx_raw_lines(text, q + 1, e, ml, false, out)
+
+-- | The value of a raw literal whose body is [lo, hi): those bytes verbatim,
+-- less the newline each delimiter sits against and the indentation the block
+-- shares with the code around it. No escape is decoded and no brace opens a
+-- hole, so what the author typed is what the string holds.
+pub fn lx_raw_cook(text : String, lo : Int, hi : Int) : String @ bounded_stack =
+  let from = lx_raw_from(text, lo, hi)
+  let upto = lx_raw_upto(text, from, hi)
+  let ml =
+    match lx_margin(text, from, upto, None) of
+      None => 0
+      Some(m) =>
+        let (_, k) = m
+        k
+  string_of_buf(lx_raw_lines(text, from, upto, ml, true, buf_empty()))
+
+-- | The decoded byte of a backslash escape, matching the compiler's fixed escape
+-- set: `n t r " \ { }`. Numeric and unicode escapes are deliberately absent, so
+-- the map stays one-to-one and the formatter round-trips. Any other escape is a
+-- lexing error.
+-- lint: allow(L0101)
+pub fn lx_esc_byte(e : Int) : Option(Int) =
+  if e == lx_b("n") then
+    Some(10)
+  elif e == lx_b("t") then
+    Some(9)
+  elif e == lx_b("r") then
+    Some(13)
+  elif e == lx_b("\"") then
+    Some(34)
+  elif e == lx_b("\\") then
+    Some(92)
+  elif e == lx_b("\{") then
+    Some(123)
+  elif e == lx_b("\}") then
+    Some(125)
+  else
+    None
+
+-- The head of an `Int` stack, or 0 for the empty stack (the scanners keep the
+-- stack non-empty for the whole scan, so this only degrades on malformed
+-- re-entry).
+fn lx_head0(xs : List(Int)) : Int @ {bounded_stack, noalloc} =
+  match xs of
+    [] => 0
+    h :: _ => h
+
+-- The tail of an `Int` stack.
+fn lx_tail(xs : List(Int)) : List(Int) @ bounded_stack =
+  match xs of
+    [] => Nil
+    _ :: t => t
+
+-- Whether the stack is exactly the singleton [0]: the closing condition for a
+-- hole scan (the hole's own brace depth returned to zero, no nested string
+-- frames open).
+fn lx_zero_one(xs : List(Int)) : Bool @ {bounded_stack, noalloc} =
+  match xs of
+    [] => false
+    h :: t =>
+      match t of
+        [] => h == 0
+        _ :: _ => false
+
+-- | Find the end of a string literal opened at `oq`, returning the offset just
+-- past the closing quote. A `{` opens a hole and a nested `"` inside it opens
+-- another string frame, tracked with a stack of brace depths (one per string
+-- nesting level), so an inner literal's quotes and braces never end the outer
+-- token early. The outer quote closes only when the base frame is reached again.
+pub fn lx_str_end(text : String, oq : Int, n : Int) : Result(Int, LexError) =
+  lx_scan_str(text, oq + 1, n, Cons(0, Nil), Cons(oq, Nil), Nil, false)
+
+-- Classify an unterminated string or hole exactly as the compiler's
+-- `Scanner::unterminated`: an open brace depth points at the innermost `{` (an
+-- unterminated hole), otherwise the innermost open `"` (an unterminated string),
+-- each falling back to the other marker stack and finally offset 0 so a
+-- malformed re-entry still yields a diagnostic rather than diverging.
+fn lx_unterminated(
+  depth : List(Int),
+  quotes : List(Int),
+  braces : List(Int)
+) : LexError =
+  if lx_head0(depth) > 0 then
+    match braces of
+      bo :: _ => LxUntermHole(bo)
+      [] => LxUntermStr(lx_head0(quotes))
+  else
+    match quotes of
+      qo :: _ => LxUntermStr(qo)
+      [] => LxUntermHole(lx_head0(braces))
+
+-- The offset just past the char literal opened at `p` inside a hole, or `n` when
+-- it never closes. Its quotes and braces are text, so both hole scans step over
+-- it whole.
+fn lx_char_end(text : String, p : Int, n : Int) : Int @ bounded_stack =
+  if p >= n then
+    n
+  else
+    let b = byte_at(text, p)
+    if b == lx_b("'") then
+      p + 1
+    elif b == lx_b("\\") then
+      lx_char_end(text, lx_skip_cp(text, p + 1, n), n)
+    else
+      lx_char_end(text, p + lx_cp_len(b), n)
+
+-- lint: allow(L0101, L0103)
+fn lx_scan_str(
+  text : String,
+  p : Int,
+  n : Int,
+  depth : List(Int),
+  quotes : List(Int),
+  braces : List(Int),
+  esc : Bool
+) : Result(Int, LexError) =
+  if p >= n then
+    Err(lx_unterminated(depth, quotes, braces))
+  elif esc then
+    lx_scan_str(
+        text,
+        p + lx_cp_len(byte_at(text, p)),
+        n,
+        depth,
+        quotes,
+        braces,
+        false,
+      )
+  else
+    let b = byte_at(text, p)
+    let top = lx_head0(depth)
+    if b == lx_b("\\") then
+      lx_scan_str(text, p + 1, n, depth, quotes, braces, true)
+    elif b == lx_b("'") && top > 0 then
+      lx_scan_str(
+          text,
+          lx_char_end(text, p + 1, n),
+          n,
+          depth,
+          quotes,
+          braces,
+          false,
+        )
+    elif b == lx_b("\"") && top == 0 then
+      let d2 = lx_tail(depth)
+      let q2 = lx_tail(quotes)
+      match d2 of
+        [] => Ok(p + 1)
+        _ :: _ => lx_scan_str(text, p + 1, n, d2, q2, braces, false)
+    elif b == lx_b("\"") then
+      lx_scan_str(
+          text,
+          p + 1,
+          n,
+          Cons(0, depth),
+          Cons(p, quotes),
+          braces,
+          false,
+        )
+    elif b == lx_b("\{") then
+      lx_scan_str(
+          text,
+          p + 1,
+          n,
+          Cons(top + 1, lx_tail(depth)),
+          quotes,
+          Cons(p, braces),
+          false,
+        )
+    elif b == lx_b("\}") && top > 0 then
+      lx_scan_str(
+          text,
+          p + 1,
+          n,
+          Cons(top - 1, lx_tail(depth)),
+          quotes,
+          lx_tail(braces),
+          false,
+        )
+    else
+      lx_scan_str(text, p + lx_cp_len(b), n, depth, quotes, braces, false)
+
+-- | Find the `}` that closes a hole whose text starts at `from`, returning its
+-- byte offset. Drives the same brace-depth stack as `lx_scan_str` but in hole
+-- mode: the scan starts one brace deep and closes when that depth returns to
+-- zero with no nested string frame open. None when the hole never closes.
+pub fn lx_scan_hole(text : String, from : Int, n : Int) : Option(Int) =
+  lx_hole_go(text, from, n, Cons(1, Nil), false)
+
+-- lint: allow(L0101)
+fn lx_hole_go(
+  text : String,
+  p : Int,
+  n : Int,
+  depth : List(Int),
+  esc : Bool
+) : Option(Int) =
+  if p >= n then
+    None
+  elif esc then
+    lx_hole_go(text, p + lx_cp_len(byte_at(text, p)), n, depth, false)
+  else
+    let b = byte_at(text, p)
+    let top = lx_head0(depth)
+    if b == lx_b("\\") then
+      lx_hole_go(text, p + 1, n, depth, true)
+    elif b == lx_b("'") && top > 0 then
+      lx_hole_go(text, lx_char_end(text, p + 1, n), n, depth, false)
+    elif b == lx_b("\"") && top == 0 then
+      lx_hole_go(text, p + 1, n, lx_tail(depth), false)
+    elif b == lx_b("\"") then
+      lx_hole_go(text, p + 1, n, Cons(0, depth), false)
+    elif b == lx_b("\{") then
+      lx_hole_go(text, p + 1, n, Cons(top + 1, lx_tail(depth)), false)
+    elif b == lx_b("\}") && top > 0 then
+      let d2 = Cons(top - 1, lx_tail(depth))
+      if lx_zero_one(d2) then
+        Some(p)
+      else
+        lx_hole_go(text, p + 1, n, d2, false)
+    else
+      lx_hole_go(text, p + lx_cp_len(b), n, depth, false)
+
+-- | Whether text[lo, hi) has an unescaped `{`, marking an interpolated literal.
+-- Escapes are skipped so a `\{` alone is a plain (cookable) string.
+pub fn lx_has_hole(text : String, lo : Int, hi : Int) : Bool =
+  if lo >= hi then
+    false
+  else
+    let b = byte_at(text, lo)
+    if b == lx_b("\\") then
+      lx_has_hole(text, lo + 1 + lx_cp_len(lx_at(text, lo + 1)), hi)
+    elif b == lx_b("\{") then
+      true
+    else
+      lx_has_hole(text, lo + lx_cp_len(b), hi)
+
+-- | Cook a hole-free string body text[lo, hi): resolve every backslash escape and
+-- copy the rest verbatim. A trailing lone backslash or an unknown escape is an
+-- invalid token; the compiler's `cook` reports no inner offset, so the fault
+-- lifts to the opening quote `oq`.
+pub fn lx_cook(
+  text : String,
+  oq : Int,
+  lo : Int,
+  hi : Int
+) : Result(String, LexError) =
+  lx_cook_go(text, oq, lo, hi, buf_empty())
+
+fn lx_cook_go(
+  text : String,
+  oq : Int,
+  p : Int,
+  hi : Int,
+  buf : Buf
+) : Result(String, LexError) =
+  if p >= hi then
+    Ok(string_of_buf(buf))
+  else
+    let b = byte_at(text, p)
+    if b == lx_b("\\") then
+      if p + 1 >= hi then
+        Err(LxInvalid(oq))
+      else
+        match lx_esc_byte(byte_at(text, p + 1)) of
+          Some(db) => lx_cook_go(text, oq, p + 2, hi, buf_push(buf, db))
+          None => Err(LxInvalid(oq))
+    else
+      lx_cook_go(text, oq, p + lx_cp_len(b), hi, lx_push_cp(text, p, buf))
+
+-- | Whether text[lo, hi) is empty or entirely whitespace: an interpolation hole
+-- with no expression is an error.
+pub fn lx_blank_range(text : String, lo : Int, hi : Int) : Bool @ bounded_stack =
+  if lo >= hi then
+    true
+  elif lx_ws(byte_at(text, lo)) then
+    lx_blank_range(text, lo + 1, hi)
+  else
+    false
+
+-- Push the non-separator bytes of text[lo, hi) onto `buf`, dropping the `_`
+-- digit separators so a numeric run parses. Suffix bytes (`i64`/`u64`) hold no
+-- separators, so this leaves them intact.
+fn lx_push_nonus(
+  text : String,
+  p : Int,
+  hi : Int,
+  buf : Buf
+) : Buf @ bounded_stack =
+  if p >= hi then
+    buf
+  else
+    let b = byte_at(text, p)
+    if b == lx_b("_") then
+      lx_push_nonus(text, p + 1, hi, buf)
+    else
+      lx_push_nonus(text, p + 1, hi, buf_push(buf, b))
+
+fn lx_based_value(
+  text : String,
+  i : Int,
+  hi : Int,
+  base : Int,
+  acc : Int
+) : String @ bounded_stack =
+  if i == hi then
+    show_int(acc)
+  else
+    let c = byte_at(text, i)
+    if c == lx_b("_") then
+      lx_based_value(text, i + 1, hi, base, acc)
+    elif c == lx_b("i") then
+      "{show_int(acc)}i64"
+    elif c == lx_b("u") then
+      "{show_int(acc)}u64"
+    else
+      lx_based_value(text, i + 1, hi, base, acc * base + lx_digit(c, base))
+
+fn lx_int_value(text : String, lo : Int, hi : Int) : String @ bounded_stack =
+  let base = lx_radix(text, lo)
+  if base == 10 then
+    string_of_buf(lx_push_nonus(text, lo, hi, buf_empty()))
+  else
+    lx_based_value(text, lo + 2, hi, base, 0)
+
+-- The decoded value of a float literal: separators stripped, then normalized
+-- through the runtime's own parse and show so the byte spelling is canonical.
+-- The differential gate compares floats numerically, not by spelling.
+fn lx_float_value(text : String, lo : Int, hi : Int) : String @ bounded_stack =
+  show_float(
+      parse_float(string_of_buf(lx_push_nonus(text, lo, hi, buf_empty()))),
+    )
+
+-- The decoded value of a char literal text[lo, hi): the single inner codepoint,
+-- or the resolved escape. A char admits one escape a string does not, `\'`.
+fn lx_char_value(text : String, lo : Int, hi : Int) : String =
+  let p = lo + 1
+  let b = byte_at(text, p)
+  if b == lx_b("\\") then
+    let e = byte_at(text, p + 1)
+    if e == lx_b("'") then
+      string_of_buf(buf_push(buf_empty(), 39))
+    else
+      match lx_esc_byte(e) of
+        Some(db) => string_of_buf(buf_push(buf_empty(), db))
+        None => lx_slice(text, p, p + lx_cp_len(b))
+  else
+    lx_slice(text, p, p + lx_cp_len(b))
+
+-- | The decoded value a token of kind `k` carries over span [lo, hi), or None for
+-- a value-free kind (fixed tokens and layout virtuals). Strings are decoded on
+-- the string path in `lx_loop`, not here.
+pub fn lx_value(text : String, k : TokenKind, lo : Int, hi : Int) : Option(String) =
+  match k of
+    TIdent => Some(lx_slice(text, lo, hi))
+    TUid => Some(lx_slice(text, lo, hi))
+    TQual => Some(lx_slice(text, lo, hi))
+    TInt => Some(lx_int_value(text, lo, hi))
+    TFloat => Some(lx_float_value(text, lo, hi))
+    TChar => Some(lx_char_value(text, lo, hi))
+    _ => None

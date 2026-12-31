@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.43.0 - Evergreen
+
+- Prism implements all three Futamura projections for staged guest languages.
+- The compiler generator reproduces itself byte for byte and passes Lean checks.
+- On Apple Silicon, it generated two guest compilers 13× and 14× faster.
+- Reusing map nodes cut median frontend rebuild time by 17% on Apple Silicon.
+- The rebuild allocated 14.8 GB less and emitted byte-identical LLVM.
+- Rebuild Prism offline from a graph bundle and a bootstrap compiler.
+- The offline rebuild reproduced every installed file byte for byte.
+- Compiler graph edits survive interrupted commits and competing writers.
+- Lean verified two `Data.List.append` optimizations for all finite lists.
+- Each saved 288 MB of allocations in a frontend rebuild.
+- Replay optimization verdicts in Prism with `compiler-verdict`.
+- The x86-64 backend uses more registers and fuses comparisons with branches.
+- Prism checks `@ noescape` on a function's own parameters.
+- Mark a parameter or `let` binding `@ local` to keep its value in scope.
+
 ## 0.42.0 - Hooloovoo
 
 - Prism implements the first Futamura projection with Lean-checked reductions.

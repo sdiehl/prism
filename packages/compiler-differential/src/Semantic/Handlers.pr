@@ -1,0 +1,140 @@
+-- | A bounded request sequence with a private counter and a finalizer.
+-- Each resume evaluates the remaining sequence from the same snapshot.
+import Quickcheck (Gen, gen_run, gen_one_of)
+import Data.List (map, range, zip_with)
+import Data.Foldable (length)
+import Data.String (str_join)
+import Test.Reduce (delete_chunk, deletion_count)
+
+-- | Different ways to consume the continuation. The last two must agree.
+pub type Policy
+  = Abort
+  | Tail
+  | After
+  | Twice
+  | Stored
+  | Masked
+  deriving (Eq, Show)
+
+-- | Every policy in a batch sees the same inputs.
+pub type Program = Program {
+  initial: Int,
+  requests: List(Int),
+  first: Int,
+  second: Int,
+  policies: List(Policy)
+} deriving (Eq, Show)
+
+let second_min = 5
+
+let upper = 10
+
+let cleanup = 900
+
+let bonus = 100
+
+let limit = 3
+
+let two = 2
+
+let weight = 10
+
+fn generate(size : Int) : Program ! {Random} =
+  let small = gen_one_of(1, range(two, second_min))
+  let big = gen_one_of(second_min, range(second_min + 1, upper))
+  let count = gen_run(gen_one_of(1, [two, max(1, min(size, limit))]), size)
+  Program {
+    initial = gen_run(big, size),
+    requests = map(\(_) -> gen_run(small, size), range(0, count)),
+    first = gen_run(small, size),
+    second = gen_run(big, size),
+    policies = [Abort, Tail, After, Twice, Stored, Masked]
+  }
+
+-- | Branching is capped at eight leaves per handler.
+pub fn programs() : Gen(Program) = Gen(generate)
+
+fn line(n : Int) = "{n}\n"
+
+-- A return runs cleanup before it reaches the outer return clause. An
+-- abandoned continuation runs cleanup after the clause's own effects.
+fn interpret(
+  p : Program,
+  policy : Policy,
+  todo : List(Int),
+  state : Int
+) : (String, Int) =
+  match todo of
+    [] => (line(cleanup), state + 1)
+    n :: rest =>
+      let prefix = line(n)
+      if policy == Abort then
+        ("{prefix}{line(cleanup)}", p.second)
+      else
+        let a = state + p.first
+        let (left, x) = interpret(p, policy, rest, a)
+        let trace = "{prefix}{line(a)}{left}"
+        match policy of
+          Twice | Stored =>
+            let b = state + p.second
+            let (right, y) = interpret(p, policy, rest, b)
+            ("{trace}{line(b)}{right}", x + y)
+          After => ("{trace}{line(bonus)}", x + bonus)
+          _ => (trace, x)
+
+-- | A mask skips the inner handler for exactly one operation.
+pub fn observation(p : Program, policy : Policy) : String =
+  if policy == Masked then
+    line(p.first * weight + p.second)
+  else
+    let (events, answer) = interpret(p, policy, p.requests, p.initial)
+    concat(events, line(answer))
+
+-- | Ordered console trace for all independent invocations.
+pub fn expected(p : Program) =
+  str_join("", map(\(k) -> observation(p, k), p.policies))
+
+fn step(i : Int, n : Int) =
+  "  let v{i} = pick({n})\n  s := s + v{i}\n  println(s)\n"
+
+fn worker(p : Program) =
+  let steps =
+    str_join("", zip_with(step, range(0, length(p.requests)), p.requests))
+  "fn worker() : Int ! \{Pick, IO\} =\n  var s := {p.initial}\n{steps}  s\n\nfn inside() : Int ! \{Pick, IO\} =\n  handle worker() with\n    return r => r\n    finally => println({cleanup})\n"
+
+fn clause(p : Program, policy : Policy) =
+  let x = p.first
+  let y = p.second
+  match policy of
+    Abort => "{y}"
+    Tail => "k({x})"
+    After => "let v = k({x})\n        println({bonus})\n        v + {bonus}"
+    Twice => "k({x}) + k({y})"
+    Stored => "let Saved(f) = Saved(k)\n        f({x}) + f({y})"
+    Masked => "k({x})"
+
+fn example(p : Program, policy : Policy, i : Int) =
+  if policy == Masked then
+    "fn case{i}() =\n  let f = \\() -> {weight} * pick(0) + mask<Pick>(pick(0))\n  let result =\n    handle (handle f() with \{ pick(_a) resume k => k({p.first}), return r => r \}) with\n      pick(_b) resume k => k({p.second})\n      return r => r\n  println(result)\n"
+  else
+    "fn case{i}() =\n  let total =\n    handle inside() with\n      pick(i) resume k =>\n        println(i)\n        {clause(p, policy)}\n      return r => r + 1\n  println(total)\n"
+
+-- | Compile policies together to share the same effectful worker.
+pub fn source(p : Program) =
+  let ids = range(0, length(p.policies))
+  let defs =
+    str_join("\n", zip_with(\(k, i) -> example(p, k, i), p.policies, ids))
+  let calls = str_join("", map(\(i) -> "  case{i}()\n", ids))
+  "effect Pick\n  pick(Int) : Int\n\ntype Saved = Saved((Int) -> Int ! \{IO\})\n\n{worker(p)}\n{defs}\nfn main() =\n{calls}"
+
+-- | Remove policies before shrinking the request sequence.
+pub fn smaller(p : Program, i : Int) : Option(Program) =
+  let n = length(p.policies)
+  match delete_chunk(p.policies, n, i) of
+    Some([]) => Some(p)
+    Some(xs) => Some({ p | policies = xs })
+    None =>
+      match (delete_chunk(p.requests, length(p.requests), i - deletion_count(n))) of
+        Some([]) => Some(p)
+        Some(xs) => Some({ p | requests = xs })
+        None => None

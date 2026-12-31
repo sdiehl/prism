@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <unistd.h>
+#include "durable_sync.h"
 #include <time.h>
 
 static _Noreturn void fail(const char *name) {
@@ -26,7 +27,7 @@ static int flush(const char *name, const struct stat *st, int kind, struct FTW *
         fail(name);
     }
     int fd = open(name, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0 || fsync(fd) || close(fd)) fail(name);
+    if (fd < 0 || prism_durable_sync(fd) || close(fd)) fail(name);
     return 0;
 }
 
@@ -43,7 +44,7 @@ static int open_parent(char *file, const char **leaf) {
 }
 
 static void sync_parent(int dir, const char *message) {
-    if (fsync(dir) || close(dir)) fail(message);
+    if (prism_durable_sync(dir) || close(dir)) fail(message);
 }
 
 static void replace_file(char *stage, char *dest) {
@@ -64,7 +65,7 @@ static void replace_file(char *stage, char *dest) {
         }
         if (fchmod(fd, st.st_mode & 0777)) fail(from);
     } else if (errno != ENOENT) fail(to);
-    if (fsync(fd) || close(fd)) fail(from);
+    if (prism_durable_sync(fd) || close(fd)) fail(from);
     if (renameat(src, from, dst, to)) fail(to);
     close(src);
     sync_parent(dst, "replacement committed, durability uncertain");
@@ -267,7 +268,7 @@ static int advance_project(const char *store, const char *base, const char *next
     snprintf(stage, sizeof stage, ".next-head-%ld", (long)getpid());
     fd = openat(dir, stage, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0 || snprintf(record, sizeof record, "%s %s\n", base, next) != pair ||
-        write(fd, record, pair) != pair || fsync(fd) || close(fd)) fail("stage project head");
+        write(fd, record, pair) != pair || prism_durable_sync(fd) || close(fd)) fail("stage project head");
     if (renameat(dir, stage, dir, "HEAD")) fail("publish project head");
     sync_parent(dir, "project published, durability uncertain");
     return 0;

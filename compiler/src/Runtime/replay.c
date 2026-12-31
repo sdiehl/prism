@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <unistd.h>
+#include "durable_sync.h"
 
 static FILE *diagnostic;
 static FILE *error_stream(void) { return diagnostic ? diagnostic : stderr; }
@@ -218,7 +219,7 @@ static void checkpoint(void) {
     persist((span){tape.data + committed, (size_t)n});
     persist(text(hash));
     prism_rc_dec(hash);
-    if (fsync(tape.fd))
+    if (prism_durable_sync(tape.fd))
         refuse("log commit failed");
     committed = tape.size;
 }
@@ -254,7 +255,7 @@ static void resume_log(const char *path, span program) {
         refuse("durable program or library mismatch");
     if (size < sizeof expected) {
         persist((span){expected + size, sizeof expected - size});
-        if (fsync(fd))
+        if (prism_durable_sync(fd))
             refuse("log creation failed");
     } else {
         off = sizeof expected;
@@ -337,7 +338,7 @@ static void seal(void) {
                 refuse("trace write failed");
             off += n;
         }
-        if (fsync(tape.fd) || close(tape.fd))
+        if (prism_durable_sync(tape.fd) || close(tape.fd))
             refuse("trace commit failed");
     }
     if (timeline) {

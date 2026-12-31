@@ -1,0 +1,43 @@
+import Machine (mixer)
+import Binding (analyze)
+import Tree (..)
+
+fn data(v : V) : String =
+  match v of
+    N(n) => "N({n})"
+    P(a, b) => "P({data(a)}, {data(b)})"
+
+fn render(e : V, fuel : Int, generic : Bool) : String =
+  if fuel == 0 then
+    panic("compiler too deep")
+  else
+    let a = left(e)
+    let b = right(e)
+    let rec = \(v) -> render(v, fuel - 1, generic)
+    match tag(e) of
+      0 => data(a)
+      2 => "env"
+      1 if generic => "s"
+      3 if generic => rec(a)
+      4 if generic => "P({rec(a)}, {rec(b)})"
+      5 if generic => "hd({rec(a)})"
+      6 if generic => "tl({rec(a)})"
+      7 if generic => "same({rec(a)}, {rec(b)})"
+      8 if generic =>
+        "(if number({rec(a)}) == 0 then {rec(tl(b))} else {rec(hd(b))})"
+      9 if generic => "generic_mix(home, {rec(a)}, {rec(b)})"
+      10 if generic => "generic_mix(home, home, {rec(a)})"
+      10 => "compile_tree({rec(a)})"
+      11 => "P({rec(a)}, {rec(b)})"
+      12 => "hd({rec(a)})"
+      13 => "tl({rec(a)})"
+      14 => "same({rec(a)}, {rec(b)})"
+      15 => "(if number({rec(a)}) == 0 then {rec(tl(b))} else {rec(hd(b))})"
+      _ => panic("not residual compiler code")
+
+fn main() =
+  let m = analyze(mixer(), 20000)
+  println("import Tree (..)")
+  println(
+      "pub fn generic_mix(home : V, s : V, env : V) : V = {render(m, 256, true)}",
+    )

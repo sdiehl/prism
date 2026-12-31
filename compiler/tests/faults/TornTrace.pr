@@ -1,0 +1,36 @@
+import Replay (deserialize, serialize, durable)
+import Data.List (map)
+
+fn round_trip(s : String) =
+  handle serialize(deserialize(s)) with
+    never fail() => "rejected"
+    return value => value
+
+fn read_log(path : String) =
+  handle durable(path, \(_) -> fs_read_file("missing-input")) with
+    never fail() => "rejected"
+    return value => value
+
+fn main() =
+  let path = "torn.trace"
+  let bad = [
+      "S11:hel",
+      "I3:bad",
+      "B1:2",
+      "O1:x",
+      "A0:",
+      "S-1:",
+      "I0:",
+      "S1:λ",
+      "S1:aI",
+      "S1:aSx:",
+    ]
+  println(show(map(round_trip, bad)))
+  println(round_trip("I3:-42S3:λ:B1:1O0:S0:"))
+  write_file(path, "S5:firstS11:hel")
+  println(read_log(path))
+  println(prim_read_file(path))
+  write_file(path, "S5:first")
+  println(read_log(path))
+  remove_file(path)
+  ()

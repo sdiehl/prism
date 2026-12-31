@@ -1,6 +1,24 @@
+import Data.Foldable (all, any)
+import Data.List (concat_map)
+import Desugar.Stable (clear_stable)
+import Frontend.Parser (parse_written)
+import Infer.Environment (env_put_operation, mono)
+import Infer.Expression.Sugar (generated)
+import Infer.Handler (handler_frame)
+import Syntax.Ast (..)
+import Syntax.Walk (expr_universe)
 import Runtime.Primitives (primitive_types)
 import Solve (..)
 import Test (expect_equal)
+
+test fn nullary_effects_keep_one_frame_per_handler() =
+  let op = mono(v_fun([], c_ret(VUnit, row_closed([label0("Ask")]))))
+  let env = env_put_operation("ask", op, env_put_operation("read", op, []))
+  let clause = \(name) -> HOp(name, [], "k", generated(EVar("k")))
+  let arms = [clause("ask"), clause("read")]
+  match run_tc(\() -> handler_frame(arms, env)) of
+    Ok(frame) => expect_equal([("Ask", [])], frame)
+    Err(_) => fail()
 
 test fn primitive_signatures_stop_at_the_first_invalid_entry() =
   let entries = [("valid", "Int"), ("trailing", "Bool )"), ("broken", "(")]
@@ -17,3 +35,32 @@ test fn a_shared_tail_cannot_absorb_a_prefix_difference() =
 fn unify_shared_tail() =
   let tail = fresh_row_meta()
   unify_row(row_open([label0("A")], tail), row_open([], tail))
+
+fn helper_nodes(item : Item) =
+  match item of
+    IDecl { decl = d, .. } => expr_universe(d.body)
+    _ => []
+
+test fn stable_helpers_keep_the_family_and_written_default_locations() =
+  let text = "stable Save \{ V1 = \{ id: Int \}, V2 = \{ ..V1, n: Int = 7 \} \}"
+  let Ok([item]) = parse_written(text) else fail()
+  let (family, a, b) =
+    match item of
+      IStable { span = at, rungs = [x, y], .. } => (at, x, y)
+      _ => fail()
+  let [field] = b.fields else fail()
+  let Some(value) = field.dflt else fail()
+  let expanded = clear_stable([item])
+  let (first, second) =
+    match expanded of
+      IData { span = x, .. } :: IData { span = y, .. } :: _ => (x, y)
+      _ => fail()
+  expect_equal(a.span, first)
+  expect_equal(b.span, second)
+  let nodes = concat_map(helper_nodes, expanded)
+  expect_equal(true, any(\(e) -> e.span == value.span, nodes))
+  expect_equal(true, any(\(e) -> e.span == family, nodes))
+  expect_equal(
+      true,
+      all(\(e) -> e.span == family || e.span == value.span, nodes),
+    )

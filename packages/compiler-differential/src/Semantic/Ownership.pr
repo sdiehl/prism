@@ -1,0 +1,110 @@
+-- | Model a linked spine as an immutable list. The program under test
+-- destructures cells, recycles them in reverse order and observes aliases.
+import Quickcheck (Gen, gen_run, gen_one_of)
+import Data.List (map, range, reverse, foldr, filter, drop, zip_with)
+import Data.Foldable (length, elem)
+import Data.String (str_join)
+import Test.Reduce (delete_chunk)
+
+-- | Retaining a value across a consuming call must preserve its old fields.
+pub type Use
+  = Unique
+  | Shared
+  | Captured
+  | Suffix
+  | Filtered
+  deriving (Eq, Show)
+
+-- | Each use constructs its own input so observations are independent.
+pub type Program = Program {
+  count: Int,
+  delta: Int,
+  cutoff: Int,
+  uses: List(Use)
+} deriving (Eq, Show)
+
+let shortest = 4
+
+let maximum = 15
+
+let radix = 3
+
+let variants = [Unique, Shared, Captured, Suffix, Filtered]
+
+fn generate(size : Int) : Program ! {Random} =
+  let n = gen_run(gen_one_of(shortest, range(shortest + 1, maximum)), size)
+  let change = gen_run(gen_one_of(1, range(shortest, maximum)), size)
+  let cut = gen_run(gen_one_of(1, range(shortest - 1, n)), size)
+  Program { count = n, delta = change, cutoff = cut, uses = variants }
+
+-- | The bound keeps both recursion and the order-sensitive score small.
+pub fn programs() : Gen(Program) = Gen(generate)
+
+fn score(xs : List(Int)) =
+  let result = foldr(\(x, rest) -> x + radix * rest, 0, xs)
+  "{result}\n"
+
+-- | Rebuilding reverses the selected elements and adds a constant.
+pub fn observation(p : Program, use_case : Use) =
+  let ascending = range(1, p.count + 1)
+  let retained =
+    if use_case == Filtered then
+      filter(\(x) -> x > p.cutoff, ascending)
+    else
+      ascending
+  let changed = score(map(\(x) -> x + p.delta, retained))
+  let original = reverse(ascending)
+  match use_case of
+    Unique | Filtered => changed
+    Shared | Captured => concat(changed, score(original))
+    Suffix => concat(changed, score(drop(1, original)))
+
+-- | stdout includes both the result and every surviving alias.
+pub fn expected(p : Program) = str_join("", map(\(u) -> observation(p, u), p.uses))
+
+-- | Only the unconditionally consumed spine must recycle every link.
+pub fn minimum(p : Program) =
+  if elem(Unique, p.uses) then
+    p.count
+  else
+    0
+
+fn example(u : Use, i : Int) =
+  let x = "xs{i}"
+  let start = "  let {x} = chain(size)\n"
+  let call = "  println(total(reverse_links({x}, End)))\n"
+  let body =
+    match u of
+      Unique => call
+      Shared => "{call}  println(total({x}))\n"
+      Captured =>
+        "  let old{i} = \\() -> total({x})\n{call}  println(old{i}())\n"
+      Suffix => "  let tail{i} = suffix({x})\n{call}  println(total(tail{i}))\n"
+      Filtered => "  println(total(select_links({x}, End)))\n"
+  concat(start, body)
+
+-- | A shared tail, a closure capture and a discarded branch exercise
+-- different ownership decisions with the same input structure.
+pub fn source(p : Program) =
+  let header = "type Chain = End | Link(Int, Chain)\nlet size = {p.count}\nfn chain(n : Int) : Chain = if n == 0 then End else Link(n, chain(n - 1))\n"
+  let score_fn = "fn total(xs : Chain) : Int =\n  match xs of\n    End => 0\n    Link(x, rest) => {radix} * total(rest) + x\n"
+  let rev = "fn reverse_links(xs : Chain, acc : Chain) : Chain =\n  match xs of\n    End => acc\n    Link(x, rest) => reverse_links(rest, Link(x + {p.delta}, acc))\n"
+  let suffix =
+    if elem(Suffix, p.uses) then
+      "fn suffix(xs : Chain) = match xs of \{ End => End, Link(_, rest) => rest \}\n"
+    else
+      ""
+  let select_fn =
+    if elem(Filtered, p.uses) then
+      "fn select_links(xs : Chain, acc : Chain) : Chain =\n  match xs of\n    End => acc\n    Link(x, rest) => if x > {p.cutoff} then select_links(rest, Link(x + {p.delta}, acc)) else select_links(rest, acc)\n"
+    else
+      ""
+  let body = str_join("", zip_with(example, p.uses, range(0, length(p.uses))))
+  "{header}{score_fn}{rev}{suffix}{select_fn}fn main() =\n{body}"
+
+-- | Remove aliasing scenarios and shorten the surviving spine.
+pub fn smaller(p : Program, i : Int) : Option(Program) =
+  match delete_chunk(p.uses, length(p.uses), i) of
+    Some([]) => Some({ p | count = shortest, cutoff = 1 })
+    Some(us) => Some({ p | uses = us })
+    None => None

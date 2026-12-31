@@ -1,0 +1,8 @@
+-- | Return the left list unchanged when the suffix is empty.
+pub fn candidate(xs : List(a), ys : List(a)) : List(a) =
+  match ys of
+    [] => xs
+    _ =>
+      match xs of
+        [] => ys
+        x :: rest => Cons(x, candidate(rest, ys))

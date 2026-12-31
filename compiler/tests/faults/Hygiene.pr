@@ -1,0 +1,12 @@
+let base = 1
+
+fn initial(x := base) = x
+
+fn inc(y := initial()) = y + 1
+
+fn main() =
+  let base = 100
+  let initial = \() -> 99
+  let enum_from_to = \(x, y) -> [42]
+  println(inc())
+  println([1..3])

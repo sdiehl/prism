@@ -3,7 +3,7 @@ import Test (expect_equal)
 import Machine.IR (..)
 import Machine.Arm64 as A
 import Machine.Arm64.Select (select_function)
-import Machine.Scan (Bank, allocate, home, Hardware, Spill)
+import Machine.Scan (Bank, Contiguous, allocate, home, Hardware, Spill)
 import Machine.Object (
   Item, Plain, Linked, CallSite, JumpSite, AddressSite, PageOffset12,
   LoadOffset64, Mark, TableEntry, assemble
@@ -12,7 +12,7 @@ import Machine.ELF (AArch64, object_file)
 import Common.Refusal (attempt)
 import Data.List (range, take, drop)
 
-let bank = Bank { first = 19, last = 28, temporaries = [] }
+let bank = Bank { preserved = Contiguous(19, 28), temporaries = [] }
 
 fn sample(n : Int, body : List(Inst), term : Term) =
   Function {

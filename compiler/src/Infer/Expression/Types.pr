@@ -1,0 +1,392 @@
+import Control.Fresh (Fresh)
+import Control.Writer (Writer)
+import Control.Solve (Solve)
+import Data.Foldable (length, elem, all, any, find)
+import Data.List (..)
+import Data.Name (Name, fresh_binder, bound_name, name_id)
+import Syntax.Ast (..)
+import Solve (..)
+import Core.Unboxed (unboxed_fields)
+import Infer.Environment (
+  Global, EnvEntry, BValue, BGiven, BOperation, mono, local_put, Inputs,
+  InferScope, frame_args, Goal, family, CtorInfo
+)
+import Infer.Variance (stored_arguments)
+import Infer.Annotation (annot_ty_of, unique_strings)
+import Infer.Eligibility (variable_names)
+import Infer.Instance (Evidence, tell_operator, Use, evidence_use)
+import Infer.Handler (fresh_effect_args, op_label_of)
+
+-- A mask contributes one extra label after the ordinary ambient join.
+-- Its type arguments are fresh even when an inner handler is active.
+-- The effects no declaration introduces.
+let ambient_effects : List(String) =
+  ["IO", "Exn", "Fail", "Break", "Continue", "Return"]
+
+-- | A mask names an effect some operation belongs to, or an ambient one.
+pub fn mask_label(
+  name : String,
+  env : List(EnvEntry)
+) : Label ! {Solve(Sol), TcFail} =
+  match env of
+    [] =>
+      if elem(name, ambient_effects) then
+        label0(name)
+      else
+        tc_fail(Mismatch("declared effect in mask", name))
+    BOperation(_, _, scheme) :: rest =>
+      match op_label_of(scheme) of
+        Some(label) =>
+          if label.name == name then
+            Label { name = name, args = fresh_effect_args(label.args) }
+          else
+            mask_label(name, rest)
+        None => mask_label(name, rest)
+    _ :: rest => mask_label(name, rest)
+
+-- | A handler owns one layer per effect, even if it has several clauses.
+pub fn discharge_layer(row : Solve.Row, effects : List(String)) : Solve.Row =
+  foldl(remove_layer, row, unique_strings(effects))
+
+-- | Remove one handled effect while preserving the row tail.
+pub fn remove_layer(row : Solve.Row, name : String) : Solve.Row =
+  row_open(remove_label(row.labels, name), row.tail)
+
+fn remove_label(labels : List(Label), name : String) : List(Label) =
+  match labels of
+    [] => []
+    label :: rest =>
+      if label.name == name then
+        rest
+      else
+        Cons(label, remove_label(rest, name))
+
+-- | The list type with the given element type.
+pub fn list_type(item : VTy) : VTy = VCon("List", [item])
+
+-- | Check subexpressions with the surrounding scope and ambient row.
+pub type Checking = Checking {
+  synth: (Sp(Expr), Solve.Row, InferScope) -> VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)},
+  check: (Sp(Expr), VTy, Solve.Row, InferScope) -> Unit ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)}
+}
+
+-- Whether elaborating the expression again at each use repeats no effect, no
+-- computation and no observable identity.
+fn plain_value(e : Sp(Expr)) : Bool =
+  match e.node of
+    EInt(_, _) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EStr(_) => true
+    EVar(_) | ELam(_, _) => true
+    EAnn(inner, _) => plain_value(inner)
+    ETuple(parts) | EUnboxedTuple(parts) | EList(parts) =>
+      all(plain_value, parts)
+    _ => false
+
+-- Whether the name is bound inside the enclosing declaration.
+fn bound_locally(name : String, env : List(EnvEntry)) : Bool =
+  match env of
+    [] => false
+    BValue(key, _, Global(_), _) :: rest =>
+      not(key == name) && bound_locally(name, rest)
+    BValue(key, _, _, _) :: rest => key == name || bound_locally(name, rest)
+    _ :: rest => bound_locally(name, rest)
+
+-- | A binding takes more than one type only when it is a value that mentions no
+-- enclosing local. Anything else keeps the one type its uses agree on, though
+-- its effect rows still generalize.
+pub fn fixed_types(value : Sp(Expr), ty : VTy, env : List(EnvEntry)) : List(VTy) =
+  let closed = not(any(\(n) -> bound_locally(n, env), variable_names(value)))
+  if plain_value(value) && closed then
+    []
+  else
+    [ty]
+
+-- | Collect the types required by the recorded class goals.
+pub fn goal_types(ev : Evidence) : List(VTy) =
+  concat_map(\(u : Use) -> map(\(g : Goal) -> g.arg, u.goals), evidence_use(ev))
+
+-- | Keep metavariables from outstanding goals out of generalization.
+pub fn owing(
+  owed : List(VTy),
+  held : (List(Int), List(Int))
+) : (List(Int), List(Int)) ! {Solve(Sol)} =
+  let (tys, rows) = held
+  (append(concat_map(\(t) -> free_ty_metas_v(zonk_v(t)), owed), tys), rows)
+
+-- | Allocate a fresh rigid type name.
+pub fn fresh_rigid(hint : String) : Name(TyVarSpace) ! {Fresh} =
+  bound_name(fresh_binder(hint))
+
+-- | Detect usage qualifiers inside a type application.
+pub fn nested_usage(t) =
+  match t of
+    VCon(_, xs) => any(qualified_usage, xs)
+    _ => false
+
+fn qualified_usage(t) =
+  match t of
+    VUsage(_, _) => true
+    _ => false
+
+-- | Check stored arguments when usage qualifiers cross a type boundary.
+pub fn check_boundary(found, expected, ctors) =
+  match (found, expected) of
+    (VCon(a, xs), VCon(b, ys)) if a == b && length(xs) == length(ys) && (any(qualified_usage, xs) || any(qualified_usage, ys)) =>
+      stored_arguments(ctors, a, xs, ys)
+    _ => subsume(found, expected)
+
+-- | At function boundaries the domain flows from the context to the value.
+-- Effects must still unify exactly. Nominal arguments stay invariant until
+-- the defining declaration has supplied variance evidence.
+pub fn subsume(found : VTy, expected : VTy) : Unit ! {Fresh, Solve(Sol), TcFail} =
+  let actual = zonk_head(found)
+  let wanted = zonk_head(expected)
+  match (actual, wanted) of
+    (VUsage(body, _), _) => subsume(body, wanted)
+    (_, VUsage(body, _)) => subsume(actual, body)
+    (_, VRowForall(b, body)) =>
+      let outer = VTuple([zonk_v(actual), body])
+      let rigid = fresh_binder(b.hint)
+      let opening = subst_row(
+          subst_empty,
+          bound_name(b),
+          row_open([], TailVar(bound_name(rigid))),
+        )
+      subsume(actual, apply_v(opening, body))
+      check_escape(
+          free_ty_metas_v(outer),
+          free_row_metas_v(outer),
+          name_id(bound_name(rigid)),
+        )
+    (_, VForall(b, body)) =>
+      let outer = VTuple([zonk_v(actual), body])
+      let rigid = fresh_rigid(b.hint)
+      let opening = subst_ty(subst_empty, bound_name(b), VVar(rigid))
+      subsume(actual, apply_v(opening, body))
+      check_escape(
+          free_ty_metas_v(outer),
+          free_row_metas_v(outer),
+          name_id(rigid),
+        )
+    (VForall(_, _), _) | (VRowForall(_, _), _) =>
+      subsume(open_poly(actual), wanted)
+    (VThunk(CFun(xs, CRet(a, r))), VThunk(CFun(ys, CRet(b, s)))) =>
+      subsume_each(ys, xs)
+      unify_row(r, s)
+      subsume(a, b)
+    (VTuple(xs), VTuple(ys)) => subsume_each(xs, ys)
+    _ => unify_v(actual, wanted)
+
+fn subsume_each(
+  xs : List(VTy),
+  ys : List(VTy)
+) : Unit ! {Fresh, Solve(Sol), TcFail} =
+  match (xs, ys) of
+    ([], []) => ()
+    (x :: rest, y :: more) =>
+      subsume(x, y)
+      subsume_each(rest, more)
+    _ => tc_fail(Mismatch("type vector", "arity"))
+
+-- | Older metavariables must never carry a local rigid variable out of scope.
+pub fn check_scoped(sp : Sp(Expr), tys, rows, scope) =
+  handle check_escape(tys, rows, scope) with
+    never tc_abort(err) =>
+      match err of
+        Mismatch(_, reason) if reason == "escaping type" =>
+          let at =
+            match sp.node of
+              ELam(_, body) => body.span
+              _ => sp.span
+          fail_at("E1022", at, reason)
+        _ => fail_at("E1998", sp.span, show(err))
+    return _ => ()
+
+-- | Instantiate quantifiers at the head of a type.
+pub fn open_poly(t : VTy) : VTy ! {Solve(Sol)} =
+  match zonk_head(t) of
+    VRowForall(b, body) =>
+      open_poly(instantiate(Scheme { tyvars = [], rowvars = [b], body = body }))
+    VForall(b, body) =>
+      open_poly(instantiate(Scheme { tyvars = [b], rowvars = [], body = body }))
+    other => other
+
+fn given_numeric(t : VTy, env : List(EnvEntry)) : Bool =
+  match env of
+    [] => false
+    BGiven(goals) :: _ =>
+      match position(\(g) -> g.cls == "Num" && g.arg == t, goals) of
+        Some(_) => true
+        None => false
+    _ :: rest => given_numeric(t, rest)
+
+-- | Resolve an integer literal from its suffix and context.
+pub fn integer_type(
+  at : Int,
+  target : String,
+  suffix : Suffix,
+  expected : Option(VTy),
+  env : List(EnvEntry)
+) : VTy ! {Writer(Evidence)} =
+  match suffix of
+    SufI64 => long_vty
+    SufU64 => word_vty
+    SufNone =>
+      match expected of
+        Some(VFloat) => VFloat
+        Some(VCon(name, [])) =>
+          if name == "I64" || name == "U64" then
+            VCon(name, [])
+          else
+            VInt
+        Some(VVar(v)) =>
+          if given_numeric(VVar(v), env) then
+            tell_operator(
+                Use {
+                  at = at,
+                  name = target,
+                  local = None,
+                  goals = [Goal { cls = "Num", arg = VVar(v) }],
+                  chosen = []
+                },
+              )
+            VVar(v)
+          else
+            VInt
+        _ => VInt
+
+-- | Unify two lists of type arguments in order.
+pub fn unify_arg_vectors(
+  wanted : List(VTy),
+  found : List(VTy)
+) : Unit ! {Solve(Sol), TcFail} =
+  match (wanted, found) of
+    ([], []) => ()
+    (w :: wrest, f :: frest) =>
+      unify_v(w, f)
+      unify_arg_vectors(wrest, frest)
+    _ => tc_fail(Mismatch("operation arity", "call arity"))
+
+-- | Link an ordinary callee's latent applied labels to the innermost anonymous
+-- handler frame before the row is absorbed. This is deliberately on the call
+-- row rather than the callee syntax, so function values take the same path.
+pub fn link_call_row(
+  row : Solve.Row,
+  env : List(EnvEntry)
+) : Unit ! {Solve(Sol), TcFail} =
+  let zonked = zonk_row(row)
+  link_call_labels(zonked.labels, env)
+
+-- | A call made directly in a declaration's body performs in the row the
+-- declaration wrote, so a label they share has the written arguments. The
+-- written row stays an upper bound: this settles arguments and adds no label.
+pub fn link_declared(
+  ambient : Solve.Row,
+  used : Solve.Row,
+  inputs : Inputs
+) : Unit ! {Solve(Sol), TcFail} =
+  if ambient.tail == inputs.ambient then
+    link_declared_labels(zonk_row(used).labels, inputs.declared)
+
+fn link_declared_labels(
+  labels : List(Label),
+  declared : List(Label)
+) : Unit ! {Solve(Sol), TcFail} =
+  match labels of
+    [] => ()
+    label :: rest =>
+      match filter(\(d : Label) -> d.name == label.name, declared) of
+        [only] => unify_arg_vectors(only.args, label.args)
+        _ => ()
+      link_declared_labels(rest, declared)
+
+fn link_call_labels(
+  labels : List(Label),
+  env : List(EnvEntry)
+) : Unit ! {Solve(Sol), TcFail} =
+  match labels of
+    [] => ()
+    label :: rest =>
+      match frame_args(label.name, env) of
+        Some(args) => unify_arg_vectors(args, label.args)
+        None => ()
+      link_call_labels(rest, env)
+
+-- | The elementwise traversal is spelled out rather than routed through `map`.
+-- A shared combinator's function slot carries one calling convention for the
+-- whole program, so handing it a performing element rule would settle that
+-- slot for every pure caller of `map` as well. The shape mirrors `map` so the
+-- order the elements are visited in is unchanged.
+-- An unboxed record carries its field names in its spelling, so the
+-- projection is settled by the receiver alone.
+pub fn unboxed_field_type(receiver : VTy, field : String) : VTy ! {TcFail} =
+  let known =
+    match receiver of
+      VCon(name, types) =>
+        match unboxed_fields(name) of
+          Some(names) => zip(names, types)
+          None => []
+      _ => []
+  match find(\(p : (String, VTy)) -> fst(p) == field, known) of
+    Some((_, ty)) => ty
+    None =>
+      tc_fail(Mismatch("unboxed record with field {field}", show_vty(receiver)))
+
+-- | Introduce the parameters of an annotated function.
+pub fn infer_annot_params(
+  params : List(Param),
+  env : List(EnvEntry),
+  names : List((String, VTy)),
+  rows : List((String, Tail))
+) : (List(VTy), List(EnvEntry)) ! {Solve(Sol), TcFail, Fresh} =
+  infer_annot_params_go(params, env, names, rows, [])
+
+-- The top-level variant differs only at its conversion boundary: written row
+-- tails use the declaration's shared flexible seeds. The reversal keeps the
+-- accumulator tail-recursive over annotation lists of any length.
+-- lint: allow(L0105)
+fn infer_annot_params_go(
+  params : List(Param),
+  env : List(EnvEntry),
+  names : List((String, VTy)),
+  rows : List((String, Tail)),
+  rev : List(VTy)
+) : (List(VTy), List(EnvEntry)) ! {Solve(Sol), TcFail, Fresh} =
+  match params of
+    [] => (reverse(rev), env)
+    param :: rest =>
+      let ty =
+        match param.ty of
+          Some(t) => annot_ty_of(t, names, rows)
+          None => fresh_ty_meta()
+      infer_annot_params_go(
+          rest,
+          local_put(param.name, mono(ty), env),
+          names,
+          rows,
+          Cons(ty, rev),
+        )
+
+-- | Find the constructors of the receiver's nominal type.
+pub fn receiver_ctors(scope : InferScope, ty : VTy) =
+  match ty of
+    VCon(owner, _) => family(scope.constructors, owner)
+    _ => []
+
+-- | Whether the constructor family has distinct alternatives.
+pub fn sum_type(ctors : List(CtorInfo)) =
+  match ctors of
+    first :: rest => any(\(c) -> c.symbol /= first.symbol, rest)
+    [] => false
+
+-- | Reject duplicate record field names.
+pub fn distinct_fields(fields : List(NamedExpr)) : Unit ! {TcFail} =
+  match fields of
+    [] => ()
+    field :: rest =>
+      if any(\(other) -> other.name == field.name, rest) then
+        fail_at(
+            "E1010",
+            field.value.span,
+            "duplicate record field {field.name}",
+          )
+      distinct_fields(rest)

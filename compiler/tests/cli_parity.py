@@ -304,8 +304,12 @@ fn config() : Project = { project("sample", "0.1.0") | authors = ["Prism"], main
     lock.write_text("broken lock\n")
     run("pkg", "audit", "--allow-unsigned", success=False)
     lock.unlink()
+    original = blob.read_bytes()
     blob.write_bytes(b"corrupt")
     run("pkg", "audit", "--allow-unsigned", success=False)
+    run("pkg", "publish", "Main.pr", "--tag", "repair")
+    assert blob.read_bytes() == original
+    assert "Main@v1" in run("pkg", "audit", "--allow-unsigned")
     if shutil.which("ssh-keygen"):
         key = work / "signer"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)

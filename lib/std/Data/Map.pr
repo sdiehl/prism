@@ -25,9 +25,12 @@ pub fn map_height(borrow m) =
     Tip => 0
     Bin(h, _, _, _, _) => h
 
+fn parent_height(a, b) = 1 + max(a, b)
+
 -- | Helper: build a `Bin` node, computing its height from its children.
 -- Time complexity: O(1).
-pub fn map_node(k, v, l, r) = Bin(1 + max(map_height(l), map_height(r)), k, v, l, r)
+pub fn map_node(k, v, l, r) =
+  Bin(parent_height(map_height(l), map_height(r)), k, v, l, r)
 
 -- | Helper: the balance factor of a node (left height minus right height).
 -- Time complexity: O(1).
@@ -52,8 +55,9 @@ pub fn map_rot_left(m) =
 
 -- | Helper: rebalance a node after an insert or delete unbalanced it.
 -- Time complexity: O(1).
-pub fn map_balance(m) =
-  let bf = map_bf(m)
+pub fn map_balance(m) = balance_by(m, map_bf(m))
+
+fn balance_by(m, bf) =
   if bf > 1 then
     match m of
       Bin(_, k, v, l, r) =>
@@ -73,6 +77,42 @@ pub fn map_balance(m) =
   else
     m
 
+-- Keep just the untouched sibling at each level. A frame has the same
+-- size as a Bin, so a unique path can reuse its cells in both directions.
+type InsertPath(k, v, ord)
+  = InsertRoot
+  | InsertLeft(k, v, Map(k, v, ord), Int, InsertPath(k, v, ord))
+  | InsertRight(k, v, Map(k, v, ord), Int, InsertPath(k, v, ord))
+
+fn rebuild_insert(tree, path) =
+  match path of
+    InsertRoot => tree
+    InsertLeft(key, value, r, rh, rest) =>
+      let lh = map_height(tree)
+      let node = Bin(parent_height(lh, rh), key, value, tree, r)
+      rebuild_insert(balance_by(node, lh - rh), rest)
+    InsertRight(key, value, l, lh, rest) =>
+      let rh = map_height(tree)
+      let node = Bin(parent_height(lh, rh), key, value, l, tree)
+      rebuild_insert(balance_by(node, lh - rh), rest)
+
+fn insert_path(
+  key : k,
+  value : v,
+  m : Map(k, v),
+  path : InsertPath(k, v, ord)
+) : Map(k, v) given Ord(k) =
+  match m of
+    Tip => rebuild_insert(map_node(key, value, Tip, Tip), path)
+    Bin(_, k2, v2, l, r) =>
+      let c = cmp(key, k2)
+      if c < 0 then
+        insert_path(key, value, l, InsertLeft(k2, v2, r, map_height(r), path))
+      elif c > 0 then
+        insert_path(key, value, r, InsertRight(k2, v2, l, map_height(l), path))
+      else
+        rebuild_insert(map_node(k2, value, l, r), path)
+
 -- | Insert `key` with `value`, overwriting any existing binding, and rebalance.
 -- Time complexity: O(log n) comparisons.
 --
@@ -83,16 +123,7 @@ pub fn map_balance(m) =
 -- Some(a)
 -- ```
 pub fn map_insert(key : k, value : v, m : Map(k, v)) : Map(k, v) given Ord(k) =
-  match m of
-    Tip => map_node(key, value, Tip, Tip)
-    Bin(_, k2, v2, l, r) =>
-      let c = cmp(key, k2)
-      if c < 0 then
-        map_balance(map_node(k2, v2, map_insert(key, value, l), r))
-      elif c > 0 then
-        map_balance(map_node(k2, v2, l, map_insert(key, value, r)))
-      else
-        map_node(k2, value, l, r)
+  insert_path(key, value, m, InsertRoot)
 
 -- | The value bound to `key` as `Some`, or `None` when absent.
 -- Time complexity: O(log n) comparisons.

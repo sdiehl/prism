@@ -1,0 +1,12 @@
+type Token = Token(Int)
+
+fn wrap(t : Token) : Option(Token) = Some(t)
+
+fn make() : Option(Token) =
+  let token = (Token(41) : Token @ local)
+  wrap(token)
+
+fn main() =
+  match make() of
+    Some(Token(n)) => println(n)
+    None => println(0)

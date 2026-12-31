@@ -1,0 +1,300 @@
+import Control.Fresh (Fresh, gensym)
+import Control.Writer (Writer, tell, tells)
+import Control.Solve (Solve)
+import Syntax.Walk (expr_children)
+import Data.Foldable (elem)
+import Data.List (..)
+import Data.Name (fresh_binder, bound_name)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (
+  Mutable, EnvEntry, BValue, mono, env_put, env_put_operation, InferScope,
+  with_bindings, loop_break_op, loop_continue_op
+)
+import Infer.Instance (Evidence, Applied, NodeType, CellOps, CellInfo)
+import Infer.Expression.Types (discharge_layer, remove_layer, Checking)
+import Infer.Expression.Arguments (checked_events)
+import Infer.Expression.Sugar (
+  generated, generated_call, cell_label, state_lambda
+)
+import Infer.Expression.Handlers (infer_handle)
+
+-- | A mutable local is a private state handler. Reads and writes share one
+-- monomorphic cell type. The initializer runs in the enclosing environment.
+pub fn infer_cell(
+  recur : Checking,
+  name : String,
+  init : Sp(Expr),
+  body : Sp(Expr),
+  context : (Solve.Row, InferScope)
+) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let (ambient, scope) = context
+  let id = gensym("@")
+  let get = "get@{name}{id}"
+  let put = "set@{name}{id}"
+  let owner = cell_label(name, scope.env)
+  let cell = fresh_ty_meta()
+  let cell_row = row_closed([Label { name = owner, args = [cell] }])
+  if scope.record_types then
+    tell(CellOps(CellInfo { owner = owner, read = get, write = put }))
+  let initial = checked_events(recur, init, cell, ambient, scope)
+  let read = mono(v_fun([VUnit], c_ret(cell, cell_row)))
+  let write = mono(v_fun([cell], c_ret(VUnit, cell_row)))
+  let ops =
+    env_put_operation(get, read, env_put_operation(put, write, scope.env))
+  let local = Cons(BValue(name, mono(cell), Mutable(get, put), []), ops)
+  let state = gensym("@")
+  let k = gensym("@")
+  let value = gensym("@")
+  let x = generated(EVar(state))
+  let v = generated(EVar(value))
+  let read_body = generated(ECall(generated_call(k, [x]), [x]))
+  let write_body = generated(ECall(generated_call(k, [generated(EUnit)]), [v]))
+  let arms = [
+      HOp(get, [value], k, state_lambda(state, read_body)),
+      HOp(put, [value], k, state_lambda(state, write_body)),
+      HReturn(value, state_lambda(state, v)),
+    ]
+  tell(Applied("Let"))
+  -- A private cell is a fixed capability, outside the residual tail
+  -- shared with caller-supplied actions.
+  let inside = row_open(append(cell_row.labels, ambient.labels), ambient.tail)
+  let handled = infer_handle(recur, body, arms, (false, body.span), (
+      inside,
+      with_bindings(scope, local),
+    ))
+  tell(Applied("Call"))
+  tell(Applied("Var"))
+  if scope.record_types then
+    tell(NodeType(generated(EHandle(body, arms, false)), handled))
+  tells(initial)
+  let result = fresh_ty_meta()
+  let effects = row_open([], fresh_row_meta())
+  unify_v(handled, v_fun([cell], c_ret(result, effects)))
+  row_absorb(ambient, effects)
+  result
+
+-- | Whether the expression leaves (`breaking`) or restarts its enclosing
+-- loop. Control keywords bind to the innermost loop.
+pub fn uses_control(e : Sp(Expr), breaking : Bool) : Bool =
+  match e.node of
+    EBreak => breaking
+    EContinue => not(breaking)
+    ELoop(_) | EFor(_, _, _, _) | EWhile(_, _) => false
+    _ => control_in(expr_children(e), breaking)
+
+fn control_in(es : List(Sp(Expr)), breaking : Bool) : Bool =
+  match es of
+    [] => false
+    e :: rest => uses_control(e, breaking) || control_in(rest, breaking)
+
+fn control_open(used : Bool) : Unit ! {Writer(Evidence)} =
+  if used then
+    tell(Applied("Handle"))
+
+fn control_close(used : Bool) : Unit ! {Writer(Evidence)} =
+  if used then
+    tell(Applied("Unit"))
+    tell(Applied("Unit"))
+
+-- | The iteration handler catches continue and the outer handler catches
+-- break. An unconditional driver without a break has a bottom result.
+pub fn infer_loop(
+  recur : Checking,
+  cond : Option(Sp(Expr)),
+  body : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let exits = uses_control(body, true)
+  let skips = uses_control(body, false)
+  control_open(exits)
+  tell(Applied("Call"))
+  tell(Applied("Var"))
+  match cond of
+    Some(test) =>
+      tell(Applied("Lam"))
+      (recur.check)(test, VBool, ambient, scope)
+    None =>
+      if exits then
+        tell(Applied("Lam"))
+        tell(Applied("Bool"))
+  tell(Applied("Lam"))
+  control_open(skips)
+  let inner =
+    if exits || skips then
+      row_open(ambient.labels, fresh_row_meta())
+    else
+      ambient
+  let _ignored = (recur.synth)(body, inner, scope)
+  if exits || skips then
+    let handled = append(
+        if exits then ["Break"] else [],
+        if skips then ["Continue"] else [],
+      )
+    row_absorb(ambient, discharge_layer(zonk_row(inner), handled))
+  control_close(skips)
+  control_close(exits)
+  match cond of
+    None if not(exits) => fresh_ty_meta()
+    _ => VUnit
+
+fn has_cell(env : List(EnvEntry)) : Bool @ {bounded_stack, noalloc} =
+  match env of
+    [] => false
+    BValue(_, _, Mutable(_, _), _) :: _ => true
+    _ :: rest => has_cell(rest)
+
+fn plain_bound(e : Sp(Expr)) : Bool =
+  match e.node of
+    EInt(_, _) | EVar(_) => true
+    EBin(op, a, b) =>
+      (op == "+" || op == "-") && plain_bound(a) && plain_bound(b)
+    _ => false
+
+-- | Detect loops that can use counted iteration.
+pub fn counted_bounds(
+  seq : Sp(Expr),
+  quals : List(Qual),
+  body : Sp(Expr),
+  env : List(EnvEntry)
+) : Option((Sp(Expr), Sp(Expr))) =
+  match (seq.node, quals) of
+    (ECall(Sp { node = EVar(n), .. }, [lo, hi]), []) =>
+      if (n == "srange"
+          && has_cell(env)
+          && plain_bound(lo)
+          && plain_bound(hi)
+          && not(uses_control(body, false))) then
+        Some((lo, hi))
+      else
+        None
+    _ => None
+
+-- | Evaluate both bounds before introducing the source binder, as in the
+-- counted range expansion. Only the original operands carry references.
+pub fn counted_loop(
+  name : String,
+  lo : Sp(Expr),
+  hi : Sp(Expr),
+  body : Sp(Expr)
+) : Sp(Expr) ! {Fresh} =
+  let index = gensym("@")
+  let limit = gensym("@")
+  let read = generated(EVar(index))
+  let cond = generated(EBin("<", read, generated(EVar(limit))))
+  let next = generated(EBin("+", read, generated(EInt("1", SufNone))))
+  let step = generated(EAssign(index, next))
+  let action = generated(ELet(gensym("@"), generated(EAnn(body, TyUnit)), step))
+  let driver = generated(EWhile(cond, generated(ELet(name, read, action))))
+  let bounded = generated(ELet(limit, generated(EAnn(hi, TyInt)), driver))
+  generated(EVarDecl(index, generated(EAnn(lo, TyInt)), bounded))
+
+fn qualify(
+  q : Qual,
+  body : Sp(Expr),
+  guard_fn : String,
+  test_fn : String
+) : Sp(Expr) =
+  match q of
+    QBind(n, v) => generated(ELet(n, v, body))
+    QGuard(g) =>
+      let test = generated_call(test_fn, [
+          generated(ELam([], generated_call(guard_fn, [g]))),
+        ])
+      generated(EIf(test, body, generated(EUnit)))
+
+-- | Infer a loop with its qualifiers and control effects.
+-- lint: allow(L0103)
+pub fn infer_for(
+  recur : Checking,
+  name : String,
+  seq : Sp(Expr),
+  quals : List(Qual),
+  body : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
+  let run =
+    Sp { node = ECall(seq, [generated(EUnit)]), span = seq.span, synth = true }
+  let binder = fresh_binder("a")
+  let elem = VVar(bound_name(binder))
+  let emit = gensym("@")
+  let op =
+    Scheme {
+      tyvars = [binder],
+      rowvars = [],
+      body = v_fun([elem], c_ret(VUnit, row_closed([
+          Label { name = "Emit", args = [elem] },
+        ])))
+    }
+  let guard_fn = gensym("@")
+  let test_fn = gensym("@")
+  let inner =
+    foldr(\(q, acc) -> qualify(q, acc, guard_fn, test_fn), body, quals)
+  let guard_ty =
+    mono(v_fun([VBool], c_ret(VUnit, row_closed([label0("Fail")]))))
+  let tail = fresh_binder("e")
+  let residual = TailVar(bound_name(tail))
+  let thunk = v_fun([], c_ret(VUnit, row_open([label0("Fail")], residual)))
+  let test_ty = Scheme {
+    tyvars = [],
+    rowvars = [tail],
+    body = v_fun([thunk], c_ret(VBool, row_open([], residual)))
+  }
+  let local = env_put(test_fn, test_ty, env_put(guard_fn, guard_ty, scope.env))
+  let exits = uses_control(inner, true)
+  let skips = uses_control(inner, false)
+  let skip = loop_continue_op
+  let skip_ty = mono(v_fun([], c_ret(VUnit, row_closed([label0("Continue")]))))
+  let scoped = env_put_operation(skip, skip_ty, local)
+  let action =
+    if skips then
+      generated(
+          EHandle(
+              inner,
+              [
+                  HNever(skip, [], generated(EUnit)),
+                  HReturn(gensym("@"), generated(EUnit)),
+                ],
+              false,
+            ),
+        )
+    else
+      inner
+  let done = HReturn(gensym("@"), generated(EUnit))
+  control_open(exits)
+  let driver_row =
+    if exits then
+      row_open(ambient.labels, fresh_row_meta())
+    else
+      ambient
+  let result = infer_handle(recur, run, [HOnce(emit, [name], action), done], (false, action.span), (
+      driver_row,
+      with_bindings(scope, env_put_operation(emit, op, scoped)),
+    ))
+  if exits then
+    row_absorb(ambient, remove_layer(zonk_row(driver_row), "Break"))
+  control_close(exits)
+  -- The loop is recorded as the handlers it stands for, over the stream
+  -- operation the source can also name.
+  if scope.record_types then
+    let driver =
+      generated(EHandle(run, [HOnce("emit", [name], action), done], false))
+    tell(NodeType(driver, result))
+    if exits then
+      let unit = generated(EUnit)
+      tells([NodeType(unit, VUnit), NodeType(unit, VUnit)])
+      tell(
+          NodeType(
+              generated(
+                  EHandle(
+                      driver,
+                      [HNever(loop_break_op, [], unit), done],
+                      false,
+                    ),
+                ),
+              result,
+            ),
+        )
+  result

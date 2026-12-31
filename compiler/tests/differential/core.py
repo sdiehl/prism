@@ -115,6 +115,13 @@ def check_span(path, function):
     # A helper the compiler names itself is spelled nowhere in the source.
     composed = last.startswith("$") or last.startswith(COMPOSED.get(path.stem, ()))
     word = b"deriving" if "$derive." in name else b"" if composed else last.encode()
+    # Stable declarations generate codecs at the block and instances at the
+    # corresponding version. The current version drops its suffix.
+    if path.stem == "Rungs":
+        if name in {"wire_encode_Order", "wire_decode_Order", "decode_ladder_Order"}:
+            word = b"stable Order"
+        elif name.startswith(("$derive.Eq.Order", "$derive.Show.Order")):
+            word = {"Order": b"V3 =", "V1": b"V1 =", "V2": b"V2 ="}[last]
     sources = [file.read_bytes() for file in written_in(path, name)]
     assert any(0 <= lo < hi <= len(source) and word in source[lo:hi] for source in sources), (path, name, lo, hi)
 

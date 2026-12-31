@@ -1,0 +1,14 @@
+-- A clause binds each parameter at its first observed type. Traverse in
+-- the same order as occurrences and stop once that witness is known.
+fn first_use(key : String, e : Term) : Option(VTy) =
+  match e.expr.node of
+    EVar(n) if key == n => Some(e.ty)
+    _ => first_child_use(key, e.children)
+
+fn first_child_use(key : String, children : List(Term)) : Option(VTy) =
+  match children of
+    [] => None
+    child :: rest =>
+      match first_use(key, child) of
+        None => first_child_use(key, rest)
+        found => found

@@ -1,0 +1,388 @@
+-- | Read declarations and their members from surface syntax.
+import Json (Json, JStr, JObj)
+import Syntax.Ast (..)
+import Syntax.Codec.Error (CodecError, Decode, fail_decode)
+import Syntax.Codec.Read (
+  jget, flagf, obj_at, str_at, span_at, str_of, strs_of, req_at, opt_at,
+  list_at, strs_at
+)
+import Syntax.Codec.Nodes (
+  dec_kind, dec_efflabel, dec_row, dec_cfield, dec_ty, dec_named, dec_ensure,
+  dec_param, dec_constraint, dec_expr
+)
+import Syntax.Codec.Tags as Tag
+
+fn dec_ctor(j : Json, path : String) : Ctor ! {Decode} =
+  let fields = obj_at(j, path)
+  let n = str_at(fields, "name", path)
+  let s = span_at(fields, path)
+  match jget(fields, "fields") of
+    Some(_v) =>
+      Ctor {
+        name = n,
+        shape = CRecord(list_at(fields, "fields", path, dec_cfield)),
+        span = s
+      }
+    None =>
+      Ctor {
+        name = n,
+        shape = CPositional(list_at(fields, "args", path, dec_ty)),
+        span = s
+      }
+
+fn dec_deriving(j : Json, path : String) : Deriving ! {Decode} =
+  let fields = obj_at(j, path)
+  Deriving { name = str_at(fields, "name", path), span = span_at(fields, path) }
+
+fn dec_method(j : Json, path : String) : Method ! {Decode} =
+  let fields = obj_at(j, path)
+  Method {
+    name = str_at(fields, "name", path),
+    ty = req_at(fields, "ty", path, dec_ty),
+    span = span_at(fields, path)
+  }
+
+fn dec_effop(j : Json, path : String) : EffOp ! {Decode} =
+  let fields = obj_at(j, path)
+  EffOp {
+    name = str_at(fields, "name", path),
+    params = list_at(fields, "params", path, dec_ty),
+    ret = req_at(fields, "ret", path, dec_ty),
+    grade = opt_at(fields, "grade", path, str_of),
+    span = span_at(fields, path)
+  }
+
+fn dec_rungfield(j : Json, path : String) : RungField ! {Decode} =
+  let fields = obj_at(j, path)
+  RungField {
+    name = str_at(fields, "name", path),
+    ty = req_at(fields, "ty", path, dec_ty),
+    dflt = opt_at(fields, "default", path, dec_expr)
+  }
+
+fn dec_rung(j : Json, path : String) : Rung ! {Decode} =
+  let fields = obj_at(j, path)
+  Rung {
+    name = str_at(fields, "name", path),
+    base = opt_at(fields, "base", path, str_of),
+    fields = list_at(fields, "fields", path, dec_rungfield),
+    frozen = opt_at(fields, "frozen", path, str_of),
+    span = span_at(fields, path)
+  }
+
+fn dec_converter(j : Json, path : String) : Converter ! {Decode} =
+  let fields = obj_at(j, path)
+  Converter {
+    dir = str_at(fields, "dir", path),
+    from = str_at(fields, "from", path),
+    to = str_at(fields, "to", path),
+    base = req_at(fields, "base", path, dec_expr),
+    overrides = list_at(fields, "overrides", path, dec_named),
+    drop_loss = strs_at(fields, "drop_loss", path),
+    span = span_at(fields, path)
+  }
+
+fn dec_mdir(j : Json, path : String) : MigrationDir ! {Decode} =
+  match j of
+    JStr(s) =>
+      if s == Tag.migration_auto() then
+        DAuto
+      else
+        fail_decode(
+            CodecError {
+              path = path,
+              reason = "unknown migration direction `{s}`"
+            },
+          )
+    _ => DExpr(dec_expr(j, path))
+
+fn dec_mroute(j : Json, path : String) : MigrationRoute ! {Decode} =
+  match j of
+    JStr(s) =>
+      if s == Tag.migration_auto() then
+        MAuto
+      else
+        fail_decode(
+            CodecError {
+              path = path,
+              reason = "unknown migration route `{s}`"
+            },
+          )
+    JObj(fields) =>
+      let up = req_at(fields, "upgrade", path, dec_mdir)
+      MVersion(up, req_at(fields, "downgrade", path, dec_mdir))
+    _ =>
+      fail_decode(
+          CodecError { path = path, reason = "expected a migration route" },
+        )
+
+fn dec_migration(j : Json, path : String) : Migration ! {Decode} =
+  let fields = obj_at(j, path)
+  Migration {
+    from = str_at(fields, "from", path),
+    to = str_at(fields, "to", path),
+    route = req_at(fields, "route", path, dec_mroute),
+    span = span_at(fields, path)
+  }
+
+fn dec_decl_fields(
+  fields : List((String, Json)),
+  path : String
+) : Decl ! {Decode} =
+  Decl {
+    name = str_at(fields, "name", path),
+    params = list_at(fields, "params", path, dec_param),
+    ret = opt_at(fields, "ret", path, dec_ty),
+    eff = opt_at(fields, "effects", path, dec_row),
+    constraints = list_at(fields, "constraints", path, dec_constraint),
+    body = req_at(fields, "body", path, dec_expr),
+    wheres = list_at(fields, "wheres", path, dec_named),
+    reqs = list_at(fields, "requires", path, dec_expr),
+    enss = list_at(fields, "ensures", path, dec_ensure),
+    measure = opt_at(fields, "decreases", path, dec_expr),
+    is_test = flagf(fields, "test"),
+    totality = opt_at(fields, "total", path, str_of),
+    fip_word = opt_at(fields, "fip", path, str_of),
+    is_replayable = flagf(fields, "replayable"),
+    is_no_alloc = flagf(fields, "no_alloc"),
+    is_bounded_stack = flagf(fields, "bounded_stack"),
+    is_linear = flagf(fields, "linear"),
+    span = span_at(fields, path)
+  }
+
+fn dec_decl(j : Json, path : String) : Decl ! {Decode} =
+  dec_decl_fields(obj_at(j, path), path)
+
+-- | Decode one top-level declaration.
+pub fn dec_item(j : Json, path : String) : Item ! {Decode} =
+  let fields = obj_at(j, path)
+  dec_item_kind(str_at(fields, "kind", path), fields, path)
+
+fn dec_item_kind(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Item ! {Decode} =
+  if kind == Tag.item_import() then
+    dec_import(fields, path)
+  elif kind == Tag.item_data() || kind == Tag.item_newtype() then
+    dec_data(kind, fields, path)
+  elif kind == Tag.item_effect() then
+    dec_effect(fields, path)
+  elif kind == Tag.item_error() then
+    dec_error(fields, path)
+  elif kind == Tag.item_effect_alias() then
+    dec_effalias(fields, path)
+  elif kind == Tag.item_type_synonym() then
+    dec_synonym(fields, path)
+  else
+    dec_item_kind2(kind, fields, path)
+
+fn dec_item_kind2(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Item ! {Decode} =
+  if kind == Tag.item_class() then
+    dec_class(fields, path)
+  elif kind == Tag.item_instance() then
+    dec_instance(fields, path)
+  elif kind == Tag.item_canonical() then
+    dec_canonical(fields, path)
+  elif kind == Tag.item_pattern() then
+    dec_pattern(fields, path)
+  elif kind == Tag.item_stable() then
+    dec_stable(fields, path)
+  elif (kind == Tag.item_fn()
+      || kind == Tag.item_const()
+      || kind == Tag.item_logic_fn()) then
+    dec_fndecl(kind, fields, path)
+  else
+    fail_decode(
+        CodecError {
+          path = "{path}.kind",
+          reason = "unknown item kind `{kind}`"
+        },
+      )
+
+fn dec_import(fields : List((String, Json)), path : String) : Item ! {Decode} =
+  IImport {
+    path = req_at(fields, "path", path, strs_of),
+    mod_alias = opt_at(fields, "alias", path, str_of),
+    names = opt_at(fields, "names", path, strs_of),
+    glob = flagf(fields, "glob"),
+    reexport = flagf(fields, "reexport"),
+    span = span_at(fields, path)
+  }
+
+fn dec_data(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Item ! {Decode} =
+  let name = str_at(fields, "name", path)
+  let params = strs_at(fields, "params", path)
+  let pks = list_at(fields, "param_kinds", path, dec_kind)
+  let ctors = list_at(fields, "ctors", path, dec_ctor)
+  let derivs = list_at(fields, "deriving", path, dec_deriving)
+  let vis = opt_at(fields, "vis", path, str_of)
+  let dep = opt_at(fields, "deprecated", path, str_of)
+  IData {
+    nt = kind == Tag.item_newtype(),
+    name = name,
+    params = params,
+    param_kinds = pks,
+    ctors = ctors,
+    derivs = derivs,
+    span = span_at(fields, path),
+    vis = vis,
+    dep = dep
+  }
+
+fn dec_effect(fields : List((String, Json)), path : String) : Item ! {Decode} =
+  let name = str_at(fields, "name", path)
+  let params = strs_at(fields, "params", path)
+  let ops = list_at(fields, "ops", path, dec_effop)
+  let vis = opt_at(fields, "vis", path, str_of)
+  let dep = opt_at(fields, "deprecated", path, str_of)
+  IEffect {
+    name = name,
+    params = params,
+    ops = ops,
+    span = span_at(fields, path),
+    vis = vis,
+    dep = dep
+  }
+
+fn dec_error(fields : List((String, Json)), path : String) : Item ! {Decode} =
+  let name = str_at(fields, "name", path)
+  let params = list_at(fields, "params", path, dec_ty)
+  let vis = opt_at(fields, "vis", path, str_of)
+  let dep = opt_at(fields, "deprecated", path, str_of)
+  IError {
+    name = name,
+    arg_types = params,
+    span = span_at(fields, path),
+    vis = vis,
+    dep = dep
+  }
+
+fn dec_effalias(
+  fields : List((String, Json)),
+  path : String
+) : Item ! {Decode} =
+  let name = str_at(fields, "name", path)
+  let labels = list_at(fields, "labels", path, dec_efflabel)
+  let vis = opt_at(fields, "vis", path, str_of)
+  let dep = opt_at(fields, "deprecated", path, str_of)
+  IEffAlias {
+    name = name,
+    labels = labels,
+    span = span_at(fields, path),
+    vis = vis,
+    dep = dep
+  }
+
+fn dec_synonym(fields : List((String, Json)), path : String) : Item ! {Decode} =
+  let name = str_at(fields, "name", path)
+  let params = strs_at(fields, "params", path)
+  let ty = req_at(fields, "ty", path, dec_ty)
+  let vis = opt_at(fields, "vis", path, str_of)
+  let dep = opt_at(fields, "deprecated", path, str_of)
+  ISynonym {
+    name = name,
+    params = params,
+    ty = ty,
+    span = span_at(fields, path),
+    vis = vis,
+    dep = dep
+  }
+
+fn dec_class(fields : List((String, Json)), path : String) : Item ! {Decode} =
+  let name = str_at(fields, "name", path)
+  let param = str_at(fields, "param", path)
+  let supers = strs_at(fields, "supers", path)
+  let methods = list_at(fields, "methods", path, dec_method)
+  let vis = opt_at(fields, "vis", path, str_of)
+  let dep = opt_at(fields, "deprecated", path, str_of)
+  IClass {
+    name = name,
+    param = param,
+    supers = supers,
+    methods = methods,
+    span = span_at(fields, path),
+    vis = vis,
+    dep = dep
+  }
+
+fn dec_instance(
+  fields : List((String, Json)),
+  path : String
+) : Item ! {Decode} =
+  IInstance {
+    name = str_at(fields, "name", path),
+    cls = str_at(fields, "class", path),
+    head = req_at(fields, "head", path, dec_ty),
+    context = list_at(fields, "context", path, dec_constraint),
+    decls = list_at(fields, "methods", path, dec_decl),
+    span = span_at(fields, path)
+  }
+
+fn dec_canonical(
+  fields : List((String, Json)),
+  path : String
+) : Item ! {Decode} =
+  ICanonical {
+    cls = str_at(fields, "class", path),
+    head = req_at(fields, "head", path, dec_ty),
+    name = str_at(fields, "name", path),
+    span = span_at(fields, path)
+  }
+
+fn dec_pattern(fields : List((String, Json)), path : String) : Item ! {Decode} =
+  let name = str_at(fields, "name", path)
+  let params = strs_at(fields, "params", path)
+  let forty = str_at(fields, "for", path)
+  let viewfn = req_at(fields, "view", path, dec_expr)
+  let makefn = opt_at(fields, "make", path, dec_expr)
+  let vis = opt_at(fields, "vis", path, str_of)
+  let dep = opt_at(fields, "deprecated", path, str_of)
+  IPattern {
+    name = name,
+    params = params,
+    forty = forty,
+    viewfn = viewfn,
+    makefn = makefn,
+    span = span_at(fields, path),
+    vis = vis,
+    dep = dep
+  }
+
+fn dec_stable(fields : List((String, Json)), path : String) : Item ! {Decode} =
+  let name = str_at(fields, "name", path)
+  let rungs = list_at(fields, "rungs", path, dec_rung)
+  let converters = list_at(fields, "converters", path, dec_converter)
+  let migrations = list_at(fields, "migrations", path, dec_migration)
+  let vis = opt_at(fields, "vis", path, str_of)
+  let dep = opt_at(fields, "deprecated", path, str_of)
+  IStable {
+    name = name,
+    rungs = rungs,
+    converters = converters,
+    migrations = migrations,
+    span = span_at(fields, path),
+    vis = vis,
+    dep = dep
+  }
+
+fn dec_fndecl(
+  kind : String,
+  fields : List((String, Json)),
+  path : String
+) : Item ! {Decode} =
+  IDecl {
+    decl = dec_decl_fields(fields, path),
+    declkind = kind,
+    vis = opt_at(fields, "vis", path, str_of),
+    dep = opt_at(fields, "deprecated", path, str_of)
+  }

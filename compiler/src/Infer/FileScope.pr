@@ -1,5 +1,6 @@
 -- | Prepare module headers, imports and lexical scopes before solving.
 
+import Infer.Nullable (field_problems)
 import Infer.Coverage (
   Verdict, Rejected, Located, Skipped, MissingBinding, ReportMode, CheckCoverage
 )
@@ -32,7 +33,9 @@ import Infer.Environment (
   CtorInfo, Constructors, extend_ctors, EnvEntry, Global, BValue,
   BDeferredHoles, scope_items, string_member, global_pair, indexed_globals
 )
-import Infer.Annotation (item_decls, unique_strings)
+import Infer.Annotation (
+  item_decls, unique_strings, decl_tys_refusal, reserved_fact
+)
 import Infer.Eligibility (refusal)
 import Infer.Written (derive_problem, header_problem)
 import Infer.Kinds (kind_problems)
@@ -41,11 +44,15 @@ import Infer.Scoped (scoped_faults)
 import Infer.Declared (Program, shared_faults)
 import Infer.Instance (project)
 import Infer.Declaration (SourceDecl)
-import Infer.Module (
+import Infer.Module.Exports (
   Export, forwarded, nominal_names, public_value, import_spellings,
-  exported_ctors, exported_operations, method_exports, instance_issues,
-  MethodScope, ModuleContext, ModuleIndex, prepare_indexed, indexed_imports,
-  source_item, import_errors, canonical_import, carried, prelude_values
+  exported_ctors, exported_operations, source_item, import_failures,
+  import_message, UnsupportedExport, canonical_import, carried
+)
+import Infer.Module.Instances (method_exports, instance_issues)
+import Infer.Module.Methods (MethodScope)
+import Infer.Module (
+  ModuleContext, ModuleIndex, prepare_indexed, indexed_imports, prelude_values
 )
 import Infer.ProjectTypes (FilePlan, Project)
 
@@ -230,7 +237,7 @@ pub fn plan_file(
       Some(saved) if m.path == project.entry => saved.entry
       _ => module_context(m, project)
   let context = { initial | scope = append(slots, initial.scope) }
-  let raw = resolve_file(m, context, project, slots)
+  let raw = resolve_file(m, context, project, slots, mode)
   -- The inferred term and its source must share the same fresh binder IDs.
   let plan =
     match project.session of
@@ -441,20 +448,56 @@ fn replay_member(
     let _reserved = map(\(_) -> fresh(), range(0, draws))
     []
 
+-- A failed library body has no exported scheme. Resolve just that declaration
+-- in its own scope so the user sees the original error at its source.
+fn check_unpublished(owner : String, name : String, project : Project) =
+  match filter(\(m) -> m.path == owner, project.modules) of
+    [] => ()
+    m :: _ =>
+      let (decls, bindings, _) =
+        file_scope(m, module_context(m, project), project, [])
+      match filter(\(p) -> fst(p).name == name, decls) of
+        [] => ()
+        p :: _ =>
+          match resolve_member(p, bindings) of
+            Err(Located(fault)) =>
+              match fault.primary of
+                Some(site) =>
+                  refuse({ fault | primary = Some({ site | owner = owner }) })
+                None => ()
+            _ => ()
+
 fn project_import_errors(i : Item, project : Project) =
   match i of
     IImport { path = parts, names = Some(_), .. } =>
       let owner = str_join(".", parts)
       let exports = map_lookup_default(owner, [], project.index.owners)
-      import_errors(i, project.modules, exports, project.files)
+      import_failures(i, project.modules, exports, project.files)
+    _ => []
+
+-- A constructor field naming a usage fact that has no meaning there.
+fn field_facts(item : Item) : List(Problem) =
+  match item of
+    IData { ctors = ctors, .. } => concat_map(ctor_facts, ctors)
+    _ => []
+
+fn ctor_facts(c : Ctor) : List(Problem) =
+  let fields =
+    match c.shape of
+      CPositional(tys) => tys
+      CRecord(named) => map(\(f) -> f.ty, named)
+  match decl_tys_refusal(fields) of
+    Some((kind, reason)) if kind == reserved_fact =>
+      [located("E6052", reason, "", c.span)]
     _ => []
 
 fn resolve_file(
   m : ModuleSource,
   context : ModuleContext,
   project : Project,
-  slots : List(EnvEntry)
-) : FilePlan ! {Fresh} =
+  slots : List(EnvEntry),
+  mode : ReportMode
+) : FilePlan ! {Fresh, Refusal} =
   let (decls, bindings, env) = file_scope(m, context, project, slots)
   let known = bindings.known
   let duplicate = bindings.duplicate
@@ -463,7 +506,12 @@ fn resolve_file(
   let absent = unknown_types(filter(is_header, m.items), known)
   let underived = derive_unknown(m.items, absent)
   let missing = filter(\(n) -> not(string_member(n, underived)), absent)
-  let errors = concat_map(\(i) -> project_import_errors(i, project), m.items)
+  let failures = concat_map(\(i) -> project_import_errors(i, project), m.items)
+  match failures of
+    UnsupportedExport(owner, name) :: _ if mode /= CheckCoverage =>
+      check_unpublished(owner, name, project)
+    _ => ()
+  let errors = map(import_message, failures)
   let clashes =
     if m.path == project.entry then
       shared_faults(
@@ -497,6 +545,8 @@ fn resolve_file(
     )
   let problems = flatten([
       clashes,
+      field_problems(m.items, context.local),
+      concat_map(field_facts, m.items),
       concat_map(\(i) -> body_faults(i, known), m.items),
       scoped_faults(m.items, visible_items(m, project)),
     ])
@@ -599,11 +649,22 @@ fn resolve_member(
     Err(Skipped("duplicate", "duplicate declaration in module"))
   else
     match refusal(d) of
+      Some((kind, span, _)) if kind == "named-argument" =>
+        Err(
+            Located(
+                located(
+                    "check",
+                    "cannot resolve named arguments for this call",
+                    "",
+                    span,
+                  ),
+              ),
+          )
       Some((kind, span, _)) if kind == "default-parameter" =>
         Err(Located(located("E7100", "unexpected default parameter", "", span)))
       Some((kind, _, reason)) if kind == "impredicative" =>
         Err(Located(located("E1004", reason, "", d.span)))
-      Some((kind, _, reason)) if kind == "reserved-usage-fact" =>
+      Some((kind, _, reason)) if kind == reserved_fact =>
         Err(Located(located("E6052", reason, "", d.span)))
       Some((kind, _, reason)) => Err(Skipped(kind, reason))
       None =>

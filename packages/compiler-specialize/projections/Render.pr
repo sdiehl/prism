@@ -1,0 +1,29 @@
+import Tree (..)
+
+fn data(v : V) : String =
+  match v of
+    N(n) => "N({n})"
+    P(a, b) => "P({data(a)}, {data(b)})"
+
+pub fn render(e : V, fuel : Int) : String =
+  if fuel == 0 then
+    panic("compiler too deep")
+  else
+    let a = left(e)
+    let b = right(e)
+    let rec = \(v) -> render(v, fuel - 1)
+    match tag(e) of
+      0 => data(a)
+      2 => "input_code"
+      10 => "compile_tree({rec(a)})"
+      11 => "P({rec(a)}, {rec(b)})"
+      12 => "hd({rec(a)})"
+      13 => "tl({rec(a)})"
+      14 => "same({rec(a)}, {rec(b)})"
+      15 => "(if number({rec(a)}) == 0 then {rec(tl(b))} else {rec(hd(b))})"
+      _ => panic("not residual compiler code")
+
+pub fn receipt(v : V) : String =
+  match v of
+    N(n) => "(V.n {n})"
+    P(a, b) => "(V.p {receipt(a)} {receipt(b)})"

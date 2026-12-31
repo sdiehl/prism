@@ -50,9 +50,25 @@ def main(reference, successor, rust, output):
         if name == "CheckerControl":
             names.append("Safe")
         files = {f"{x}.pr": (CASES / f"{x}.pr.in").read_bytes() for x in names}
-        # v39 misses piped recursion and catches the residual row and
-        # duplicate fields only during Core construction.
+        # Pin the historical result independently. None requires a successful
+        # v39 check with no error codes. The successor still has to reject
+        # the same source with the exact code from CHECKER.
         old = {
+            "PartialOnce": None,
+            "RepeatField": None,
+            "EscapePattern": None,
+            "ScopeReturn": "E6053",
+            "ScopeHelper": None,
+            "ScopeStored": "E6052",
+            "ScopeThrown": "E6052",
+            "ScopeWhere": "E6053",
+            "ScopePattern": "E6053",
+            "ScopeScalar": "E6053",
+            "ScopeFacts": "E6053",
+            "UnhandledMain": None,
+            "FakeClock": None,
+            "NullableOpen": None,
+            "NullableField": None,
             "OnceUnrestricted": "E1998",
             "ResidualRow": "E9997",
             "PipeStack": None,

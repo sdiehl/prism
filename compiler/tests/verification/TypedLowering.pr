@@ -1,6 +1,6 @@
 import Lower.Terms (
   ModuleBody, Definition, Give, WConstructor, WInt, WLocal, WLambda, WText,
-  WTuple, NamedCall, Decide, WBool
+  WNullable, WUnit, WTuple, NamedCall, Decide, WBool
 )
 import Lower.Lift (lift_terms)
 import Lowered.Verify (verify)
@@ -11,8 +11,9 @@ import Runtime.Layout (runtime_layout)
 import Test (expect_equal)
 
 fn checked(body) =
+  let box_tag = 3
   let input =
-    ModuleBody(("Box", 3, 1) :: layouts(), [Definition("main", [], body)])
+    ModuleBody(("Box", box_tag, 1) :: layouts(), [Definition("main", [], body)])
   let p = attempt(\() -> lift_terms(runtime_layout(), Machine.verify(input, [])))?
   verify(p)?
   Ok(true)
@@ -43,4 +44,16 @@ test fn opaque_value_is_not_a_command() =
   expect_equal(
       Err("incompatible machine branches"),
       checked(Give(WLambda(["x"], body))),
+    )
+
+test fn nullable_layout_is_explicit() =
+  expect_equal(Ok(true), checked(Give(WNullable(None))))
+  expect_equal(Ok(true), checked(Give(WNullable(Some(WInt(0))))))
+  expect_equal(
+      Err("null word used as present payload"),
+      checked(Give(WNullable(Some(WUnit)))),
+    )
+  expect_equal(
+      Err("invalid layout of Null"),
+      checked(Give(WConstructor("Null", 0, [], None))),
     )

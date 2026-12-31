@@ -1,0 +1,13 @@
+-- | Failure shared by all syntax artifact readers.
+
+-- | A structured decode refusal: the path of the offending value inside the
+-- document and the reason it was rejected.
+pub type CodecError = CodecError {
+  path: String,
+  reason: String
+} deriving (Eq, Show)
+
+-- | The decoder's short-circuit: `fail_decode` abandons the decode in
+-- progress, carrying the `CodecError` that refused it out to `run_decode`.
+pub effect Decode
+  never fail_decode(CodecError) : a

@@ -1,0 +1,90 @@
+-- | Map record fields and tagged constructors to JSON objects.
+import Syntax.Ast (..)
+import Data.List (map, foldr, zip)
+import Data.Foldable (length)
+import Desugar.Place (minted, minted_pat, minted_var, minted_call)
+import Frontend.Deriving.Positions (
+  derived_to_json, derived_from_json, derived_placed
+)
+import Frontend.Deriving.Build (
+  derived_decl, derive_indices, minted_arm, minted_binders, minted_ctor
+)
+
+-- The key each argument travels under: its field name, or its position.
+fn json_keys(c : Ctor) : List(String) =
+  match c.shape of
+    CRecord(fields) => map(\(f : CField) -> f.name, fields)
+    CPositional(args) => map(\(i) -> "_{i}", derive_indices(length(args)))
+
+let json_variant_key : String = "$"
+
+fn json_member(key : String, value : Sp(Expr)) : Sp(Expr) =
+  minted(ETuple([minted(EStr(key)), value]))
+
+fn json_written(p : (Int, String)) : Sp(Expr) =
+  json_member(snd(p), minted_call("Json.to_json", [minted_var("_f{fst(p)}")]))
+
+-- One constructor is one object. A sum also names the variant it holds.
+fn to_json_arm(tagged : Bool, c : Ctor) : Arm =
+  let keys = json_keys(c)
+  let fields = map(json_written, zip(derive_indices(length(keys)), keys))
+  let variant = json_member(json_variant_key, minted_call("Json.JStr", [
+      minted(EStr(c.name)),
+    ]))
+  let members =
+    if tagged then
+      Cons(variant, fields)
+    else
+      fields
+  minted_arm(PCtor(c.name, minted_binders("_f", length(keys))), minted_call("Json.JObj", [
+      minted(EList(members)),
+    ]))
+
+-- | Build the encoder for one data declaration.
+pub fn to_json_method(item : Int, ctors : List(Ctor)) : Decl =
+  let arms = map(\(c) -> to_json_arm(length(ctors) > 1, c), ctors)
+  let body = minted(EMatch(minted_var("_x"), arms))
+  derived_decl("to_json", "_x", derived_placed(item, derived_to_json, body))
+
+fn json_absent() : Sp(Expr) = minted_call("fail", [])
+
+fn json_member_read(key : String) : Sp(Expr) =
+  minted_call("Json.json_field", [minted_var("_kvs"), minted(EStr(key))])
+
+-- A constructor rebuilt from the members by the keys the encoder wrote.
+fn json_read(c : Ctor) : Sp(Expr) =
+  minted_ctor(
+      c,
+      map(
+          \(key) -> minted_call("Json.from_json", [json_member_read(key)]),
+          json_keys(c),
+        ),
+    )
+
+fn json_dispatch(c : Ctor, otherwise : Sp(Expr)) : Sp(Expr) =
+  let hit = minted(EBin("==", minted_var("_tag"), minted(EStr(c.name))))
+  minted(EIf(hit, json_read(c), otherwise))
+
+-- A sum reads its variant name first and tries each constructor in the order
+-- written. Whatever is not such an object is one failure.
+fn json_object(ctors : List(Ctor)) : Sp(Expr) =
+  match ctors of
+    [only] => json_read(only)
+    _ =>
+      let chosen = foldr(json_dispatch, json_absent(), ctors)
+      minted(EMatch(json_member_read(json_variant_key), [
+          minted_arm(PCtor("Json.JStr", [minted_pat(PVar("_tag"))]), chosen),
+          minted_arm(PWild, json_absent()),
+        ]))
+
+-- | Build the decoder for one data declaration.
+pub fn from_json_method(item : Int, ctors : List(Ctor)) : Decl =
+  let arms = [
+      minted_arm(
+          PCtor("Json.JObj", [minted_pat(PVar("_kvs"))]),
+          json_object(ctors),
+        ),
+      minted_arm(PWild, json_absent()),
+    ]
+  let body = minted(EMatch(minted_var("_j"), arms))
+  derived_decl("from_json", "_j", derived_placed(item, derived_from_json, body))

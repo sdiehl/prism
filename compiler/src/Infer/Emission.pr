@@ -29,7 +29,8 @@ import Infer.Eligibility (variable_names)
 import Infer.Handler (handler_ops)
 import Infer.Instance (Inferred, project)
 import Infer.Declaration (infer_group_nodes, SourceDecl)
-import Infer.Module (diagnostic, MethodScope, Implementation, method_bodies)
+import Infer.Module.Diagnostics (diagnostic)
+import Infer.Module.Methods (MethodScope, Implementation, method_bodies)
 import Infer.ProjectTypes (
   FilePlan, Kept, Observation, Observed, Project, Run, SessionLibrary, inputs_of
 )

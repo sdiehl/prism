@@ -1618,10 +1618,24 @@ fn str_escape(s : String) : String =
   concat("\"", concat(escape_body(s, 0, str_len(s)), "\""))
 
 fn escape_body(s : String, i : Int, n : Int) : String =
-  if i >= n then
-    ""
+  let part =
+    if i == 0 && n == str_len(s) then
+      s
+    else
+      substring(s, i, n - i)
+  string_of_buf(escape_bytes(part, 0, buf_empty()))
+
+-- Only ASCII bytes need escaping. Copy every other UTF-8 byte unchanged.
+fn escape_bytes(s : String, i : Int, out : Buf) : Buf =
+  if i == byte_len(s) then
+    out
   else
-    concat(escape_at(char_at(s, i), s, i), escape_body(s, i + 1, n))
+    let c = byte_at(s, i)
+    let next =
+      match c of
+        34 | 92 | 10 | 9 | 13 => buf_append_str(out, escape_at(c, s, i))
+        _ => buf_push(out, c)
+    escape_bytes(s, i + 1, next)
 
 -- Codepoints: 34 = `"`, 92 = `\`, 10 = newline, 9 = tab, 13 = carriage return.
 fn escape_at(c : Int, s : String, i : Int) : String @ bounded_stack =
@@ -1644,13 +1658,25 @@ instance showList : Show(List(a)) given Show(a)
   fn show(xs) = concat("[", concat(show_list_body(xs, true), "]"))
 
 fn show_list_body(xs : List(a), first : Bool) : String given Show(a) =
+  string_of_buf(join_list_parts(show_list_parts(xs), first, buf_empty()))
+
+fn show_list_parts(xs : List(a)) : List(String) given Show(a) =
   match xs of
-    [] => ""
+    [] => []
+    h :: t => Cons(show(h), show_list_parts(t))
+
+-- Resolve Show before entering the buffer loop. A dictionary call inside
+-- the loop can capture its accumulator and force a copy on every append.
+fn join_list_parts(xs : List(String), first : Bool, out : Buf) : Buf =
+  match xs of
+    [] => out
     h :: t =>
-      concat(
-          concat(if first then "" else ", ", show(h)),
-          show_list_body(t, false),
-        )
+      let prefix =
+        if first then
+          out
+        else
+          buf_append_str(out, ", ")
+      join_list_parts(t, false, buf_append_str(prefix, h))
 
 -- The leaf `Hash` instances: each tags its byte encoding with a distinct prefix
 -- (so an `Int` and a same-length `String` cannot collide) and folds it through

@@ -1,0 +1,144 @@
+-- | The generator's closed language. Its values carry payloads, never machine
+-- tags. Neither the evaluator nor the declarations need compiler imports.
+import Quickcheck (Gen, gen_run, gen_one_of)
+import Data.List (append, map, nth, take, filter, range)
+import Data.Foldable (length)
+import Data.String (str_join)
+import Test.Reduce (delete_chunk)
+
+-- | Inhabitants of a generated sum type.
+pub type Value
+  = EmptyValue
+  | UnitValue
+  | NumberValue(Int)
+  | PairValue(Int, Int)
+  | Nested(Value)
+  deriving (Eq, Show)
+
+-- | Semantics-preserving copies compiled in the same source file.
+pub type Variant
+  = Renamed
+  | Plain
+  | Alpha
+  | Permuted
+  | OptionNames
+  deriving (Eq, Show)
+
+-- | A family always has an empty and a unary constructor. Optional arms are
+-- removed together with their inhabitants. Nested values have bounded depth.
+pub type Family = Family {
+  unit_field: Bool,
+  paired: Bool,
+  recursive: Bool,
+  threshold: Int,
+  inverted: Bool,
+  inputs: List(Value),
+  variants: List(Variant)
+} deriving (Eq, Show)
+
+-- Disjoint payload ranges make field swaps observable.
+let second_value = 2
+
+let right_start = 6
+
+let right_end = 11
+
+let left_choices = gen_one_of(1, range(second_value, right_start))
+
+let right_choices = gen_one_of(right_start, range(right_start + 1, right_end))
+
+let empty_child = 2
+
+let nonempty_child = 3
+
+let nested_child = 4
+
+let structural_steps = 2
+
+fn draw(x, rest) = gen_run(gen_one_of(x, rest), 0)
+
+fn wrap(n, x) =
+  if n <= 0 then
+    x
+  else
+    Nested(wrap(n - 1, x))
+
+fn generate(depth : Int) : Family ! {Random} =
+  let unit_field = draw(true, [false])
+  let n = gen_run(left_choices, depth)
+  let m = gen_run(right_choices, depth)
+  let x =
+    if unit_field then
+      UnitValue
+    else
+      NumberValue(n)
+  let paired = draw(true, [true, false])
+  let recursive = draw(true, [false])
+  let pairs =
+    if paired then
+      [PairValue(n, m), PairValue(0, m)]
+    else
+      []
+  let inner =
+    if recursive then
+      [Nested(EmptyValue), wrap(draw(1, [depth]), x)]
+    else
+      []
+  Family {
+    unit_field = unit_field,
+    paired = paired,
+    recursive = recursive,
+    threshold = draw(0, [n - 1]),
+    inverted = draw(false, [true]),
+    inputs = x :: EmptyValue :: append(pairs, inner),
+    variants = [Renamed, Plain, Alpha, Permuted, OptionNames]
+  }
+
+-- | Every seed exercises every spelling law on the same set of values.
+pub fn families() : Gen(Family) = Gen(\(size) -> generate(size))
+
+-- | The source language denotes an integer per match. Constructor order,
+-- names, binder spelling and storage representation have no role here.
+pub fn meaning(limit : Int, value : Value) : Int =
+  match value of
+    EmptyValue => 0
+    UnitValue => 1
+    NumberValue(n) => n + 1
+    PairValue(x, y) =>
+      if x > limit then
+        x + y
+      else
+        y
+    Nested(EmptyValue) => empty_child
+    Nested(Nested(_)) => nested_child
+    Nested(_) => nonempty_child
+
+-- | Recompute stdout from the surviving input values after each reduction.
+pub fn expected(f : Family) =
+  let lines = str_join("", map(\(x) -> "{meaning(f.threshold, x)}\n", f.inputs))
+  str_join("", map(\(_) -> lines, f.variants))
+
+fn simple(v : Value) =
+  match v of
+    PairValue(_, _) | Nested(_) => false
+    _ => true
+
+-- | Delete variants, optional constructors with their probes, then individual
+-- observations. Keep a complete match and at least one invocation.
+pub fn smaller(f : Family, i : Int) : Option(Family) =
+  let n = length(f.variants)
+  if i < n then
+    match nth(i, f.variants) of
+      Some(v) => Some({ f | variants = [v] })
+      None => None
+  elif i == n then
+    match filter(simple, f.inputs) of
+      [] => Some(f)
+      kept => Some({ f | paired = false, recursive = false, inputs = kept })
+  elif i == n + 1 then
+    Some({ f | threshold = 0, inputs = take(1, f.inputs) })
+  else
+    match (delete_chunk(f.inputs, length(f.inputs), i - n - structural_steps)) of
+      Some([]) => Some(f)
+      Some(xs) => Some({ f | inputs = xs })
+      None => None

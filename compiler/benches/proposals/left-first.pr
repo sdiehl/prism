@@ -1,0 +1,8 @@
+-- | Check the left argument before testing for an empty suffix.
+pub fn candidate(xs : List(a), ys : List(a)) : List(a) =
+  match xs of
+    [] => ys
+    x :: rest =>
+      match ys of
+        [] => xs
+        _ => Cons(x, candidate(rest, ys))

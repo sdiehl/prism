@@ -1,0 +1,9 @@
+type Token = Token(Int)
+
+fn keep(t : Token @ noescape) : Token = kept
+  where
+    kept = t
+
+fn main() =
+  match keep(Token(1)) of
+    Token(n) => println(n)

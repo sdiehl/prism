@@ -1,0 +1,48 @@
+import Tree (..)
+import Machine (run, mixer, interpreter)
+import Binding (analyze)
+import Wire (read_tree, serialize)
+import Render (receipt)
+
+-- Boolean formula language. The input is a packed pair of truth values.
+-- Tags: left, right, not, and, or, literal.
+fn boolean_language() =
+  let s = node(1, zero, zero)
+  let tag_of = node(5, s, zero)
+  let payload = node(6, s, zero)
+  let a = node(5, payload, zero)
+  let b = node(6, payload, zero)
+  let u = node(9, a, dyn)
+  let v = node(9, b, dyn)
+  let test = \(k, yes, no) -> node(8, node(7, tag_of, lit(N(k))), P(yes, no))
+  let cond = \(yes, no) -> node(8, u, P(yes, no))
+  let disj = test(4, cond(lit(N(1)), v), a)
+  let conj = test(3, cond(v, lit(N(0))), disj)
+  let neg = test(2, cond(lit(N(0)), lit(N(1))), conj)
+  test(0, node(23, dyn, zero), test(1, node(24, dyn, zero), neg))
+
+fn main() =
+  let name :: mode :: rest = args() else exit(2)
+  let m = analyze(mixer(), 20000)
+  let program =
+    if name == "mix" then
+      m
+    elif name == "parser" then
+      analyze(interpreter(), 20000)
+    elif name == "logic" then
+      analyze(boolean_language(), 20000)
+    else
+      panic("unknown language")
+  if mode == "tree" then
+    println(serialize(program))
+  elif mode == "receipt" then
+    println(receipt(program))
+  elif mode == "second" then
+    println(serialize(run(m, m, P(program, dyn))))
+  else
+    let [raw] = rest else exit(2)
+    let g = read_tree(raw)
+    if mode == "first" then
+      println(serialize(run(m, program, P(g, dyn))))
+    else
+      println(number(run(program, g, P(N(0), N(1)))))

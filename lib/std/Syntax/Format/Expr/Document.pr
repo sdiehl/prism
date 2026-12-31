@@ -1,0 +1,336 @@
+import Data.List (append, map)
+import Data.String (..)
+import Syntax.Ast (..)
+import Syntax.Format.Context (Cx, Mode, Flat, has_comments)
+import Syntax.Pretty (
+  Doc, LNil, LLine, LSoft, LNest, LAlt, LGroup, LCat, ltext, punctuate,
+  render_at
+)
+import Syntax.Format.Ops (
+  binop_prec, level_compose, level_pipe, needs_paren_at,
+  neg_operand_needs_paren, needs_left_paren, needs_right_paren
+)
+import Syntax.Format.Text (line_width, indent_unit)
+import Syntax.Source (..)
+import Syntax.Format.Expr.Shape (
+  item_nest, close_nest, op_nest, need, each_some, start_of, end_of, split_last,
+  wants_break, Shape, SPath, SRecv, SDot, SInst, SPlain, is_with_call,
+  call_shape, dot_recv_parens, callee_parens
+)
+import Syntax.Format.Expr.Inline (
+  BreakExpr, inline_with, fmt_interp, index_key_inline, fmt_record_break
+)
+
+-- The document owns the line breaks. Its inline fragments must stay flat.
+let document_mode : Mode = Flat
+
+fn paren_doc(parens : Bool, d : Doc) : Doc @ bounded_stack =
+  if parens then
+    LCat([ltext("("), d, ltext(")")])
+  else
+    d
+
+-- A delimited sequence that stays on one line when it fits and otherwise puts
+-- one item per line, the closer on its own.
+fn seq_block(open : String, close : String, items : List(Doc)) : Doc =
+  let between = LCat([ltext(","), LLine])
+  LGroup(LCat([
+      ltext(open),
+      LNest(item_nest, LCat([
+          LSoft,
+          LCat(punctuate(between, items)),
+          LAlt(LNil, ltext(",")),
+        ])),
+      LNest(close_nest, LCat([LSoft, ltext(close)])),
+    ]))
+
+-- Whether the last argument is a list or tuple literal the call can hug:
+-- `f(a, [` ... `])` instead of breaking after the opening parenthesis.
+fn call_hugs(final : Sp(Expr)) : Bool =
+  match node_of(final) of
+    ECall(_, args) =>
+      if is_with_call(args) then
+        false
+      else
+        match split_last(args) of
+          Some((_, arg)) => call_hugs(arg)
+          None => false
+    EList(elems) =>
+      match elems of
+        [] => false
+        _ => true
+    ETuple(_) => true
+    _ => false
+
+fn operand_doc(
+  broken : BreakExpr,
+  cx : Cx,
+  e : Sp(Expr),
+  base : Int,
+  paren : Bool
+) : Option(Doc) =
+  with d <- need(expr_doc(broken, cx, e, base))
+  Some(paren_doc(paren, d))
+
+fn seq_items(
+  broken : BreakExpr,
+  cx : Cx,
+  elems : List(Sp(Expr)),
+  base : Int
+) : Option(List(Doc)) =
+  each_some(\(x) -> expr_doc(broken, cx, x, base + item_nest), elems)
+
+fn tuple_docs(items : List(Doc)) : List(Doc) @ bounded_stack =
+  match items of
+    [one] => [LCat([one, LAlt(ltext(","), LNil)])]
+    _ => items
+
+fn inline_doc(broken : BreakExpr, cx : Cx, e : Sp(Expr)) : Option(Doc) =
+  with s <- need(inline_with(broken, cx, e, document_mode))
+  Some(ltext(s))
+
+fn record_doc(
+  broken : BreakExpr,
+  cx : Cx,
+  e : Sp(Expr),
+  base : Int
+) : Option(Doc) =
+  with flat <- need(inline_with(broken, cx, e, document_mode))
+  if base % indent_unit /= 0 then
+    Some(ltext(flat))
+  else
+    let broken = fmt_record_break(broken, cx, e, base / indent_unit)
+    if wants_break(e) then
+      Some(ltext(broken))
+    else
+      Some(LGroup(LAlt(ltext(flat), ltext(broken))))
+
+fn hug_args(
+  broken : BreakExpr,
+  cx : Cx,
+  init : List(Sp(Expr)),
+  final : Sp(Expr),
+  base : Int
+) : Option(Doc) =
+  with lead <- need(each_some(\(a) -> inline_with(broken, cx, a, document_mode), init))
+  with d <- need(expr_doc(broken, cx, final, base))
+  let parts = map(\(s) -> ltext("{s}, "), lead)
+  Some(LCat(append(Cons(ltext("("), parts), [d, ltext(")")])))
+
+fn args_doc(
+  broken : BreakExpr,
+  cx : Cx,
+  args : List(Sp(Expr)),
+  base : Int
+) : Option(Doc) =
+  let hugged =
+    match split_last(args) of
+      Some((init, final)) =>
+        if call_hugs(final) then
+          Some((init, final))
+        else
+          None
+      None => None
+  match hugged of
+    Some((init, final)) => hug_args(broken, cx, init, final, base)
+    None =>
+      with items <- need(seq_items(broken, cx, args, base))
+      Some(seq_block("(", ")", items))
+
+fn call_doc(
+  broken : BreakExpr,
+  cx : Cx,
+  e : Sp(Expr),
+  base : Int
+) : Option(Doc) =
+  match node_of(e) of
+    ECall(f, args) =>
+      match fmt_interp(broken, cx, f, args) of
+        Some(s) => Some(ltext(s))
+        None =>
+          if (not(is_with_call(args) || has_comments(cx, end_of(f), end_of(e)))) then
+            shape_doc(broken, cx, call_shape(f, args), base)
+          else
+            None
+    _ => None
+
+fn shape_doc(
+  broken : BreakExpr,
+  cx : Cx,
+  shape : Shape,
+  base : Int
+) : Option(Doc) =
+  match shape of
+    SPath(lit) => Some(ltext(lit))
+    SRecv(recv) =>
+      with r <- need(operand_doc(broken, cx, recv, base, dot_recv_parens(node_of(recv))))
+      Some(LCat([r, ltext("?")]))
+    SDot(name, recv, rest) =>
+      with r <- need(operand_doc(broken, cx, recv, base, dot_recv_parens(node_of(recv))))
+      with a <- need(args_doc(broken, cx, rest, base))
+      Some(LCat([r, ltext(".{name}"), a]))
+    SInst(_, _, _) => None
+    SPlain(f, args) =>
+      with callee <- need(operand_doc(broken, cx, f, base, callee_parens(node_of(f))))
+      with a <- need(args_doc(broken, cx, args, base))
+      Some(LCat([callee, a]))
+
+-- The left spine of same-precedence operators, outermost last: the leftmost
+-- operand, then each operator with its right operand.
+fn bin_spine(
+  op : String,
+  left : Sp(Expr),
+  right : Sp(Expr),
+  acc : List((String, Sp(Expr)))
+) : (Sp(Expr), List((String, Sp(Expr)))) =
+  let rest = Cons((op, right), acc)
+  match node_of(left) of
+    EBin(o2, l2, r2) =>
+      if (binop_prec(o2) == binop_prec(op)
+          && not(needs_left_paren(node_of(left), op))) then
+        bin_spine(o2, l2, r2, rest)
+      else
+        (left, rest)
+    _ => (left, rest)
+
+fn bin_tail(
+  broken : BreakExpr,
+  cx : Cx,
+  pairs : List((String, Sp(Expr))),
+  base : Int
+) : Option(List(Doc)) =
+  match pairs of
+    [] => Some([])
+    pair :: rest =>
+      match pair of
+        (op, rhs) =>
+          with od <- need(operand_doc(
+              broken,
+              cx,
+              rhs,
+              base + op_nest,
+              needs_right_paren(node_of(rhs), op),
+            ))
+          with more <- need(bin_tail(broken, cx, rest, base))
+          Some(Cons(LNest(op_nest, LCat([LLine, ltext("{op} "), od])), more))
+
+fn first_op(
+  pairs : List((String, Sp(Expr))),
+  fallback : String
+) : String @ {bounded_stack, noalloc} =
+  match pairs of
+    pair :: _ =>
+      match pair of
+        (op, _) => op
+    [] => fallback
+
+fn bin_doc(
+  broken : BreakExpr,
+  cx : Cx,
+  e : Sp(Expr),
+  base : Int
+) : Option(Doc) =
+  match node_of(e) of
+    EBin(op, a, b) =>
+      match bin_spine(op, a, b, []) of
+        (head, pairs) =>
+          let lp = needs_left_paren(node_of(head), first_op(pairs, op))
+          with hd <- need(operand_doc(broken, cx, head, base, lp))
+          with tail <- need(bin_tail(broken, cx, pairs, base))
+          Some(LGroup(LCat(Cons(hd, tail))))
+    _ => None
+
+fn pipe_spine(x : Sp(Expr), acc : List(Sp(Expr))) : (Sp(Expr), List(Sp(Expr))) =
+  match node_of(x) of
+    EPipe(x2, f2) => pipe_spine(x2, Cons(f2, acc))
+    _ => (x, acc)
+
+fn stage_doc(
+  broken : BreakExpr,
+  cx : Cx,
+  stage : Sp(Expr),
+  base : Int
+) : Option(Doc) =
+  let paren = needs_paren_at(node_of(stage), level_compose)
+  with d <- need(operand_doc(broken, cx, stage, base + op_nest, paren))
+  Some(LNest(op_nest, LCat([LLine, ltext("|> "), d])))
+
+fn pipe_doc(
+  broken : BreakExpr,
+  cx : Cx,
+  e : Sp(Expr),
+  base : Int
+) : Option(Doc) =
+  match pipe_spine(e, []) of
+    (head, stages) =>
+      let paren = needs_paren_at(node_of(head), level_pipe)
+      with hd <- need(operand_doc(broken, cx, head, base, paren))
+      with tail <- need(each_some(\(s) -> stage_doc(broken, cx, s, base), stages))
+      Some(LGroup(LCat(Cons(hd, tail))))
+
+-- The document of an expression whose broken lines sit at column `base`.
+fn expr_doc(
+  broken : BreakExpr,
+  cx : Cx,
+  e : Sp(Expr),
+  base : Int
+) : Option(Doc) =
+  match node_of(e) of
+    ENeg(inner) =>
+      let paren = neg_operand_needs_paren(node_of(inner))
+      with d <- need(operand_doc(broken, cx, inner, base, paren))
+      let sep =
+        match node_of(inner) of
+          ENeg(_) =>
+            if paren then
+              ""
+            else
+              " "
+          _ => ""
+      Some(LCat([ltext("-{sep}"), d]))
+    EBin(_, _, _) => bin_doc(broken, cx, e, base)
+    EPipe(_, _) => pipe_doc(broken, cx, e, base)
+    ECall(_, _) => call_doc(broken, cx, e, base)
+    EList(elems) =>
+      match elems of
+        [] => Some(ltext("[]"))
+        _ =>
+          if not(has_comments(cx, start_of(e), end_of(e))) then
+            with items <- need(seq_items(broken, cx, elems, base))
+            Some(seq_block("[", "]", items))
+          else
+            None
+    ETuple(elems) =>
+      if not(has_comments(cx, start_of(e), end_of(e))) then
+        with items <- need(seq_items(broken, cx, elems, base))
+        Some(seq_block("(", ")", tuple_docs(items)))
+      else
+        None
+    EField(recv, field) =>
+      with r <- need(operand_doc(broken, cx, recv, base, dot_recv_parens(node_of(recv))))
+      Some(LCat([r, ltext(".{field}")]))
+    EIndex(recv, key) =>
+      with r <- need(operand_doc(broken, cx, recv, base, callee_parens(node_of(recv))))
+      with k <- need(index_key_inline(broken, cx, key))
+      Some(LCat([r, ltext("[{k}]")]))
+    ERecord(_, _) => record_doc(broken, cx, e, base)
+    ERecordUpdate(_, _, _) => record_doc(broken, cx, e, base)
+    _ => inline_doc(broken, cx, e)
+
+-- | Render `e` with its first line starting at column `col` of a line whose
+-- continuation lines are indented `line_cols`.
+pub fn render_expr(
+  broken : BreakExpr,
+  cx : Cx,
+  e : Sp(Expr),
+  line_cols : Int,
+  col : Int
+) : Option(String) =
+  with doc <- need(expr_doc(broken, cx, e, line_cols))
+  let shift = line_cols - col
+  let shifted =
+    if shift == 0 then
+      doc
+    else
+      LNest(shift, doc)
+  Some(render_at(shifted, line_width, col))

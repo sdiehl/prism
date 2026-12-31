@@ -39,7 +39,7 @@ def render(rows, schemes):
             f"pub let implicit_rows =\n  {quoted}\n")
 
 
-RELEASE_LIBRARY = "49e58350087f465dab783e6689b90c0d4256afc315a26a24d018fa1c3baf58e1"
+RELEASE_LIBRARY = "79c722e7b3ca06df5c605ac0cb3b7b2ef2d49523fa09bc6065c46ec46eddfb70"
 
 
 def require_library(lib, *, release=False):

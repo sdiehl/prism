@@ -83,9 +83,11 @@ fn main() =
 """
 
 
-def driver(image, library=None):
+def driver(image, library=None, *, graph_cache=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PRISM_", "GIT_"))}
 
+    if graph_cache is not None:
+        env["PRISM_GRAPH_CACHE"] = str(graph_cache)
     if library is not None:
         env["PRISM_LIB"] = str(library.resolve(strict=True))
 

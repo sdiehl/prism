@@ -1,0 +1,40 @@
+import Frontend.Deriving (derive_items)
+import Syntax.Ast (..)
+import Syntax.Parse (parse_source)
+import Syntax.Walk (expr_universe)
+import Data.List (concat_map, map)
+import Data.Foldable (length)
+import Data.Set (set_from_list, set_size)
+import Test (expect_equal)
+
+fn generated(i : Item) =
+  match i of
+    IInstance { decls = ds, .. } => ds
+    IDecl { decl = d, .. } => [d]
+    _ => []
+
+test fn instance_methods_and_lenses_have_disjoint_positions() =
+  let source = "import Data.Optic (..)\ntype Box = Box \{ value: Int \} deriving (Lens, Serialize, ToJson, FromJson, Arbitrary, Stable)"
+  let Ok(items) = parse_source(source) else fail()
+  let decls = concat_map(generated, derive_items(items))
+  expect_equal(map(\(d) -> d.name, decls), [
+      "encode",
+      "decode",
+      "to_json",
+      "from_json",
+      "arbitrary",
+      "shape_digest_of",
+      "value_of",
+      "with_value",
+      "box_value",
+    ])
+  let nodes = concat_map(\(d) -> expr_universe(d.body), decls)
+  let positions = map(\(e) -> e.span.lo, nodes)
+  expect_equal(set_size(set_from_list(positions)), length(positions))
+
+test fn opaque_recursive_fields_leave_the_plate_request_for_diagnostics() =
+  let source = "type Tree = Leaf(Int) | Thunk((Int) -> Tree) deriving (Plate)"
+  let Ok(items) = parse_source(source) else fail()
+  match derive_items(items) of
+    [IData { derivs = [d], .. }] => expect_equal(d.name, "Plate")
+    _ => fail()

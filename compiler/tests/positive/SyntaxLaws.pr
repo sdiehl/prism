@@ -230,3 +230,13 @@ test fn fmt_trivia_var_decl_comments() =
   unchanged_format(
       "fn counter() : Int =\n  -- start at zero\n  var n := 0\n  -- bump it\n  n := n + 1\n  n\n",
     )
+
+test fn prefix_negation_and_right_associative_power() =
+  expect_equal(tree("fn f(x, y) = -x ^ y"), tree("fn f(x, y) = -(x ^ y)"))
+  expect_equal(
+      tree("fn f(x, y, z) = x ^ -y ^ z"),
+      tree("fn f(x, y, z) = x ^ (-(y ^ z))"),
+    )
+
+test fn nested_interpolation_with_a_quoted_closing_brace() =
+  unchanged_format("fn f(x) = \"outer \{pair(\"inner \{x\}\", '\}')\}\"\n")

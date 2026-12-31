@@ -1,4 +1,6 @@
 import Core (..)
+import Core.Substitute (bind_parameters, same_type)
+import Core.Verify (verify_function, verify_in)
 import Control.Fresh (Fresh, run_fresh)
 import Data.Name (bound_name)
 import Test (expect_equal)
@@ -147,3 +149,19 @@ test fn bind_rows_match_independent_suffixes() =
   let chain = int_result(Bind(last, x, tail))
   expect_equal([effects_of(chain), effects_of(tail)], bind_rows(chain))
   expect_equal([], bind_rows(last))
+
+test fn instantiation_preserves_repeated_effects_and_specializes_label_types() =
+  let state = NamedEffect("State", [TParam(0)])
+  let callback = TFunction([], [TParam(0)], TUnit, [state, OpenTail(1)])
+  let concrete = NamedEffect("State", [TInt])
+  let supplied = TRow([concrete, NamedEffect("IO", [])])
+  let expected =
+    TFunction([], [TInt], TUnit, [NamedEffect("IO", []), concrete, concrete])
+  expect_equal(bind_parameters([0, 1], [TInt, supplied], callback), expected)
+
+test fn closure_renaming_preserves_free_type_variables() =
+  let original = TFunction([0], [TParam(0)], TParam(1), [OpenTail(0)])
+  let renamed = TFunction([2], [TParam(2)], TParam(1), [OpenTail(2)])
+  let changed = TFunction([2], [TParam(2)], TParam(2), [OpenTail(2)])
+  expect_equal(same_type(original, renamed), true)
+  expect_equal(same_type(original, changed), false)

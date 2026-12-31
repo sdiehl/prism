@@ -19,7 +19,7 @@ def vocabulary(frontend, grammar, spec):
     includes = re.findall(r"{{#include ../../models/grammar\.ebnf:(\w+)}}", spec)
     assert anchors and anchors == ends == includes, (anchors, ends, includes)
     # Parse the actual keyword declarations rather than keeping another list.
-    lexer = surface(frontend, ROOT / "lib/std/Syntax/Lex.pr")
+    lexer = surface(frontend, ROOT / "lib/std/Syntax/Lex/Vocabulary.pr")
     words = {item["name"]: {word["value"] for word in item["body"]["items"]}
              for item in lexer if item.get("name") in ("lx_lower_keywords", "lx_upper_keywords")}
     lower, upper = words["lx_lower_keywords"], words["lx_upper_keywords"]

@@ -1,0 +1,9 @@
+type J = Str(Int) | Null | Num(Int)
+
+fn render(j : J) =
+  match j of
+    Str(_) => "str"
+    Null => "null"
+    Num(_) => "num"
+
+fn main() = println(render(Null))
