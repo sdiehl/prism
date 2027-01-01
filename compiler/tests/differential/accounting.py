@@ -32,8 +32,13 @@ def stage_sources(dest):
 
 
 # The successor generates a pair of walkers per reachable field shape.
-# Pin the two derivations independently of the worker's own inventory.
-PLATE_SHAPES = {("Core", "Comp"): 9, ("Lowered", "Action"): 3}
+# Pin the derivations independently of the worker's own inventory.
+PLATE_SHAPES = {
+    ("Core", "CoreType"): 4,
+    ("Core", "Value"): 9,
+    ("Core", "Comp"): 9,
+    ("Lowered", "Action"): 3,
+}
 DERIVED_ORIGIN = 1 << 30
 
 

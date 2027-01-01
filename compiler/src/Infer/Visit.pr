@@ -1,0 +1,16 @@
+-- | Ordered checks within the current solver region.
+import Control.Solve (Solve)
+import Solve (Sol)
+
+-- | Run each check before the next and discard its result. Keep these
+-- callbacks separate from ordinary list walks. The v39 bootstrap merges
+-- their effects and incorrectly propagates sv_find to the program entry.
+pub fn check_each(
+  f : (a) -> b ! {Solve(Sol) | e},
+  xs : List(a)
+) : Unit ! {Solve(Sol) | e} =
+  match xs of
+    [] => ()
+    x :: rest =>
+      f(x)
+      check_each(f, rest)

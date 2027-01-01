@@ -1,5 +1,5 @@
 -- | Check source modules independently, or compare against exported artifacts.
-import Control.Fresh (run_fresh)
+import Control.Fresh (Fresh, fresh)
 import Data.List (append)
 import Data.Map (map_empty)
 import Infer.Coverage (Report, ReportMode)
@@ -24,7 +24,7 @@ pub fn infer_import(items, deps : Sources, prelude, mode, trial) =
   match primitive_types(program_signatures(routed)) of
     Err(msg) => (Err(msg), ([], map_empty, None))
     Ok(types) =>
-      run_fresh() fn
+      with_supply() fn
         infer_program(
             items,
             deps,
@@ -35,3 +35,20 @@ pub fn infer_import(items, deps : Sources, prelude, mode, trial) =
 
 -- The standalone entry point reads the reference compiler's artifact protocol.
 fn main() = run_artifacts()
+
+-- A project can request hundreds of thousands of names. Return each
+-- request to the loop before resuming so the v39 seed never nests one
+-- handler frame per name. The first ticket is zero, as in run_fresh.
+type SupplyStep(a) = Draw((Int) -> SupplyStep(a)) | Finished(a)
+
+fn draw_loop(step, n) =
+  match step of
+    Finished(out) => out
+    Draw(next) => draw_loop(next(n), n + 1)
+
+fn with_supply(action : () -> a ! {Fresh}) : a =
+  let start =
+    handle action() with
+      fresh() resume k => Draw(\(n) -> k(n))
+      return out => Finished(out)
+  draw_loop(start, 0)

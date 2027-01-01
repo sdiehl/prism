@@ -1,6 +1,6 @@
 -- | Seed, check and generalize mutually recursive declarations.
 
-import Data.List.Traversal (list_each)
+import Infer.Visit (check_each)
 import Core.Unboxed (TupleLayout, RecordLayout)
 import Infer.Nullable (check_nullable)
 import Infer.Scoped (check_once)
@@ -205,8 +205,8 @@ fn check_contract(seed : Seed, scope : InferScope) =
     ([], []) => ()
     _ =>
       let local = { scope | env = seed.locals, record_types = false }
-      list_each(\(e) -> obligation(e, VBool, local), d.reqs)
-      list_each(
+      check_each(\(e) -> obligation(e, VBool, local), d.reqs)
+      check_each(
           \(c : Ensure) -> obligation(c.expr, VBool, { local | env = env_put(c.binder, mono(seed.result), seed.locals) }),
           d.enss,
         )
@@ -256,7 +256,7 @@ pub fn finish_body(
   record : Bool,
   ctors : List(CtorInfo)
 ) : Inferred ! {Solve(Sol), TcFail, Fresh} =
-  list_each(default_int, evidence)
+  check_each(default_int, evidence)
   finish_defaulted(seed, evidence, env, record, ctors)
 
 -- | A strict in-place claim also promises bounded stack use.
@@ -623,7 +623,7 @@ pub fn scalar_boundary(
 ) =
   run_tc() fn
     let seed = seed_decl(input.decl, input.constant, input.scope)
-    list_each(\(ty) -> unify_v(ty, VInt), seed.params)
+    check_each(\(ty) -> unify_v(ty, VInt), seed.params)
     unify_v(seed.result, result)
     let values = append(map(\(node) -> NodeType(node, VInt), operands), [
         NodeType(input.decl.body, result),
@@ -661,7 +661,7 @@ pub fn infer_group_nodes(
     )
   -- A numeric use in a sibling can still constrain a shared parameter.
   -- Commit every default before quantifying any member of this component.
-  list_each(\(events) -> map(default_int, events), checked)
+  check_each(\(events) -> map(default_int, events), checked)
   map(
       \(p) -> finish_input(fst(fst(p)), snd(fst(p)), snd(p), record),
       zip(pairs, checked),

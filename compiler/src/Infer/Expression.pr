@@ -1,6 +1,6 @@
 -- | Bidirectional checking of expressions, patterns and handler clauses.
 
-import Data.List.Traversal (list_each)
+import Infer.Visit (check_each)
 import Infer.Scoped (check_once, pattern_binders)
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Control.Writer (Writer, run_writer, tell, tells)
@@ -840,7 +840,7 @@ fn infer_arms(
                 )) then
               [arm]
             else
-              list_each(
+              check_each(
                   \(env) -> check_alternative(env, arm, result, ambient, scope),
                   envs,
                 )
