@@ -54,7 +54,7 @@ def instrument(src, work, limit):
     (work / "mem.c").write_text(mem)
     ir = src.read_text()
     for kind, name in enumerate(("sequence", "ensure")):
-        key = f"define i64 @prismfn_ZslowerZd{name}(i64 %arg0, i64 %arg1) {{\nentry:"
+        key = f"define i64 @prismfn_ZslowerZd{name}(i64 %arg0, i64 %arg1) nounwind {{\nentry:"
         ir = replace_once(ir, key, key + f"\n  call void @lower_sample(i64 %arg0, i64 {kind})")
     (work / "probe.ll").write_text(ir + "\ndeclare void @lower_sample(i64, i64)\n")
     exe = work / "probe"

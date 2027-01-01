@@ -47,41 +47,49 @@ pub fn suggest(span, replacement, report) =
   add_detail(Edit(span, replacement), report)
 
 -- Keep byte offsets for interchange. Only the terminal layout uses cell widths.
-fn between(x, lo, hi) = x >= lo && x <= hi
+fn in_block(x, lo, hi) = x >= lo && x <= hi
 
+let tab_width = 4
+
+-- Unicode block boundaries are written as hexadecimal code points.
+-- lint: allow(L0108)
 fn cells(c, column) =
   let n = ord(c)
-  if n == 9 then
-    4 - column % 4
-  elif (between(n, 0x300, 0x36f)
-      || between(n, 0x1ab0, 0x1aff)
-      || between(n, 0x1dc0, 0x1dff)
-      || between(n, 0x200b, 0x200f)
-      || between(n, 0x20d0, 0x20ff)
-      || between(n, 0xfe00, 0xfe0f)
-      || between(n, 0xfe20, 0xfe2f)) then
+  if c == '\t' then
+    tab_width - column % tab_width
+  elif (in_block(n, 0x300, 0x36f)
+      || in_block(n, 0x1ab0, 0x1aff)
+      || in_block(n, 0x1dc0, 0x1dff)
+      || in_block(n, 0x200b, 0x200f)
+      || in_block(n, 0x20d0, 0x20ff)
+      || in_block(n, 0xfe00, 0xfe0f)
+      || in_block(n, 0xfe20, 0xfe2f)) then
     0
-  elif (between(n, 0x1100, 0x115f)
-      || between(n, 0x2e80, 0xa4cf)
-      || between(n, 0xac00, 0xd7a3)
-      || between(n, 0xf900, 0xfaff)
-      || between(n, 0xfe30, 0xfe6f)
-      || between(n, 0xff01, 0xff60)
-      || between(n, 0x1f300, 0x1faff)
-      || between(n, 0x20000, 0x3fffd)) then
+  elif (in_block(n, 0x1100, 0x115f)
+      || in_block(n, 0x2e80, 0xa4cf)
+      || in_block(n, 0xac00, 0xd7a3)
+      || in_block(n, 0xf900, 0xfaff)
+      || in_block(n, 0xfe30, 0xfe6f)
+      || in_block(n, 0xff01, 0xff60)
+      || in_block(n, 0x1f300, 0x1faff)
+      || in_block(n, 0x20000, 0x3fffd)) then
     2
   else
     1
 
 fn repeat_text(s, n) = concat_all(map(\(_) -> s, range(0, n)))
 
+let delete_char = 0x7f
+
+let last_control = 0x9f
+
 fn add_char(state, c) =
   let (acc, column) = state
   let width = cells(c, column)
   let chunk =
-    if ord(c) == 9 then
+    if c == '\t' then
       repeat_text(" ", width)
-    elif ord(c) < 32 || between(ord(c), 127, 159) then
+    elif (ord(c) < ord(' ') || in_block(ord(c), delete_char, last_control)) then
       "�"
     else
       str_of_char(c)
@@ -136,7 +144,8 @@ fn marks(span, main, msg) =
 fn underline(mode, color, body, mark : Mark) =
   let left = column_at(body, mark.lo)
   let width = max(1, column_at(body, mark.hi) - left)
-  let mid = width / 2
+  let halves = 2
+  let mid = width / halves
   let style = [Foreground(if mark.main then color else Cyan)]
   let pad = repeat_text(" ", left)
   if mark.msg == "" then
@@ -151,32 +160,26 @@ fn underline(mode, color, body, mark : Mark) =
           ),
       ]
 
-fn add_line(
-  mode,
-  color,
-  file,
-  margin : String,
-  rule : String,
-  digits,
-  state,
-  mark : Mark
-) =
+type Gutter = Gutter { margin: String, rule: String, digits: Int }
+
+fn add_line(style, file, gutter : Gutter, state, mark : Mark) =
+  let (mode, color) = style
   let (acc, prev) = state
   let body = line_text(file, mark.line)
   let gap =
     if prev > 0 && mark.line > prev + 1 then
-      "{margin}⋮" :: acc
+      "{gutter.margin}⋮" :: acc
     else
       acc
   let num = show(mark.line)
-  let pad = repeat_text(" ", digits - str_len(num))
+  let pad = repeat_text(" ", gutter.digits - str_len(num))
   let source =
     if prev == mark.line then
       gap
     else
-      "{pad}{num} {rule} {expand(body)}" :: gap
+      "{pad}{num} {gutter.rule} {expand(body)}" :: gap
   let annotated = foldl(
-      \(out, s) -> "{margin}{rule} {s}" :: out,
+      \(out, s) -> "{gutter.margin}{gutter.rule} {s}" :: out,
       source,
       underline(mode, color, body, mark),
     )
@@ -188,8 +191,9 @@ fn frame(mode, color, anchor, labels : List(Mark)) =
   let digits = str_len(show(foldl(\(n, r) -> max(n, r.line), 0, rows)))
   let margin = repeat_text(" ", digits + 1)
   let rule = paint(mode, [Foreground(Cyan)], "│")
+  let gutter = Gutter { margin = margin, rule = rule, digits = digits }
   let (lines, _) = foldl(
-      \(state, row) -> add_line(mode, color, file, margin, rule, digits, state, row),
+      \(state, row) -> add_line((mode, color), file, gutter, state, row),
       ([], 0),
       rows,
     )

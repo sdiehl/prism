@@ -10,6 +10,9 @@ on:
       host:
         type: string
         required: true
+      nightly:
+        type: boolean
+        required: true
       legacy_version:
         type: string
         required: true
@@ -107,13 +110,13 @@ jobs:
           cd compiler
           cp target/standalone/bin/frontend target/prism-in-prism
           python3 scripts/successor.py stamp src/Stage0.pr
-      # The pinned bootstrap predates L0110. Run the current rules on the split image.
-      - name: Lint compiler, library and Refract with the candidate
+      # The published predecessor cannot enforce new rules. Use the candidate too.
+      - name: Lint compiler, library and all packages with the candidate
         if: matrix.suite == 'cli' && inputs.host == 'ubuntu-24.04'
         run: |
-          compiler/target/standalone/bin/prism lint lib/std packages/refract/src
-          cd compiler
-          target/standalone/bin/prism lint src
+          prism="$PWD/compiler/target/standalone/bin/prism"
+          "$prism" lint compiler/src compiler/scripts/Ambient.pr compiler/scripts/BootstrapInputs.pr lib/std packages
+          "$prism" test packages/lint/src/RulesTests.pr --fail-if-no-tests --backend-opt 0
       - name: Check help and refusal snapshots before the longer CLI tests
         if: matrix.suite == 'cli'
         working-directory: compiler
@@ -130,6 +133,20 @@ jobs:
           python3 tests/commands.py target/standalone
           python3 tests/handover_cli.py target/standalone
           python3 tests/explanations.py target/standalone
+      - name: Compare generated edits with clean builds
+        if: matrix.suite == 'incremental'
+        working-directory: compiler
+        run: |
+          python3 tests/invalidation.py target/standalone --generate "$GITHUB_RUN_ID" --output target/edit-failures
+      - &edit-failures
+        name: Preserve reduced edit histories
+        if: failure() && matrix.suite == 'incremental'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: edit-failures-${{ github.job }}-${{ inputs.host }}
+          path: compiler/target/edit-failures/*.json
+          if-no-files-found: ignore
+          overwrite: true
       - name: Check incremental builds and cache isolation
         if: matrix.suite == 'incremental'
         working-directory: compiler
@@ -153,6 +170,13 @@ jobs:
         if: matrix.suite == 'relocation'
         working-directory: compiler
         run: python3 tests/native_replay.py target/standalone
+
+      - name: Check linked foreign calls and offline SQLite replay
+        if: matrix.suite == 'relocation'
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then sudo apt-get install -y libsqlite3-dev; fi
+          bash compiler/tests/foreign/check.sh compiler/target/standalone/bin/prism
+          bash examples/guest/tests/check.sh compiler/target/standalone/bin/prism
 
       - name: Exercise native stack traces
         if: matrix.suite == 'relocation'
@@ -317,6 +341,12 @@ jobs:
         env:
           EXPECTED_SHA256: ${{ needs.image.outputs.sha256 }}
         run: bash compiler/scripts/ci_image.sh restore image
+      - name: Compare generated edits with clean builds
+        if: matrix.suite == 'incremental'
+        working-directory: compiler
+        run: |
+          python3 tests/invalidation.py target/release-image/image --generate "$GITHUB_RUN_ID" --output target/edit-failures
+      - *edit-failures
       - name: Check release cache and invalidation
         if: matrix.suite == 'incremental'
         working-directory: compiler
@@ -417,6 +447,7 @@ jobs:
           "$python" models/verify_contracts.py compiler/target/standalone/bin/prism --solvers --report contract-proofs.json
       - name: Bind production rewrites to kernel proofs
         run: |
+          python3 models/verify_scheduled.py compiler/target/standalone/bin/prism --report scheduled.json
           python3 models/verify_rewrites.py compiler/target/standalone/bin/prism --report core-rewrites.json
           python3 models/verify_rewrites.py compiler/target/standalone/bin/prism --recheck core-rewrites.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -425,6 +456,7 @@ jobs:
           name: core-rewrites-${{ inputs.host }}
           path: |
             core-rewrites.json
+            scheduled.json
             contract-proofs.json
           if-no-files-found: error
       - name: Check specialization receipts with the Lean kernel
@@ -455,11 +487,17 @@ jobs:
         run: |
           compiler/target/standalone/bin/prism test packages/compiler-dataflow/tests/Laws.pr
           compiler/target/standalone/bin/prism test packages/compiler-liveness/tests/Laws.pr
+          compiler/target/standalone/bin/prism test packages/compiler-rewrite/tests/Trial.pr
+          compiler/target/standalone/bin/prism test packages/compiler-verify/tests/Verify.pr
           compiler/target/standalone/bin/prism test packages/compiler-specialize/tests/Laws.pr
           compiler/target/standalone/bin/prism test packages/compiler-specialize/tests/SpineLaws.pr
           python3 packages/compiler-specialize/tests/projection.py compiler/target/standalone/bin/prism
           python3 packages/compiler-specialize/tests/spines.py compiler/target/standalone/bin/prism
           python3 packages/compiler-specialize/tests/block_checks.py compiler/target/standalone/bin/prism
+
+      - name: Compare disabled and forced fallback with a verified rewrite
+        if: inputs.host == 'macos-15' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: python3 -B compiler/benches/check_rewrite.py compiler/target/standalone/bin/prism "$RUNNER_TEMP/rewrite"
 
       - name: Compare specialized frontend edits with cold checks
         if: inputs.host == 'macos-15' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -517,6 +555,9 @@ jobs:
       - *llvm-linux
       - *download
       - *restore
+      - name: Check pinned store identities, effects and compiler sources
+        if: matrix.suite == 'frontend'
+        run: python3 scripts/compiler_smoke.py compiler/target/standalone/bin/prism
       - name: Check accepted programs, error codes and source spans
         if: matrix.suite == 'frontend'
         run: python3 scripts/behavior.py --group check --full
@@ -526,6 +567,31 @@ jobs:
         run: |
           sudo apt-get install -y z3
           python3 tests/verify.py target/standalone
+      - name: Compare surface evaluation with Core and general lowering
+        if: matrix.suite == 'differential'
+        env:
+          PRISM: compiler/target/standalone/bin/prism
+        run: sh packages/compiler-reference/tests/check.sh
+      - name: Generate and reduce surface disagreements
+        if: matrix.suite == 'differential'
+        env:
+          PRISM: compiler/target/standalone/bin/prism
+          FULL: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          mkdir -p target/behavior
+          runner="$RUNNER_TEMP/surface-campaign"
+          "$PRISM" test packages/compiler-reference/tests/CampaignLaws.pr --backend-opt 0
+          "$PRISM" build packages/compiler-reference/src/Campaign.pr --backend-opt 0 -o "$runner"
+          witness=target/behavior/surface.pr
+          "$runner" "$PRISM" 0 256 > "$witness"
+          if [[ "$FULL" == true ]]; then
+            cases=4096
+            "$runner" "$PRISM" "$((GITHUB_RUN_NUMBER * cases))" "$cases" > "$witness"
+          fi
+          rm "$witness"
+      - name: Check the surface oracle against elaboration mutations
+        if: matrix.suite == 'differential' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: sh packages/compiler-reference/tests/mutations.sh compiler/target/standalone
       - name: Compare generated programs and independent rebuilds
         if: matrix.suite == 'differential'
         run: python3 scripts/behavior.py --group properties --opt 0
@@ -539,6 +605,9 @@ jobs:
       - name: Exercise the complete execution corpus
         if: matrix.suite == 'corpus'
         run: python3 scripts/behavior.py --group execution --opt 2 --full
+      - name: Exercise the complete execution corpus with general lowering
+        if: matrix.suite == 'corpus' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: python3 scripts/behavior.py --group execution --opt 2 --general --full
       - name: Reproduce the installed library and package pins
         if: matrix.suite == 'corpus'
         working-directory: compiler
@@ -736,7 +805,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Qualify optimization, ownership and both code generators
-        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'routes' && inputs.host == 'ubuntu-24.04' && github.event_name == 'schedule' }}
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'routes' && inputs.host == 'ubuntu-24.04' && inputs.nightly }}
         working-directory: compiler
         run: |
           python3 tests/semantic_index.py target/standalone
@@ -745,7 +814,7 @@ jobs:
           just native-check ownership-check
 
       - name: Reproduce native objects and executables
-        if: matrix.suite == 'routes' && github.event_name == 'schedule'
+        if: matrix.suite == 'routes' && inputs.nightly
         working-directory: compiler
         run: |
           just backends

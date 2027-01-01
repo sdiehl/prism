@@ -1,0 +1,30 @@
+-- | Ordered list visits, imported explicitly to avoid adding prelude names.
+import Data.List (map_accum, reverse)
+
+-- | Run an action once per element, left to right. Discard each result
+-- immediately instead of building a list of unused answers.
+pub fn list_each(f : (a) -> b ! {| e}, xs : List(a)) : Unit ! { | e} =
+  match xs of
+    [] => ()
+    x :: rest =>
+      f(x)
+      list_each(f, rest)
+
+-- | Stop at the first None. Successful answers retain their input order.
+pub fn each_some(
+  f : (a) -> Option(b) ! {| e},
+  xs : List(a)
+) : Option(List(b)) ! { | e} =
+  let Some(ys) = collect_reversed(f, xs, []) else None
+  Some(reverse(ys))
+
+fn collect_reversed(f, xs, acc) =
+  match xs of
+    [] => Some(acc)
+    x :: rest =>
+      let Some(y) = f(x) else None
+      collect_reversed(f, rest, y :: acc)
+
+-- | Pair every element with its zero-based position in a single input pass.
+pub fn indexed(xs : List(a)) : List((Int, a)) =
+  snd(map_accum(\(i, x) -> (i + 1, (i, x)), 0, xs))

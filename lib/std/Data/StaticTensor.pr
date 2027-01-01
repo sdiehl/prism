@@ -37,9 +37,13 @@ pub fn matmul(
 ) : Tensor(Float, {i: m, j: p}) ! {Fail} =
   Matrix(Data.Tensor.matmul(dynamic(a), dynamic(b)))
 
+-- Selected by the compiler for indexing.
+-- lint: allow(L0111)
 fn at_static(t : Tensor(Float, s), coords : List(Int)) : Float ! {Fail} =
   Data.Tensor.at_tensor(dynamic(t), coords)
 
+-- Selected by the compiler for indexing.
+-- lint: allow(L0111)
 fn static_set(
   t : Tensor(Float, s),
   coords : List(Int),

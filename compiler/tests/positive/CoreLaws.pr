@@ -1,5 +1,8 @@
 import Core (..)
-import Core.Substitute (bind_parameters, same_type)
+import Control.Layer (lay_plate_rebuild)
+import Core.Substitute (
+  bind_parameters, same_type, type_parameters, open_tails, replace_types
+)
 import Core.Verify (verify_function, verify_in)
 import Control.Fresh (Fresh, run_fresh)
 import Data.Name (bound_name)
@@ -165,3 +168,41 @@ test fn closure_renaming_preserves_free_type_variables() =
   let changed = TFunction([2], [TParam(2)], TParam(2), [OpenTail(2)])
   expect_equal(same_type(original, renamed), true)
   expect_equal(same_type(original, changed), false)
+
+test fn type_plate_descends_through_effect_labels() =
+  let args = [TParam(1), TThunk(TParam(0))]
+  let row = [NamedEffect("State", args), OpenTail(1)]
+  let t = TFunction([], [TInt], TFloat, row)
+  expect_equal(
+      children(t) == [TInt, TFloat, TParam(1), TThunk(TParam(0))],
+      true,
+    )
+  expect_equal(type_parameters(TRow(row)), [1, 0])
+  expect_equal(open_tails(t), [1])
+  let mapped = lay_plate_rebuild(t, [TBool, TString, TUnit, TInt])
+  expect_equal(
+      mapped
+        == TFunction([], [TBool], TString, [
+            NamedEffect("State", [TUnit, TInt]),
+            OpenTail(1),
+          ]),
+      true,
+    )
+  expect_equal(
+      replace_types([(1, TBool)], t)
+        == TFunction([], [TInt], TFloat, [
+            NamedEffect("State", [TBool, TThunk(TParam(0))]),
+            OpenTail(1),
+          ]),
+      true,
+    )
+
+test fn value_plate_keeps_carrier_order() =
+  let v = Product([TInt, TInt], [AsInt(IntVal(1)), IntVal(0)])
+  let [AsInt(IntVal(a)), IntVal(b)] = children(v) else fail()
+  expect_equal((a, b), (1, 0))
+  let Product(_, [IntVal(c), IntVal(d)]) =
+    lay_plate_rebuild(v, [IntVal(b), IntVal(a)])
+  else
+    fail()
+  expect_equal((c, d), (0, 1))

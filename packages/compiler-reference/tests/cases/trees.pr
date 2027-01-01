@@ -1,0 +1,24 @@
+type Tree = Leaf(Int) | Branch(Tree, Tree)
+
+fn size(t : Tree) =
+  match t of
+    Leaf(x) if x < 0 => 0
+    Leaf(x) => x
+    Branch(l, r) => size(l) + size(r)
+
+fn sum(xs : List(Int)) : Int =
+  match xs of
+    [] => 0
+    x :: rest => x + sum(rest)
+
+fn add(x : Int) = \(y) -> x + y
+
+-- Keep the literal operands in the surface interpreter fixture.
+-- lint: allow(L0108)
+fn main() =
+  let x = 10
+  let f = add(x)
+  let x = 20
+  println(f(x))
+  println(sum([1, 2, 3]))
+  println(size(Branch(Leaf(-1), Leaf(4))))

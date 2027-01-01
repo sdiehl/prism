@@ -1,0 +1,5 @@
+-- Keep the literal operands in the surface interpreter fixture.
+-- lint: allow(L0108)
+fn main() =
+  println("started")
+  println([1..10])

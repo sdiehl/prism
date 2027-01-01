@@ -13,6 +13,8 @@ fn node(block, next, reads, writes) =
 
 let fuel = 100
 
+-- Block and register IDs are the inputs to the loop oracle.
+-- lint: allow(L0108)
 let cycle =
   [node(0, [1, 2], [5], []), node(1, [0], [6], [5]), node(2, [], [7], [])]
 
@@ -43,7 +45,15 @@ test fn buffer_alias() =
 
 -- Exhaust both possible edges and the read/write flags of each block.
 -- A simple path from either block has at most one hop to another read.
-fn bit(code : Int, i : Int) = code / 2 ^ i % 2 == 1
+let radix = 2
+
+let read_bit = 2
+
+let write_bit = 3
+
+let block_count = radix ^ (write_bit + 1)
+
+fn bit(code : Int, i : Int) = code / radix ^ i % radix == 1
 
 fn present(flag, n) =
   if flag then
@@ -53,7 +63,12 @@ fn present(flag, n) =
 
 fn tiny(block : Int, code : Int) =
   let edges = append(present(bit(code, 0), 0), present(bit(code, 1), 1))
-  node(block, edges, present(bit(code, 2), 0), present(bit(code, 3), 0))
+  node(
+      block,
+      edges,
+      present(bit(code, read_bit), 0),
+      present(bit(code, write_bit), 0),
+    )
 
 fn reads(b : Block) = elem(0, b.reads)
 
@@ -69,13 +84,16 @@ fn agrees(rows : Map(Int, Live), a : Block, b : Block) =
     && r.last == present(reads(a) && not(out), 0)
 
 fn sample(i) =
-  let a = tiny(0, i % 16)
-  let b = tiny(1, i / 16)
+  let a = tiny(0, i % block_count)
+  let b = tiny(1, i / block_count)
   let Ok(rows) = analyze([a, b], fuel) else false
   agrees(rows, a, b) && agrees(rows, b, a)
 
 test fn exhaustive_pairs() =
-  expect(all(sample, range(0, 256)), "two-block path oracle")
+  expect(
+      all(sample, range(0, block_count * block_count)),
+      "two-block path oracle",
+    )
 
 fn var_ref(x) = JObj([("Var", JStr(x))])
 

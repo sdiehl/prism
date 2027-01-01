@@ -1,3 +1,5 @@
+import Data.List.Traversal (list_each)
+import Common.Install (installation)
 import Cli (Command, Tree, arg_str, opt_str, switch, build2, build3, build4)
 import Tool.Atomic (publish_text)
 import Tool.Lineage (run_graph)
@@ -9,7 +11,7 @@ import Tool.Checkpoint (
 )
 import Tool.Debugger (debug_log, replay_output)
 import Tool.Recorded (replay_legacy, legacy_file, migrate_legacy)
-import Tool.Host (matching, setting)
+import Tool.Host (matching)
 import Tool.Package (Target)
 import Driver.Source (with_target)
 import Driver.Build (build, runtime_path, emit_program, build_at)
@@ -209,7 +211,7 @@ pub fn exec_command(lift, file, selection) =
 -- Pin verified Core before optimization. Neither route nor register
 -- allocation participates in the identity of a recorded program.
 fn trace_identity(source) =
-  let lib = setting("PRISM_LIB", "{getenv("PRISM_HOME")}/lib")
+  let lib = installation().lib
   let lock = "{lib}/compiler.lock"
   if not(file_exists(lock)) then
     Err("E7501: missing library pin")
@@ -217,7 +219,7 @@ fn trace_identity(source) =
     let core = emit_program(
         source,
         CoreOutput,
-        Policy { level = Raw, general = false, backend = "0" },
+        Policy { level = Raw, general = false, backend = "0", unwind = false },
       )?
     Ok(
         blake3(
@@ -246,7 +248,12 @@ fn traced_program(source, opts, binary, request, argv) =
 pub fn replay_check(source, trace) =
   scratch() fn(dir)
     let log = "{dir}/events"
-    let opts = Policy { level = Standard, general = false, backend = "0" }
+    let opts = Policy {
+      level = Standard,
+      general = false,
+      backend = "0",
+      unwind = false
+    }
     let status = traced_program((source, None), opts, "{dir}/program", ("llvm", "debug", trace), [
         log,
       ])?
@@ -271,7 +278,7 @@ fn native_program(
     InvalidRun(msg) => Err(msg)
     Deferred(inner) =>
       let (aim, warnings) = with_target(source, \(_worker, lib, f, rs) -> deferred_target(f, rs, lib))?
-      let _warnings = map(\(msg) -> eprintln(msg), warnings)
+      list_each(\(msg) -> eprintln(msg), warnings)
       native_program((source, Some(aim)), opts, inner, argv, dir)
     DurableRun(backend, journal) =>
       traced_program(input, opts, binary, (backend, "durable", journal), argv)

@@ -3,6 +3,8 @@
 -- back reads only stored objects. It never invokes a compiler. It writes
 -- nothing until every external file the root names is present below the
 -- destination with the recorded digest.
+import Data.List.Traversal (list_each)
+import Common.Install (installation)
 import Semantic.Graph (schema)
 import Semantic.Project (
   Member, Snapshot, Coverage, project_snapshot, project_scheme,
@@ -163,7 +165,7 @@ pub type Review = Review {
 fn check_links(core, preserved) =
   if length(preserved) > 0 then
     let links = map_from_list(map(\((s, h)) -> (s.key, h), core_subjects(core)))
-    let _checks = map(
+    list_each(
         \((name, alt, h)) -> if map_lookup(name, links) /= Some(h) && map_lookup(alt, links) /= Some(h) then reject("refactor changed binding or implementation of {name}") else (),
         preserved,
       )
@@ -310,11 +312,7 @@ fn witness(dest : String, row : String) =
       elif not(file_exists("{dest}/{file}")) then
         reject("missing external file {file}")
       else
-        or_reject(utility("{getenv("PRISM_HOME")}/bin/store-host", [
-            "witness",
-            dest,
-            file,
-          ]))
+        or_reject(utility(installation().store_host, ["witness", dest, file]))
         if buf_hash(read_file_bytes("{dest}/{file}")) /= h then
           reject("external file {file} differs")
         [file]
@@ -361,10 +359,10 @@ pub fn verified_files(root, dest) =
   let (_, _, core, files) = project_index(root)
   let named = rows(store_text("{root}/index/names"))
   let _externals = concat_map(\(row) -> witness(dest, row), named)
-  let _records = map(\(row) -> verify_record(root, row), named)
+  list_each(\(row) -> verify_record(root, row), named)
   let subjects = core_subjects(core)
   if store_text("{root}/VERSION") /= legacy_version then
-    let _checked = map(\((s, _)) -> byte_len(object(root, s.body)), subjects)
+    list_each(\((s, _)) -> byte_len(object(root, s.body)), subjects)
     ()
   let listing = drop(1, rows(files))
   let members = map(\(row) -> content(root, row), listing)
@@ -389,10 +387,7 @@ pub fn checkout_tree(root : String, dest : String) =
     let names = attempt(
         \() -> map(\((file, text)) -> write_member(work, file, text), members),
       )?
-    utility(
-        "{getenv("PRISM_HOME")}/bin/store-host",
-        append(["checkout", work, dest], names),
-      )?
+    utility(installation().store_host, append(["checkout", work, dest], names))?
     Ok("{length(names)} files")
 
 -- | Distinguish a generation directory from a source project.
@@ -500,6 +495,3 @@ pub fn project_query(dir, name, verb, json) =
 pub fn external_inputs(dir : String, inputs : String) =
   let record = store_text("{dir}/index/names")
   concat_map(\(line) -> witness(inputs, line), rows(record))
-
--- | The generation directory commits to both roots.
-pub fn generation_id(root, projection) = digest(binding(root, projection))

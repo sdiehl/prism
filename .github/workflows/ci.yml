@@ -1,4 +1,7 @@
 name: CI
+run-name: >-
+  ${{ inputs.release_head != '' && format('Release qualification {0}', inputs.release_head)
+      || github.event.pull_request.title || github.event.head_commit.message || 'CI' }}
 
 on:
   push:
@@ -8,6 +11,9 @@ on:
     - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
+      release_head:
+        description: Expected release commit for nightly CI
+        type: string
       prism_ref:
         description: Optional Prism branch or SHA for the differential reference
         type: string
@@ -24,6 +30,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Verify the requested release revision
+        if: inputs.release_head != ''
+        env:
+          EXPECTED: ${{ inputs.release_head }}
+          REFERENCE: ${{ inputs.prism_ref }}
+        run: |
+          echo "Requested $EXPECTED, checked out $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          test -z "$REFERENCE"
+          test "$EXPECTED" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - id: version
         working-directory: compiler
         run: |
@@ -55,7 +71,7 @@ jobs:
           "$prism" lint src
 
   legacy-tests:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' || inputs.release_head != ''
     needs: pin
     env:
       PRISM_VERSION: ${{ needs.pin.outputs.version }}
@@ -138,6 +154,7 @@ jobs:
     uses: ./.github/workflows/ci-platform.yml
     with:
       host: ${{ matrix.host }}
+      nightly: ${{ github.event_name == 'schedule' || inputs.release_head != '' }}
       legacy_version: ${{ needs.pin.outputs.version }}
       prism_ref: ${{ inputs.prism_ref || '' }}
 
@@ -152,6 +169,24 @@ jobs:
         env:
           RESULT: ${{ needs.platform.result }}
         run: test "$RESULT" = success
+
+  release-head:
+    name: Current release qualification
+    if: always() && inputs.release_head != ''
+    needs: [pin, quality, legacy-tests, qualification, prismup]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Reject incomplete or superseded results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.release_head }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/branches/$GITHUB_REF_NAME" --jq .commit.sha)
+          echo "Tested $GITHUB_SHA on $GITHUB_REF_NAME, current head $current" >> "$GITHUB_STEP_SUMMARY"
+          test "$EXPECTED" = "$GITHUB_SHA"
+          test "$GITHUB_SHA" = "$current"
+          jq -e 'length > 0 and all(.[]; . == "success")' <<< "$RESULTS"
 
   prismup:
     name: prismup builds (static musl)

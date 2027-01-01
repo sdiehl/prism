@@ -1,0 +1,33 @@
+let scale = 10
+
+class Rank(a)
+  rank : (a) -> Int
+
+instance baseRank : Rank(Int)
+  fn rank(n) = n + 1
+
+instance altRank : Rank(Int)
+  fn rank(n) = n * scale
+
+canonical Rank(Int) = baseRank
+
+instance listRank : Rank(List(a)) given Rank(a)
+  fn rank(xs) =
+    match xs of
+      [] => 0
+      h :: _ => rank(h)
+
+fn lift(x : a) : Int given Rank(a) = rank(x)
+
+fn capture_rank(x : a) : () -> Int given Rank(a) = \() -> rank(x)
+
+fn main() =
+  let sample = 4
+  let captured = 6
+  let later = capture_rank(captured, using altRank)
+  println(lift(sample))
+  println(lift(sample, using altRank))
+  println(rank(sample, using altRank))
+  println(rank([[sample]]))
+  println(rank(sample))
+  println(later())

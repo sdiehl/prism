@@ -1,6 +1,7 @@
 -- | Type synonyms written in the headers of a module: constructor fields,
 -- | operation signatures and class method types.
 import Syntax.Ast (..)
+import Syntax.Walk (ty_map)
 import Data.List (map, zip, filter, partition)
 import Data.Foldable (length, find)
 
@@ -22,13 +23,6 @@ fn synonym_applied(t : Ty, actual : List((String, Ty))) : Ty =
   let visit = \(a) -> synonym_applied(a, actual)
   match t of
     TyVar(n) => synonym_argument(n, actual)
-    TyCon(n, args) => TyCon(n, map(visit, args))
-    TyApp(n, args) => TyApp(n, map(visit, args))
-    TyTuple(ts) => TyTuple(map(visit, ts))
-    TyUnboxedTuple(ts) => TyUnboxedTuple(map(visit, ts))
-    TyUsage(body, facts) => TyUsage(visit(body), facts)
-    TyFun(ps, r, ret) =>
-      TyFun(map(visit, ps), synonym_applied_row(r, actual), visit(ret))
     TyForall(vs, body) =>
       TyForall(
           vs,
@@ -40,17 +34,7 @@ fn synonym_applied(t : Ty, actual : List((String, Ty))) : Ty =
                 ),
             ),
         )
-    TyRowLit(r) => TyRowLit(synonym_applied_row(r, actual))
-    TyShape(r) => TyShape(synonym_applied_row(r, actual))
-    _ => t
-
-fn synonym_applied_row(r : Row, actual : List((String, Ty))) : Row =
-  { r
-  | labels = map(
-        \(l : EffLabel) -> { l | args = map(\(a) -> synonym_applied(a, actual), l.args) },
-        r.labels,
-      )
-  }
+    _ => ty_map(visit, t)
 
 -- A synonym leaves the scope while its own body is expanded, so a cycle
 -- stops at the name instead of looping.
@@ -64,24 +48,7 @@ fn synonym_free(t : Ty, known : List(Synonym)) : Ty =
         [s] if length(s.params) == length(actual) =>
           synonym_free(synonym_applied(s.body, zip(s.params, actual)), rest)
         _ => TyCon(n, actual)
-    TyApp(n, args) => TyApp(n, map(visit, args))
-    TyTuple(ts) => TyTuple(map(visit, ts))
-    TyUnboxedTuple(ts) => TyUnboxedTuple(map(visit, ts))
-    TyUsage(body, facts) => TyUsage(visit(body), facts)
-    TyFun(ps, r, ret) =>
-      TyFun(map(visit, ps), synonym_free_row(r, known), visit(ret))
-    TyForall(vs, body) => TyForall(vs, visit(body))
-    TyRowLit(r) => TyRowLit(synonym_free_row(r, known))
-    TyShape(r) => TyShape(synonym_free_row(r, known))
-    _ => t
-
-fn synonym_free_row(r : Row, known : List(Synonym)) : Row =
-  { r
-  | labels = map(
-        \(l : EffLabel) -> { l | args = map(\(a) -> synonym_free(a, known), l.args) },
-        r.labels,
-      )
-  }
+    _ => ty_map(visit, t)
 
 fn synonym_free_field(f : CField, known : List(Synonym)) : CField =
   { f | ty = synonym_free(f.ty, known) }

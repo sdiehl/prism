@@ -3,10 +3,10 @@
 fmt-check: stage0
     "{{compiler}}" fmt --check src
 
-# Check compiler sources, including the generated stage-zero version.
+# Lint with a host that knows Project.License. The stage-zero compiler predates it.
 [group('check')]
-lint: stage0
-    "{{compiler}}" lint src
+lint driver=(env("PRISM_HOST", "prism")): stage0
+    "{{driver}}" lint src
 
 # Check all compiler unit tests with the installed self-hosted runner.
 [group('check')]

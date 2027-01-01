@@ -1,8 +1,8 @@
 {
-  "version": "0.40.0",
+  "version": "0.43.0",
   "sha256": {
-    "aarch64-apple-darwin": "43fca4afea95123a0dad7821a09343870c9a77e36652b1693ea1bde4a722e9d3",
-    "aarch64-unknown-linux-gnu": "bcb3cd8ef7fa62bac701470d812dc08dd49a8228e66da4e8243d0c0bda2b5935",
-    "x86_64-unknown-linux-gnu": "e18a46b745146dbdf4425c2cebc13faf7f55767a5586358aad7efac50ba0a228"
+    "aarch64-apple-darwin": "3f023ec90c1b42d5c290c5a58f31a9b30359c3ab5e6420d51fe2750c1f9f4b9d",
+    "aarch64-unknown-linux-gnu": "d89438dfd3e843754f283da7dbe3246a7d0c4cd3bf9950ba5747755dae068fdb",
+    "x86_64-unknown-linux-gnu": "658c1405ff6904a58b8d53f56212675aee55c98e59e67aa6e0f37a4a17ed08e1"
   }
 }

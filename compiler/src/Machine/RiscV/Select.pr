@@ -1,0 +1,555 @@
+-- | Linux RV64GC with the LP64D convention. S0 holds the caller's stack
+-- pointer. SP is constant between prologue and epilogue and points at the
+-- outgoing area. T0 and T1 stage operands and T2 forms far addresses.
+-- lint: allow(L0106)
+-- lint: allow-file(L0108)
+import Machine.IR (..)
+import Machine.Selector (Selector, blocks, emit_call)
+import Machine.Object (
+  Mark, Item, Plain, Near, Far, Linked, Unwind, Pushed, Anchored, Saved, Popped,
+  ResumeFrame, CallSite, JumpSite, AddressSite, PageOffset12, LoadOffset64
+)
+import Machine.RiscV as R
+import Machine.RiscV.Branches (resolve)
+import Machine.Scan (Hardware, Spill, Bank, Registers, home, saved_register)
+import Machine.Select (
+  Asm, Frame, issue_item, collect, layout, saved_depth, float_registers,
+  simplify, rounding_calls
+)
+import Runtime.ABI (retain_name, release_name, stats_symbol)
+import Runtime.Layout (static_bit, arena_bit)
+import Common.Refusal (Refusal, reject)
+import Data.List (append, map)
+import Data.Foldable (length)
+
+let word = 8
+
+let instruction_bytes = 4
+
+let sign_bit = 63
+
+let argument_registers = 8
+
+let t0 = 5
+
+let t1 = 6
+
+let t2 = 7
+
+let a0 = 10
+
+let fa0 = 10
+
+let ft0 = 0
+
+let ft1 = 1
+
+let frame_record = 16
+
+let call_words = 2
+
+-- The largest aligned step below the reach of one immediate.
+let stack_step = 2032
+
+let page_bytes = 4096
+
+let largest_frame = 16777216
+
+-- | S1 to S11 survive calls and T3 to T6 do not.
+pub let bank =
+  Bank {
+    preserved = Registers([9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]),
+    temporaries = [28, 29, 30, 31]
+  }
+
+fn code(w : Int) : Unit ! {Asm} = issue_item(Plain(w))
+
+fn codes(ws : List(Int)) : Unit ! {Asm} =
+  match ws of
+    [] => ()
+    w :: rest =>
+      code(w)
+      codes(rest)
+
+fn move(dst : Int, src : Int) : Unit ! {Asm} =
+  if dst /= src then
+    code(R.addi(dst, src, 0))
+
+fn signed(n : Int) : Int ! {Refusal} =
+  let limit = 9223372036854775808
+  let modulus = 2 * limit
+  if n < 0 - limit || n >= modulus then
+    reject("a constant wider than a word")
+  elif n >= limit then
+    n - modulus
+  else
+    n
+
+fn without_zeros(n : Int, shift : Int) : (Int, Int) =
+  if n % 2 == 0 then
+    without_zeros(n / 2, shift + 1)
+  else
+    (n, shift)
+
+-- | Build a word from sign-extended pieces, highest first.
+pub fn constant(dst : Int, value : Int) : Unit ! {Asm, Refusal} =
+  let n = signed(value)
+  let limit = 2147483648
+  let (page, low) = R.split(n)
+  if R.fits(n) then
+    code(R.addi(dst, R.zero, n))
+  elif n >= 0 - limit && n < limit then
+    code(R.lui(dst, page))
+    if low /= 0 then
+      code(R.addiw(dst, dst, low))
+  else
+    let (high, shift) = without_zeros(n - low, 0)
+    constant(dst, high)
+    code(R.slli(dst, dst, shift))
+    if low /= 0 then
+      code(R.addi(dst, dst, low))
+
+fn memory(op, reg : Int, base : Int, offset : Int) : Unit ! {Asm, Refusal} =
+  if R.fits(offset) then
+    code(op(reg, base, offset))
+  else
+    let (page, low) = R.split(offset)
+    constant(t2, page * page_bytes)
+    code(R.add(t2, t2, base))
+    code(op(reg, t2, low))
+
+-- | The low half names the instruction holding the high half, so nothing may
+-- come between them.
+pub fn address(dst : Int, name : String) : Unit ! {Asm} =
+  issue_item(Linked(R.auipc(dst, 0), AddressSite, name))
+  issue_item(Linked(R.addi(dst, dst, 0), PageOffset12, name))
+
+-- | One relocation covers both instructions of a transfer.
+pub fn transfer(name : String, tail_jump : Bool) : Unit ! {Asm} =
+  if tail_jump then
+    issue_item(Linked(R.auipc(t1, 0), JumpSite, name))
+    code(R.jalr(R.zero, t1, 0))
+  else
+    issue_item(Linked(R.auipc(R.ra, 0), CallSite, name))
+    code(R.jalr(R.ra, R.ra, 0))
+
+fn jump_to(label : String) : Unit ! {Asm} =
+  issue_item(Far(R.jal(R.zero), label))
+
+fn branch_to(op : Int, label : String) : Unit ! {Asm} =
+  issue_item(Near(op, 0, label))
+
+fn slot(frame : Frame, index : Int) = word * (frame.outgoing + index)
+
+fn operand(frame : Frame, scratch : Int, v : Value) : Int ! {Asm, Refusal} =
+  match v of
+    Reg(r) =>
+      match home(frame.plan, r) of
+        Hardware(src) => src
+        Spill(index) =>
+          memory(R.ld, scratch, R.sp, slot(frame, index))
+          scratch
+    Imm(0) => R.zero
+    Imm(n) =>
+      constant(scratch, n)
+      scratch
+    Symbol(name) =>
+      address(scratch, name)
+      scratch
+
+fn value(frame : Frame, dst : Int, v : Value) : Unit ! {Asm, Refusal} =
+  move(dst, operand(frame, dst, v))
+
+fn bind_word(frame : Frame, d : Int, src : Int) : Unit ! {Asm, Refusal} =
+  match home(frame.plan, d) of
+    Hardware(dst) => move(dst, src)
+    Spill(index) => memory(R.sd, src, R.sp, slot(frame, index))
+
+fn destination(frame : Frame, d : Int) =
+  match home(frame.plan, d) of
+    Hardware(dst) => dst
+    Spill(_) => t0
+
+-- Touch each full page before the next step.
+fn reserve(n : Int) : Unit ! {Asm, Refusal} =
+  if n >= largest_frame then
+    reject("a frame larger than sixteen megabytes")
+  if n >= page_bytes then
+    constant(t2, page_bytes)
+  pages(n)
+
+fn pages(n : Int) : Unit ! {Asm} =
+  if n >= page_bytes then
+    code(R.sub(R.sp, R.sp, t2))
+    code(R.sd(R.zero, R.sp, 0))
+    pages(n - page_bytes)
+  elif R.fits(0 - n) then
+    if n > 0 then
+      code(R.addi(R.sp, R.sp, 0 - n))
+  else
+    code(R.addi(R.sp, R.sp, 0 - stack_step))
+    code(R.addi(R.sp, R.sp, stack_step - n))
+
+fn enter(size : Int) : Unit ! {Asm, Refusal} =
+  code(R.addi(R.sp, R.sp, 0 - frame_record))
+  code(R.sd(R.ra, R.sp, word))
+  code(R.sd(R.fp, R.sp, 0))
+  issue_item(Unwind(Pushed))
+  code(R.addi(R.fp, R.sp, frame_record))
+  issue_item(Unwind(Anchored))
+  reserve(size)
+
+fn saved(frame : Frame, i : Int, restore : Bool) : Unit ! {Asm, Refusal} =
+  if i < frame.plan.saved then
+    match saved_register(bank, i) of
+      None => reject("invalid callee save slot")
+      Some(r) =>
+        let place = slot(frame, frame.plan.spills + i)
+        if restore then
+          memory(R.ld, r, R.sp, place)
+        else
+          memory(R.sd, r, R.sp, place)
+          issue_item(Unwind(Saved(r, saved_depth(frame, i))))
+        saved(frame, i + 1, restore)
+
+fn leave(frame : Frame) : Unit ! {Asm, Refusal} =
+  if not(frame.frameless) then
+    saved(frame, 0, true)
+    code(R.addi(R.sp, R.fp, 0 - frame_record))
+    code(R.ld(R.ra, R.sp, word))
+    code(R.ld(R.fp, R.sp, 0))
+    code(R.addi(R.sp, R.sp, frame_record))
+    issue_item(Unwind(Popped))
+
+fn resume_frame(frame : Frame) : Unit ! {Asm} =
+  if not(frame.frameless) then
+    issue_item(Unwind(ResumeFrame))
+
+fn finish(frame : Frame) : Unit ! {Asm, Refusal} =
+  leave(frame)
+  code(R.jalr(R.zero, R.ra, 0))
+  resume_frame(frame)
+
+-- A double beyond FA7 takes the next integer register. Its bits are already
+-- a word, so it continues as one. The shared frame plan counts it as a stack
+-- word, which can only reserve too much.
+fn arguments(
+  frame : Frame,
+  xs : List((Class, Value)),
+  gp : Int,
+  float : Int,
+  stack : Int
+) : Unit ! {Asm, Refusal} =
+  match xs of
+    [] => ()
+    (Void, _) :: _ => reject("a void argument")
+    (Double, v) :: rest if float < float_registers =>
+      code(R.fmv_to_double(fa0 + float, operand(frame, t0, v)))
+      arguments(frame, rest, gp, float + 1, stack)
+    (_, v) :: rest if gp < argument_registers =>
+      value(frame, a0 + gp, v)
+      arguments(frame, rest, gp + 1, float, stack)
+    (_, v) :: rest =>
+      memory(R.sd, operand(frame, t0, v), R.sp, stack * word)
+      arguments(frame, rest, gp, float, stack + 1)
+
+fn immediate(op : BinOp, b : Value) =
+  match (op, b) of
+    (Add, Imm(n)) if R.fits(n) => Some((R.addi, n))
+    (Sub, Imm(n)) if R.fits(0 - n) => Some((R.addi, 0 - n))
+    (BitAnd, Imm(n)) if R.fits(n) => Some((R.andi, n))
+    (BitOr, Imm(n)) if R.fits(n) => Some((R.ori, n))
+    (BitXor, Imm(n)) if R.fits(n) => Some((R.xori, n))
+    (ShiftLeft, Imm(n)) => Some((R.slli, n))
+    (ShiftRight, Imm(n)) => Some((R.srai, n))
+    _ => None
+
+fn double_binary(op, dst : Int, a : Int, b : Int) : Unit ! {Asm} =
+  code(R.fmv_to_double(ft0, a))
+  code(R.fmv_to_double(ft1, b))
+  code(op(ft0, ft0, ft1))
+  code(R.fmv_to_word(dst, ft0))
+
+fn binary(op : BinOp, dst : Int, a : Int, b : Int) : Unit ! {Asm} =
+  match op of
+    Add => code(R.add(dst, a, b))
+    Sub => code(R.sub(dst, a, b))
+    BitAnd => code(R.bit_and(dst, a, b))
+    BitOr => code(R.bit_or(dst, a, b))
+    BitXor => code(R.bit_xor(dst, a, b))
+    ShiftLeft => code(R.sll(dst, a, b))
+    ShiftRight => code(R.sra(dst, a, b))
+    FloatAdd => double_binary(R.fadd, dst, a, b)
+    FloatSub => double_binary(R.fsub, dst, a, b)
+    FloatMul => double_binary(R.fmul, dst, a, b)
+    FloatDiv => double_binary(R.fdiv, dst, a, b)
+
+fn double_unary(op, dst : Int, a : Int) : Unit ! {Asm} =
+  code(R.fmv_to_double(ft0, a))
+  code(op(ft0, ft0))
+  code(R.fmv_to_word(dst, ft0))
+
+fn unary(op : UnOp, dst : Int, a : Int) : Unit ! {Asm, Refusal} =
+  match op of
+    FloatNeg => double_unary(R.fneg, dst, a)
+    FloatAbs => double_unary(R.fabs, dst, a)
+    FloatSqrt => double_unary(R.fsqrt, dst, a)
+    IntToFloat =>
+      code(R.fcvt_to_double(ft0, a))
+      code(R.fmv_to_word(dst, ft0))
+    FloatToInt =>
+      -- FCVT saturates, but turns NaN into the largest word. A NaN differs
+      -- from itself, so its mask is zero, and any other mask is all ones.
+      code(R.fmv_to_double(ft0, a))
+      code(R.feq(t1, ft0, ft0))
+      code(R.sub(t1, R.zero, t1))
+      code(R.fcvt_to_word(dst, ft0))
+      code(R.bit_and(dst, dst, t1))
+    FloatFloor | FloatCeil | FloatRound | FloatTrunc =>
+      reject("rounding must be lowered to a call before allocation")
+
+fn double_test(op, dst : Int, a : Int, b : Int) : Unit ! {Asm} =
+  code(R.fmv_to_double(ft0, a))
+  code(R.fmv_to_double(ft1, b))
+  code(op(dst, ft0, ft1))
+
+fn negate(dst : Int) : Unit ! {Asm} = code(R.xori(dst, dst, 1))
+
+fn compare(t : Test, dst : Int, a : Int, b : Int) : Unit ! {Asm} =
+  match t of
+    Equal =>
+      code(R.bit_xor(dst, a, b))
+      code(R.sltiu(dst, dst, 1))
+    NotEqual =>
+      code(R.bit_xor(dst, a, b))
+      code(R.sltu(dst, R.zero, dst))
+    Less => code(R.slt(dst, a, b))
+    Greater => code(R.slt(dst, b, a))
+    LessEqual =>
+      code(R.slt(dst, b, a))
+      negate(dst)
+    GreaterEqual =>
+      code(R.slt(dst, a, b))
+      negate(dst)
+    FloatEqual => double_test(R.feq, dst, a, b)
+    FloatNotEqual =>
+      double_test(R.feq, dst, a, b)
+      negate(dst)
+    FloatLess => double_test(R.flt, dst, a, b)
+    FloatLessEqual => double_test(R.fle, dst, a, b)
+    FloatGreater => double_test(R.flt, dst, b, a)
+    FloatGreaterEqual => double_test(R.fle, dst, b, a)
+
+-- The operation and whether it reads its operands in the opposite order.
+fn condition(t : Test) =
+  match t of
+    Equal => Some((R.beq, false))
+    NotEqual => Some((R.bne, false))
+    Less => Some((R.blt, false))
+    GreaterEqual => Some((R.bge, false))
+    Greater => Some((R.blt, true))
+    LessEqual => Some((R.bge, true))
+    _ => None
+
+fn over(op : Int, words : Int) : Int =
+  op + R.branch_offset((words + 1) * instruction_bytes)
+
+fn skip_bit(bit : Int, rest : List(Int)) : List(Int) =
+  append(
+      [
+          R.slli(t1, t0, sign_bit - bit),
+          over(R.blt(t1, R.zero), length(rest) + call_words),
+        ],
+      rest,
+    )
+
+-- Store T0 only on the fast path. A final decrement must leave the original
+-- count intact for the runtime to release the children.
+fn count_update(release : Bool) : List(Int) =
+  let store = [
+      R.sd(t0, a0, 0),
+      R.jal(R.zero) + R.jump_offset((call_words + 1) * instruction_bytes),
+    ]
+  let adjust =
+    if release then
+      [R.addi(t0, t0, 0 - 1), over(R.beq(t0, R.zero), length(store))]
+    else
+      [R.addi(t0, t0, 1)]
+  R.ld(t0, a0, 0) :: skip_bit(static_bit, skip_bit(arena_bit, append(adjust, store)))
+
+-- A0 holds the guarded word. Statistics must observe even inert cells. The
+-- runtime handles instrumentation, final release and unknown guards.
+fn guarded_call(name : String) : Unit ! {Asm} =
+  let counted = name == retain_name || name == release_name
+  let update =
+    if counted then
+      count_update(name == release_name)
+    else
+      []
+  let statistics_words =
+    if counted then
+      3
+    else
+      0
+  let rest = statistics_words + length(update) + call_words
+  code(R.andi(t0, a0, 1))
+  code(over(R.bne(t0, R.zero), rest + 1))
+  code(over(R.beq(a0, R.zero), rest))
+  if counted then
+    issue_item(Linked(R.auipc(t1, 0), AddressSite, stats_symbol))
+    issue_item(Linked(R.ld(t1, t1, 0), LoadOffset64, stats_symbol))
+    code(over(R.bne(t1, R.zero), length(update)))
+    codes(update)
+  transfer(name, false)
+
+fn send_call(frame, xs, name) : Unit ! {Asm, Refusal} =
+  arguments(frame, xs, 0, 0, 0)
+  transfer(name, false)
+
+fn bind_result(frame, r, floating) : Unit ! {Asm, Refusal} =
+  if floating then
+    code(R.fmv_to_word(a0, fa0))
+  bind_word(frame, r, a0)
+
+fn instruction(frame : Frame, i : Inst) : Unit ! {Asm, Refusal} =
+  match i of
+    Copy(d, a) =>
+      let dst = destination(frame, d)
+      value(frame, dst, a)
+      bind_word(frame, d, dst)
+    Binary(d, op, a, b) =>
+      let dst = destination(frame, d)
+      let left = operand(frame, t0, a)
+      match immediate(op, b) of
+        Some((form, n)) => code(form(dst, left, n))
+        None => binary(op, dst, left, operand(frame, t1, b))
+      bind_word(frame, d, dst)
+    Unary(d, op, a) =>
+      let dst = destination(frame, d)
+      unary(op, dst, operand(frame, t0, a))
+      bind_word(frame, d, dst)
+    Compare(d, t, a, b) =>
+      let dst = destination(frame, d)
+      let left = operand(frame, t0, a)
+      compare(t, dst, left, operand(frame, t1, b))
+      bind_word(frame, d, dst)
+    Load(d, base, offset) =>
+      let dst = destination(frame, d)
+      memory(R.ld, dst, operand(frame, t0, base), offset)
+      bind_word(frame, d, dst)
+    Store(a, base, offset) =>
+      let src = operand(frame, t0, a)
+      memory(R.sd, src, operand(frame, t1, base), offset)
+    Call(d, name, xs, kind) =>
+      emit_call(frame, (d, kind), (name, xs), send_call, bind_result)
+    Guard(name, a) =>
+      value(frame, a0, a)
+      guarded_call(name)
+
+-- T0 holds the selector. The table of signed offsets follows the jump. The
+-- jump avoids T0, which the return predictor treats as a link register.
+fn table_jump() : Unit ! {Asm} =
+  let entry_shift = 2
+  let after_page = [
+      R.slli(t0, t0, entry_shift),
+      R.add(t0, t0, t1),
+      R.lw(t0, t0, 0),
+      R.add(t1, t0, t1),
+      R.jalr(R.zero, t1, 0),
+    ]
+  let table = (length(after_page) + 2) * instruction_bytes
+  code(R.auipc(t1, 0))
+  code(R.addi(t1, t1, table))
+  codes(after_page)
+
+fn case_register(n : Int) : Int ! {Asm, Refusal} =
+  if n == 0 then
+    R.zero
+  else
+    constant(t1, n)
+    t1
+
+fn incoming(i : Int) = word * (i - argument_registers)
+
+fn stage(frame : Frame, xs : List(Value), i : Int) : Unit ! {Asm, Refusal} =
+  match xs of
+    [] => ()
+    a :: rest =>
+      if i < argument_registers then
+        value(frame, a0 + i, a)
+      else
+        memory(R.sd, operand(frame, t0, a), R.fp, incoming(i))
+      stage(frame, rest, i + 1)
+
+fn table(first, count, other) : Unit ! {Asm, Refusal} =
+  if R.fits(0 - first) then
+    code(R.addi(t0, t0, 0 - first))
+  else
+    constant(t1, first)
+    code(R.sub(t0, t0, t1))
+  constant(t1, count)
+  branch_to(R.bgeu(t0, t1), other)
+  table_jump()
+
+fn pivot(n, upper, label) : Unit ! {Asm, Refusal} =
+  let r = case_register(n)
+  branch_to(if upper then R.bge(t0, r) else R.beq(t0, r), label)
+
+fn fused(frame, t, a, b) : Option(Int) ! {Asm, Refusal} =
+  let Some((op, swapped)) = condition(t) else None
+  let x = operand(frame, t0, a)
+  let y = operand(frame, t1, b)
+  Some(if swapped then op(y, x) else op(x, y))
+
+fn truth(frame, v) : Int ! {Asm, Refusal} = R.bne(operand(frame, t0, v), R.zero)
+
+fn selector() =
+  Selector {
+    registers = argument_registers,
+    result = a0,
+    scratch = t0,
+    jump = jump_to,
+    branch = branch_to,
+    transfer = transfer,
+    invert = R.invert,
+    trap = \() -> code(R.trap),
+    value = value,
+    instruction = instruction,
+    arguments = arguments,
+    stage = stage,
+    leave = leave,
+    finish = finish,
+    restore = resume_frame,
+    truth = truth,
+    fused = fused,
+    pivot = pivot,
+    table = table
+  }
+
+fn parameters(frame : Frame, ps : List(Int), i : Int) : Unit ! {Asm, Refusal} =
+  match ps of
+    [] => ()
+    p :: rest =>
+      if i < argument_registers then
+        bind_word(frame, p, a0 + i)
+      else
+        memory(R.ld, t0, R.fp, incoming(i))
+        bind_word(frame, p, t0)
+      parameters(frame, rest, i + 1)
+
+fn body(input : Function, scan : Bool) : Unit ! {Asm, Refusal} =
+  let (f, counts) = simplify(rounding_calls(input))
+  let (frame, size) = layout(f, scan, argument_registers, bank)
+  if not(frame.frameless) then
+    enter(size)
+    saved(frame, 0, false)
+  issue_item(Mark(""))
+  parameters(frame, f.params, 0)
+  blocks(selector(), frame, counts, f.blocks)
+
+-- | Select each function independently and resolve its local branches.
+pub fn select_functions(
+  fs : List(Function),
+  scan : Bool
+) : List((String, List(Item))) ! {Refusal} =
+  map(\(f) -> (f.name, resolve(collect(\() -> body(f, scan)))), fs)

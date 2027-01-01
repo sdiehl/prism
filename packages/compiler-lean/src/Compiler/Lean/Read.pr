@@ -1,17 +1,19 @@
 -- | Decode only selected function bodies. Other functions, including a
 -- program's IO entry point, may be outside the fragment.
 import Compiler.Lean.Model (
-  Ty, Scalar, Param, Named, Product, Comparator, Layout, Local, Wild, Whole,
-  Split, Unpack, Expr, Ref, Number, Truth, UnitLit, Pack, Construct, Invoke,
-  Compare, Binary, Negative, Bind, Choose, Inspect, Definition, Refusal, reject
+  Ty, Dimension, Scalar, Param, Named, Product, Arrow, Poly, TyApply, Layout,
+  Local, Wild, Whole, Split, Unpack, Expr, Ref, Number, WordLiteral,
+  FloatLiteral, Truth, UnitLit, Pack, Construct, Invoke, ApplyPure, Closure,
+  Specialize, Literal, Builtin, Binary, Negative, Operation, Perform, Interpret,
+  Failure, Recover, Bind, Choose, Inspect, Definition, Refusal, reject, attempt
 )
 import Compiler.Lean.Handlers (
-  Action, Value, Sequence, Branch, Request, Install, Lambda, Apply, Call,
+  Action, Value, Sequence, Branch, Cases, Request, Install, Lambda, Apply, Call,
   eliminate
 )
 import Data.String (starts_with)
 import Control.State (State, get, put, eval_state)
-import Data.List (map)
+import Data.List (map, filter_map, append, filter)
 import Data.Foldable (length, elem)
 import Data.Set (set_size, set_from_list)
 import Json (Json, JStr, JInt, JBool, JArr, JObj, decode)
@@ -21,14 +23,29 @@ import Json (Json, JStr, JInt, JBool, JArr, JObj, decode)
 -- lint: allow(L0203)
 pub type Document = Document {
   layouts: List(Layout),
-  operations: List((String, String)),
+  operations: List((String, (String, Operation))),
   entries: List((String, List(Json)))
 }
 
-fn token() : Json ! {State(List(Json)), Refusal} =
-  match get() of
+-- Track failure through callback signatures too, even for a dictionary
+-- passed through unchanged. Only the declared Fail operation may be caught.
+type Cursor = Cursor {
+  tokens: List(Json),
+  operations: List((String, (String, Operation))),
+  fallible: Bool,
+  families: List((String, Ty)),
+  requests: List(Operation)
+}
+
+fn cursor(ts, doc : Document) = Cursor(ts, doc.operations, false, [], [])
+
+fn current() : Cursor ! {State(Cursor)} = get()
+
+fn token() : Json ! {State(Cursor), Refusal} =
+  let c = current()
+  match c.tokens of
     x :: xs =>
-      put(xs)
+      put({ c | tokens = xs })
       x
     [] => reject("unexpected end of Core tokens")
 
@@ -53,8 +70,8 @@ fn expect(s) =
 
 fn many(
   n : Int,
-  read : () -> a ! {State(List(Json)), Refusal}
-) : List(a) ! {State(List(Json)), Refusal} =
+  read : () -> a ! {State(Cursor), Refusal}
+) : List(a) ! {State(Cursor), Refusal} =
   if n == 0 then
     Nil
   else
@@ -62,14 +79,14 @@ fn many(
 
 fn vector(read) = many(count(), read)
 
-fn finish() : Unit ! {State(List(Json)), Refusal} =
-  match get() of
+fn finish() : Unit ! {State(Cursor), Refusal} =
+  match current().tokens of
     [] => ()
     _ => reject("trailing Core tokens")
 
 -- A layout or operation unrelated to the selected roots can mention
 -- unsupported types. Consume its complete shape and defer the refusal.
-fn skip_row() : Unit ! {State(List(Json)), Refusal} =
+fn skip_row() : Unit ! {State(Cursor), Refusal} =
   match word() of
     k if k == "Empty" => ()
     k if k == "Var" =>
@@ -81,21 +98,41 @@ fn skip_row() : Unit ! {State(List(Json)), Refusal} =
       skip_row()
     k => reject("unknown row {k}")
 
-fn source() : Ty ! {State(List(Json)), Refusal} =
+-- A memo stores its suspended computation. Its ambient row is empty
+-- after specialization, but further requests remain in the thunk.
+fn stored_row() : Bool ! {State(Cursor), Refusal} =
+  match word() of
+    k if k == "Empty" => true
+    k if k == "Var" =>
+      word()
+      true
+    k if k == "Extend" =>
+      let label = word()
+      let ts = vector(source)
+      let rest = stored_row()
+      rest && ts == [] && elem(label, ["Random", "Incr.IncrRaw", "Fail"])
+    k => reject("unknown row {k}")
+
+fn source() : Ty ! {State(Cursor), Refusal} =
   match word() of
     k if k == "Var" => Param(word())
-    k if k == "Con" => Named(word(), vector(source))
+    k if k == "Con" =>
+      -- Row parameters have no value representation. The effect of each
+      -- function field is carried by its result type in Lean.
+      let name = word()
+      Named(name, filter(\(t) -> t /= Scalar("Row"), vector(source)))
     k if k == "Tuple" => Product(vector(source))
     k if elem(k, ["Int", "Unit", "Bool", "Str", "Float", "I64", "U64", "Char"]) =>
       Scalar(k)
-    k if k == "Nat" =>
-      count()
-      Scalar(k)
+    k if k == "Nat" => Dimension(count())
     k if k == "Fun" =>
-      vector(source)
-      skip_row()
-      source()
-      Scalar(k)
+      let inputs = vector(source)
+      let supported = stored_row()
+      let output = source()
+      if supported then
+        Arrow(inputs, output)
+      else
+        Scalar(k)
     k if k == "Row" =>
       skip_row()
       Scalar(k)
@@ -109,21 +146,34 @@ fn source() : Ty ! {State(List(Json)), Refusal} =
     k if k == "UnboxedRecord" =>
       vector(\() -> (word(), source()))
       Scalar(k)
-    k if k == "OrNull" || k == "App" =>
+    k if k == "App" => TyApply(source(), source())
+    k if k == "OrNull" =>
       source()
-      if k == "App" then
-        source()
-        ()
       Scalar(k)
     k => reject("unknown source type {k}")
 
 fn require_pure(t : Ty) : Unit ! {Refusal} =
   match t of
     Scalar(k) =>
-      if not(elem(k, ["Int", "Unit", "Bool"])) then
+      if (not(elem(k, [
+            "Int",
+            "Unit",
+            "Bool",
+            "Str",
+            "Char",
+            "I64",
+            "U64",
+            "Float",
+          ]))) then
         reject("unsupported type {k} in pure extraction")
-    Comparator(_, _) => reject("nested comparator")
-    Param(_) => ()
+    TyApply(head, part) =>
+      require_pure(head)
+      require_pure(part)
+    Poly(_, body) => require_pure(body)
+    Arrow(inputs, result) =>
+      map(require_pure, inputs)
+      require_pure(result)
+    Param(_) | Dimension(_) => ()
     Named(_, ts) | Product(ts) =>
       map(require_pure, ts)
       ()
@@ -133,27 +183,24 @@ fn supported_source() =
   require_pure(t)
   t
 
--- A dictionary slot is a thunk of a closed binary comparison signature.
--- Only translate an explicit parameter application, never a hidden lambda.
-fn comparison() : Ty ! {State(List(Json)), Refusal} =
+-- Specialize row parameters to empty. Explicit Fail remains observable.
+fn signature() : Ty ! {State(Cursor), Refusal} =
   expect("Function")
-  if count() /= 0 then
-    reject("higher-order polymorphic comparator")
-  let [a, b] = vector(\() -> let _ = expect("Source") in supported_source())
+  let vs = filter_map(\(x) -> x, vector(param))
+  let inputs = vector(ty)
+  let result = ty()
+  supported_row()
+  let arrow = Arrow(inputs, result)
+  if vs == [] then
+    arrow
   else
-    reject("higher-order parameter is not a binary comparator")
-  expect("Source")
-  let result = supported_source()
-  if a /= b || not(elem(result, [Scalar("Int"), Scalar("Bool")])) then
-    reject("higher-order parameter is not a comparator")
-  empty_row()
-  Comparator(a, result)
+    Poly(vs, arrow)
 
-fn ty() : Ty ! {State(List(Json)), Refusal} =
+fn ty() : Ty ! {State(Cursor), Refusal} =
   let head = word()
   if head == "Thunk" then
-    let t = comparison()
-    empty_row()
+    let t = signature()
+    supported_row()
     t
   elif head == "Source" then
     supported_source()
@@ -161,19 +208,253 @@ fn ty() : Ty ! {State(List(Json)), Refusal} =
     reject("higher-order or unknown Core type {head}")
 
 fn param() =
-  expect("Type")
-  word()
+  match word() of
+    k if k == "Type" => Some(word())
+    k if k == "Row" =>
+      word()
+      None
+    k => reject("unsupported parameter kind {k}")
+
+-- Row arguments can stand for axes as well as effects. Check actual
+-- effects on each computation and callback signature, never on an axis.
+fn arguments() =
+  let xs = vector(
+      \() -> match word() of { k if k == "Type" => Some(supported_source()), k if k == "Row" => let _ = skip_row() in None, k => reject("unsupported argument {k}") },
+    )
+  filter_map(\(x) -> x, xs)
 
 fn type_arg() =
   expect("Type")
   supported_source()
 
-fn empty_row() =
+fn register(op : Operation) : Unit ! {State(Cursor)} =
+  let c = current()
+  if not(elem(op, c.requests)) then
+    put({ c | requests = op :: c.requests })
+
+let random_draw = Operation("rng_rand", [], Some(Scalar("Int")))
+
+-- These operations have closed input and result types in the Core declaration.
+fn closed_family(label) =
+  elem(label, [
+      "Arena.Alloc",
+      "Control.Fresh.Fresh",
+      "Concurrent.Clock",
+      "Data.String.Builder.TextOutput",
+      "Filesystem.Fs",
+      "Proc.Proc",
+      "Incr.IncrRaw",
+    ])
+
+-- One type parameter per family, shared across callbacks and clauses.
+fn family(label) =
+  elem(label, [
+      "Control.Reader.Reader",
+      "Control.State.State",
+      "Control.Writer.Writer",
+      "Control.Solve.Solve",
+      "Control.Validate.Validate",
+    ])
+
+fn record_family(label, t) : Unit ! {State(Cursor), Refusal} =
+  let c = current()
+  match assoc_get(c.families, label) of
+    None =>
+      put({ c | families = (label, t) :: c.families })
+      -- A forwarded callback can mention the family without performing
+      -- an operation directly. Keep those requests in its Lean type.
+      let keys =
+        if label == "Control.Reader.Reader" then
+          ["Control.Reader.ask"]
+        elif label == "Control.State.State" then
+          ["Control.State.get", "Control.State.put"]
+        elif label == "Control.Solve.Solve" then
+          [
+              "Control.Solve.sv_assign",
+              "Control.Solve.sv_find",
+              "Control.Solve.sv_fresh",
+              "Control.Solve.sv_union",
+            ]
+        elif label == "Control.Validate.Validate" then
+          ["Control.Validate.dispute", "Control.Validate.refute"]
+        else
+          ["Control.Writer.tell"]
+      map(\(name) -> register(declared_op(name, label, [Param(label)])), keys)
+      ()
+    Some(old) if old == t => ()
+    _ => reject("multiple payload types for {label} in one definition")
+
+fn row_extension() : Bool ! {State(Cursor), Refusal} =
+  let label = word()
+  if label == "Fail" then
+    if count() /= 0 then
+      reject("unexpected Fail type arguments")
+    let c = get()
+    put({ c | fallible = true })
+    supported_row()
+    true
+  elif family(label) then
+    let [t] = vector(supported_source)
+    else
+      reject("expected one {label} parameter")
+    record_family(label, t)
+    supported_row()
+  elif (label == "Syntax.Codec.Error.Decode"
+      || label == "Solve.TcFail"
+      || closed_family(label)) then
+    if count() /= 0 then
+      reject("unexpected {label} type arguments")
+    if closed_family(label) then
+      let declared = filter(\(p) -> fst(snd(p)) == label, current().operations)
+      map(\(p) -> register(snd(snd(p))), declared)
+      ()
+    supported_row()
+  elif label == "Random" || starts_with("Var@", label) then
+    if label == "Random" then
+      register(random_draw)
+    let types = vector(supported_source)
+    if length(types) /= (if label == "Random" then 0 else 1) then
+      reject("unexpected {label} type arguments")
+    supported_row()
+  else
+    reject("effect {label} is outside the pure fragment")
+
+fn supported_row() : Bool ! {State(Cursor), Refusal} =
   match word() of
-    tag if tag == "Empty" => ()
-    tag if tag == "Extend" =>
-      reject("effect {word()} is outside the pure fragment")
+    tag if tag == "Empty" => false
+    tag if tag == "Var" =>
+      word()
+      false
+    tag if tag == "Extend" => row_extension()
     r => reject("unsupported effect row {r}")
+
+fn failure_operation() =
+  expect("fail")
+  let Some((owner, _)) = assoc_get(current().operations, "fail")
+  else
+    reject("undeclared Fail operation")
+  if owner /= "Fail" then
+    reject("undeclared Fail operation")
+  let [_t] = vector(type_arg) else reject("expected failure type")
+  if count() /= 0 then
+    reject("unexpected failure payload")
+
+-- Decode the operation from its declaration, including the cell element
+-- type. The generated request constructors never expose Core slot names.
+fn declared_op(key, owner, types) : Operation ! {Refusal} =
+  let unit = Scalar("Unit")
+  match types of
+    [t] if key == "Control.Reader.ask" && owner == "Control.Reader.Reader" =>
+      Operation(key, [], Some(t))
+    [t] if key == "Control.State.get" && owner == "Control.State.State" =>
+      Operation(key, [], Some(t))
+    [t] if key == "Control.State.put" && owner == "Control.State.State" =>
+      Operation(key, [t], Some(unit))
+    [t] if key == "Control.Writer.tell" && owner == "Control.Writer.Writer" =>
+      Operation(key, [t], Some(unit))
+    [t] if key == "Control.Validate.dispute" && owner == "Control.Validate.Validate" =>
+      Operation(key, [t], Some(unit))
+    [t] if key == "Control.Validate.refute" && owner == "Control.Validate.Validate" =>
+      Operation(key, [t], None)
+    [t] if key == "Control.Solve.sv_fresh" && owner == "Control.Solve.Solve" =>
+      Operation(key, [t], Some(Scalar("Int")))
+    [t] if key == "Control.Solve.sv_assign" && owner == "Control.Solve.Solve" =>
+      Operation(key, [Scalar("Int"), t], Some(unit))
+    [_] if key == "Control.Solve.sv_union" && owner == "Control.Solve.Solve" =>
+      Operation(key, [Scalar("Int"), Scalar("Int")], Some(unit))
+    [t] if key == "Control.Solve.sv_find" && owner == "Control.Solve.Solve" =>
+      Operation(key, [Scalar("Int")], Some(Named("Option", [
+          Product([Scalar("Int"), t]),
+        ])))
+    [_] if key == "Solve.tc_abort" && owner == "Solve.TcFail" =>
+      Operation(key, [Named("Solve.TcError", [])], None)
+    [_] if key == "Syntax.Codec.Error.fail_decode" && owner == "Syntax.Codec.Error.Decode" =>
+      Operation(key, [Named("Syntax.Codec.Error.CodecError", [])], None)
+    [] if key == "rng_rand" && owner == "Random" => random_draw
+    [t] if starts_with("Var@", owner) && starts_with("get@", key) =>
+      Operation(key, [unit], Some(t))
+    [t] if starts_with("Var@", owner) && starts_with("set@", key) =>
+      Operation(key, [t], Some(unit))
+    _ => reject("unsupported request {key} for {owner}")
+
+fn request_op() : Operation ! {State(Cursor), Refusal} =
+  let key = word()
+  let Some((owner, signature_op)) = assoc_get(current().operations, key)
+  else
+    reject("undeclared operation {key}")
+  let supplied = arguments()
+  let types =
+    match supplied of
+      [err, _] if key == "Control.Validate.refute" => [err]
+      _ => supplied
+  let op =
+    if closed_family(owner) && types == [] then
+      signature_op
+    else
+      declared_op(key, owner, types)
+  if family(owner) then
+    let [t] = types else reject("expected effect parameter")
+    record_family(owner, t)
+  else
+    register(op)
+  op
+
+fn is_failure() =
+  match current().tokens of
+    JStr(op) :: _ => op == "fail"
+    _ => false
+
+fn clause(result : Ty) : (Operation, Expr) ! {State(Cursor), Refusal} =
+  let op = request_op()
+  let xs = vector(local)
+  let resume = local()
+  let (t, code) = computation()
+  if map(\(x) -> x.ty, xs) /= op.inputs || t /= result then
+    reject("handler signature mismatch for {op.key}")
+  let params =
+    match op.reply of
+      None => xs
+      Some(reply) =>
+        if resume.ty /= Arrow([reply], result) then
+          reject("continuation signature mismatch for {op.key}")
+        append(xs, [resume])
+  (op, Closure([], params, code))
+
+fn handle_body(result : Ty) : Expr ! {State(Cursor), Refusal} =
+  let (t, body) = computation()
+  if not(flag()) then
+    reject("missing handler return binder")
+  let x = local()
+  if x.ty /= t || not(flag()) then
+    reject("invalid handler return binder")
+  let (success_ty, success) = computation()
+  if flag() then
+    reject("handler cleanup is unsupported")
+  if success_ty /= result then
+    reject("handler return type mismatch")
+  let n = count()
+  let handled =
+    if n == 1 && is_failure() then
+      failure_operation()
+      let resume = local()
+      let Arrow([_input], output) = resume.ty
+      else
+        reject("invalid failure continuation")
+      let (failed_ty, fallback) = computation()
+      if failed_ty /= result || output /= result then
+        reject("failure handler result mismatch")
+      let c = get()
+      put({ c | fallible = true })
+      Recover(body, x, success, fallback)
+    else
+      let arms = many(n, \() -> clause(result))
+      if (n == 0
+          || set_size(set_from_list(map(\(pair) -> fst(pair).key, arms))) /= n) then
+        reject("empty or duplicate handler arms")
+      Interpret(body, Closure([], [x], success), arms)
+  if count() /= 0 then
+    reject("handler forwarding is unsupported")
+  handled
 
 fn local() =
   let x = Local { key = word(), ty = ty() }
@@ -194,20 +475,48 @@ fn read_pattern() =
     tag if tag == "Tuple" => Split(vector(optional_local))
     tag if tag == "Ctor" =>
       let name = word()
-      vector(type_arg)
+      arguments()
       Unpack(name, vector(optional_local))
     p => reject("unsupported pattern {p}")
 
-fn value() : Expr ! {State(List(Json)), Refusal} = atom(ty())
+fn value() : Expr ! {State(Cursor), Refusal} = atom(ty())
 
-fn atom(t : Ty) : Expr ! {State(List(Json)), Refusal} =
+fn atom(t : Ty) : Expr ! {State(Cursor), Refusal} =
   match word() of
     tag if tag == "Var" =>
       let x = word()
-      if count() /= 0 then
-        reject("higher-order variable")
-      Ref(x)
+      let ts = arguments()
+      if ts == [] then
+        Ref(x)
+      else
+        Specialize(Ref(x), ts)
+    tag if tag == "Reinterpret" =>
+      let from_ty = ty()
+      if (not(
+            from_ty == Scalar("Int") && t == Scalar("Char")
+              || from_ty == Scalar("Char") && t == Scalar("Int"),
+          )) then
+        reject("unsupported reinterpretation")
+      atom(from_ty)
+    tag if tag == "Str" => Literal(word())
+    tag if tag == "Thunk" =>
+      let sig = signature()
+      supported_row()
+      expect("Lam")
+      let xs = vector(local)
+      let (ret, body) = computation()
+      let (vs, arrow) =
+        match sig of
+          Poly(keys, inner) => (keys, inner)
+          _ => ([], sig)
+      if sig /= t || arrow /= Arrow(map(\(x) -> x.ty, xs), ret) then
+        reject("inconsistent closure signature")
+      Closure(vs, xs, body)
     tag if tag == "Int" => Number(integer())
+    tag if tag == "I64" || tag == "U64" =>
+      if t /= Scalar(tag) then
+        reject("word literal type mismatch")
+      WordLiteral(integer())
     tag if tag == "Unit" => UnitLit
     tag if tag == "Bool" =>
       let JBool(b) = token() else reject("expected boolean")
@@ -215,15 +524,26 @@ fn atom(t : Ty) : Expr ! {State(List(Json)), Refusal} =
     tag if tag == "Tuple" => Pack(vector(value))
     tag if tag == "Ctor" =>
       let Named(owner, _) = t else reject("expected constructor type")
-      Construct(owner, word(), count(), vector(type_arg), vector(value))
+      Construct(owner, word(), count(), arguments(), vector(value))
     v => reject("unsupported value {v}")
 
-fn computation() : (Ty, Expr) ! {State(List(Json)), Refusal} =
+fn computation() : (Ty, Expr) ! {State(Cursor), Refusal} =
   let t = ty()
-  empty_row()
+  let can_fail = supported_row()
   let body =
     match word() of
       tag if tag == "Return" => value()
+      tag if tag == "Do" =>
+        if can_fail && is_failure() then
+          failure_operation()
+          Failure
+        else
+          let op = request_op()
+          let xs = vector(\() -> let a = ty() in (a, atom(a)))
+          if (op.reply /= None && Some(t) /= op.reply || map(fst, xs) /= op.inputs) then
+            reject("request signature mismatch for {op.key}")
+          Perform(op, map(snd, xs))
+      tag if tag == "Handle" => handle_body(t)
       tag if tag == "Bind" =>
         let (rhs_ty, rhs) = computation()
         let x = local()
@@ -240,28 +560,50 @@ fn computation() : (Ty, Expr) ! {State(List(Json)), Refusal} =
             vector(\() -> (read_pattern(), snd(computation()))),
           )
       tag if tag == "App" =>
-        let signature = comparison()
-        empty_row()
+        let sig = signature()
+        supported_row()
         expect("Force")
-        if ty() /= signature then
-          reject("inconsistent comparator signature")
-        expect("Var")
-        let key = word()
-        if count() /= 0 || count() /= 0 then
-          reject("polymorphic comparator application")
-        let [a, b] = vector(value) else reject("comparator needs two arguments")
-        Compare(Ref(key), a, b)
-      tag if tag == "Call" => Invoke(word(), vector(type_arg), vector(value))
+        if ty() /= sig then
+          reject("inconsistent callback signature")
+        let callee = atom(sig)
+        if count() /= 0 then
+          reject("polymorphic callback application")
+        let inputs_list = vector(value)
+        let Arrow(inputs, result) = sig else reject("expected function")
+        if length(inputs) /= length(inputs_list) || result /= t then
+          reject("callback signature mismatch")
+        ApplyPure(callee, inputs_list)
+      tag if tag == "StrBuiltin" =>
+        let op = word()
+        let types = vector(type_arg)
+        let xs = vector(value)
+        if (op == "Bump" && t == Named("Arena.Cell", []) && length(xs) == 1) then
+          -- A cell is opaque. Model the allocation by its requested size,
+          -- never a pointer or the lifetime of the backing storage.
+          Construct("Arena.Cell", "Arena.Cell", 0, [], xs)
+        elif op == "BigLit" then
+          let [Literal(text)] = xs else reject("expected decimal literal")
+          let Some(n) = parse_int(text) else reject("invalid decimal literal")
+          Number(n)
+        elif op == "ParseFloat" && types == [] then
+          match xs of
+            [Literal(text)] => FloatLiteral(text)
+            _ => Builtin(op, types, xs)
+        else
+          Builtin(op, types, xs)
+      tag if tag == "Call" => Invoke(word(), arguments(), vector(value))
       tag if tag == "Prim" => Binary(word(), value(), value())
       tag if tag == "Neg" =>
-        expect("Int")
+        let kind = word()
+        if (not(elem(kind, ["Int", "I64", "Float"])) || t /= Scalar(kind)) then
+          reject("invalid negation type")
         Negative(value())
       k => reject("unsupported computation {k}")
   (t, body)
 
 -- Only closed State and Fail rows and the compiler's private state cells
 -- can be interpreted. The function itself must still have an empty row.
-fn handler_row() : Unit ! {State(List(Json)), Refusal} =
+fn handler_row() : Unit ! {State(Cursor), Refusal} =
   match word() of
     k if k == "Empty" => ()
     k if k == "Extend" =>
@@ -276,7 +618,7 @@ fn handler_row() : Unit ! {State(List(Json)), Refusal} =
       handler_row()
     _ => reject("open handler row")
 
-fn unary() : Unit ! {State(List(Json)), Refusal} =
+fn unary() : Unit ! {State(Cursor), Refusal} =
   expect("Function")
   if count() /= 0 || count() /= 1 then
     reject("expected a monomorphic unary continuation")
@@ -285,12 +627,12 @@ fn unary() : Unit ! {State(List(Json)), Refusal} =
   handler_type()
   handler_row()
 
-fn handler_type() : Option(Ty) ! {State(List(Json)), Refusal} =
+fn handler_type() : Option(Ty) ! {State(Cursor), Refusal} =
   match word() of
     k if k == "Source" => Some(supported_source())
     k if k == "Thunk" =>
       unary()
-      empty_row()
+      supported_row()
       None
     _ => reject("unsupported handler type")
 
@@ -303,7 +645,7 @@ fn handler_local() =
 fn operation(doc : Document) =
   let op = word()
   let [_t] = vector(type_arg) else reject("unexpected handler type arguments")
-  let Some(label) = assoc_get(doc.operations, op)
+  let Some((label, _)) = assoc_get(doc.operations, op)
   else
     reject("undeclared operation {op}")
   let allowed =
@@ -367,13 +709,13 @@ fn returned(doc) =
           Value(Ref(x))
         k if k == "Thunk" =>
           unary()
-          empty_row()
+          supported_row()
           expect("Lam")
           let [x] = vector(local) else reject("expected unary state thread")
           Lambda(x.key, snd(action(doc)))
         _ => reject("unsupported handler closure")
 
-fn action(doc) : (Option(Ty), Action) ! {State(List(Json)), Refusal} =
+fn action(doc) : (Option(Ty), Action) ! {State(Cursor), Refusal} =
   let t = handler_type()
   handler_row()
   let body =
@@ -386,6 +728,9 @@ fn action(doc) : (Option(Ty), Action) ! {State(List(Json)), Refusal} =
           reject("polymorphic handler call to {name}")
         Call(name, vector(value))
       k if k == "Do" => Request(operation(doc), vector(value))
+      k if k == "Case" =>
+        let st = ty()
+        Cases(st, atom(st), vector(\() -> (read_pattern(), snd(action(doc)))))
       k if k == "If" => Branch(value(), snd(action(doc)), snd(action(doc)))
       k if k == "Bind" =>
         let (rhs, a) = action(doc)
@@ -415,7 +760,7 @@ fn action(doc) : (Option(Ty), Action) ! {State(List(Json)), Refusal} =
         Value(Negative(value()))
       k if k == "App" =>
         unary()
-        empty_row()
+        supported_row()
         expect("Force")
         let f = function_ref()
         if count() /= 0 then
@@ -446,28 +791,28 @@ fn resolve_helper(doc : Document, name : String) =
   let Some(ts) = assoc_get(doc.entries, name)
   else
     reject("missing handler helper {name}")
-  eval_state(ts, \() -> helper(doc))
+  eval_state(cursor(ts, doc), \() -> helper(doc))
 
 fn has_handler(tokens : List(Json)) : Bool =
   match tokens of
-    JStr(a) :: JStr(b) :: rest if a == "Empty" && b == "Handle" => true
+    JStr(a) :: JStr(b) :: _ if a == "Empty" && b == "Handle" => true
     _ :: rest => has_handler(rest)
     [] => false
 
-fn function_body(doc, xs) =
-  if has_handler(get()) then
+fn function_body(doc, xs, expand) =
+  if expand then
     let (Some(t), body) = action(doc) else reject("handler must return data")
     (t, eliminate(xs, body, \(name) -> resolve_helper(doc, name)))
   else
     computation()
 
-fn definition(doc, name) =
+fn definition(doc, name, expand) =
   let xs = vector(local)
-  let (result, body) = function_body(doc, xs)
-  let vs = vector(param)
+  let (result, body) = function_body(doc, xs, expand)
+  let vs = filter_map(\(x) -> x, vector(param))
   let inputs = vector(ty)
   let output = ty()
-  empty_row()
+  supported_row()
   if inputs /= map(\(x) -> x.ty, xs) || output /= result then
     reject("signature disagrees with body")
   if count() /= 0 then
@@ -478,13 +823,27 @@ fn definition(doc, name) =
     variables = vs,
     params = xs,
     result = result,
-    body = body
+    body = body,
+    fallible = current().fallible,
+    families = current().families,
+    requests = current().requests
   }
 
 -- | Decode the named function and check its trailing signature.
 pub fn read_function(doc : Document, name : String) : Definition ! {Refusal} =
   let Some(ts) = assoc_get(doc.entries, name) else reject("missing definition")
-  eval_state(ts, \() -> definition(doc, name))
+  let read = \(expand) -> eval_state(cursor(ts, doc), \() -> definition(doc, name, expand))
+  -- Preserve total definitions for finite handlers. Fall back to explicit
+  -- stops and request trees for callbacks and recursive computations.
+  if has_handler(ts) then
+    match attempt(\() -> read(true)) of
+      Ok(f) => f
+      Err(reason) =>
+        match attempt(\() -> read(false)) of
+          Ok(f) => f
+          Err(_) => reject(reason)
+  else
+    read(false)
 
 fn declared_param(kinded) =
   if kinded then
@@ -501,8 +860,7 @@ fn layout(kinded) =
   let cs = vector(\() -> (word(), vector(source)))
   Layout {
     name = name,
-    variables = map(snd, vs),
-    rows = elem("Row", map(fst, vs)),
+    variables = map(snd, filter(\(v) -> fst(v) == "Type", vs)),
     variants = cs
   }
 
@@ -521,9 +879,9 @@ fn declarations(version) =
         let label = word()
         vector(word)
         vector(\() -> declared_param(version == with_kinds))
-        vector(source)
-        source()
-        (key, label)
+        let inputs = vector(source)
+        let output = source()
+        (key, (label, Operation(key, inputs, Some(output))))
     else
       []
   finish()
@@ -557,7 +915,7 @@ pub fn document(text : String) : Document ! {Refusal} =
       let JArr(ts) = field(j, "declarations")
       else
         reject("expected declarations")
-      eval_state(ts, \() -> declarations(version))
+      eval_state(Cursor(ts, [], false, [], []), \() -> declarations(version))
   let JArr(fs) = field(j, "functions") else reject("expected functions")
   let entries = map(entry, fs)
   if set_size(set_from_list(map(fst, entries))) /= length(fs) then

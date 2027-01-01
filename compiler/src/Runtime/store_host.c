@@ -193,6 +193,8 @@ static int checkout_dir(int parent, const char *path, int create) {
     return dir;
 }
 
+enum { file_chunk = 16384 };
+
 static void checkout_member(int root, const char *stage, const char *name, int create) {
     char *path = strdup(name);
     if (!path) fail(name);
@@ -214,7 +216,7 @@ static void checkout_member(int root, const char *stage, const char *name, int c
         int in = beneath(stage, srcname, &srcdir, &srcleaf);
         int out = openat(dir, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
         if (out < 0) fail(name);
-        char buf[16384];
+        char buf[file_chunk];
         ssize_t n;
         while ((n = read(in, buf, sizeof buf)) > 0) {
             ssize_t pos = 0;
@@ -242,34 +244,114 @@ static int checkout_files(const char *stage, const char *dest, int count, char *
     return 0;
 }
 
-/* A project ref is a pair of generation IDs. Verify and replace it under
- * the same writer lock. Only the ref changes, never a generation. */
-static int advance_project(const char *store, const char *base, const char *next) {
-    enum { width = 64, pair = width * 2 + 2 };
-    const char *hex = "0123456789abcdef";
-    if (strlen(base) != width || strlen(next) != width ||
-        strspn(base, hex) != width || strspn(next, hex) != width) return 2;
+/* HEAD remains a pair of digests, separated by a space and terminated by LF. */
+enum { width = 64, pair = width * 2 + 2 };
+static const char digest_chars[] = "0123456789abcdef";
+
+static int digest_name(const char *text) {
+    return strlen(text) == width && strspn(text, digest_chars) == width;
+}
+
+/* The store lock excludes other publishers, not a user's editor. Compare
+ * the private snapshot with regular files below the working directory as
+ * late as possible. Neither tree is modified. */
+static int same_source(const char *snapshot, const char *name) {
+    char *a = strdup(name), *b = strdup(name), *leaf;
+    int left, right;
+    if (!a || !b) fail("source path");
+    int saved = beneath(snapshot, a, &left, &leaf);
+    int live = beneath(".", b, &right, &leaf);
+    char expected[file_chunk], actual[file_chunk];
+    int same = 0;
+    for (;;) {
+        ssize_t n = read(saved, expected, sizeof expected);
+        ssize_t m = read(live, actual, sizeof actual);
+        if (n < 0 || m < 0) fail(name);
+        if (n != m || memcmp(expected, actual, (size_t)n)) break;
+        if (!n) { same = 1; break; }
+    }
+    close(saved);
+    close(live);
+    close(left);
+    close(right);
+    free(a);
+    free(b);
+    return same;
+}
+
+/* Only one writer can own these two names. A killed writer leaves at
+ * most one of each. Never scan or delete a candidate generation. */
+static void discard_stage(int dir, const char *name) {
+    if (unlinkat(dir, name, 0) && errno != ENOENT) fail(name);
+}
+
+static void stage_record(int dir, const char *name, const char *record, size_t size) {
+    int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0 || write(fd, record, size) != (ssize_t)size ||
+        prism_durable_sync(fd) || close(fd)) fail(name);
+}
+
+/* A continuation can use an unprojected checkout only if it matches
+ * what this head saw at publication. Check the receipt under the lock. */
+static int recorded_checkout(int dir, const char *base, const char *stamp) {
+    char name[sizeof ".checkout-" + width], saved[width + 1];
+    snprintf(name, sizeof name, ".checkout-%s", base);
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, saved, sizeof saved);
+    close(fd);
+    return n == width && !memcmp(saved, stamp, width);
+}
+
+static int advance_project(const char *store, const char *base, const char *next,
+                           const char *stamp, const char *snapshot, int count, char **names,
+                           int continuation) {
+    if (!digest_name(base) || !digest_name(next) || !strcmp(base, next) ||
+        (stamp && !digest_name(stamp))) return 2;
     prism_lock_store(store, 0);
     int dir = open(store, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (dir < 0) fail(store);
+    discard_stage(dir, ".next-head");
+    discard_stage(dir, ".next-checkout");
     char record[pair + 1];
     int fd = openat(dir, "HEAD", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (fd >= 0) {
+    int has_head = fd >= 0;
+    if (has_head) {
         ssize_t n = read(fd, record, sizeof record);
         if (n < 0 || close(fd)) fail("read project head");
         if (n != pair || record[width] != ' ' || record[pair - 1] != '\n' ||
-            memcmp(record + width + 1, base, width)) {
+            strspn(record, digest_chars) != width ||
+            memcmp(record + width + 1, base, width) ||
+            (!stamp && memcmp(record, next, width))) {
             fputs("stale project head\n", stderr);
             close(dir);
             return 1;
         }
-    } else if (errno != ENOENT) fail("project head");
-    char stage[64];
-    snprintf(stage, sizeof stage, ".next-head-%ld", (long)getpid());
-    fd = openat(dir, stage, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0 || snprintf(record, sizeof record, "%s %s\n", base, next) != pair ||
-        write(fd, record, pair) != pair || prism_durable_sync(fd) || close(fd)) fail("stage project head");
-    if (renameat(dir, stage, dir, "HEAD")) fail("publish project head");
+    } else if (errno != ENOENT || !stamp) fail("project head");
+    if (continuation && (!has_head || !recorded_checkout(dir, base, stamp))) {
+        fputs("working source conflict in project\n", stderr);
+        close(dir);
+        return 1;
+    }
+    if (snprintf(record, sizeof record, "%s %s\n", base, next) != pair) return 2;
+    stage_record(dir, ".next-head", record, pair);
+    if (stamp) {
+        char receipt[sizeof ".checkout-" + width];
+        snprintf(receipt, sizeof receipt, ".checkout-%s", next);
+        stage_record(dir, ".next-checkout", stamp, width);
+        for (int i = 0; i < count; i++) {
+            if (!same_source(snapshot, names[i])) {
+                fprintf(stderr, "working source conflict in %s\n", names[i]);
+                discard_stage(dir, ".next-head");
+                discard_stage(dir, ".next-checkout");
+                close(dir);
+                return 1;
+            }
+        }
+        if (renameat(dir, ".next-checkout", dir, receipt) || prism_durable_sync(dir))
+            fail("record working checkout");
+    }
+    if (renameat(dir, ".next-head", dir, "HEAD")) fail("publish project head");
     sync_parent(dir, "project published, durability uncertain");
     return 0;
 }
@@ -287,8 +369,11 @@ int main(int argc, char **argv) {
     }
     if (argc >= 5 && !strcmp(argv[1], "checkout"))
         return checkout_files(argv[2], argv[3], argc - 4, argv + 4);
-    if (argc == 5 && !strcmp(argv[1], "advance"))
-        return advance_project(argv[2], argv[3], argv[4]);
+    if (argc >= 8 && (!strcmp(argv[1], "publish") || !strcmp(argv[1], "continue")))
+        return advance_project(argv[2], argv[3], argv[4], argv[5], argv[6], argc - 7, argv + 7,
+                               !strcmp(argv[1], "continue"));
+    if (argc == 5 && !strcmp(argv[1], "rollback"))
+        return advance_project(argv[2], argv[3], argv[4], NULL, NULL, 0, NULL, 0);
     if (argc == 4 && !strcmp(argv[1], "inventory")) {
         census(argv[2], argv[3]);
         return fflush(stdout) != 0;
@@ -314,7 +399,7 @@ int main(int argc, char **argv) {
         int dir;
         char *leaf;
         int fd = beneath(argv[2], argv[3], &dir, &leaf);
-        char buf[16384];
+        char buf[file_chunk];
         ssize_t n;
         while ((n = read(fd, buf, sizeof buf)) > 0)
             if (fwrite(buf, 1, n, stdout) != (size_t)n) fail(leaf);

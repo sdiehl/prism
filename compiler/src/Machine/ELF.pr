@@ -1,17 +1,59 @@
--- | Little-endian AArch64 and x86-64 ELF64 relocatable objects.
+-- | Little-endian AArch64, x86-64 and RV64 ELF64 relocatable objects.
 -- lint: allow-file(L0108)
-import Machine.Unwind (frames)
+import Machine.Unwind (Convention, frames, arm64, x86_64, riscv64)
 import Machine.Debug (Debug)
 import Machine.Object (
   Object, Reloc, Fixup, CallSite, JumpSite, AddressSite, PageOffset12,
   LoadOffset64, put32, put64, pad, zeros, copy, align, number, undefined, count
 )
-import Data.List (map, foldl, append, reverse)
+import Data.List (map, foldl, append, reverse, filter)
 import Data.Map (map_from_list, map_lookup_default, map_lookup, map_to_list)
 import Data.Set (set_empty, set_to_list)
 
 -- | Select e_machine and the corresponding relocation ABI.
-pub type ISA = AArch64 | X86_64 deriving (Eq)
+pub type ISA = AArch64 | X86_64 | RiscV64 deriving (Eq)
+
+-- The machine, its header flags, the relocation of an unwind reference, and
+-- those of absolute and section-relative debug references.
+type Target = Target {
+  machine: Int,
+  flags: Int,
+  unwind: Convention,
+  relative: Int,
+  absolute: Int,
+  offset: Int
+}
+
+fn description(isa : ISA) : Target =
+  match isa of
+    AArch64 =>
+      Target {
+        machine = 183,
+        flags = 0,
+        unwind = arm64,
+        relative = 261,
+        absolute = 257,
+        offset = 258
+      }
+    X86_64 =>
+      Target {
+        machine = 62,
+        flags = 0,
+        unwind = x86_64,
+        relative = 2,
+        absolute = 1,
+        offset = 10
+      }
+    -- EF_RISCV_FLOAT_ABI_DOUBLE, without EF_RISCV_RVC.
+    RiscV64 =>
+      Target {
+        machine = 243,
+        flags = 4,
+        unwind = riscv64,
+        relative = 57,
+        absolute = 2,
+        offset = 1
+      }
 
 let header_size = 64
 
@@ -40,6 +82,32 @@ fn relocation(kind : Fixup) : Int =
     PageOffset12 => 277
     LoadOffset64 => 286
 
+-- R_RISCV_CALL_PLT covers both words of a transfer. The low half of an
+-- address names a local label at the high half, one instruction earlier.
+fn riscv_relocation(r : Reloc) : (Int, String) =
+  match r.kind of
+    CallSite | JumpSite => (19, r.symbol)
+    AddressSite => (23, r.symbol)
+    PageOffset12 | LoadOffset64 => (24, page_label(r.offset - 4))
+
+fn page_label(offset : Int) : String = ".Lpcrel_hi{offset}"
+
+fn data_labels(o : Object) : List((String, Int, Int, Int)) =
+  map(
+      \(p) -> (fst(p), 1, data_index, snd(p)),
+      map_to_list(map_from_list(o.data)),
+    )
+
+fn page_labels(isa : ISA, o : Object) : List((String, Int, Int, Int)) =
+  if isa == RiscV64 then
+    map(
+        \(r) -> (page_label(r.offset), 0, text_index, r.offset),
+        filter(\(r) -> r.kind == AddressSite, o.relocs),
+      )
+  else
+    []
+
+-- Keep the growing text buffer out of a generic lookup continuation.
 fn relocations(
   isa : ISA,
   numbers : Map(String, Int),
@@ -49,19 +117,26 @@ fn relocations(
   match rs of
     [] => out
     r :: rest =>
-      -- Keep the growing text buffer out of a generic lookup continuation.
+      -- PLT32 for calls and tail jumps, PC32 for RIP-relative addresses.
+      -- x86 measures from the following instruction, ELF from the field.
+      let (kind, symbol, addend) =
+        match isa of
+          AArch64 => (relocation(r.kind), r.symbol, 0)
+          X86_64 =>
+            let kind =
+              if r.kind == AddressSite then
+                2
+              else
+                4
+            (kind, r.symbol, 18446744073709551612)
+          RiscV64 =>
+            let (kind, symbol) = riscv_relocation(r)
+            (kind, symbol, 0)
       let index =
-        match map_lookup(r.symbol, numbers) of
+        match map_lookup(symbol, numbers) of
           Some(n) => n
           None => 0
       let at = put64(out, r.offset)
-      -- PLT32 for calls and tail jumps, PC32 for RIP-relative addresses.
-      -- x86 measures from the following instruction, ELF from the field.
-      let (kind, addend) =
-        match isa of
-          AArch64 => (relocation(r.kind), 0)
-          X86_64 =>
-            (if r.kind == AddressSite then 2 else 4, 18446744073709551612)
       let info = put32(put32(at, kind), index)
       relocations(isa, numbers, put64(info, addend), rest)
 
@@ -100,10 +175,10 @@ fn header(isa : ISA, offset : Int, sections) : Buf =
   -- ELF identification, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, System V.
   let ident = foldl(buf_push, buf_empty(), [127, 69, 76, 70, 2, 1, 1])
   -- ET_REL, target machine, version, entry point, program and section tables.
-  let machine =
-    put32(zeros(ident, 9), 1 + (if isa == AArch64 then 183 else 62) * 65536)
+  let target = description(isa)
+  let machine = put32(zeros(ident, 9), 1 + target.machine * 65536)
   let tables = put64(zeros(put32(machine, 1), 16), offset)
-  let sizes = put32(put32(tables, 0), header_size)
+  let sizes = put32(put32(tables, target.flags), header_size)
   put32(put32(sizes, header_size * 65536), sections + strings_index * 65536)
 
 -- Text references in the unwind table are PC-relative. Debug addresses
@@ -119,29 +194,15 @@ fn references(numbers : Map(String, Int), kind, out, refs) =
 type Extra = Extra { name: String, data: Buf, target: Int }
 
 fn extras(isa, o, numbers, source : Option(Debug)) =
-  let x86 = isa == X86_64
-  let unwind = frames(o, x86, false)
-  let relative =
-    if x86 then
-      2
-    else
-      261
-  let refs = references(numbers, relative, buf_empty(), unwind.refs)
+  let target = description(isa)
+  let unwind = frames(o, target.unwind, false)
+  let refs = references(numbers, target.relative, buf_empty(), unwind.refs)
   let more =
     match source of
       None => []
       Some(d) =>
-        let absolute =
-          if x86 then
-            1
-          else
-            257
-        let offset =
-          if x86 then
-            10
-          else
-            258
-        let local = references(numbers, offset, buf_empty(), [
+        let absolute = target.absolute
+        let local = references(numbers, target.offset, buf_empty(), [
             (6, ".debug_abbrev"),
             (12, ".debug_line"),
           ])
@@ -198,13 +259,7 @@ pub fn with_debug(isa : ISA, o : Object, source : Option(Debug)) : Buf =
     match source of
       None => []
       Some(_) => [(".debug_abbrev", 0, 9, 0), (".debug_line", 0, 10, 0)]
-  let locals = append(
-      sections,
-      map(
-          \(p) -> (fst(p), 1, data_index, snd(p)),
-          map_to_list(map_from_list(o.data)),
-        ),
-    )
+  let locals = append(sections, append(data_labels(o), page_labels(isa, o)))
   let globals = map(
       \(p) -> (fst(p), 18, text_index, snd(p)),
       map_to_list(map_from_list(o.functions)),

@@ -44,6 +44,7 @@ case "$(uname -s)" in
 esac
 : > "$tmp/expected"
 verify_module Wide "$section"
+grep -Fq "nounwind uwtable" "$tmp/program.ll"
 "$readobj" --sections "$tmp/program" > "$tmp/sections"
 grep -Fq "Name: ${section##*,} " "$tmp/sections"
 echo 'LLVM 22 assembly, native execution and section retention passed'

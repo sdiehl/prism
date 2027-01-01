@@ -1,0 +1,27 @@
+type Twice(a) = Twice(a)
+
+instance twiceFold : Foldable(Twice)
+  fn fold_r(g, z, t) =
+    let Twice(x) = t
+    g(x, g(x, z))
+  fn fold_l(g, z, t) =
+    let Twice(x) = t
+    g(g(z, x), x)
+
+fn size(xs : List(a)) = length(xs)
+
+fn either(xs : List(Int), p : (Int) -> Bool) = any(p, xs)
+
+fn every(xs : List(Int), p : (Int) -> Bool) = all(p, xs)
+
+fn generic(xs : f(a)) : Int given Foldable(f) = length(xs)
+
+fn main() =
+  println(size(["a", "b", "c"]))
+  println(size([0, 1]))
+  println(either([1, 0], \(x) -> 1 / x == 1))
+  println(every([1, 0], \(x) -> 1 / x == 0))
+  println(either([], \(x) -> x == 1))
+  println(every([], \(x) -> x == 1))
+  println(generic(Twice(1)))
+  println(length(Twice(1)))

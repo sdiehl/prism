@@ -1,5 +1,7 @@
 -- | Prepare module headers, imports and lexical scopes before solving.
 
+import Runtime.Foreign (foreign_effect)
+import Data.List.Traversal (list_each)
 import Infer.Nullable (field_problems)
 import Infer.Coverage (
   Verdict, Rejected, Located, Skipped, MissingBinding, ReportMode, CheckCoverage
@@ -445,7 +447,7 @@ fn replay_member(
   if (set_member("{path}.{d.name}", used) || draws > d.span.hi - d.span.lo) then
     [(d, resolve_member(pair, bindings))]
   else
-    let _reserved = map(\(_) -> fresh(), range(0, draws))
+    list_each(\(_) -> fresh(), range(0, draws))
     []
 
 -- A failed library body has no exported scheme. Resolve just that declaration
@@ -478,6 +480,8 @@ fn project_import_errors(i : Item, project : Project) =
 -- A constructor field naming a usage fact that has no meaning there.
 fn field_facts(item : Item) : List(Problem) =
   match item of
+    IEffect { name = n, span = at, .. } | IEffAlias { name = n, span = at, .. } if n == foreign_effect =>
+      [located("E5004", "Foreign is reserved for linked native calls", "", at)]
     IData { ctors = ctors, .. } => concat_map(ctor_facts, ctors)
     _ => []
 

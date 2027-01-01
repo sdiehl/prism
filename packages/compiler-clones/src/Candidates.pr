@@ -91,7 +91,7 @@ fn index_groups(key : (Tree) -> String, xs : List(Site)) =
 
 fn identical(kind, xs : List(Site)) =
   match xs of
-    x :: y :: rest =>
+    x :: _ :: rest =>
       [
           Finding {
             kind = kind,

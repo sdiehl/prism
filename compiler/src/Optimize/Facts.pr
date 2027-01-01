@@ -51,9 +51,7 @@ fn operand(f : Facts, v : Value) : Facts =
   match v of
     Var(k, _, _) => { s | uses = map_insert(k, uses(s, k) + 1, s.uses) }
     Thunk(body) => delayed(s, body)
-    AsInt(x) | AsChar(x) => operand(s, x)
-    Product(_, xs) | Unboxed(_, xs) | Packed(_, _, xs) => operands(s, xs)
-    IntVal(_) | BoolVal(_) | WordVal(_) | LongVal(_) | TextVal(_) | UnitVal => s
+    _ => operands(s, children(v))
 
 -- | Strict primitives cannot yield an operation, even when they trap.
 pub fn immediate_node(n : CompNode) =

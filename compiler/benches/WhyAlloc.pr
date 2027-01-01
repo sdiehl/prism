@@ -75,7 +75,8 @@ fn annotate(blocks, sites : List(Site)) =
         [] => Ok(result)
         _ => Err("missing emitted allocation")
 
-fn instrument(m : Module, r : Report) =
+-- | Count emitted product sites in a single selected function.
+pub fn instrument(m : Module, r : Report) =
   if r.truncated then
     reject("cannot profile a truncated trace")
   let symbol = native_symbol(r.function)
@@ -112,7 +113,8 @@ fn load(mode, name, text) =
           )
       None => reject("missing lowered entry {name}")
 
-fn save(path, m) = or_reject(write_bytes(path, string_to_bytes(render(m))))
+-- | Persist one LLVM module for the matched execution harness.
+pub fn save(path, m) = or_reject(write_bytes(path, string_to_bytes(render(m))))
 
 -- Rank first, then query an individual function for ownership evidence.
 -- These ordinals belong only to this exact LLVM module.

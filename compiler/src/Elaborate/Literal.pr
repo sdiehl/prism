@@ -1,0 +1,22 @@
+-- | Literal heads use the equality of the emitted test, including signed zero.
+import Syntax.Ast (Pat, PInt, PFloat, PChar)
+
+-- | The value inspected by a literal pattern in its column's numeric lane.
+pub type LiteralHead
+  = IntegerHead(Int)
+  | FloatHead(Float)
+  | CharacterHead(String)
+  | InvalidInteger(String)
+  deriving (Eq)
+
+-- | Keep invalid integer spellings distinct until elaboration reports them.
+pub fn literal_head(p : Pat, floating : Bool) =
+  match p of
+    PInt(text, _) =>
+      match parse_int(text) of
+        Some(n) if floating => Some(FloatHead(parse_float(show(n))))
+        Some(n) => Some(IntegerHead(n))
+        None => Some(InvalidInteger(text))
+    PFloat(text) => Some(FloatHead(parse_float(text)))
+    PChar(text) => Some(CharacterHead(text))
+    _ => None

@@ -1,5 +1,6 @@
 -- | The documentation graph identifies source bytes, compiler, generator
 -- and each emitted page. A file digest is distinct from a namespace root.
+import Common.Install (installation)
 import Data.Blake3 (digest_hex, hash_text)
 import Data.Sha256 (sha256_text)
 import Data.List (map, append, reverse)
@@ -9,7 +10,6 @@ import Tool.Package (folder)
 import Tool.Library (project_units, Source)
 import Driver.Policy (Policy, level_name)
 import Path (path, path_str, file_name)
-import Tool.Host (setting)
 import Tool.Sources (source_files)
 import Data.String (str_slice)
 
@@ -20,7 +20,7 @@ fn inventory_row(file, prefix) =
 -- Hash a path-independent inventory. Each entry frames its relative name
 -- and uses the native BLAKE3 digest of the exact installed source bytes.
 fn installed_root() =
-  let lib = setting("PRISM_LIB", "{getenv("PRISM_HOME")}/lib")
+  let lib = installation().lib
   let Ok(prelude) = path("{lib}/prelude.pr") else Err("invalid library path")
   let entry = path_str(prelude)
   let prefix = byte_len(entry) - byte_len("prelude.pr")
@@ -162,6 +162,7 @@ pub fn build_graph(
           ("backend", backend),
           ("opt", level_name(opts.level)),
           ("backend-opt", opts.backend),
+          ("unwind-tables", show(opts.unwind)),
           ("general", show(opts.general)),
           ("stdlib-root", "sha256:{lib}"),
           ("source-root", "sha256:{source}"),

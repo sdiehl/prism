@@ -1233,6 +1233,15 @@ Try `prism run --backend native Main.pr`. This route writes an object file direc
 
 `native` and `native-scan` use linear scan. `native-stack` gives values stack slots. The stack version is particularly useful when an optimizer appears to have made a perfectly good integer disappear. If the stack version gets it right, take a look at the intervals, spills and calls before rewriting the type checker.
 
+The experimental Linux RISC-V target produces RV64GC executables with the double-precision ABI. Start with a writable split image, set `image` to its directory and install Zig. From the repository root, run
+
+```sh
+python3 compiler/scripts/runtime.py --target riscv64-linux-gnu "$image/runtime"
+"$image/bin/prism" build Main.pr --backend native --target riscv64-linux-gnu -o app
+```
+
+Zig supplies glibc 2.39 for linking. To link with Clang and LLD instead, pass `--sysroot` with a RISC-V Linux sysroot. To run on a Linux host with QEMU user emulation, use `qemu-riscv64 -L /usr/riscv64-linux-gnu ./app` with a matching target loader and libraries. The target supports cross-compiling programs only.
+
 To follow a call in a debugger, try `prism build --backend native -O0 --save-temps Main.pr -o app`. Open `app` in LLDB on macOS or GDB on Linux. Keep `app.o` beside it on macOS. That's where LLDB looks up the source lines.
 
 Native builds always include unwind tables. With `--save-temps` you also get the first line of each surviving function body. A breakpoint there works across imports. You can't step through individual expressions yet. A tail call reuses the caller's frame, so don't be surprised if the caller is missing from the backtrace.
@@ -1997,7 +2006,7 @@ The [code viewer](https://sdiehl.github.io/prism/viewer/) is the first consumer.
 
 A card shows the signature, documentation, source, effect row and relations in both directions. The self-hosted lexer supplies highlighting for signatures and bodies. The viewer uses typed expression spans for hovers and declaration references for navigation. It identifies compiler primitives separately.
 
-The viewer loads an index directly, including one supplied with `?src=<url>`, and does not run the compiler or load the WebAssembly build. This keeps it useful for private or independently generated indexes as well as the published standard-library index.
+The viewer loads an index directly, including one supplied with `?src=<url>`, and does not run the compiler or load the WebAssembly build. To browse your own project, serve the index and any `?diff=<url>` overlay from the same origin as the viewer. Use direct links without redirects.
 
 ### 30.2 Revisions {#index-revisions}
 

@@ -1,4 +1,5 @@
 -- | Invoke the frontend from the same stage. Only a child process needs argv.
+import Common.Install (installation)
 import Driver.Local (local_request)
 import Driver.Request (
   Inputs, Frontend, ReportRequest, At, CachedOutput, ReceiptRequest,
@@ -67,11 +68,11 @@ pub fn config_artifact(path, context, entry, format, budget : Int) =
 
 -- | Obtain the linked Core and lowered tree before emitting machine code.
 pub fn load(general : Bool, source, lib) =
-  let path = getenv("PRISM_FRONTEND")
-  if path == "" then
+  let paths = installation()
+  if not(paths.external_worker) then
     Err("set PRISM_FRONTEND to the frontend executable")
   else
-    artifact(path, NativeOutput(general), source, lib)
+    artifact(paths.worker, NativeOutput(general), source, lib)
 
 -- | Read or explain a check or configuration receipt.
 pub fn cached_artifact(path, mode, search, receipt) =

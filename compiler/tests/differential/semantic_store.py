@@ -5,19 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from graph_roundtrip import CHANGED, SOURCE, historical, require, run, snapshot
-
-EXTRA = r"""
-fip fn through(x : Int) : Int = x
-fbip fn same(x : Int) : Int = x
-fn is_even_rec(x : Int) : Bool = if x == 0 then true else is_odd_rec(x - 1)
-fn is_odd_rec(x : Int) : Bool = if x == 0 then false else is_even_rec(x - 1)
-fn self_rec(x : Int) : Int = if x == 0 then 0 else self_rec(x - 1)
-fn pair_up(x : Int) = (x, x)
-fn split_up(x : Int) = let (a, b) = pair_up(x) in a + b
-fn call_it(f : (Int) -> Int, x : Int) = f(x)
-fn mention(x : Int) = call_it(\(y) -> y + 1, x)
-fn greet() = println("λ")
-"""
+from store_pins import EDITED, HANDLERS, IMPORTED, PRIVATE, HELPERS
 
 
 def exercise(root, rust, native, reader):
@@ -64,7 +52,7 @@ def exercise(root, rust, native, reader):
         require(store("query", kind, term) == run(root, rust, "store", "query", kind, term, source),
                 (kind, term))
     store("query", "deps", "absent", fail=True)
-    source.write_text(CHANGED + EXTRA)
+    source.write_text(EDITED)
     second = refresh()
     require(second != first and snapshot(first) == before, "overwrote prior generation")
     fetch = json.loads(run(root, rust, "patch", "fetch", source, "main"))
@@ -92,25 +80,15 @@ def exercise(root, rust, native, reader):
     # Imported bodies, private helpers, generic functions and datatype shapes
     # must all contribute to the same semantic root as the reference.
     module = root / "Extra.pr"
-    module.write_text("fn bump(x : Int) = x + 1\npub fn extra() = bump(3)\n")
-    source.write_text("import Extra (extra)\n" + SOURCE.replace("x + 7", "x + extra()")
-                      + "\ntype Box(a) = Box(a)\nfn id_open(x) = x\n")
+    module.write_text(HELPERS)
+    source.write_text(IMPORTED)
     third = refresh()
     reference = json.loads(run(root, rust, "patch", "fetch", source, "main"))
     require(third.name == reference["namespace"]["digest"], "imported namespace")
     module.write_text(module.read_text().replace("+ 1", "+ 2"))
     require(store("namespace").decode().strip() != third.name, "missed private dependency")
-    module.write_text("type Box = Box(Int)\n"
-                      "fn project(x : Box) = match x of { Box(n) => n }\n"
-                      "pub fn extra() = project(Box(3))\n")
-    source.write_text("""import Extra (extra)
-effect Ask
-  ask() : Int
-fn request() : Int ! {Ask} = ask()
-fn answer() = handle request() with { ask() resume k => k(4), return x => x }
-fn implicit() = handle request() with { ask() resume k => k(4) }
-fn main() = println(extra() + answer() + implicit())
-""")
+    module.write_text(PRIVATE)
+    source.write_text(HANDLERS)
     generation = refresh()
     reference = json.loads(run(root, rust, "patch", "fetch", source, "main"))
     require(generation.name == reference["namespace"]["digest"], "handler namespace")

@@ -7,30 +7,37 @@ import Render (receipt)
 -- Boolean formula language. The input is a packed pair of truth values.
 -- Tags: left, right, not, and, or, literal.
 fn boolean_language() =
+  let negation = op_dynamic_input
+  let conjunction = op_lift_value
+  let disjunction = op_static_pair
   let s = node(1, zero, zero)
-  let tag_of = node(5, s, zero)
-  let payload = node(6, s, zero)
-  let a = node(5, payload, zero)
-  let b = node(6, payload, zero)
-  let u = node(9, a, dyn)
-  let v = node(9, b, dyn)
-  let test = \(k, yes, no) -> node(8, node(7, tag_of, lit(N(k))), P(yes, no))
-  let cond = \(yes, no) -> node(8, u, P(yes, no))
-  let disj = test(4, cond(lit(N(1)), v), a)
-  let conj = test(3, cond(v, lit(N(0))), disj)
-  let neg = test(2, cond(lit(N(0)), lit(N(1))), conj)
-  test(0, node(23, dyn, zero), test(1, node(24, dyn, zero), neg))
+  let tag_of = node(op_static_head, s, zero)
+  let payload = node(op_static_tail, s, zero)
+  let a = node(op_static_head, payload, zero)
+  let b = node(op_static_tail, payload, zero)
+  let u = node(op_unfold_call, a, dyn)
+  let v = node(op_unfold_call, b, dyn)
+  let test = \(k, yes, no) -> node(op_static_if, node(op_static_equal, tag_of, lit(N(k))), P(yes, no))
+  let cond = \(yes, no) -> node(op_static_if, u, P(yes, no))
+  let disj = test(disjunction, cond(lit(N(1)), v), a)
+  let conj = test(conjunction, cond(v, lit(N(0))), disj)
+  let neg = test(negation, cond(lit(N(0)), lit(N(1))), conj)
+  test(
+      0,
+      node(op_first_field, dyn, zero),
+      test(1, node(op_second_field, dyn, zero), neg),
+    )
 
 fn main() =
-  let name :: mode :: rest = args() else exit(2)
-  let m = analyze(mixer(), 20000)
+  let name :: mode :: rest = args() else exit(invalid_input)
+  let m = analyze(mixer(), analysis_budget)
   let program =
     if name == "mix" then
       m
     elif name == "parser" then
-      analyze(interpreter(), 20000)
+      analyze(interpreter(), analysis_budget)
     elif name == "logic" then
-      analyze(boolean_language(), 20000)
+      analyze(boolean_language(), analysis_budget)
     else
       panic("unknown language")
   if mode == "tree" then
@@ -40,7 +47,7 @@ fn main() =
   elif mode == "second" then
     println(serialize(run(m, m, P(program, dyn))))
   else
-    let [raw] = rest else exit(2)
+    let [raw] = rest else exit(invalid_input)
     let g = read_tree(raw)
     if mode == "first" then
       println(serialize(run(m, program, P(g, dyn))))

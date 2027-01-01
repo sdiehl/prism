@@ -6,14 +6,23 @@ import Control.Layer (lay_plate_rebuild)
 import Control.State (State, get, put, run_state)
 import Core (..)
 import Data.List (..)
+import Data.Foldable (any)
 import Data.Maybe (option_to_list)
 import Data.Name (bound_name)
 import Data.Set (set_from_list, set_member)
 import Data.Traversal (collect_map, transform)
+import Optimize.ListFolds (Folds, fold_plan, list_call)
 import Optimize.Facts (inspect, refers, uses)
 import Syntax.Source (Span)
 
-type Home = Home { owner: CoreFn, locals: List(Local) }
+type Extras = Extras { joins: List(CoreFn), loops: List((CoreFn, Span)) }
+
+type Home = Home {
+  folds: Folds,
+  span: Span,
+  owner: CoreFn,
+  locals: List(Local)
+}
 
 fn binders(c : Comp) : List(Local) =
   match c.node of
@@ -75,7 +84,7 @@ fn lifted(
       let worker = { f | name = name, params = append(free, params), row = row, body = body }
       Some((worker, out))
 
-fn visit(home : Home, c : Comp) : Comp ! {Fresh, State(List(CoreFn))} =
+fn visit(home : Home, c : Comp) : Comp ! {Fresh, State(Extras)} =
   match c.node of
     -- A quantified closure binds rows that a lifted body could not name.
     Lam(_ :: _, _, _) => c
@@ -83,24 +92,52 @@ fn visit(home : Home, c : Comp) : Comp ! {Fresh, State(List(CoreFn))} =
       match lifted(home, x, lam, rest) of
         Some((worker, out)) =>
           let body = visit(home, worker.body)
-          put({ worker | body = body } :: get())
+          let state = get()
+          put({ state | joins = { worker | body = body } :: state.joins })
           visit(home, out)
         None => descend(home, c)
+    Direct(_, _, _, Thunk(_) :: Thunk(_) :: _, []) =>
+      let call = descend(home, c)
+      match list_call(home.folds, call) of
+        None => call
+        Some((walk, out)) =>
+          let state = get()
+          if (any(\(pair) -> fst(pair).name == walk.name, state.loops)) then
+            out
+          else
+            put({ state | loops = (walk, home.span) :: state.loops })
+            out
     _ => descend(home, c)
 
-fn descend(home : Home, c : Comp) : Comp ! {Fresh, State(List(CoreFn))} =
+fn descend(home : Home, c : Comp) : Comp ! {Fresh, State(Extras)} =
   match children(c) of
     [] => c
     kids => lay_plate_rebuild(c, map(\(k) -> visit(home, k), kids))
 
-fn definition(pair : (CoreFn, Span)) : List((CoreFn, Span)) ! {Fresh} =
+fn definition(
+  folds,
+  pair : (CoreFn, Span)
+) : List((CoreFn, Span)) ! {Fresh, State(Extras)} =
   let (f, span) = pair
-  let home = Home { owner = f, locals = append(f.params, scoped(f.body)) }
-  let (body, workers) = run_state([], \() -> visit(home, f.body))
+  let home = Home {
+    folds = folds,
+    span = span,
+    owner = f,
+    locals = append(f.params, scoped(f.body))
+  }
+  let body = visit(home, f.body)
+  let state = get()
+  let workers = state.joins
+  put({ state | joins = [] })
   map(\(g) -> (g, span), { f | body = body } :: reverse(workers))
 
 -- | Each worker inherits the variables of its definition and takes the
 -- locals it captures ahead of its own parameters.
 -- Number joins within their owner, independently of unrelated Core binders.
 pub fn lift_joins(entries : List((CoreFn, Span))) : List((CoreFn, Span)) =
-  concat_map(\(pair) -> run_fresh(\() -> definition(pair)), entries)
+  let plan = fold_plan(entries)
+  let (out, state) = run_state(
+      Extras { joins = [], loops = [] },
+      \() -> concat_map(\(pair) -> run_fresh(\() -> definition(plan, pair)), entries),
+    )
+  append(out, reverse(state.loops))

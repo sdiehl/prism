@@ -15,6 +15,8 @@ fn emit(x) =
       println(x)
       y
 
+-- Distinct constructor payloads make reuse visible in the example output.
+-- lint: allow(L0108)
 fn main() =
   let shared = Pair(1, 2)
   println(emit(shared))

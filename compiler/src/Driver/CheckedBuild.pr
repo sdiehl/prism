@@ -1,5 +1,6 @@
 -- | Opt-in import reuse. Resolution, validation of the importer and all
 -- whole-program passes still run. Never consult the diagnostic build history.
+import Common.Install (installation)
 import Common.Content (digest, framed)
 import Common.Refusal (attempt, or_reject, reject)
 import Driver.Frontend (load_prelude, render_output, wired_types)
@@ -34,8 +35,9 @@ let schema = "prism.checked-module/3"
 fn strings(xs) = JArr(map(JStr, xs))
 
 fn identity(search : Search, deps : Sources, items, raw : String, modules) =
-  let worker = "{getenv("PRISM_HOME")}/bin/frontend"
-  if not(file_exists(worker)) || getenv("PRISM_FRONTEND") /= "" then
+  let paths = installation()
+  let worker = paths.worker
+  if not(file_exists(worker)) || paths.external_worker then
     None
   else
     let Ok(cwd) = utility("/bin/pwd", ["-P"]) else None

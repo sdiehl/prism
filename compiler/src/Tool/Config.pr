@@ -1,12 +1,12 @@
 -- | The worker checks and evaluates in isolation. Only a complete packet
 -- may reach stdout, including when the selected Wire frame contains NULs.
+import Common.Install (installation)
 import Data.String (split, trim, str_join)
 import Data.List (reverse)
 import Data.Bytes (hex_decode, write_bytes)
 import Tool.Execution (scratch, launch)
 import Json (encode, decode, JArr, JStr, JObj)
 import Tool.Evidence (field)
-import Tool.Host (setting)
 import Tool.Package (on_disk, sources_near)
 import Driver.Worker (config_artifact)
 
@@ -107,9 +107,9 @@ fn emit_value(format, output) =
     Ok(())
 
 fn query(file, entry, format, budget : Int) =
-  let home = getenv("PRISM_HOME")
-  let lib = setting("PRISM_LIB", "{home}/lib")
-  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let paths = installation()
+  let lib = paths.lib
+  let worker = paths.worker
   let roots = on_disk(worker, lib, \() -> sources_near(file))?
   let raw = config_artifact(worker, (file, lib, roots), entry, format, budget)?
   match decode(trim(raw)) of

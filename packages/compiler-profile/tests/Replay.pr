@@ -1,0 +1,31 @@
+import Compiler.Decision (replay)
+import Compiler.Revision (Pin)
+import Json (JArr, JStr, JNull, encode)
+import Test (fail_with)
+
+-- Re-pin the malformed inputs so these probes reach the protocol checks.
+fn refuse(events, message) =
+  let pin = Pin { root = "root", projection = "projection" }
+  let raw = encode(JArr([
+      JStr("prism.decision/1"),
+      JStr(pin.root),
+      JStr(pin.projection),
+      JStr("emit"),
+      JStr("main"),
+      JArr(events),
+      JNull,
+    ]))
+  if replay(pin, blake3(raw), raw) /= Err(message) then
+    fail_with("expected {message}")
+
+test fn unexpected_request() =
+  let live = JArr([JStr("read_file"), JStr("emit"), JNull])
+  let wrong = JArr([JStr("definition"), JStr("unrelated"), JNull])
+  let message = "unexpected request for definition"
+  refuse([live, JNull, JNull, JNull], message)
+  refuse([wrong, JNull, JNull, JNull], message)
+
+test fn exact_consumption() =
+  let message = "incomplete or trailing requests"
+  refuse([], message)
+  refuse([JNull, JNull, JNull, JNull, JNull], message)

@@ -1,8 +1,9 @@
 -- | A stored callback can change multiplicity only when its enclosing
 -- parameter has a single direction. Unknown constructors stay invariant.
+import Data.List.Traversal (indexed)
 import Data.Name (bound_name, name_id)
-import Data.List (map, filter, zip, range, foldl)
-import Data.Foldable (length, all)
+import Data.List (map, filter, zip, foldl)
+import Data.Foldable (all)
 import Solve (..)
 import Infer.Environment (CtorInfo)
 
@@ -28,7 +29,7 @@ fn sign(t, id, positive) =
         Positive
       else
         Negative
-    VTuple(xs) => signs(xs, id, positive)
+    VTuple(xs) | VUnboxed(_, xs) => signs(xs, id, positive)
     VUsage(x, _) => sign(x, id, positive)
     VThunk(CFun(args, CRet(ret, row))) =>
       if row_has_name(row, id) then
@@ -46,10 +47,7 @@ fn signs(ts, id, positive) =
 
 fn ctor_sign(c : CtorInfo, index) =
   let vars = c.scheme.tyvars
-  match ((
-        c.scheme.body,
-        filter(\(p) -> fst(p) == index, zip(range(0, length(vars)), vars)),
-      )) of
+  match ((c.scheme.body, filter(\(p) -> fst(p) == index, indexed(vars)))) of
     (VThunk(CFun(fields, _)), [(_, b)]) =>
       signs(fields, name_id(bound_name(b)), true)
     (VCon(_, _), _) => Absent
@@ -75,6 +73,5 @@ fn stored(cs, pair) =
 -- | Only inspect the declaration when an argument has a usage qualifier.
 pub fn stored_arguments(ctors : List(CtorInfo), name, xs, ys) =
   let cs = filter(\(c) -> c.parent == name, ctors)
-  let _checked =
-    map(\(p) -> stored(cs, p), zip(range(0, length(xs)), zip(xs, ys)))
+  let _checked = map(\(p) -> stored(cs, p), indexed(zip(xs, ys)))
   ()

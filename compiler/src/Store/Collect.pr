@@ -1,4 +1,5 @@
 -- | Validate the complete inventory before removing a stale query or shard.
+import Common.Install (installation)
 import Data.List (map, filter, flatten, concat_map, take, drop, foldl)
 import Data.Foldable (length)
 import Data.Set (set_from_list, set_member)
@@ -85,7 +86,7 @@ fn sweep(host, root, files) =
       sweep(host, root, drop(batch_size, files))
 
 fn collect_at(root : String, days : Int, dry : Bool) =
-  let host = "{getenv("PRISM_HOME")}/bin/store-host"
+  let host = installation().store_host
   let files = inventory(host, root, days)?
   let layer = \(k) -> filter(\(r : FileRow) -> r.layer == k, files)
   let names = retained(root, map(\(r : FileRow) -> r.name, layer("index")))?

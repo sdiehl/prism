@@ -1,0 +1,162 @@
+-- Compiled with the production modules by solver.sh.
+import Solve (..)
+import Infer.IntegerRange (fits_signed, fits_unsigned, fits_immediate)
+
+fn aliases() =
+  run_tc() fn
+    let a = fresh_ty_meta()
+    let b = fresh_ty_meta()
+    unify_v(a, b)
+    unify_v(b, VInt)
+    zonk_v(a)
+
+fn cyclic() =
+  run_tc() fn
+    let x = fresh_ty_meta()
+    unify_v(x, VTuple([VBool, x]))
+
+fn state_label(t : VTy) = Label { name = "State", args = [t] }
+
+fn solve_label() =
+  run_tc() fn
+    let x = fresh_ty_meta()
+    let io = label0("IO")
+    unify_row(row_closed([state_label(x), io]), row_closed([
+        io,
+        state_label(VBool),
+      ]))
+    zonk_v(x)
+
+fn extra_label() =
+  run_tc() fn
+    let io = label0("IO")
+    unify_row(row_closed([io, io]), row_closed([io]))
+
+-- Allocate across both the 32-slot and 1024-slot boundaries.
+fn last_meta(n, prev) =
+  if n == 0 then
+    prev
+  else
+    last_meta(n - 1, fresh_ty_meta())
+
+fn pages() =
+  run_tc() fn
+    let a = fresh_ty_meta()
+    let page_boundary = 1024
+    let b = last_meta(page_boundary, a)
+    unify_v(b, a)
+    unify_v(a, VBool)
+    zonk_v(b)
+
+fn repeated(reverse_labels) =
+  run_tc() fn
+    let x = fresh_ty_meta()
+    let io = label0("IO")
+    let a = state_label(VInt)
+    let b = state_label(VBool)
+    let lhs = row_closed([state_label(x), io, b])
+    let rhs =
+      if reverse_labels then
+        row_closed([b, a, io])
+      else
+        row_closed([a, b, io])
+    unify_row(lhs, rhs)
+    zonk_v(x)
+
+fn interleave() =
+  run_tc() fn
+    let x = fresh_ty_meta()
+    unify_v(x, VBool)
+    let r = row_open([], fresh_row_meta())
+    let t = zonk_v(x)
+    let other = row_open([], fresh_row_meta())
+    unify_row(r, other)
+    let y = fresh_ty_meta()
+    unify_row(other, row_closed([state_label(y)]))
+    unify_v(y, t)
+    zonk_row(r)
+
+-- Shared arguments make aliases. The repeated label in the residual
+-- must keep its own argument when the solved tail is read back.
+fn open_case(reverse_order) =
+  run_tc() fn
+    let x = fresh_ty_meta()
+    let y = fresh_ty_meta()
+    let t = fresh_row_meta()
+    let open_side = row_open([state_label(x), label0("IO")], t)
+    let fixed = row_closed([state_label(y), state_label(x), label0("IO")])
+    if reverse_order then
+      unify_row(fixed, open_side)
+    else
+      unify_row(open_side, fixed)
+    unify_v(y, VBool)
+    zonk_row(row_open([], t))
+
+fn residual(reverse_order) =
+  match open_case(reverse_order) of
+    Ok(
+      Row {
+        labels = [Label { name = name, args = [VBool] }],
+        tail = TailClosed,
+      }
+    ) if name == "State" =>
+      1
+    _ => 0
+
+-- Beyond the first-order proof. A payload can itself close the tail.
+fn dependent() =
+  run_tc() fn
+    let t = fresh_row_meta()
+    let a = state_label(VRow(row_open([], t)))
+    let b = state_label(VRow(row_closed([])))
+    unify_row(row_open([a], t), row_closed([b, label0("IO")]))
+
+fn observe() =
+  let a =
+    match aliases() of
+      Ok(VInt) => 1
+      _ => 0
+  let b =
+    match cyclic() of
+      Err(OccursV(_, _)) => 1
+      _ => 0
+  let c =
+    match solve_label() of
+      Ok(VBool) => 1
+      _ => 0
+  let d =
+    match extra_label() of
+      Err(RowMismatch(_, _)) => 1
+      _ => 0
+  let e =
+    match repeated(false) of
+      Ok(VInt) => 1
+      _ => 0
+  let f =
+    match repeated(true) of
+      Err(Mismatch(_, _)) => 1
+      _ => 0
+  let g =
+    match pages() of
+      Ok(VBool) => 1
+      _ => 0
+  let h =
+    match interleave() of
+      Ok(
+        Row {
+          labels = [Label { name = name, args = [VBool] }],
+          tail = TailClosed,
+        }
+      ) if name == "State" =>
+        1
+      _ => 0
+  let i =
+    match dependent() of
+      Err(RowMismatch(_, _)) => 1
+      _ => 0
+  (a, b, c, d, e, f, g, h, residual(false), residual(true), i)
+
+fn main() =
+  let _ranges = (fits_signed(1), fits_unsigned(1), fits_immediate(1))
+  let _metas = free_ty_metas_v(apply_v(subst_empty, VMeta(0)))
+  println(observe())

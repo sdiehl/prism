@@ -1,0 +1,58 @@
+-- | List consumers call guest functions so dictionary choices and suspended
+-- effects pass through them just as they do through a user declaration.
+import Reference.Flow (continue_with)
+import Reference.Value (
+  Value, Variant, Number, Flow, Answer, Observe, stop, Unsupported
+)
+
+fn prepend(x, xs) = Variant("Cons", [x, xs])
+
+-- | Evaluate map in source order.
+pub fn map_values(xs : Value, f : (Value) -> Flow ! {Observe}) : Flow ! {Observe} =
+  match xs of
+    Variant(tag, []) if tag == "Nil" => Answer(xs)
+    Variant(tag, [x, rest]) if tag == "Cons" =>
+      continue_with(f(x)) fn(y)
+        continue_with(map_values(rest, f), \(ys) -> Answer(prepend(y, ys)))
+    _ => stop(Unsupported("map on a non-list"))
+
+-- | Apply the callback to the accumulator and the next element.
+pub fn fold_values(
+  xs : Value,
+  acc : Value,
+  f : (Value, Value) -> Flow ! {Observe}
+) : Flow ! {Observe} =
+  match xs of
+    Variant(tag, []) if tag == "Nil" => Answer(acc)
+    Variant(tag, [x, rest]) if tag == "Cons" =>
+      continue_with(f(acc, x), \(next) -> fold_values(rest, next, f))
+    _ => stop(Unsupported("foldl on a non-list"))
+
+fn insert_value(
+  x,
+  xs,
+  compare : (Value, Value) -> Flow ! {Observe}
+) : Flow ! {Observe} =
+  match xs of
+    Variant(tag, []) if tag == "Nil" => Answer(prepend(x, xs))
+    Variant(tag, [y, rest]) if tag == "Cons" =>
+      continue_with(compare(x, y)) fn(order)
+        let Number(n) = order else stop(Unsupported("non-integer comparison"))
+        if n <= 0 then
+          Answer(prepend(x, xs))
+        else
+          continue_with(insert_value(x, rest, compare)) fn(ys)
+            Answer(prepend(y, ys))
+    _ => stop(Unsupported("insertion into a non-list"))
+
+-- | Stable insertion sort for small samples, with the selected ordering.
+pub fn sort_values(
+  xs : Value,
+  compare : (Value, Value) -> Flow ! {Observe}
+) : Flow ! {Observe} =
+  match xs of
+    Variant(tag, []) if tag == "Nil" => Answer(xs)
+    Variant(tag, [x, rest]) if tag == "Cons" =>
+      continue_with(sort_values(rest, compare)) fn(ys)
+        insert_value(x, ys, compare)
+    _ => stop(Unsupported("sort on a non-list"))

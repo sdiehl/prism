@@ -1,0 +1,25 @@
+type Point = Point { x: Int, y: Int }
+
+fn pick(p : Point) =
+  match p of
+    Point { x = a, y = 0 } => a
+    Point { y = b, .. } => b
+
+fn choose(t : Option(Int), x : Int) =
+  match t of
+    Some(x) if x < 0 => x
+    _ => x
+
+fn classify(n : Int) =
+  match n of
+    0 | 1 => true
+    _ => false
+
+-- Keep the literal operands in the surface interpreter fixture.
+-- lint: allow(L0108)
+fn main() =
+  let p = Point { y = 3, x = 9 }
+  println(pick(p))
+  println(p.x)
+  println(choose(Some(2), 7))
+  println(classify(1))

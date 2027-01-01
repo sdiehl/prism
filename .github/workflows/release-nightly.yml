@@ -1,0 +1,35 @@
+name: Schedule release qualification
+
+# Scheduled workflows run from the default branch. Dispatch CI on each
+# same-repository release PR so its own workflow and sources are tested.
+on:
+  schedule:
+    - cron: '47 15 * * *'
+
+permissions: {}
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      pull-requests: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: compiler/scripts
+      - name: Queue full CI for the open release heads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" |
+            jq -r --arg repo "$GITHUB_REPOSITORY" '
+              .[] | select(.head.repo.full_name == $repo)
+              | select(.head.ref | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              | [.head.ref, .head.sha] | @tsv' |
+            while IFS=$'\t' read -r branch sha; do
+              python3 compiler/scripts/release_nightly.py "$branch" "$sha" | tee -a "$GITHUB_STEP_SUMMARY"
+            done

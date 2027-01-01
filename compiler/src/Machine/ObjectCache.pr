@@ -1,5 +1,6 @@
 -- | One private, relocatable object for closed native functions. The caller
 -- always verifies the whole machine module before asking for this group.
+import Common.Install (installation)
 import Machine.IR (Function, Block, mentions, successors)
 import Data.List (map, is_nil)
 import Data.String (starts_with)
@@ -43,7 +44,7 @@ fn function_key(f : Function) =
 -- | Selection is a pure function of the verified bodies, ISA and allocator.
 -- No linker output or runtime archive is cached.
 pub fn entry(dir : String, format : String, scan : Bool, fs) =
-  let compiler = "{getenv("PRISM_HOME")}/bin/compiler"
+  let compiler = installation().compiler
   if not(file_exists(compiler)) then
     None
   else

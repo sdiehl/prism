@@ -1,6 +1,8 @@
 -- | Opt-in build evidence. A separate check observes the resolved project
 -- after a successful build. Its output is never an input to compilation.
+import Common.Install (installation)
 import Backend.Cross (Cross, cross_driver)
+import Backend.Link (ForeignLink)
 import Common.Content (digest)
 import Data.Bytes (read_bytes, bytes_to_string)
 import Data.List (map)
@@ -177,15 +179,15 @@ fn lowering_convention(output, general) =
 pub fn explain_build(
   source,
   opts : Policy,
-  request : ((Bool, Bool, String), Cross),
+  request : ((Bool, Bool, String), Cross, ForeignLink),
   disabled,
   reuse : BuildCache
 ) =
-  let ((save, _, backend), cross) = request
+  let ((save, _, backend), cross, binding) = request
   let cache = reuse.core
   with_target(source) fn(worker, lib, entry, roots)
     let deps = dependency_report(worker, entry, lib, roots)?
-    let home = getenv("PRISM_HOME")
+    let paths = installation()
     let library =
       if lib == getenv("PRISM_EMBEDDED_LIB") then
         "<embedded>"
@@ -194,14 +196,14 @@ pub fn explain_build(
     let packages_read = packages(worker, lib, entry)?
     let resolution = [
         ("compiler_version", JStr(compiler_version)),
-        ("driver", digest_of("{home}/bin/compiler")),
+        ("driver", digest_of(paths.compiler)),
         ("frontend", digest_of(worker)),
         ("entry", JStr(entry)),
         ("library", JStr(library)),
         ("roots", strings(roots)),
         ("packages", packages_read),
       ]
-    let output = build_output(backend, opts.general, save, reuse.groups)
+    let output = build_output(backend, opts, save, reuse.groups)
     let convention = lowering_convention(output, opts.general)
     let layout = runtime_layout()
     let abi = JObj([
@@ -216,8 +218,13 @@ pub fn explain_build(
         ("convention", JStr(convention)),
         ("abi", abi),
       ])
-    let codegen = codegen_inputs(backend, save, reuse)
-    let link = link_inputs(backend, opts.backend, cross)?
+    let codegen = ("unwind_tables", JBool(opts.unwind)) :: codegen_inputs(backend, save, reuse)
+    let inputs_link = link_inputs(backend, opts.backend, cross)?
+    let link =
+      if binding.object_file == "" then
+        inputs_link
+      else
+        ("foreign_object", JStr(binding.object_file)) :: ("foreign_digest", digest_of(binding.object_file)) :: ("link_library", JStr(binding.library)) :: inputs_link
     let inputs = Inputs { entry = entry, library = library, roots = roots }
     let operation =
       if cache == "" then

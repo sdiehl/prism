@@ -1,0 +1,59 @@
+-- | Run a checked guest specialization and compare it with interpretation.
+import Allocate (allocate, run_guest)
+import Compiler.Specialize (
+  Expr, Bind, Slot, Input, Plus, Times, Binary, Num, Budget, specialize
+)
+import Compiler.Specialize.Check (verify)
+import Compiler.Specialize.Interpret (interpret)
+
+let node_limit = 128
+
+let byte_limit = 4096
+
+let budget = Budget(node_limit, byte_limit)
+
+let visits = 128
+
+let shift = 3
+
+-- | Fixed inputs make the live and replayed reports comparable.
+pub let sample_input = 4
+
+let chain_input = 5
+
+let identity_input = 7
+
+-- | Virtual registers, physical slots and the independently checked answer.
+pub type Sample = Sample {
+  values: Int,
+  slots: Int,
+  answer: Int
+} deriving (Eq, Show)
+
+-- | Refuse to report savings if the witness fails or execution disagrees.
+pub fn measure(expr : Expr, facts : List((Int, Int)), x : Int) =
+  let Ok(artifact) = specialize(expr, facts, budget)
+  else
+    Err("specialization failed")
+  let _ = verify(expr, facts, budget, artifact)?
+  let program = allocate(artifact.residual, visits)?
+  let value = run_guest(program, x)?
+  let expected = interpret(expr, facts, x)?
+  if value /= expected then
+    Err("interpreter disagreement")
+  else
+    Ok(Sample(program.values, program.slots, value))
+
+-- | The initializer reads a static fact. Its result shadows that fact.
+pub fn shifted(x : Int) =
+  let sum = Binary(Plus, Input, Slot(0))
+  let square = Binary(Times, Slot(0), Slot(0))
+  let expr = Bind(0, sum, Binary(Plus, square, Slot(0)))
+  measure(expr, [(0, shift)], x)
+
+-- | Include a chain of final reads and an input with no reusable slot.
+pub fn samples() =
+  let first = shifted(sample_input)?
+  let second = measure(Binary(Times, Binary(Plus, Input, Num(1)), Input), [], chain_input)?
+  let third = measure(Input, [], identity_input)?
+  Ok([first, second, third])

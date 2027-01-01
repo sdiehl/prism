@@ -1,4 +1,5 @@
 -- | Isolate receipt publication from the checker's source reads.
+import Common.Install (installation)
 import Driver.Request (CachedCheck, CachedConfig, CheckOutput, ConfigOutput)
 import Data.Bytes (bytes_hash, read_bytes)
 import Data.Blake3 (hash_text, digest_hex)
@@ -28,9 +29,9 @@ opaque type Cache = Cache(String, List(String))
 -- | Avoid writing receipts into the source tree. An unavailable private
 -- cache falls back to the ordinary checker.
 pub fn check_cache(lib : String) =
-  let home = getenv("PRISM_HOME")
-  let compiler = "{home}/bin/compiler"
-  let worker = "{home}/bin/frontend"
+  let paths = installation()
+  let compiler = paths.compiler
+  let worker = paths.worker
   let user = getenv("HOME")
   let custom = getenv("PRISM_CHECK_CACHE")
   let dir =
@@ -39,8 +40,8 @@ pub fn check_cache(lib : String) =
     else
       custom
   if (user == ""
-      || home == ""
-      || getenv("PRISM_FRONTEND") /= ""
+      || paths.home == ""
+      || paths.external_worker
       || not(starts_with("/", dir))
       || not(file_exists(compiler))
       || not(file_exists(worker))) then
@@ -104,6 +105,3 @@ pub fn explain_check(worker, mode, source, lib, roots) =
   match cache_file(check_cache(lib), "check", source, roots) of
     None => Err("check cache unavailable")
     Some(place) => cached_artifact(worker, mode, (source, lib, roots), place)
-
--- | A private directory dedicated to one compiler process and library.
-pub fn session_cache(dir : String) = Some(Cache(dir, []))

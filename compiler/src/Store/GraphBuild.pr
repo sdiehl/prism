@@ -13,6 +13,8 @@ import Store.Delta (Change, describe)
 import Store.Tree (reproject, project_tree, publish_checked, Review)
 import Semantic.Graph (Subject)
 import Store.Invalidation (changes)
+import Backend.Cross (Cross)
+import Backend.Link (no_binding)
 import Machine.Pipeline (Options, link_machine)
 import Tool.Host (setting, ensure_dir, remove_tree, utility, c_compiler)
 import Tool.Execution (scratch)
@@ -60,6 +62,8 @@ fn link(cache : String, out, lowered) =
   let cc = c_compiler()?
   let opts =
     Options {
+      cross = Cross { triple = "", sysroot = "" },
+      binding = no_binding,
       keep = false,
       scan = true,
       objects = "{cache}/objects",

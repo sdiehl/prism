@@ -6,7 +6,7 @@ import Data.List (..)
 import Data.Name (Name, fresh_binder, bound_name, name_id)
 import Syntax.Ast (..)
 import Solve (..)
-import Core.Unboxed (unboxed_fields)
+import Core.Unboxed (RecordLayout)
 import Infer.Environment (
   Global, EnvEntry, BValue, BGiven, BOperation, mono, local_put, Inputs,
   InferScope, frame_args, Goal, family, CtorInfo
@@ -119,7 +119,7 @@ pub fn fresh_rigid(hint : String) : Name(TyVarSpace) ! {Fresh} =
 -- | Detect usage qualifiers inside a type application.
 pub fn nested_usage(t) =
   match t of
-    VCon(_, xs) => any(qualified_usage, xs)
+    VCon(_, xs) | VUnboxed(_, xs) => any(qualified_usage, xs)
     _ => false
 
 fn qualified_usage(t) =
@@ -192,12 +192,12 @@ pub fn check_scoped(sp : Sp(Expr), tys, rows, scope) =
   handle check_escape(tys, rows, scope) with
     never tc_abort(err) =>
       match err of
-        Mismatch(_, reason) if reason == "escaping type" =>
+        EscapingType =>
           let at =
             match sp.node of
               ELam(_, body) => body.span
               _ => sp.span
-          fail_at("E1022", at, reason)
+          fail_at("E1022", at, "escaping type")
         _ => fail_at("E1998", sp.span, show(err))
     return _ => ()
 
@@ -311,20 +311,11 @@ fn link_call_labels(
         None => ()
       link_call_labels(rest, env)
 
--- | The elementwise traversal is spelled out rather than routed through `map`.
--- A shared combinator's function slot carries one calling convention for the
--- whole program, so handing it a performing element rule would settle that
--- slot for every pure caller of `map` as well. The shape mirrors `map` so the
--- order the elements are visited in is unchanged.
--- An unboxed record carries its field names in its spelling, so the
--- projection is settled by the receiver alone.
+-- | Resolve a projection in the receiver’s ordered field layout.
 pub fn unboxed_field_type(receiver : VTy, field : String) : VTy ! {TcFail} =
   let known =
     match receiver of
-      VCon(name, types) =>
-        match unboxed_fields(name) of
-          Some(names) => zip(names, types)
-          None => []
+      VUnboxed(RecordLayout(names), types) => zip(names, types)
       _ => []
   match find(\(p : (String, VTy)) -> fst(p) == field, known) of
     Some((_, ty)) => ty

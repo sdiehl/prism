@@ -1,0 +1,136 @@
+-- | Lexical value uses. Discharge a binder only in its continuation, before
+-- combining sibling scopes. Keep direct calls distinct from value escapes
+-- because a callback's caller can require the entire parameter list.
+import Data.Foldable (any, elem)
+import Data.List (append, concat_map, filter, foldr, map)
+import Data.String (starts_with)
+import Findings (Finding, fd_l0112, fd_l0113)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Syntax.Walk (expr_children, pat_bindings)
+
+-- | A quotation refers to the declaration even under a shadowing binder.
+pub type Role = DirectCall | AsValue | Quotation deriving (Eq, Show)
+
+-- | Free occurrences and the lexical diagnostics collected below them.
+-- Diagnostics stay attached to their enclosing declaration for pragmas.
+-- lint: allow(L0203)
+pub type Usage = Usage { refs: List((String, Role)), locals: List(Finding) }
+
+fn join(a : Usage, b : Usage) =
+  Usage { refs = append(a.refs, b.refs), locals = append(a.locals, b.locals) }
+
+fn combine(parts : List(Usage)) =
+  foldr(join, Usage { refs = [], locals = [] }, parts)
+
+fn use_name(n, role) = Usage { refs = [(n, role)], locals = [] }
+
+fn hide(names : List(String), u : Usage) =
+  { u
+  | refs = filter(\(r) -> snd(r) == Quotation || not(elem(fst(r), names)), u.refs)
+  }
+
+-- | Generated binders and explicit opt-outs have no actionable name.
+pub fn lint_candidate(n : String) =
+  n /= ""
+    && not(starts_with("_", n) || starts_with("$", n) || starts_with("@", n))
+
+fn unused_at(code, kind : String, binding : (String, Span), u : Usage) =
+  let (n, at) = binding
+  if (lint_candidate(n)
+      && not(any(\(r) -> fst(r) == n && snd(r) /= Quotation, u.refs))) then
+    [Finding { code = code, span = at, message = "unused {kind} `{n}`" }]
+  else
+    []
+
+fn local(binding, u : Usage) =
+  let warnings = unused_at(fd_l0112, "local binding", binding, u)
+  hide([fst(binding)], { u | locals = append(warnings, u.locals) })
+
+fn param_names(p : Param) =
+  match p.pat of
+    None => [p.name]
+    Some(pat) => map(fst, pat_bindings(pat))
+
+fn opt(e : Option(Sp(Expr))) =
+  match e of
+    Some(x) => inspect(x)
+    None => combine([])
+
+fn branch(a : Arm) =
+  let uses = join(opt(a.guard), inspect(a.body))
+  foldr(local, uses, pat_bindings(a.pat))
+
+fn handler_usage(h : HandlerArm) =
+  match h of
+    HOp(_, ns, k, x) => hide(k :: ns, inspect(x))
+    HReturn(n, x) => hide([n], inspect(x))
+    HOnce(_, ns, x) | HNever(_, ns, x) => hide(ns, inspect(x))
+    HVal(_, x) | HFinally(x) => inspect(x)
+
+fn qualifier(q : Qual, rest : Usage) =
+  match q of
+    QGuard(g) => join(inspect(g), rest)
+    QBind(n, x) => join(inspect(x), local((n, x.span), rest))
+
+fn inspect(e : Sp(Expr)) : Usage =
+  match e.node of
+    EVar(n) => use_name(n, AsValue)
+    ECall(f, xs) =>
+      let callee =
+        match f.node of
+          EVar(n) => use_name(n, DirectCall)
+          _ => inspect(f)
+      join(callee, combine(map(inspect, xs)))
+    EAssign(n, x) => join(use_name(n, AsValue), inspect(x))
+    EReflect(kind, n) if kind == "fn" => use_name(n, Quotation)
+    ELet(n, v, b) | EVarDecl(n, v, b) =>
+      let body = inspect(b)
+      let rest =
+        if e.synth then
+          hide([n], body)
+        else
+          local((n, e.span), body)
+      join(inspect(v), rest)
+    ELam(ps, b) =>
+      join(
+          combine(map(\(p) -> opt(p.dflt), ps)),
+          hide(concat_map(param_names, ps), inspect(b)),
+        )
+    EMatch(x, arms) => join(inspect(x), combine(map(branch, arms)))
+    EHandle(x, arms, _) => join(inspect(x), combine(map(handler_usage, arms)))
+    ENamedHandle(n, x, arms) =>
+      join(hide([n], inspect(x)), combine(map(handler_usage, arms)))
+    ETryCatch(x, arms) =>
+      join(
+          inspect(x),
+          combine(map(\(a) -> hide(a.binders, inspect(a.body)), arms)),
+        )
+    EFor(n, src, qs, b) | EComp(b, n, src, qs) =>
+      join(inspect(src), local((n, e.span), foldr(qualifier, inspect(b), qs)))
+    _ => combine(map(inspect, expr_children(e)))
+
+fn helper(w : NamedExpr, rest : Usage) =
+  join(inspect(w.value), local((w.name, w.value.span), rest))
+
+-- | Parameter diagnostics are deferred until the module's escapes are known.
+pub fn declaration_usage(d : Decl) =
+  let body = foldr(helper, inspect(d.body), d.wheres)
+  let scope = combine([
+      body,
+      combine(map(inspect, d.reqs)),
+      opt(d.measure),
+      combine(map(\(c) -> hide([c.binder], inspect(c.expr)), d.enss)),
+    ])
+  let params = concat_map(\(p) -> parameter(p, d.span, scope), d.params)
+  let defaults = combine(map(\(p) -> opt(p.dflt), d.params))
+  (join(defaults, hide(concat_map(param_names, d.params), scope)), params)
+
+fn parameter(p : Param, at, scope) =
+  match p.pat of
+    None => unused_at(fd_l0113, "parameter", (p.name, at), scope)
+    Some(pat) =>
+      concat_map(
+          \(b) -> unused_at(fd_l0113, "parameter", b, scope),
+          pat_bindings(pat),
+        )

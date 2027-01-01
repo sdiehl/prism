@@ -1,6 +1,7 @@
 -- | Trace one scoped value through an expression and close the summaries
 -- of every helper it enters. The caller decides which exits violate a contract.
 
+import Data.List.Traversal (indexed)
 import Control.Writer (Writer, run_writer, tell)
 import Data.Map (
   map_empty, map_lookup, map_insert, map_member, map_delete, map_to_list,
@@ -8,7 +9,7 @@ import Data.Map (
 )
 import Data.Foldable (length, any, all, elem)
 import Frontend.Desugar (leave_operation, raised_error)
-import Data.List (map, concat_map, filter, zip, foldl, is_nil, nth, range)
+import Data.List (map, concat_map, filter, foldl, is_nil, nth)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
 import Syntax.Walk (expr_children)
@@ -138,18 +139,14 @@ fn scoped_domain(pair : (Int, Ty)) : List(Int) =
 
 fn scoped_domains(p : Param) : List(Int) =
   match p.ty of
-    Some(TyFun(doms, _, _)) =>
-      concat_map(scoped_domain, zip(range(0, length(doms)), doms))
+    Some(TyFun(doms, _, _)) => concat_map(scoped_domain, indexed(doms))
     _ => []
 
 -- | Types received at each scoped callback position.
 pub fn scoped_types(p : Param) : List((Int, Ty)) =
   match p.ty of
     Some(TyFun(doms, _, _)) =>
-      filter(
-          \(pair) -> elem(fst(pair), scoped_domains(p)),
-          zip(range(0, length(doms)), doms),
-        )
+      filter(\(pair) -> elem(fst(pair), scoped_domains(p)), indexed(doms))
     _ => []
 
 -- | Whether the parameter takes a scoped argument.
@@ -290,7 +287,7 @@ fn bind_parts(
   foldl(
       \(acc, pair) -> bind_pattern(world, acc, part_of(world, "{slot}/{fst(pair)}", whole), snd(pair)),
       frame,
-      zip(range(0, length(parts)), parts),
+      indexed(parts),
     )
 
 fn bind_pattern(
@@ -614,7 +611,7 @@ fn flow_call(
   foldl(
       \(acc, pair) -> flow_arg(world, frame, site, acc, pair),
       start,
-      zip(range(0, length(args)), args),
+      indexed(args),
     )
 
 -- A `return` and a `throw` arrive as calls of the operations they perform.
@@ -795,7 +792,7 @@ fn refine(
       let frame = foldl(
           \(acc, pair) -> entry_frame(world, acc, entry, pair),
           empty_frame,
-          zip(range(0, length(decl.params)), decl.params),
+          indexed(decl.params),
         )
       let current = { world | known = known }
       let (result, notes) = run_writer(\() -> flow(current, frame, decl.body))

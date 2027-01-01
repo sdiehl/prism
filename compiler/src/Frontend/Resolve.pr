@@ -11,7 +11,7 @@ import Data.Maybe (is_some, unwrap_or)
 import Data.Set (set_from_list, set_member)
 import Data.Foldable (elem, length, all, any)
 import Syntax.Ast (..)
-import Syntax.Walk (expr_children, expr_rebuild)
+import Syntax.Walk (pat_bindings, ty_children, expr_children, expr_rebuild)
 import Desugar.Paths (conflicting)
 import Frontend.Parser (parse_source_items, parse_file_items)
 import Reports.Render (render_problem)
@@ -256,15 +256,9 @@ fn load_roots(
 fn type_refs(t : Ty) : List(String) =
   match t of
     TyCon(n, args) => Cons(n, concat_map(type_refs, args))
-    TyApp(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
-      concat_map(type_refs, args)
-    TyForall(_, body) | TyUsage(body, _) => type_refs(body)
     TyFun(args, row, result) =>
       append(concat_map(type_refs, Cons(result, args)), row_refs(row))
-    TyUnboxedRecord(fs) => concat_map(\(f) -> type_refs(f.ty), fs)
-    TyShape(row) | TyRowLit(row) =>
-      concat_map(\(l) -> concat_map(type_refs, l.args), row.labels)
-    _ => []
+    _ => concat_map(type_refs, ty_children(t))
 
 fn row_refs(row : Row) : List(String) =
   concat_map(\(l) -> Cons(l.name, concat_map(type_refs, l.args)), row.labels)
@@ -731,12 +725,7 @@ fn arm_names(a : HandlerArm) =
     _ => []
 
 fn pattern_binders(p : Sp(Pat)) : List((String, Int, Int)) =
-  match p.node of
-    PVar(n) => [(n, p.span.lo, p.span.hi)]
-    PCtor(_, ps) | PTuple(ps) => concat_map(pattern_binders, ps)
-    PRecord(_, fs, _) => concat_map(\(f) -> pattern_binders(f.pat), fs)
-    POr(first :: _) => pattern_binders(first)
-    _ => []
+  map(\((n, span)) -> (n, span.lo, span.hi), pat_bindings(p))
 
 fn introduced(e : Sp(Expr)) =
   match e.node of

@@ -1,6 +1,5 @@
 -- | A present OrNull carries its element directly. Its representation
 -- must be known to exclude the zero word after solving the declaration.
-import Core.Unboxed (unboxed_product)
 import Data.Foldable (any, find)
 import Data.List (concat_map)
 import Infer.Environment (CtorInfo)
@@ -11,8 +10,7 @@ import Solve (..)
 fn admissible(t : VTy) =
   match t of
     VInt | VString | VBool | VTuple(_) => true
-    VCon(name, _) =>
-      name /= "OrNull" && name /= "Char" && not(unboxed_product(name))
+    VCon(name, _) => name /= "OrNull" && name /= "Char"
     _ => false
 
 fn inspect_c(c : CTy, solved : Bool) : Bool =
@@ -27,7 +25,8 @@ fn inspect_type(t : VTy, solved : Bool) : Bool =
   match t of
     VCon(name, [element]) if name == "OrNull" =>
       not(solved) || not(admissible(element)) || inspect_type(element, solved)
-    VCon(_, ts) | VTuple(ts) => any(\(x) -> inspect_type(x, solved), ts)
+    VCon(_, ts) | VTuple(ts) | VUnboxed(_, ts) =>
+      any(\(x) -> inspect_type(x, solved), ts)
     VApp(head, ts) =>
       inspect_type(head, solved) || any(\(x) -> inspect_type(x, solved), ts)
     VUsage(body, _) | VForall(_, body) | VRowForall(_, body) =>

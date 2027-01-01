@@ -1,6 +1,6 @@
 import Syntax.Ast (..)
 import Syntax.Source (Span)
-import Syntax.Walk (expr_children, expr_rebuild, expr_layer)
+import Syntax.Walk (pat_bindings, expr_children, expr_rebuild, expr_layer)
 import Control.Rewrite (rw_everywhere)
 import Frontend.Deriving (derive_items)
 import Desugar.Place (minted_param, redeclared)
@@ -441,12 +441,7 @@ fn supplied(
     )
   completed(expr_rebuild(e, inner), known, definitions)
 
-fn pat_binders(p : Sp(Pat)) : List(String) =
-  match p.node of
-    PVar(n) => [n]
-    PCtor(_, ps) | PTuple(ps) | POr(ps) => concat_map(pat_binders, ps)
-    PRecord(_, fs, _) => concat_map(\(f : PatField) -> pat_binders(f.pat), fs)
-    _ => []
+fn pat_binders(p : Sp(Pat)) : List(String) = map(fst, pat_bindings(p))
 
 fn arm_bound(a : Arm) : List(List(String)) =
   let names = pat_binders(a.pat)

@@ -1,0 +1,174 @@
+-- | Each step transforms an Int into an Int. Any subsequence is a well-typed
+-- program, so shrinking does not need an elaborator to repair the result.
+import Campaign.Structures (
+  Structure, declarations, structure_at, render_structure
+)
+import Campaign.Dispatch (
+  Dispatch, dispatch_at, handlers, effects, dictionaries, render_dispatch
+)
+import Data.Foldable (any, length)
+import Data.List (map, range)
+import Data.String (str_join)
+import Quickcheck (
+  gen_at, gen_bool, gen_choose, gen_list, gen_map2, gen_one_of, gen_pair,
+  gen_triple
+)
+import Test.Reduce (Strategy, delete_chunk, deletion_count)
+
+type Step
+  = Rows(Bool, (Bool, Int), (Bool, Int), (Bool, Int), Int)
+  | DispatchStep(Dispatch)
+  | Capture(Int, Int)
+  | Guard(Int, Int)
+  | Spine(Int, Int)
+  | Recur(Int, Int)
+  | Nest(Bool, Int)
+  | Structured(Structure)
+  deriving (Eq, Show)
+
+-- | A seed is independent of batch position. Keep it when deleting neighbours.
+pub type Sample = Sample {
+  seed: Int,
+  initial: Int,
+  steps: List(Step)
+} deriving (Eq, Show)
+
+let period = 8
+
+let families = 4
+
+let depth = 4
+
+let bound = 7
+
+let structure_interval = 2
+
+fn generate(seed : Int) =
+  let small = gen_one_of(0, range(-bound, bound + 1))
+  let digit = gen_one_of(0, [-1, 1])
+  let signed = gen_pair(gen_bool, gen_one_of(0, [1]))
+  let rows = gen_map2(
+      \((floating, a, b), (n, m)) -> Rows(floating, a, b, n, m),
+      gen_triple(gen_bool, signed, signed),
+      gen_pair(signed, digit),
+    )
+  let step = gen_choose(rows, [
+      gen_map2(Capture, small, small),
+      gen_map2(Guard, small, small),
+      gen_map2(Spine, small, small),
+      gen_map2(Recur, gen_one_of(1, range(0, bound)), small),
+      gen_map2(Nest, gen_bool, small),
+    ])
+  let (initial, first, rest) =
+    gen_at(gen_triple(small, step, gen_list(step)), to_u64(seed), depth)
+  let steps =
+    if seed % structure_interval == 0 then
+      first :: rest
+    else
+      first :: Structured(structure_at(seed, bound, depth)) :: rest
+  let extended =
+    if seed % period < families then
+      DispatchStep(dispatch_at(seed, bound, depth)) :: steps
+    else
+      steps
+  Sample { seed = seed, initial = initial, steps = extended }
+
+-- | Generate consecutive cases without advancing a shared random stream.
+pub fn samples(seed, amount) = map(generate, range(seed, seed + amount))
+
+fn literal(floating, pair : (Bool, Int)) =
+  let (negative, n) = pair
+  let digits =
+    if negative then
+      "-{n}"
+    else
+      show(n)
+  if floating then
+    "{digits}.0"
+  else
+    digits
+
+fn expression(step) =
+  match step of
+    Rows(floating, a, b, n, m) =>
+      let first = literal(floating, a)
+      let second = literal(floating, b)
+      let subject = literal(floating, n)
+      "match ({subject}, x) of \{ ({first}, {m}) => x + 1, ({second}, _) => x - 1, _ => x \}"
+    Structured(s) => render_structure(s)
+    DispatchStep(d) => render_dispatch(d)
+    Capture(a, b) => "let f = \\(y) -> x + y in let x = {a} in f(x + ({b}))"
+    Guard(a, b) =>
+      "match (x, {a}) of \{ (y, x) if x < y => x + y, (_, y) if y == {b} => y, _ => x \}"
+    Spine(a, b) =>
+      "match [x, {a}, {b}] of \{ h :: 0 :: _ => h, _ :: y :: z :: [] => y - z, _ => x \}"
+    Recur(n, offset) => "walk({n}, x + ({offset}))"
+    Nest(present, a) =>
+      let arg_text =
+        if present then
+          "Some((x, {a}))"
+        else
+          "None"
+      "match {arg_text} of \{ Some((0, y)) | Some((y, 0)) => y, Some((u, v)) => u + v, None => x \}"
+
+fn recursive(sample : Sample) =
+  any(\(s) -> match s of { Recur(_, _) => true, _ => false }, sample.steps)
+
+fn requires_dispatch(batch : List(Sample), effectful) =
+  let needed = \(step) -> match step of { DispatchStep(d) => handlers(d) == effectful, _ => false }
+  any(\(s : Sample) -> any(needed, s.steps), batch)
+
+fn definition(sample : Sample) =
+  let statements = map(\(s) -> "  let x = {expression(s)}\n", sample.steps)
+  "fn sample{sample.seed}(x : Int) : Int =\n{str_join("", statements)}  x\n"
+
+fn invocation(sample : Sample) =
+  "  println(sample{sample.seed}({sample.initial}))\n"
+
+-- | Emit one independently observable line for each function.
+pub fn program(batch : List(Sample)) =
+  let helper =
+    if any(recursive, batch) then
+      "fn walk(n : Int, x : Int) : Int = if n <= 0 then x else walk(n - 1, x + n)\n\n"
+    else
+      ""
+  let types =
+    if (any(
+          \(s : Sample) -> any(\(t) -> match t of { Structured(_) => true, _ => false }, s.steps),
+          batch,
+        )) then
+      declarations
+    else
+      ""
+  let operations =
+    if requires_dispatch(batch, true) then
+      effects
+    else
+      ""
+  let classes =
+    if requires_dispatch(batch, false) then
+      dictionaries
+    else
+      ""
+  "{operations}{classes}{types}{helper}{str_join("\n", map(definition, batch))}\nfn main() =\n{str_join("", map(invocation, batch))}"
+
+-- | Isolate functions before deleting individual transformations.
+pub fn proposal(batch : List(Sample), i : Int) =
+  match batch of
+    [sample] =>
+      let n = length(sample.steps)
+      if i == deletion_count(n) then
+        Some([{ sample | initial = 0 }])
+      else
+        let Some(steps) = delete_chunk(sample.steps, n, i) else None
+        Some([{ sample | steps = steps }])
+    _ => delete_chunk(batch, length(batch), i + 1)
+
+fn complexity(batch : List(Sample)) =
+  let size = byte_len(program(batch))
+  match batch of
+    [s] if s.initial /= 0 => size + 1
+    _ => size
+
+-- | A smaller batch, fewer steps or a simpler input makes progress.
+pub fn strategy() = Strategy { key = program, size = complexity, child = proposal }

@@ -1,0 +1,155 @@
+-- | Surface values. A lambda closes over its lexical names. Named functions
+-- look up each other in the same immutable file, including recursive calls.
+import Syntax.Ast (Ty, Decl, Item, Param, Sp, Expr, Suffix, SufNone)
+import Data.List (map)
+import Data.String (str_join)
+
+-- | The closed set of library calls the reference evaluator can execute.
+pub type Operation
+  = WriteLine
+  | WriteText
+  | RenderInt
+  | Invert
+  | TextLength
+  | JoinText
+  | AsFloat
+  | ListLength
+  deriving (Eq, Show)
+
+-- | Type information recoverable from a surface value. A missing parameter
+-- stays unknown until a different argument supplies evidence.
+-- lint: allow(L0203)
+pub type Shape
+  = Scalar(Ty)
+  | Family(String, List(Shape))
+  | Product(List(Shape))
+  | Unknown
+  deriving (Eq)
+
+-- | A lexical dictionary carries the methods and the dictionaries required
+-- by those methods. Primitive implementations have no source declaration.
+-- lint: allow(L0203)
+pub type Dictionary = Dictionary {
+  cls: String,
+  shape: Shape,
+  methods: List(Decl),
+  context: List(Dictionary)
+}
+
+-- | Lexical closures contain syntax and have no structural equality.
+-- lint: allow(L0203)
+pub type Value
+  = Number(Int)
+  | Decimal(Float)
+  | Truth(Bool)
+  | Text(String)
+  | Character(String)
+  | Empty
+  | TupleValue(List(Value))
+  | Variant(String, List(Value))
+  | RecordValue(String, List((String, Value)))
+  | Closure(List(Param), Sp(Expr), List((String, Value)), List(Dictionary))
+  | Declared(Decl, List(String))
+  | ClassMethod(String, String, List(String), List(Dictionary))
+  | Constructor(String, Int)
+  | MapValues
+  | FoldValues
+  | SortValues(List(String), List(Dictionary))
+  | Primitive(Operation)
+  | Perform(String, String, Option(Int))
+  | Endpoint(Int)
+  | Resume((Value) -> Flow ! {Observe})
+
+-- | A request travels outward with the rest of the computation. The last
+-- field describes what to run if a crossing is abandoned.
+-- lint: allow(L0203)
+pub type Flow
+  = Answer(Value)
+  | Suspended(Request, (Value) -> Flow ! {Observe}, Option(() -> Flow ! {Observe}))
+
+-- | The declaring effect identifies a mask. The operation identifies a clause.
+-- lint: allow(L0203)
+pub type Request = Request {
+  label: String,
+  op: String,
+  target: Option(Int),
+  payload: List(Value),
+  skip: Int
+}
+
+-- | Distinguish a missing rule from an observed failure and a fuel limit.
+pub type Fault
+  = Unsupported(String)
+  | Failed(String)
+  | Exhausted
+  deriving (Eq, Show)
+
+-- | A run owns its fuel and output. An unsuccessful branch never rolls
+-- back an observation, even when its guard rejects the pattern.
+pub effect Observe
+  tick() : Unit
+  ticket() : Int
+  mark_used(Int) : Unit
+  was_used(Int) : Bool
+  emit(String) : Unit
+  never stop(Fault) : a
+
+-- | The innermost binding is the first one in the list.
+pub fn lookup(key : String, env : List((String, Value))) =
+  match env of
+    [] => None
+    (name, value) :: rest =>
+      if key == name then
+        Some(value)
+      else
+        lookup(key, rest)
+
+-- | Fixed-width arithmetic needs its own overflow rules.
+pub fn integer(text : String, suffix : Suffix) : Int ! {Observe} =
+  match suffix of
+    SufNone =>
+      let Some(n) = parse_int(text) else stop(Unsupported("integer {text}"))
+      n
+    _ => stop(Unsupported("fixed-width integer"))
+
+-- | Read a condition without coercing a numeric value.
+pub fn truth(v : Value) : Bool ! {Observe} =
+  let Truth(b) = v else stop(Unsupported("non-boolean condition"))
+  b
+
+-- | Printing and interpolation leave a string unquoted.
+pub fn printed(v : Value) : String ! {Observe} =
+  match v of
+    Text(s) => s
+    _ => display(v)
+
+-- | Show a scalar or a built-in product with quoted strings.
+pub fn display(v : Value) : String ! {Observe} =
+  match v of
+    Number(n) => show(n)
+    Decimal(f) => show(f)
+    Truth(b) => show(b)
+    Text(s) => show(s)
+    Character(s) => s
+    Empty => "()"
+    TupleValue(xs) => "({str_join(", ", map(display, xs))})"
+    Variant(tag, []) if tag == "Nil" => "[]"
+    Variant(tag, [x, xs]) if tag == "Cons" => "[{display(x)}{list_tail(xs)}]"
+    Variant(name, []) => name
+    Variant(name, xs) => "{name}({str_join(", ", map(display, xs))})"
+    _ => stop(Unsupported("display requires a user instance"))
+
+fn list_tail(xs : Value) : String ! {Observe} =
+  match xs of
+    Variant(tag, []) if tag == "Nil" => ""
+    Variant(tag, [v, rest]) if tag == "Cons" =>
+      ", {display(v)}{list_tail(rest)}"
+    _ => stop(Failed("improper list"))
+
+-- | Lexical bindings and the declaration environment of this file.
+-- lint: allow(L0203)
+pub type Scope = Scope {
+  items: List(Item),
+  locals: List((String, Value)),
+  given_dicts: List(Dictionary)
+}

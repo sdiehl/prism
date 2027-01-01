@@ -1,4 +1,5 @@
 -- | Argument adaptation, result tagging and ownership at the C boundary.
+import Runtime.Foreign (foreign_symbol)
 import Lowered (Builtin, PassWord, Untag, Unbox)
 import Data.List (flatten)
 
@@ -95,6 +96,7 @@ fn builtins2() : List((String, Builtin)) =
       call("Exit", "prism_exit", [Untag], false, false),
       call("FileExists", "prism_prim_file_exists", [PassWord], true, false),
       call("Fmod", "prism_fmod", [Unbox, Unbox], false, false),
+      call("ForeignCall", foreign_symbol, [PassWord, PassWord], false, false),
       call("FsCall", "prism_prim_fs_call", [PassWord], false, false),
       call("Getenv", "prism_prim_getenv", [PassWord], false, false),
       call("Hypot", "prism_hypot", [Unbox, Unbox], false, false),

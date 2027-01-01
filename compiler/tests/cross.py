@@ -21,6 +21,7 @@ HEADERS = {
     MACOS: (0, "<II", (0xFEEDFACF, 0x01000007)),
     "x86_64-linux-gnu": (16, "<HH", (2, 62)),
     "aarch64-linux-gnu": (16, "<HH", (2, 183)),
+    "riscv64-linux-gnu": (16, "<HH", (2, 243)),
 }
 
 # Runs on the destination with nothing but a POSIX shell.
@@ -59,7 +60,8 @@ def build(*command, **options):
 def cross(driver, work, env, source, triple):
     exe = work / triple / source.parent.name / source.stem
     exe.parent.mkdir(parents=True, exist_ok=True)
-    build(driver, "build", source, "--target", triple, "-o", exe,
+    backend = "native" if triple == "riscv64-linux-gnu" else "llvm"
+    build(driver, "build", source, "--target", triple, "--backend", backend, "-o", exe,
           env=dict(env, PRISM_RUNTIME=str(work / "runtime")))
     offset, layout, header = HEADERS[triple]
     if struct.unpack_from(layout, exe.read_bytes(), offset) != header:

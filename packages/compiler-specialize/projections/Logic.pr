@@ -2,6 +2,8 @@ import Generated (compile_tree)
 import Tree (..)
 import Wire (read_tree, serialize)
 
+let formula_depth = 128
+
 -- Backend for the Boolean residual language. Only constants, projections,
 -- and conditional branches remain.
 fn emit(e, depth) =
@@ -29,9 +31,9 @@ fn output(mode, xs, i) =
       if mode == "tree" then
         println(serialize(e))
       else
-        println("fn f_{i}(x : Int, y : Int) : Int = {emit(e, 128)}")
+        println("fn f_{i}(x : Int, y : Int) : Int = {emit(e, formula_depth)}")
       output(mode, more, i + 1)
 
 fn main() =
-  let mode :: xs = args() else exit(2)
+  let mode :: xs = args() else exit(invalid_input)
   output(mode, xs, 0)

@@ -1,0 +1,15 @@
+fn letter(c : Char) =
+  match c of
+    'λ' => true
+    _ => false
+
+-- Keep the literal operands in the surface interpreter fixture.
+-- lint: allow(L0108)
+fn main() =
+  println(letter('λ'))
+  println(-7 / 2)
+  println(-7 % 2)
+  println(1.25 + 2.5)
+  println(("hello", true))
+  println(Some("a"))
+  println("value {1 + 1}")

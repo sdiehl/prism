@@ -12,6 +12,8 @@ fn expect(condition, msg) =
   else
     fail_with(msg)
 
+-- These exact samples distinguish the polynomial growth classes.
+-- lint: allow(L0108)
 let sizes = [1, 2, 4, 8, 16]
 
 fn classify(f) = growth(map(\(n) -> (n, f(n)), sizes))
@@ -31,7 +33,16 @@ test fn growth_laws() =
       "bad fit",
     )
 
-let limit = Budget { metric = "instructions", minimum = 5, percent = 20 }
+let minimum_delta = 5
+
+let percent_delta = 20
+
+let limit =
+  Budget {
+    metric = "instructions",
+    minimum = minimum_delta,
+    percent = percent_delta
+  }
 
 fn compare(a, b) = regression(limit, Costs { baseline = a, candidate = b })
 

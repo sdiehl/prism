@@ -13,6 +13,7 @@ defaultTargets = [
   "Certificates",
   "Specialize",
   "Spine",
+  "Scheduled",
   "Tc",
   "oracle",
 ]
@@ -61,6 +62,9 @@ name = "Specialize"
 
 [[lean_lib]]
 name = "Spine"
+
+[[lean_lib]]
+name = "Scheduled"
 
 # Kind checking, substitution and first-order unification with closed rows.
 [[lean_lib]]

@@ -1,18 +1,18 @@
 -- | Compile each test module once, then run each case in a bounded child.
+import Data.List.Traversal (indexed)
+import Common.Install (installation, Install)
 import Driver.Request (BatchTests, MachineTests, TestOutput)
 import Tool.TestControl (
   Controls, selected_tag, replay_args, bounded, exhausted_status
 )
-import Tool.Host (fresh, setting, c_compiler, matching, remove_tree)
+import Tool.Host (fresh, c_compiler, matching, remove_tree)
 import Backend.Pipeline (link_ir)
 import Backend.Capture (unpack_report)
 import Tool.Package (on_disk, sources_near)
 import Driver.Worker (artifact_at)
 import Driver.Policy (Policy)
 import Proc (SetVar, command, collect, run_proc, text, Exited)
-import Data.List (
-  append, concat_map, map, filter, sort_by, is_nil, chunks_of, zip, range
-)
+import Data.List (append, concat_map, map, filter, sort_by, is_nil, chunks_of)
 import Tool.TestCache (prepare_cache, lookup_suite, save_suite, Cache, Hit)
 import Tool.Atomic (publish_text)
 import Syntax.Parse (parse_source)
@@ -34,9 +34,7 @@ type Run = Run {
   binary: String,
   cache: Option(Cache),
   limit: Int,
-  home: String,
-  worker: String,
-  lib: String,
+  install: Install,
   roots: List(String),
   guest: List(String),
   steps: Int,
@@ -155,12 +153,12 @@ fn compile_tests(run : Run, mode, file, expected) =
       Ok(())
 
 fn compile_fresh(run : Run, mode, file, expected) =
-  let runtime = setting("PRISM_RUNTIME", "{run.home}/runtime")
+  let runtime = run.install.runtime
   let data = artifact_at(
-      run.worker,
+      run.install.worker,
       TestOutput(mode, run.opts.general),
       file,
-      (run.lib, run.roots),
+      (run.install.lib, run.roots),
       run.opts.level,
     )?
   let (header, ir) = unpack_report(data)?
@@ -249,7 +247,7 @@ fn execute_batch(run : Run, opts : TestOptions, groups : List(Group)) =
   if length(groups) <= 1 || not(all(eligible, groups)) then
     separate()
   else
-    let numbered = zip(range(0, length(groups)), groups)
+    let numbered = indexed(groups)
     let packet = encode(JArr(map(\(g) -> JStr(g.file), groups)))
     let keys = concat_map(
         \((i, g)) -> map(\(row) -> "{i}:{fst(row)}", g.names),
@@ -374,16 +372,16 @@ fn test_paths(path, file : String) =
       Ok(paths)
 
 fn run_selected(path, limit, opts, options : TestOptions) =
-  let home = getenv("PRISM_HOME")
-  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
-  let lib = setting("PRISM_LIB", "{home}/lib")
+  let paths = installation()
+  let worker = paths.worker
+  let lib = paths.lib
   let search =
     if options.listing then
       Ok([])
     else
       on_disk(worker, lib, \() -> sources_near(path))
   let roots = search?
-  let paths = test_paths(path, options.files_from)?
+  let selected = test_paths(path, options.files_from)?
   let work = fresh(".prism-tests")?
   let binary = "{work}/suite"
   let run =
@@ -394,21 +392,19 @@ fn run_selected(path, limit, opts, options : TestOptions) =
         then None
         else prepare_cache(
             options.reuse,
-            home,
+            paths,
             (lib, roots),
             opts,
             options.control.steps,
           ),
       limit = limit,
-      home = home,
-      worker = worker,
-      lib = lib,
+      install = paths,
       roots = roots,
       guest = [],
       steps = options.control.steps,
       batch_index = ""
     }
-  let result = run_files(run, paths, options)
+  let result = run_files(run, selected, options)
   let _clean = remove_tree(work)?
   result
 

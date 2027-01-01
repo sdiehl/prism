@@ -1,0 +1,3 @@
+effect Foreign
+  pretend() : Unit
+fn main() = ()

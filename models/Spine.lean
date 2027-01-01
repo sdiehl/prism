@@ -213,7 +213,7 @@ theorem peel_sound {s : Facts} {p : Program} {known : List Row} {us : List Step}
         have ev := fun x => check_sound h.1.2 x closed
         simp only [pin_eq] at ev
         funext x
-        simp only [List.cons_append, walk, ha, h.1.1.1, h.1.1.2, if_true, ev,
+        simp only [List.cons_append, walk, ha, h.1.1.1, h.1.1.2, ite_true, ev,
           List.length_cons, List.drop_succ_cons, steps]
         cases hu : u.action <;> simp [hu] at h
         · rw [ih h.2]

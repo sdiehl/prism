@@ -1,4 +1,5 @@
 -- | Checked package surfaces and the usage summary share one semantic input.
+import Data.List.Traversal (list_each)
 import Driver.Request (BundleOutput)
 import Tool.Package (members, vendored, folder, package_root, target, on_disk)
 import Tool.Host (matching)
@@ -296,7 +297,7 @@ pub fn check_world(worker, lib, source, opts) =
           ("validation", JObj([("scope", JStr("typecheck-only"))])),
         ])))
     else
-      let _shown = map(
+      list_each(
           \(p) -> println("{p.name}  {p.root}  usage drift: {p.drift}"),
           checked,
         )

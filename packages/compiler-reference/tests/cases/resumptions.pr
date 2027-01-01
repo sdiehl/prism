@@ -1,0 +1,29 @@
+let radix = 10
+
+let inner = 2
+
+let outer = 7
+
+effect Decide
+  decide() : Bool
+
+effect Read
+  read_value() : Int
+
+fn choose() =
+  match Some(1) of
+    Some(x) if decide() => x + read_value()
+    _ => mask<Read>(read_value())
+
+fn main() =
+  let result =
+    handle (handle handle choose() with {
+        decide() resume k => k(true) * radix + k(false),
+        return n => n
+      } with {
+        once read_value() => inner,
+        return n => n
+      }) with
+      once read_value() => outer
+      return n => n
+  println(result)

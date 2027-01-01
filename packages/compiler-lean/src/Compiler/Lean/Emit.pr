@@ -1,24 +1,45 @@
 -- | Render terms with lexical names. Core slot numbers never escape.
 import Compiler.Lean.Model (
-  Ty, Named, Product, Local, Pattern, Wild, Whole, Split, Unpack, Expr, Ref,
-  Number, Truth, UnitLit, Pack, Construct, Invoke, Compare, Binary, Negative,
-  Bind, Choose, Inspect, Definition, Refusal, reject, within
+  Arrow, Operation, Perform, Interpret, Ty, Named, Product, Layout, Local,
+  Pattern, Wild, Whole, Split, Unpack, Expr, Ref, Number, WordLiteral,
+  FloatLiteral, Truth, UnitLit, Pack, Construct, Invoke, ApplyPure, Closure,
+  Specialize, Literal, Builtin, Binary, Negative, Failure, Recover, Bind,
+  Choose, Inspect, Definition, Refusal, reject, within
 )
-import Compiler.Lean.Plan (Plan, layout, structural, uses, simple)
+import Compiler.Lean.Requests (request_support)
+import Compiler.Lean.Plan (
+  Plan, layout, structural, bounded, divisor, checks_division, uses_builtin,
+  uses, resume_uses, simple
+)
 import Compiler.Lean.Types (
-  indices, ctor_name, type_text, application, qualified, variables,
-  inductive_text
+  Mode, Total, Guarded, Requests, callback_params, result_text, indices,
+  ctor_name, type_text, application, qualified, binders, inductive_text
 )
-import Data.Foldable (length, find)
-import Data.List (append, map, zip, concat_map)
+import Data.Foldable (length, find, any, elem)
+import Data.List (append, map, zip, concat_map, filter, last)
 import Data.String (str_join)
 
 type Scope = Scope {
   program: Plan,
+  limited: Mode,
+  checked: Bool,
   vs: List(String),
   locals: List((String, String)),
   indent: String
 }
+
+fn carrier(s : Scope) =
+  if s.program.requests /= [] then
+    "«#Run»"
+  else
+    "Except"
+
+fn request_name(s : Scope, op : Operation) =
+  let ops = s.program.requests
+  let Some((i, _)) = find(\(p) -> snd(p).key == op.key, zip(indices(ops), ops))
+  else
+    reject("missing request declaration")
+  "op{i}"
 
 fn resolve(s : Scope, k) =
   let Some(name) = assoc_get(s.locals, k) else reject("out-of-scope local {k}")
@@ -38,15 +59,30 @@ fn primitive(op : String, a : String, b : String) =
       ("Mul", "*"),
       ("Eq", "=="),
       ("Ne", "!="),
+      ("Addf", "+"),
+      ("Subf", "-"),
+      ("Mulf", "*"),
+      ("Divf", "/"),
+      ("Eqf", "=="),
+      ("Nef", "!="),
       ("And", "&&"),
       ("Or", "||"),
     ]
-  let orders = [("Lt", "<"), ("Gt", ">"), ("Le", "≤"), ("Ge", "≥")]
+  let orders = [
+      ("Lt", "<"),
+      ("Gt", ">"),
+      ("Le", "≤"),
+      ("Ge", "≥"),
+      ("Ltf", "<"),
+      ("Gtf", ">"),
+      ("Lef", "≤"),
+      ("Gef", "≥"),
+    ]
   match (assoc_get(infix_ops, op), assoc_get(orders, op)) of
     (Some(symbol), _) => "({a} {symbol} {b})"
     (_, Some(symbol)) => "(decide ({a} {symbol} {b}))"
-    _ if op == "Div" || op == "Rem" =>
-      reject("{op} can fault on zero, needs a nonzero proof")
+    _ if op == "Div" => "(Int.tdiv {a} {b})"
+    _ if op == "Rem" => "(Int.tmod {a} {b})"
     _ => reject("unsupported primitive {op}")
 
 fn check_arity(name : String, actual : Int, expected : Int) =
@@ -103,46 +139,447 @@ fn pat(s : Scope, t, p, body) =
       (inner, label)
 
 fn apply(s : Scope, name : String, ts, xs) =
-  let tys = map(\(t) -> type_text(s.vs, t), ts)
+  let tys = map(\(t) -> type_text(s.vs, t, s.limited), ts)
   application(if ts == [] then name else "@{name}", append(tys, xs))
 
-fn term(s : Scope, e : Expr) : String ! {Refusal} =
-  let render = \(v) -> term(s, v)
-  match e of
-    Ref(k) => resolve(s, k)
-    UnitLit => "()"
-    Number(n) => "({n} : _root_.Int)"
-    Truth(b) =>
-      if b then
-        "true"
+-- A malformed sequence consumes its maximal valid prefix. Reprocess the
+-- first offending byte as a new lead, including after a restricted second
+-- byte. A truncated trailing prefix contributes one replacement character.
+fn decoder() =
+  str_join("\n", [
+      "private def «#decode» (bytes : ByteArray) : String :=",
+      "  let lead (out : List Char) (b : Nat) :=",
+      "    if b < 128 then (0, 0, 0, 0, Char.ofNat b :: out)",
+      "    else if b < 194 || b > 244 then (0, 0, 0, 0, '�' :: out)",
+      "    else if b < 224 then (1, b % 32, 128, 191, out)",
+      "    else if b < 240 then (2, b % 16, if b == 224 then 160 else 128, if b == 237 then 159 else 191, out)",
+      "    else (3, b % 8, if b == 240 then 144 else 128, if b == 244 then 143 else 191, out)",
+      "  let step (state : Nat × Nat × Nat × Nat × List Char) (byte : UInt8) :=",
+      "    let (need, acc, lo, hi, out) := state",
+      "    let b := byte.toNat",
+      "    if need == 0 then lead out b",
+      "    else if b < lo || b > hi then lead ('�' :: out) b",
+      "    else",
+      "      let cp := acc * 64 + b % 64",
+      "      if need == 1 then (0, 0, 0, 0, Char.ofNat cp :: out)",
+      "      else (need - 1, cp, 128, 191, out)",
+      "  let (need, _, _, _, out) := bytes.data.foldl step (0, 0, 0, 0, [])",
+      "  String.ofList (if need == 0 then out else '�' :: out).reverse",
+    ])
+
+-- Scale by exact powers of two until the significand fits in 53 bits.
+-- At the lowest normal exponent this also encodes subnormals directly.
+let radix = 2
+
+let fraction_width = 52
+
+let sign_index = 63
+
+let hidden_bit = radix ^ fraction_width
+
+let exponent_bias = 1023
+
+let special_exponent = radix * exponent_bias + 1
+
+fn magnitude(x : Float, exponent : Int) : Int =
+  if x >= 2.0 then
+    magnitude(x / 2.0, exponent + 1)
+  elif x < 1.0 && exponent > 1 then
+    magnitude(x * 2.0, exponent - 1)
+  else
+    (exponent - 1) * hidden_bit + truncate(x * to_float(hidden_bit))
+
+-- Core represents literals as ParseFloat of a constant string. Freeze
+-- Prism's rounded value, including the sign of an underflow to zero.
+fn float_literal(text : String) =
+  let x = parse_float(text)
+  if x /= x then
+    "_root_.Float.nan"
+  else
+    let neg = x < 0.0 || x == 0.0 && 1.0 / x < 0.0
+    let a =
+      if neg then
+        -x
       else
-        "false"
-    Pack(xs) => "({str_join(", ", map(render, xs))})"
-    Negative(x) => "(-{render(x)})"
-    Compare(c, a, b) => application(render(c), [render(a), render(b)])
-    Binary(op, a, b) => primitive(op, render(a), render(b))
-    Construct(owner, key, tag, ts, xs) =>
-      if variant(s, owner, key, length(xs)) /= tag then
-        reject("tag mismatch for {key}")
-      check_arity(
-          key,
-          length(ts),
-          length(layout(s.program.data, owner).variables),
+        x
+    let bits =
+      if a == 0.0 then
+        0
+      elif a == a / 2.0 then
+        special_exponent * hidden_bit
+      else
+        magnitude(a, exponent_bias)
+    let raw =
+      if neg then
+        bits + radix ^ sign_index
+      else
+        bits
+    "(_root_.Float.ofBits {raw})"
+
+-- fmod truncates the quotient. Divide exact magnitudes in units of
+-- 2^-1074 to avoid rounding the quotient or overflowing it to infinity.
+fn float_remainder() =
+  str_join("\n", [
+      "private def «#fmod» (x y : _root_.Float) : _root_.Float :=",
+      "  let hidden : Nat := {radix}^{fraction_width}",
+      "  let sign : Nat := {radix}^{sign_index}",
+      "  let inf := {special_exponent} * hidden",
+      "  let units (m : Nat) :=",
+      "    let e := m / hidden",
+      "    if e == 0 then m else (hidden + m % hidden) <<< (e - 1)",
+      "  let raw := x.toBits.toNat",
+      "  let a := raw % sign",
+      "  let b := y.toBits.toNat % sign",
+      "  if a >= inf || b > inf || b == 0 then _root_.Float.nan",
+      "  else if a < b then x",
+      "  else",
+      "    let r := units a % units b",
+      "    let shift := r.log2 - {fraction_width}",
+      "    _root_.Float.ofBits (UInt64.ofNat (raw - a + shift * hidden + (r >>> shift)))",
+    ])
+
+-- Match prism_ws and require a complete decimal. Round the exact
+-- significand once, then apply the sign so underflow preserves -0.
+fn float_parser() =
+  str_join("\n", [
+      "private def «#float» (s : String) : Float :=",
+      "  let ws (c : Char) := [9, 10, 12, 13, 32].contains c.toNat",
+      "  let sign (cs : List Char) := match cs with",
+      "    | '+' :: rest => (false, rest)",
+      "    | '-' :: rest => (true, rest)",
+      "    | _ => (false, cs)",
+      "  let digits (cs : List Char) := cs.foldl (fun n c => n * 10 + (c.toNat - 48)) 0",
+      "  let (neg, cs) := sign ((s.toList.dropWhile ws).reverse.dropWhile ws).reverse",
+      "  let signed (x : Float) := if neg then -x else x",
+      "  let special := (String.ofList cs).toLower",
+      "  if special == \"inf\" || special == \"infinity\" then signed Float.inf",
+      "  else if special == \"nan\" then Float.nan",
+      "  else",
+      "    let (whole, rest) := cs.span Char.isDigit",
+      "    let (frac, rest) := match rest with",
+      "      | '.' :: tail => tail.span Char.isDigit",
+      "      | _ => ([], rest)",
+      "    let exponent : Option Int := match rest with",
+      "      | [] => some 0",
+      "      | 'e' :: tail | 'E' :: tail =>",
+      "        let (negative, es) := sign tail",
+      "        if es.isEmpty || !es.all Char.isDigit then none",
+      "        else some (if negative then -Int.ofNat (digits es) else Int.ofNat (digits es))",
+      "      | _ => none",
+      "    match exponent with",
+      "    | none => 0",
+      "    | some e =>",
+      "      if whole.isEmpty && frac.isEmpty then 0",
+      "      else signed (Float.ofModel (Float.Model.ofScientific (digits (whole ++ frac)) (e - frac.length)))",
+    ])
+
+-- Try one to seventeen significant digits, rounding ties to even.
+-- The candidate's distance from m * scale / den must fit half an ulp.
+-- Immediately below a normal power of two the interval is half as wide,
+-- except at the subnormal boundary.
+fn float_formatter() =
+  str_join("\n", [
+      "private def «#digits» (m : Nat) (narrow : Bool) (scale den fuel : Nat) : Nat :=",
+      "    let num := m * scale",
+      "    let q := num / den",
+      "    let r := num % den",
+      "    let up := 2 * r > den || (2 * r == den && q % 2 == 1)",
+      "    let gap := if narrow && !up then 4 else 2",
+      "    let err := gap * (if up then den - r else r)",
+      "    let rounded := if up then q + 1 else q",
+      "    if err < scale || (err == scale && m % 2 == 0) then rounded",
+      "    else match fuel with",
+      "      | 0 => rounded",
+      "      | left + 1 => «#digits» m narrow (scale * 10) den left",
+      "",
+      "private def «#showFloat» (x : Float) : String :=",
+      "  let raw := x.toBits.toNat",
+      "  let sign := if raw >= {radix}^{sign_index} then \"-\" else \"\"",
+      "  let bits := raw % {radix}^{sign_index}",
+      "  let exp := bits >>> {fraction_width}",
+      "  let frac := bits % {radix}^{fraction_width}",
+      "  if exp == {special_exponent} then (if frac == 0 then sign ++ \"inf\" else \"nan\")",
+      "  else if bits == 0 then sign ++ \"0\"",
+      "  else",
+      "    let m := if exp == 0 then frac else frac + {radix}^{fraction_width}",
+      "    let e : Int := (max exp 1 : Nat) - ({exponent_bias + fraction_width} : Int)",
+      "    let scale := fun (k : Int) => (10 ^ (-k).toNat <<< e.toNat, 10 ^ k.toNat <<< (-e).toNat)",
+      "    -- Approximate log10(2), then correct the exponent by exact comparison.",
+      "    let est := (e + m.log2) * 30103 / 100000",
+      "    let (u, v) := scale est",
+      "    let k := if m * u < v then est - 1 else if m * u >= 10 * v then est + 1 else est",
+      "    let (a, b) := scale k",
+      "    let n := «#digits» m (exp > 1 && frac == 0) a b 16",
+      "    let ds := (toString n).toList",
+      "    -- A carry into the next decade already round-trips at one digit.",
+      "    let (ds, k) := if ds == ['1', '0'] then (['1'], k + 1) else (ds, k)",
+      "    let zeros := fun count => String.ofList (List.replicate count '0')",
+      "    let point := fun i => String.ofList (ds.take i) ++",
+      "      (if ds.length > i then \".\" ++ String.ofList (ds.drop i) else zeros (i - ds.length))",
+      "    sign ++ (if k < -4 || k >= 16 then",
+      "      point 1 ++ (if k < 0 then \"e-\" else \"e+\") ++ (if k.natAbs < 10 then \"0\" else \"\") ++ toString k.natAbs",
+      "    else if k < 0 then \"0.\" ++ zeros (k.natAbs - 1) ++ String.ofList ds",
+      "    else point (k.toNat + 1))",
+    ])
+
+fn decimal_parser() =
+  str_join("\n", [
+      "private def «#decimal» (s : String) : Option Int :=",
+      "  let ws (c : Char) := c.toNat == 32 || (9 <= c.toNat && c.toNat <= 13)",
+      "  let cs := ((s.toList.dropWhile ws).reverse.dropWhile ws).reverse",
+      "  let (neg, ds) := match cs with",
+      "    | '+' :: rest => (false, rest)",
+      "    | '-' :: rest => (true, rest)",
+      "    | _ => (false, cs)",
+      "  if ds.isEmpty || !ds.all Char.isDigit then none else",
+      "    let n := ds.foldl (fun n c => n * 10 + (c.toNat - 48)) 0",
+      "    some (if neg then -(Int.ofNat n) else Int.ofNat n)",
+    ])
+
+fn text_op(op : String, operands : List(String)) =
+  match operands of
+    [x] if op == "ShowFloat" => "(«#showFloat» {x})"
+    [x] if op == "ParseFloat" => "(«#float» {x})"
+    [x] if op == "ParseInt" => "(«#decimal» {x})"
+    [x] if op == "StringOfBuf" => "(«#decode» {x})"
+    [x] if op == "BufOfString" => "(String.toUTF8 {x})"
+    [x] if op == "BufUtf8Valid" => "(String.fromUTF8? {x}).isSome"
+    [x, y] if op == "BufEq" => "({x} == {y})"
+    [x, y] if op == "BufCmp" =>
+      "(if ByteArray.toList {x} < ByteArray.toList {y} then (-1 : Int) else if {x} == {y} then 0 else 1)"
+    [x, lo, hi] if op == "StrSlice" =>
+      "(«#decode» (ByteArray.extract (String.toUTF8 {x}) (Int.toNat {lo}) (Int.toNat {hi})))"
+    [x, i, n] if op == "Substring" =>
+      "(String.ofList (_root_.List.take (Int.toNat {n}) (_root_.List.drop (Int.toNat {i}) (String.toList {x}))))"
+    [x, i] if op == "CharAt" =>
+      "(if {i} < 0 then (-1 : Int) else (((String.toList {x})[Int.toNat {i}]?).map (fun c => Int.ofNat c.toNat)).getD (-1))"
+    [x] if op == "ShowChar" =>
+      "(if {x} < 0 || {x} > 1114111 || ({x} >= 55296 && {x} <= 57343) then \"\" else String.singleton (Char.ofNat (Int.toNat {x})))"
+    _ => word_op(op, operands)
+
+-- The checked opcode chooses signedness. Both views share the same bits.
+fn word_op(op : String, operands : List(String)) =
+  match operands of
+    [x] if op == "ToI64" || op == "ToU64" => "(BitVec.ofInt 64 {x})"
+    [x] if op == "IntOfI64" => "(BitVec.toInt {x})"
+    [x] if op == "IntOfU64" => "(Int.ofNat (BitVec.toNat {x}))"
+    [x] if op == "ShowI64" => "(toString (BitVec.toInt {x}))"
+    [x] if op == "ShowU64" => "(toString (BitVec.toNat {x}))"
+    [a, b] if op == "I64Cmp" || op == "U64Cmp" =>
+      let lt =
+        if op == "I64Cmp" then
+          "slt"
+        else
+          "ult"
+      "(if BitVec.{lt} {a} {b} then (-1 : Int) else if {a} == {b} then 0 else 1)"
+    [a, b] if op == "I64Shl" || op == "U64Shl" || op == "I64Shr" || op == "U64Shr" =>
+      let shift =
+        if op == "I64Shr" then
+          "sshiftRight"
+        elif op == "U64Shr" then
+          "ushiftRight"
+        else
+          "shiftLeft"
+      "(BitVec.{shift} {a} (BitVec.toNat {b} % 64))"
+    [a, b] =>
+      let infix_ops = [
+          ("Add", "+"),
+          ("Sub", "-"),
+          ("Mul", "*"),
+          ("And", "&&&"),
+          ("Or", "|||"),
+          ("Xor", "^^^"),
+        ]
+      let div_ops = [
+          ("I64Div", "sdiv"),
+          ("I64Rem", "srem"),
+          ("U64Div", "udiv"),
+          ("U64Rem", "umod"),
+        ]
+      match assoc_get(div_ops, op) of
+        Some(name) => "(BitVec.{name} {a} {b})"
+        None =>
+          let Some(pair) =
+            find(\(p) -> op == "I64{fst(p)}" || op == "U64{fst(p)}", infix_ops)
+          else
+            reject("unsupported builtin {op}")
+          "({a} {snd(pair)} {b})"
+    _ => reject("unsupported builtin {op}")
+
+-- The runtime hashes strings and raw buffers with the same unkeyed
+-- BLAKE3 digest. Combine complete subtrees before folding the final chunk.
+fn digest_support() =
+  str_join("\n", [
+      "namespace «#B3»",
+      "private def iv : Array UInt32 :=",
+      "  #[0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]",
+      "",
+      "private def rotate (x n : UInt32) := (x >>> n) ||| (x <<< (32 - n))",
+      "",
+      "private def mix (v : Array UInt32) (a b c d : Nat) (x y : UInt32) : Array UInt32 :=",
+      "  let u := v[a]! + v[b]! + x",
+      "  let z := rotate (v[d]! ^^^ u) 16",
+      "  let w := v[c]! + z",
+      "  let t := rotate (v[b]! ^^^ w) 12",
+      "  let u := u + t + y",
+      "  let z := rotate (z ^^^ u) 8",
+      "  let w := w + z",
+      "  let t := rotate (t ^^^ w) 7",
+      "  (((v.set! a u).set! b t).set! c w).set! d z",
+      "",
+      "private def compress (cv block : Array UInt32) (counter len flags : Nat) : Array UInt32 := Id.run do",
+      "  let mut v := cv ++ iv.extract 0 4 ++ #[counter.toUInt32, (counter >>> 32).toUInt32, len.toUInt32, flags.toUInt32]",
+      "  let mut m := block",
+      "  for _ in [:7] do",
+      "    for i in [:4] do",
+      "      v := mix v i (4+i) (8+i) (12+i) m[2*i]! m[2*i+1]!",
+      "    for i in [:4] do",
+      "      v := mix v i (4+(i+1)%4) (8+(i+2)%4) (12+(i+3)%4) m[8+2*i]! m[9+2*i]!",
+      "    m := #[2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8].map fun (i : Nat) => m[i]!",
+      "  return (Array.range 8).map fun i => v[i]! ^^^ v[i+8]!",
+      "",
+      "private def chunk (bs : Array UInt8) (index root : Nat) : Array UInt32 := Id.run do",
+      "  let mut cv := iv",
+      "  let len := min 1024 (bs.size - index * 1024)",
+      "  let count := max 1 ((len + 63) / 64)",
+      "  for i in [:count] do",
+      "    let pos := index * 1024 + 64 * i",
+      "    let block := (Array.range 16).map fun j =>",
+      "      (Array.range 4).foldl (fun x k =>",
+      "        let byte := (bs[pos + 4*j + k]?.getD 0).toUInt32",
+      "        x ||| (byte <<< (8*k).toUInt32)) (0 : UInt32)",
+      "    let flags := (if i == 0 then 1 else 0) + (if i+1 == count then 2 + root else 0)",
+      "    cv := compress cv block index (min 64 (len - 64*i)) flags",
+      "  return cv",
+      "",
+      "private def parent (left right : Array UInt32) (root : Nat) :=",
+      "  compress iv (left ++ right) 0 64 (4 + root)",
+      "",
+      "def digest (b : ByteArray) : String := Id.run do",
+      "  let count := max 1 ((b.size + 1023) / 1024)",
+      "  let mut stack : List (Array UInt32) := []",
+      "  for i in [:count-1] do",
+      "    let mut cv := chunk b.data i 0",
+      "    let mut n := i+1",
+      "    for _ in [:stack.length] do",
+      "      if n % 2 != 0 then break",
+      "      cv := parent stack.head! cv 0",
+      "      stack := stack.tail!",
+      "      n := n / 2",
+      "    stack := cv :: stack",
+      "  let mut cv := chunk b.data (count-1) (if count == 1 then 8 else 0)",
+      "  for left in stack, i in [:stack.length] do",
+      "    cv := parent left cv (if i+1 == stack.length then 8 else 0)",
+      "  let hex := \"0123456789abcdef\".toList.toArray",
+      "  let mut out := \"\"",
+      "  for word in cv do",
+      "    for j in [:4] do",
+      "      let x := (word >>> (8*j).toUInt32).toNat",
+      "      out := (out.push hex[x/16%16]!).push hex[x%16]!",
+      "  return out",
+      "end «#B3»",
+    ])
+
+fn builtin_text(op : String, inputs_list : List(String)) =
+  match inputs_list of
+    [a, b] if op == "Fmod" => "(«#fmod» {a} {b})"
+    [x] if op == "BufHash" => "(«#B3».digest {x})"
+    [x] if op == "Blake3" => "(«#B3».digest (String.toUTF8 {x}))"
+    [x] if op == "StringOfArray" => "(String.join (Array.toList {x}))"
+    [x, i, n] if op == "BufSlice" =>
+      "(ByteArray.extract {x} (Int.toNat {i}) (Int.toNat {i} + Int.toNat {n}))"
+    [x, y] if op == "BufCat" => "(ByteArray.append {x} {y})"
+    [] if op == "BufEmpty" => "ByteArray.empty"
+    [x] if op == "BufLen" => "(Int.ofNat (ByteArray.size {x}))"
+    [x, y] if op == "BufPush" =>
+      "(ByteArray.push {x} (UInt8.ofNat (Int.toNat ({y} % 256))))"
+    [x, y] if op == "BufAppendStr" =>
+      "(ByteArray.append {x} (String.toUTF8 {y}))"
+    [x, y] if op == "ByteAt" =>
+      "(if {y} < 0 then (-1 : Int) else (((String.toUTF8 {x}).data[Int.toNat {y}]?).map (fun b => Int.ofNat b.toNat)).getD (-1))"
+    [x, y] if op == "StrCmp" =>
+      "(if {x} < {y} then (-1 : Int) else if {x} == {y} then 0 else 1)"
+    [x, y] if op == "StrEq" => "({x} == {y})"
+    [x, y] if op == "Concat" => "({x} ++ {y})"
+    [x] if op == "ShowInt" => "(toString {x})"
+    [x] if op == "ByteLen" => "(Int.ofNat (String.utf8ByteSize {x}))"
+    [x] if op == "StrLen" => "(Int.ofNat (String.length {x}))"
+    [x] if op == "ArrayLen" || op == "TbufLen" || op == "IbufLen" =>
+      "(Int.ofNat (Array.size {x}))"
+    [x, y] if op == "ArrayPush" => "(Array.push {x} {y})"
+    _ => text_op(op, inputs_list)
+
+fn closure_text(
+  outer : Scope,
+  keys : List(String),
+  xs : List(Local),
+  body : Expr
+) : String ! {Refusal} =
+  let s = { outer | vs = append(outer.vs, keys) }
+  let params_ty = binders(outer.vs, keys, map(\(x) -> x.ty, xs), false)
+  -- Parameter names are fresh even under nested closures.
+  let labels = map(
+      \(p) -> if uses(body, snd(p).key) == 0 then "_" else "c{length(s.locals) + fst(p)}",
+      zip(indices(xs), xs),
+    )
+  let bindings = map(
+      \(p) -> "({snd(p)} : {type_text(s.vs, fst(p).ty, s.limited)})",
+      zip(xs, labels),
+    )
+  let params =
+    if xs == [] then
+      "(_ : Unit)"
+    else
+      str_join(" ", bindings)
+  let inner = nested(
+      { s | locals = append(zip(map(\(x) -> x.key, xs), labels), s.locals) },
+    )
+  let prefix =
+    if params_ty == "" then
+      ""
+    else
+      "{params_ty} "
+  "(fun {prefix}{params} =>\n{inner.indent}{compute(inner, body)})"
+
+fn constructor(
+  s : Scope,
+  identity : (String, String, Int),
+  ts : List(Ty),
+  xs : List(Expr)
+) : String ! {Refusal} =
+  let (owner, key, tag) = identity
+  let render = \(x) -> term(s, x)
+  if variant(s, owner, key, length(xs)) /= tag then
+    reject("tag mismatch for {key}")
+  check_arity(key, length(ts), length(layout(s.program.data, owner).variables))
+  match xs of
+    [h, t] if owner == "List" => "({render(h)} :: {render(t)})"
+    _ =>
+      let name = ctor_name(owner, key)
+      let params = append(
+          callback_params(s.limited, owner),
+          map(\(t) -> type_text(s.vs, t, s.limited), ts),
         )
-      match xs of
-        [h, t] if owner == "List" => "({render(h)} :: {render(t)})"
-        _ => apply(s, ctor_name(owner, key), ts, map(render, xs))
-    Invoke(key, ts, xs) =>
-      let Some(f) = find(\(d) -> d.name == key, s.program.functions)
-      else
-        reject("unknown callee {key}")
-      check_arity(key, length(ts), length(f.variables))
-      check_arity(key, length(xs), length(f.params))
-      apply(s, "PrismExtract.{qualified(key)}", ts, map(render, xs))
-    Bind(x, Ref(k), body) => term(extend(s, x.key, resolve(s, k)), body)
-    Bind(x, rhs, body) if uses(body, x.key) == 1 && simple(rhs) =>
-      term(extend(s, x.key, render(rhs)), body)
-    Bind(x, rhs, body) =>
+      application(
+          if params == [] then name else "@{name}",
+          append(params, map(render, xs)),
+        )
+
+fn binding(s : Scope, x : Local, rhs : Expr, body : Expr) : String ! {Refusal} =
+  match rhs of
+    Ref(_) | Number(_) => compute(extend(s, x.key, term(s, rhs)), body)
+    _ if s.limited /= Total =>
+      let key =
+        if uses(body, x.key) == 0 then
+          "_v{length(s.locals)}"
+        else
+          "v{length(s.locals)}"
+      let a = compute(nested(s), rhs)
+      let b = compute(extend(nested(s), x.key, key), body)
+      "({carrier(s)}.bind (\n{s.indent}  {a}) (fun ({key} : {type_text(s.vs, x.ty, s.limited)}) =>\n{s.indent}  {b}))"
+    _ if uses(body, x.key) == 1 && simple(rhs) =>
+      term(extend(s, x.key, term(s, rhs)), body)
+    _ =>
       let prefix =
         if uses(body, x.key) == 0 then
           "_v"
@@ -151,51 +588,306 @@ fn term(s : Scope, e : Expr) : String ! {Refusal} =
       let key = "{prefix}{length(s.locals)}"
       let a = term(nested(s), rhs)
       let b = term(extend(s, x.key, key), body)
-      "let {key} :=\n{s.indent}  {a}\n{s.indent}{b}"
+      "let {key} : {type_text(s.vs, x.ty, Total)} :=\n{s.indent}  {a}\n{s.indent}{b}"
+
+fn recover_text(
+  s : Scope,
+  body : Expr,
+  x : Local,
+  success : Expr,
+  fallback : Expr
+) : String ! {Refusal} =
+  let inner = nested(s)
+  let label =
+    if uses(success, x.key) == 0 then
+      "_result"
+    else
+      "result{length(s.locals)}"
+  let ok = compute(extend(inner, x.key, label), success)
+  let failed = compute(inner, fallback)
+  let ty = result_text(type_text(s.vs, x.ty, s.limited), s.limited)
+  if s.program.requests /= [] then
+    "(«#Run».fold ({compute(inner, body)} : {ty}) (fun {label} =>\n{inner.indent}{ok}) \{ stop := fun err => match err with | .failed => {failed} | other => «#Run».error other \})"
+  else
+    "(match ({compute(inner, body)} : {ty}) with\n{s.indent}| .ok {label} =>\n{inner.indent}{ok}\n{s.indent}| .error .failed =>\n{inner.indent}{failed}\n{s.indent}| .error stop => {carrier(s)}.error stop)"
+
+fn arm_field(s : Scope, pair : (Operation, Expr)) : String ! {Refusal} =
+  let (op, f) = pair
+  if op.reply /= None then
+    let Closure(_, xs, body) = f else reject("invalid operation clause")
+    let Some(k) = last(xs) else reject("missing continuation")
+    if resume_uses(body, k.key) > 1 then
+      reject("multishot resumption")
+  "{request_name(s, op)} := {term(s, f)}"
+
+fn term(s : Scope, e : Expr) : String ! {Refusal} =
+  let render = \(v) -> term(s, v)
+  match e of
+    Ref(k) => resolve(s, k)
+    UnitLit => "()"
+    Number(n) => "({n} : _root_.Int)"
+    WordLiteral(n) => "(BitVec.ofInt 64 ({n} : Int))"
+    Truth(b) =>
+      if b then
+        "true"
+      else
+        "false"
+    Pack(xs) => "({str_join(", ", map(render, xs))})"
+    Negative(x) => "(-{render(x)})"
+    Literal(text) => show(text)
+    FloatLiteral(text) => float_literal(text)
+    Builtin(op, [t], []) if op == "ArrayEmpty" =>
+      "(#[] : Array {type_text(s.vs, t, s.limited)})"
+    Builtin(op, _, xs) => builtin_text(op, map(render, xs))
+    ApplyPure(c, xs) =>
+      application(render(c), if xs == [] then ["()"] else map(render, xs))
+    Specialize(x, ts) =>
+      application(render(x), map(\(t) -> type_text(s.vs, t, s.limited), ts))
+    Closure(keys, xs, body) => closure_text(s, keys, xs, body)
+    Binary(op, a, b) => primitive(op, render(a), render(b))
+    Construct(owner, key, tag, ts, xs) =>
+      constructor(s, (owner, key, tag), ts, xs)
+    Invoke(key, ts, xs) =>
+      let Some(f) = find(\(d) -> d.name == key, s.program.functions)
+      else
+        reject("unknown callee {key}")
+      check_arity(key, length(ts), length(f.variables))
+      check_arity(key, length(xs), length(f.params))
+      apply(
+          s,
+          if ts == [] && extra(s.program, f) /= [] then "@PrismExtract.{qualified(key)}" else "PrismExtract.{qualified(key)}",
+          ts,
+          if s.limited /= Total then append(map(\(_) -> "_", extra(s.program, f)), "_remaining" :: map(render, xs)) else map(render, xs),
+        )
+    Perform(op, xs) =>
+      let resume =
+        if op.reply == None then
+          []
+        else
+          ["«#Run».ok"]
+      let params =
+        match (op.inputs, xs) of
+          ([Arrow([], _)], [th]) => ["(fun u => «#delay» ({render(th)} u))"]
+          _ => map(render, xs)
+      application("«#Run».{request_name(s, op)}", append(params, resume))
+    Interpret(body, ret, arms) =>
+      let fields = map(\(pair) -> arm_field(s, pair), arms)
+      "(«#Run».fold ({compute(nested(s), body)}) {render(ret)} \{\n{s.indent}  {str_join(",\n{s.indent}  ", fields)} \})"
+    Failure => "({carrier(s)}.error .failed)"
+    Recover(body, x, success, fallback) =>
+      recover_text(s, body, x, success, fallback)
+    Bind(x, rhs, body) => binding(s, x, rhs, body)
     Choose(test, a, b) =>
       let inner = nested(s)
-      "if {render(test)} then\n{inner.indent}{term(inner, a)}\n{s.indent}else\n{inner.indent}{term(inner, b)}"
+      "if {render(test)} then\n{inner.indent}{compute(inner, a)}\n{s.indent}else\n{inner.indent}{compute(inner, b)}"
     Inspect(t, x, arms) =>
       if length(arms) == 0 then
         reject("empty case")
       let cases = map(\(arm) -> branch(s, t, arm), arms)
       "match {render(x)} with\n{str_join("\n", cases)}"
 
+-- Core separates values from computations. Only computations may stop.
+fn compute(s : Scope, e : Expr) : String ! {Refusal} =
+  if s.limited == Total then
+    term(s, e)
+  else
+    match e of
+      Bind(_, _, _) | Choose(_, _, _) | Inspect(_, _, _) => term(s, e)
+      Invoke(_, _, _) | ApplyPure(_, _) => term(s, e)
+      Perform(_, _) | Interpret(_, _, _) => term(s, e)
+      Failure | Recover(_, _, _, _) => term(s, e)
+      Builtin(op, _, [size, init]) if op == "ArrayNew" || op == "TbufNew" || op == "IbufNew" =>
+        let n = term(s, size)
+        "(if {n} < 0 then {carrier(s)}.error .bounds else {carrier(s)}.ok (Array.replicate (Int.toNat {n}) {term(s, init)}))"
+      Builtin(op, _, [arr, idx, item]) if op == "ArraySet" || op == "TbufSet" || op == "IbufSet" =>
+        let a = term(s, arr)
+        let i = term(s, idx)
+        -- Reject negative indices before conversion, which saturates at zero.
+        "(if {i} < 0 then {carrier(s)}.error .bounds else if h : Int.toNat {i} < Array.size {a} then {carrier(s)}.ok (Array.set {a} (Int.toNat {i}) {term(s, item)} h) else {carrier(s)}.error .bounds)"
+      Builtin(op, _, [arr]) if op == "ArrayPop" =>
+        let a = term(s, arr)
+        "(if Array.isEmpty {a} then {carrier(s)}.error .bounds else {carrier(s)}.ok (Array.pop {a}))"
+      Builtin(op, _, [arr, idx]) if op == "ArrayGet" || op == "BufGet" || op == "TbufGet" || op == "IbufGet" =>
+        let a = term(s, arr)
+        let i = term(s, idx)
+        let data =
+          if op /= "BufGet" then
+            a
+          else
+            "(ByteArray.data {a})"
+        let value =
+          if op /= "BufGet" then
+            "item"
+          else
+            "(Int.ofNat item.toNat)"
+        "(if {i} < 0 then {carrier(s)}.error .bounds else (match {data}[Int.toNat {i}]? with | none => {carrier(s)}.error .bounds | some item => {carrier(s)}.ok {value}))"
+      _ =>
+        match divisor(e) of
+          Some(b) if s.checked =>
+            "(if {term(s, b)} == 0 then {carrier(s)}.error .divisionByZero else {carrier(s)}.ok {term(s, e)})"
+          _ => "({carrier(s)}.ok {term(s, e)})"
+
 fn branch(s : Scope, t : Ty, arm : (Pattern, Expr)) : String ! {Refusal} =
   let (inner, label) = pat(nested(s), t, fst(arm), snd(arm))
-  "{s.indent}| {label} =>\n{inner.indent}{term(inner, snd(arm))}"
+  "{s.indent}| {label} =>\n{inner.indent}{compute(inner, snd(arm))}"
 
-fn definition(program : Plan, f : Definition) =
+-- Unrelated helpers stay polymorphic in the surrounding request family.
+-- The signature of each handler fixes its own payload in the Core scope.
+fn extra(program : Plan, f : Definition) =
+  filter(
+      \(p) -> assoc_get(f.families, snd(p)) == None,
+      zip(indices(program.families), program.families),
+    )
+
+fn payload_name(f : Definition, pair : (Int, String)) =
+  match assoc_get(f.families, snd(pair)) of
+    Some(t) => type_text(f.variables, t, Total)
+    None => "r{fst(pair)}"
+
+fn signature_mode(program : Plan, f : Definition, mode : Mode) =
+  if program.requests == [] || program.families == [] then
+    (mode, "")
+  else
+    let args_text = map(
+        \(p) -> payload_name(f, p),
+        zip(indices(program.families), program.families),
+      )
+    let free = map(\(p) -> " \{r{fst(p)} : Type\}", extra(program, f))
+    (Requests(args_text, program.callbacks), str_join("", free))
+
+fn definition(program : Plan, f : Definition, mode, checked) =
+  let (limited, implicit) = signature_mode(program, f, mode)
   let vs = f.variables
   let params =
     if vs == [] then
       ""
     else
-      " \{{variables(vs)} : Type\}"
+      " {binders([], vs, f.result :: map(\(x) -> x.ty, f.params), true)}"
   let labels = map(
       \(p) -> if uses(f.body, snd(p).key) == 0 then "_x{fst(p)}" else "x{fst(p)}",
       zip(indices(f.params), f.params),
     )
   let locals = zip(map(\(x) -> x.key, f.params), labels)
   let bindings = map(
-      \(p) -> " ({fst(p)} : {type_text(vs, snd(p).ty)})",
+      \(p) -> " ({fst(p)} : {type_text(vs, snd(p).ty, limited)})",
       zip(labels, f.params),
     )
-  let s = Scope { program = program, vs = vs, locals = locals, indent = "  " }
-  let suffix =
-    match structural(f) of
-      None => ""
-      Some(i) => "\ntermination_by structural x{i}"
-  let header = "def {qualified(f.name)}{params}{str_join("", bindings)} : {type_text(vs, f.result)} :="
-  "{header}\n  {term(s, f.body)}{suffix}"
+  let s =
+    Scope {
+      program = program,
+      limited = limited,
+      checked = checked,
+      vs = vs,
+      locals = locals,
+      indent = if limited /= Total then "    " else "  "
+    }
+  let fuel =
+    if limited /= Total then
+      " (fuel : Nat)"
+    else
+      ""
+  let output = result_text(type_text(vs, f.result, limited), limited)
+  let header = "def {qualified(f.name)}{params}{implicit}{fuel}{str_join("", bindings)} : {output} :="
+  if limited /= Total then
+    "{header}\n  match fuel with\n  | 0 => {carrier(s)}.error .exhausted\n  | _remaining + 1 =>\n    {compute(s, f.body)}"
+  else
+    let suffix =
+      match structural(f) of
+        None => ""
+        Some(i) => "\ntermination_by structural x{i}"
+    "{header}\n  {compute(s, f.body)}{suffix}"
+
+-- Quantify over every depth. Choosing zero fuel cannot discharge the goal.
+fn obligation(program : Plan, f : Definition, mode) =
+  let (limited, implicit) = signature_mode(program, f, mode)
+  let vs = f.variables
+  let params = binders([], vs, f.result :: map(\(x) -> x.ty, f.params), true)
+  let labels = map(\(i) -> "x{i}", indices(f.params))
+  let bindings = map(
+      \(p) -> " ({fst(p)} : {type_text(vs, snd(p).ty, limited)})",
+      zip(labels, f.params),
+    )
+  let inputs = append(
+      map(\(i) -> "a{i}", indices(vs)),
+      append(map(\(p) -> "r{fst(p)}", extra(program, f)), "fuel" :: labels),
+    )
+  let name = qualified(f.name)
+  "def {name}.«#nonzero» {params}{implicit}{str_join("", bindings)} : Prop :=\n  ∀ (fuel : Nat), @PrismExtract.{name} {str_join(" ", inputs)} ≠ .error .divisionByZero"
+
+fn block(parts : List(String)) =
+  match parts of
+    [] => []
+    [single] => [single]
+    _ => ["mutual\n{str_join("\n\n", parts)}\nend"]
 
 -- | Emit one dependency-ordered module without private Core slot numbers.
 pub fn module_text(program : Plan) : String ! {Refusal} =
-  let declarations =
-    concat_map(\(d) -> within(d.name, \() -> inductive_text(d)), program.data)
-  let defs = map(
-      \(f) -> within(f.name, \() -> definition(program, f)),
-      program.functions,
+  let limited =
+    if program.requests /= [] then
+      Requests(
+          map(\(i) -> "r{i}", indices(program.families)),
+          program.callbacks,
+        )
+    elif bounded(program) then
+      Guarded
+    else
+      Total
+  let checked = checks_division(program)
+  -- Lean cannot synthesize sizeOf equations for some nested callback
+  -- fields. The bounded definitions recurse only on fuel.
+  let options =
+    if limited /= Total then
+      "set_option genSizeOfSpec false in\n"
+    else
+      ""
+  let data = \(d : Layout) -> within(d.name, \() -> inductive_text(d, limited))
+  let payload =
+    \(group) -> any(\(d : Layout) -> elem(d.name, program.payloads), group)
+  let declarations = \(groups) -> concat_map(\(group) -> map(\(code) -> "{options}{code}", block(concat_map(data, group))), groups)
+  let early = declarations(filter(payload, program.type_groups))
+  let late = declarations(filter(\(g) -> not(payload(g)), program.type_groups))
+  let render_def = \(f : Definition) -> within(f.name, \() -> definition(program, f, limited, checked))
+  let defs =
+    concat_map(\(group) -> block(map(render_def, group)), program.call_groups)
+  let goals =
+    if checked then
+      map(\(f) -> obligation(program, f, limited), program.functions)
+    else
+      []
+  let support =
+    if limited /= Total then
+      let div =
+        if checked then
+          " | divisionByZero"
+        else
+          ""
+      let fail_case =
+        if any(\(f) -> f.fallible, program.functions) then
+          " | failed"
+        else
+          ""
+      let stops =
+        "inductive ExtractionStop where | exhausted | bounds{div}{fail_case}"
+      if program.requests /= [] then
+        stops :: append(early, [request_support(program.families, program.requests)])
+      else
+        [stops]
+    else
+      []
+  let generators = [
+      (["BufHash", "Blake3"], digest_support),
+      (["ShowFloat"], float_formatter),
+      (["ParseFloat"], float_parser),
+      (["ParseInt"], decimal_parser),
+      (["Fmod"], float_remainder),
+      (["StrSlice", "StringOfBuf"], decoder),
+    ]
+  let helpers = concat_map(
+      \(entry) -> if uses_builtin(program, fst(entry)) then [snd(entry)()] else [],
+      generators,
     )
-  let body = str_join("\n\n", append(declarations, defs))
+  let body = str_join(
+      "\n\n",
+      append(helpers, append(support, append(late, append(defs, goals)))),
+    )
   "set_option autoImplicit false\n\nnamespace PrismExtract\n\n{body}\n\nend PrismExtract"

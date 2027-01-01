@@ -49,7 +49,10 @@ type Generalized = Generalized { types: List(Int), rows: List(Int) }
 fn collect_pair(s : Subst, p : (VTy, VTy), ids : Generalized) : Subst =
   match p of
     (VVar(v), actual) if elem(name_id(v), ids.types) => subst_ty(s, v, actual)
-    (VCon(_, xs), VCon(_, ys)) | (VTuple(xs), VTuple(ys)) =>
+    (
+      VCon(_, xs),
+      VCon(_, ys)
+    ) | (VUnboxed(_, xs), VUnboxed(_, ys)) | (VTuple(xs), VTuple(ys)) =>
       foldl(\(acc, q) -> collect_pair(acc, q, ids), s, zip(xs, ys))
     (VThunk(a), VThunk(b)) => collect_comp(s, (a, b), ids)
     (VRow(declared), VRow(used)) => collect_tail(s, declared, used, ids)
@@ -171,6 +174,7 @@ pub fn core_type(t : VTy) : CoreType ! {Refusal} =
     VInt => TInt
     VFloat => TFloat
     VString => TString
+    VUnboxed(layout, xs) => TUnboxed(layout, map(core_type, xs))
     VTuple(xs) => TTuple(map(core_type, xs))
     VUnit => TUnit
     VBool => TBool
@@ -241,7 +245,8 @@ fn bindings_of(pair : (CoreType, CoreType)) : List((Int, CoreType)) =
   match pair of
     (TParam(id), actual) => [(id, actual)]
     (TData(_, xs), TData(_, ys)) => concat_map(bindings_of, zip(xs, ys))
-    (TTuple(xs), TTuple(ys)) => concat_map(bindings_of, zip(xs, ys))
+    (TUnboxed(_, xs), TUnboxed(_, ys)) | (TTuple(xs), TTuple(ys)) =>
+      concat_map(bindings_of, zip(xs, ys))
     (TThunk(x), TThunk(y)) => bindings_of((x, y))
     (TFunction(_, xs, a, left), TFunction(_, ys, b, right)) =>
       let values = concat_map(bindings_of, zip(Cons(a, xs), Cons(b, ys)))
@@ -296,7 +301,10 @@ pub fn recovered(
 -- repeated uses of the same row cannot acquire different instantiations.
 fn row_bindings(pair : (CoreType, CoreType)) : List((Int, List(CoreEffect))) =
   match pair of
-    (TData(_, xs), TData(_, ys)) | (TTuple(xs), TTuple(ys)) =>
+    (
+      TData(_, xs),
+      TData(_, ys)
+    ) | (TUnboxed(_, xs), TUnboxed(_, ys)) | (TTuple(xs), TTuple(ys)) =>
       concat_map(row_bindings, zip(xs, ys))
     (TThunk(x), TThunk(y)) => row_bindings((x, y))
     (TFunction(_, xs, x, left), TFunction(_, ys, y, right)) =>

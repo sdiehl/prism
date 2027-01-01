@@ -217,6 +217,28 @@ pub fn simplify(f : Function) =
   let blocks = map(\(pair) -> clean(removed, fst(pair)), pairs)
   ({ f | blocks = blocks }, counts)
 
+fn rounding_call(i : Inst) =
+  match i of
+    Unary(d, op, a) =>
+      let name =
+        match op of
+          FloatFloor => Some("floor")
+          FloatCeil => Some("ceil")
+          FloatRound => Some("round")
+          FloatTrunc => Some("trunc")
+          _ => None
+      match name of
+        Some(n) => Call(Some(d), External(n), [(Double, a)], Double)
+        None => i
+    _ => i
+
+-- | SSE2 and RV64GC lack scalar rounding. Make these calls visible to both
+-- the interval walk and the leaf-frame decision.
+pub fn rounding_calls(f : Function) : Function =
+  { f
+  | blocks = map(\(b) -> { b | body = map(rounding_call, b.body) }, f.blocks)
+  }
+
 -- | Larger switches use a table or a balanced search.
 pub let linear_cases = 4
 

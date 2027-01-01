@@ -1,0 +1,53 @@
+-- | Compose a user-defined sum with record, tuple and closure patterns.
+-- Each step has type Int -> Int and can be deleted independently.
+import Quickcheck (gen_at, gen_bool, gen_one_of, gen_triple)
+import Data.List (range)
+
+-- | A generated transformation of the current integer.
+pub type Structure
+  = Fields(Bool, Int, Int)
+  | Ordered(Bool, Int, Int)
+  | Escaping(Bool, Int, Int)
+  deriving (Eq, Show)
+
+let family_count = 3
+
+-- | Emit once per batch containing structure cases.
+pub let declarations =
+  "type Packet = Pairing \{ first: Int, second: Int \} | Single(Int)\n\n"
+
+-- | Use a separate draw so extending the campaign keeps existing cases stable.
+pub fn structure_at(seed, bound, depth) =
+  let small = gen_one_of(0, range(-bound, bound + 1))
+  let (flag, a, b) =
+    gen_at(gen_triple(gen_bool, small, small), to_u64(seed), depth)
+  match seed % family_count of
+    0 => Fields(flag, a, b)
+    1 => Ordered(flag, a, b)
+    _ => Escaping(flag, a, b)
+
+-- | Reverse field order at construction and shadow the argument only inside
+-- the matching arm. A failed guard must restore the outer binding.
+pub fn render_structure(step) =
+  match step of
+    Fields(pair, a, b) =>
+      let value =
+        if pair then
+          "Pairing \{ second = {a}, first = x \}"
+        else
+          "Single({b})"
+      "match {value} of \{ Pairing \{ second = x, first = y \} if x < y => x - y, Pairing \{ first = y, .. \} => x + y, Single(z) => z - x \}"
+    Ordered(left, a, b) =>
+      let pair =
+        if left then
+          "(Single(x), Single({a}))"
+        else
+          "(Single({b}), Single(x))"
+      "match {pair} of \{ (Single(x), Single(y)) if x < y => y - x, (Single(y), Single(x)) if x < y => x - y, _ => x \}"
+    Escaping(first, a, b) =>
+      let selector =
+        if first then
+          "true"
+        else
+          "false"
+      "let make = \\(y) -> \\(z) -> x + y - z in let f = if {selector} then make({a}) else make({b}) in let x = {b} in f(x)"

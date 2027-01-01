@@ -10,9 +10,12 @@ import Machine.Print (show_module)
 import Machine.Verify (verify)
 import Machine.Arm64.Select (select_functions)
 import Machine.X86.Select as X86
+import Machine.RiscV.Select as RiscV
 import Machine.Object (assemble)
 import Machine.Debug (debug, locations)
+import Backend.Link (ForeignLink, host_inputs)
 import Backend.Capture (unpack_report)
+import Backend.Cross (Cross, cross_linker, riscv_linux)
 import Machine.MachO as MachO
 import Machine.ELF as ELF
 import Machine.Wasm.Select (module_bytes)
@@ -27,7 +30,12 @@ import Data.String (str_join, trim)
 
 let ownership = "reuse"
 
-type Format = Apple | LinuxArm | LinuxX86 deriving (Show)
+type Format
+  = Apple
+  | LinuxArm
+  | LinuxX86
+  | LinuxRiscV
+  deriving (Show)
 
 -- | Check ownership exactly as the LLVM route does, then lower and verify.
 pub fn machine_module(document : String) : Result(Module, String) =
@@ -45,6 +53,12 @@ pub fn machine_text(document : String) : Result(String, String) =
   let m = machine_module(document)?
   Ok(show_module(m))
 
+fn select_for(format : Format, scan : Bool, fs) =
+  match format of
+    LinuxX86 => X86.select_functions(fs, scan)
+    LinuxRiscV => RiscV.select_functions(fs, scan)
+    Apple | LinuxArm => select_functions(fs, scan)
+
 -- | Selection and assembly see exactly the functions of this object.
 fn object_bytes(
   format : Format,
@@ -52,11 +66,7 @@ fn object_bytes(
   sources,
   m : Module
 ) : Result(Buf, String) =
-  let selection =
-    match format of
-      LinuxX86 => attempt(\() -> X86.select_functions(m.functions, scan))
-      _ => attempt(\() -> select_functions(m.functions, scan))
-  let selected = selection?
+  let selected = attempt(\() -> select_for(format, scan, m.functions))?
   let o = attempt(\() -> assemble(selected, m.constants))?
   pack_object(format, sources, o)
 
@@ -70,6 +80,7 @@ fn pack_object(format, sources, o) =
       Apple => MachO.with_debug(o, info)
       LinuxArm => ELF.with_debug(ELF.AArch64, o, info)
       LinuxX86 => ELF.with_debug(ELF.X86_64, o, info)
+      LinuxRiscV => ELF.with_debug(ELF.RiscV64, o, info)
   Ok(bytes)
 
 fn is_apple(format) =
@@ -99,8 +110,18 @@ fn host_format() : Result(Format, String) =
           "the native backend requires macOS arm64 or Linux arm64/x86-64, got {other}",
         )
 
--- | How to select and retain machine code.
+fn target_format(cross : Cross) : Result(Format, String) =
+  if cross.triple == "" then
+    host_format()
+  elif cross.triple == riscv_linux then
+    Ok(LinuxRiscV)
+  else
+    Err("the native backend cannot target {cross.triple}")
+
+-- | How to select and retain machine code. An empty triple means this host.
 pub type Options = Options {
+  cross: Cross,
+  binding: ForeignLink,
   keep: Bool,
   scan: Bool,
   objects: String,
@@ -110,8 +131,9 @@ pub type Options = Options {
 
 type Link = Link {
   runtime: String,
+  binding: ForeignLink,
   out: String,
-  cc: String,
+  cc: (String, List(String)),
   format: Format,
   sources: Option(Map(String, (String, String, Int))),
   scan: Bool,
@@ -128,7 +150,13 @@ pub fn link_machine(
   options : Options,
   packet : String
 ) : Result(Unit, String) =
-  let format = host_format()?
+  let format = target_format(options.cross)?
+  let linker =
+    if options.cross.triple == "" then
+      Ok((cc, []))
+    else
+      cross_linker(options.cross, cc)
+  let driver = linker?
   let input =
     if options.keep then
       let (header, text) = unpack_report(packet)?
@@ -140,8 +168,9 @@ pub fn link_machine(
   let link =
     Link {
       runtime = runtime,
+      binding = options.binding,
       out = out,
-      cc = cc,
+      cc = driver,
       format = format,
       sources = sources,
       reuse_code = options.groups /= "",
@@ -222,7 +251,7 @@ fn write_body(link : Link, body, path, cache) =
         cache,
         (target, link.report),
         body,
-        \(fs) -> match link.format of { LinuxX86 => X86.select_functions(fs, link.scan), _ => select_functions(fs, link.scan) },
+        \(fs) -> select_for(link.format, link.scan, fs),
       )
     match code of
       Ok(o) =>
@@ -238,14 +267,9 @@ fn publish_object(cache, entry, data) =
     Err(_) => "unavailable"
 
 fn link_objects(link : Link, objects) =
-  let cmd = command(link.cc, append(objects, [
-      "{link.runtime}/libprism_rt.a",
-      "{link.runtime}/libprism_libm.a",
-      "-lm",
-      "-pthread",
-      "-o",
-      link.out,
-    ]))
+  let (program, driver) = link.cc
+  let libraries = host_inputs(link.runtime, link.out, link.binding)
+  let cmd = command(program, append(driver, append(objects, libraries)))
   -- Do not bake the retained object's modification time into the debug map.
   let invocation =
     match (link.format, link.sources) of

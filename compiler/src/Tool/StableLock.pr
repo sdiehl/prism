@@ -1,4 +1,5 @@
 -- | Lock the behavior of adjacent migrations and the routes that compose them.
+import Common.Install (installation)
 import Syntax.Lex (lex_raw)
 import Syntax.Token (Token)
 import Syntax.Format (format)
@@ -8,7 +9,6 @@ import Syntax.Ast (Rung, IStable, Migration, MAuto)
 import Desugar.Stable (StepInfo, lock_steps, converter_names)
 import Frontend.Parser (parse_written)
 import Driver.Worker (converter_identity)
-import Tool.Host (setting)
 import Tool.Atomic (publish_text)
 import Store.Object (sized_text, valid_digest)
 import Data.String (trim)
@@ -31,14 +31,8 @@ fn rung(t : StepInfo) = JObj([("ver", JStr(t.ver)), ("shape", JStr(t.shape))])
 
 fn component(context, name) =
   let (file, roots) = context
-  let home = getenv("PRISM_HOME")
-  let raw = converter_identity(
-      setting("PRISM_FRONTEND", "{home}/bin/frontend"),
-      file,
-      setting("PRISM_LIB", "{home}/lib"),
-      roots,
-      name,
-    )?
+  let paths = installation()
+  let raw = converter_identity(paths.worker, file, paths.lib, roots, name)?
   let h = trim(raw)
   if valid_digest(h) then
     Ok(h)

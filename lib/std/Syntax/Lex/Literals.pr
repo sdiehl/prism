@@ -636,7 +636,7 @@ fn lx_float_value(text : String, lo : Int, hi : Int) : String @ bounded_stack =
 
 -- The decoded value of a char literal text[lo, hi): the single inner codepoint,
 -- or the resolved escape. A char admits one escape a string does not, `\'`.
-fn lx_char_value(text : String, lo : Int, hi : Int) : String =
+fn lx_char_value(text : String, lo : Int) : String =
   let p = lo + 1
   let b = byte_at(text, p)
   if b == lx_b("\\") then
@@ -660,5 +660,5 @@ pub fn lx_value(text : String, k : TokenKind, lo : Int, hi : Int) : Option(Strin
     TQual => Some(lx_slice(text, lo, hi))
     TInt => Some(lx_int_value(text, lo, hi))
     TFloat => Some(lx_float_value(text, lo, hi))
-    TChar => Some(lx_char_value(text, lo, hi))
+    TChar => Some(lx_char_value(text, lo))
     _ => None

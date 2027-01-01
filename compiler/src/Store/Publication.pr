@@ -1,0 +1,56 @@
+-- | The graph can advance several times while the checkout stays put.
+-- Remember the exact checkout observed at publication, separately from
+-- the immutable generation. A semantic root alone misses comment edits.
+import Common.Install (installation)
+import Common.Content (digest)
+import Common.Refusal (attempt, reject)
+import Data.List (map, append)
+import Data.Map (map_from_list, map_lookup, map_size)
+import Data.String (str_join)
+import Data.Foldable (length, all)
+import Store.Index (store_text)
+import Store.Tree (
+  verified_files, external_inputs, write_member, write_member_bytes
+)
+import Tool.Execution (scratch)
+import Tool.Host (utility)
+
+fn capture(work, proposed, pair : (String, String)) =
+  let (file, original) = pair
+  let Some(candidate) = map_lookup(file, proposed)
+  else
+    reject("missing candidate file {file}")
+  if not(file_exists(file)) then
+    reject("missing working source {file}")
+  let live = store_text(file)
+  let name = write_member(work, file, live)
+  (name, "{digest(file)}{digest(live)}", live == original || live == candidate)
+
+fn prepare(work, store : String, base : String, next : String) =
+  let before = verified_files("{store}/{base}", ".")
+  let after = map_from_list(verified_files("{store}/{next}", "."))
+  if length(before) /= map_size(after) then
+    reject("candidate changed file membership")
+  let inputs = map(\(pair) -> capture(work, after, pair), before)
+  let stamp = digest(str_join("", map(\((_, h, _)) -> h, inputs)))
+  let mode =
+    if all(\((_, _, ok)) -> ok, inputs) then
+      "publish"
+    else
+      "continue"
+  let external = external_inputs("{store}/{base}", ".")
+  let copied = map(
+      \(name) -> write_member_bytes(work, name, read_file_bytes(name)),
+      external,
+    )
+  let _verified = external_inputs("{store}/{base}", work)
+  (mode, stamp, append(map(\((file, _, _)) -> file, inputs), copied))
+
+-- | The host checks the captured bytes again under the head lock.
+pub fn publish_head(store, base, next) =
+  scratch() fn(work)
+    let (mode, stamp, names) = attempt(\() -> prepare(work, store, base, next))?
+    utility(
+        installation().store_host,
+        append([mode, store, base, next, stamp, work], names),
+      )

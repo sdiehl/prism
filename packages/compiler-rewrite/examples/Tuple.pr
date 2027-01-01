@@ -1,0 +1,11 @@
+type Output = Wrapped(String)
+
+fn wrap(pair : (String, Int)) =
+  let (s, _) = pair
+  Wrapped(concat(s, "!"))
+
+fn main() =
+  println(wrap(("one", 1)))
+  let pair = ("two", 0)
+  println(wrap(pair))
+  println(pair)

@@ -1,13 +1,12 @@
-import Json (FromJson, JStr)
 import Project (..)
 
--- The pinned compiler reads this file too, and there a license is a string. Write
--- `license = MIT` once that compiler has the type.
+-- Package entry point.
+-- lint: allow(L0111)
 fn config() : Project =
   { project("prism-in-prism", "0.1.0")
   | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
   , maintainers = ["stephen.m.diehl@gmail.com"]
-  , license = from_json(JStr("MIT")) ?? project("", "").license
+  , license = MIT
   , description = Some("A Prism compiler written in Prism.")
   , entry = "compiler/src/Main.pr"
   , dependencies = [
@@ -17,15 +16,15 @@ fn config() : Project =
           ),
         pinned_dependency(
             "lint",
-            "prism-core-hash-v2:a4ea1f268cb2bd6ebdb953ca2046c1dd0e173451f99ead9236bec615e270b049",
+            "prism-core-hash-v2:84015bc23b3c2648da06bce76802ba94dc86a9b2221f8d2423b80b915ef436c6",
           ),
         pinned_dependency(
             "llvm",
-            "prism-core-hash-v2:a0d1b35fe2c2d4f8ebb0ee517745566e88f2a14547dc417a337e7f74d95dfdc3",
+            "prism-core-hash-v2:8d648db449dfcecdce99835004f31c6c4dfc951b6a4c3157fd8cf6a318810cee",
           ),
         pinned_dependency(
             "diagnostic",
-            "prism-core-hash-v2:7161108817e2f684ea0557588f60f04cee656f0101583e6693dece724580b6b1",
+            "prism-core-hash-v2:59a0238be4aae0686226166e380491d74b23ee94545005d3d8b462a36295fe4b",
           ),
         pinned_dependency(
             "terminal",

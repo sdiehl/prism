@@ -1,6 +1,7 @@
 -- | A step holds either the result or a suspended operation. The resume
 -- queue is persistent. Only the obligation to clean up a discarded
 -- continuation needs a mutable flag.
+import Lower.Walk (none)
 import Lower.Drive (
   done, pending, packet, chain, push, arrow, driver_entry, drive
 )
@@ -152,9 +153,12 @@ fn cleanup_body(guard : Bool) =
     run
 
 -- | Shared sequencing and unwinding code for the whole module.
-pub fn helpers(cleanup : Bool) =
+pub fn helpers(cleanup : Bool) = walk_helpers(cleanup, none)
+
+-- | Include only the list commands issued in this module.
+pub fn walk_helpers(cleanup : Bool, walks) =
   let base = [
-      driver_entry(sequence_name, append_name),
+      driver_entry(sequence_name, append_name, walks),
       entry(resume_name, ["answer", "queue"], resume_body()),
       entry(append_name, ["step", "remaining"], append_body()),
       entry(sequence_name, ["step", "next"], sequence_body()),

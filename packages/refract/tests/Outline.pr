@@ -1,11 +1,11 @@
 -- Exercise the generated lexer, layout parser and formatter together.
 import Data.List (concat_map)
-import Refract.Example.Entry (..)
+import Refract.Example.Entry (Word, Group, Comment)
 import Refract.Example.Outline (parse_file, tokenize, trivia)
 import Refract.Trivia as Legacy
 import Syntax.Trivia.Attach (attach, dangling, leading, trailing)
-import Syntax.Trivia.Render (..)
-import Syntax.Pretty (..)
+import Syntax.Trivia.Render (resolve_slot, Dangling, Leading, Trailing, Loose)
+import Syntax.Pretty (ltext, LNil, LCat, LHard, punctuate, LNest, render_at)
 import Test (expect_equal, expect_text)
 
 fn bounds(e) =
@@ -23,6 +23,10 @@ fn spelling(t) =
     Comment(s) => s
     _ => ""
 
+let indent = 2
+
+let page_width = 80
+
 fn document(a, e) =
   let key = bounds(e)
   let body =
@@ -39,7 +43,12 @@ fn document(a, e) =
           match (children, dangling(key, a)) of
             ([], []) => LNil
             _ => LHard
-        LCat([ltext("("), LNest(2, LCat([content, inside])), end, ltext(")")])
+        LCat([
+            ltext("("),
+            LNest(indent, LCat([content, inside])),
+            end,
+            ltext(")"),
+          ])
   LCat([
       resolve_slot(Leading, key, a, spelling),
       body,
@@ -53,7 +62,7 @@ fn outline(s) =
   let a = attach(s, concat_map(ranges, xs), events)
   let items = map(\(x) -> document(a, x), xs)
   let eof = resolve_slot(Loose, (0, 0), a, spelling)
-  render_at(LCat([LCat(punctuate(LHard, items)), LHard, eof]), 80, 0)
+  render_at(LCat([LCat(punctuate(LHard, items)), LHard, eof]), page_width, 0)
 
 fn strip(e) =
   match e of

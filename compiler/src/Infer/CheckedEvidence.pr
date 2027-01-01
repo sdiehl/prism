@@ -1,6 +1,8 @@
 -- | Rebuild checked declarations against the current resolver. Only the
 -- types and evidence cross the disk boundary. Syntax and source locations
 -- belong to this run. The importer still elaborates and verifies the result.
+import Data.List.Traversal (list_each)
+import Core.Unboxed (TupleLayout, RecordLayout)
 import Infer.Declaration (interface_packet, witness_packet, wire_type)
 import Infer.Eligibility (variable_names, without_params)
 import Infer.Instance (Inferred, Proof)
@@ -243,6 +245,10 @@ fn read_type(s : Supply, j : Json) : VTy ! {Refusal} =
     JObj([(tag, JInt(i))]) if tag == "Var" => VVar(bound_name(slot(s, i, "")))
     JObj([(tag, JArr([JStr(name), JArr(xs)]))]) if tag == "Con" =>
       VCon(name, types(s, xs))
+    JObj([(tag, JArr(xs))]) if tag == "UnboxedTuple" =>
+      VUnboxed(TupleLayout, types(s, xs))
+    JObj([(tag, JArr([JArr(ns), JArr(xs)]))]) if tag == "UnboxedRecord" && length(ns) == length(xs) =>
+      VUnboxed(RecordLayout(map(read_string, ns)), types(s, xs))
     JObj([(tag, JArr(xs))]) if tag == "Tuple" => VTuple(types(s, xs))
     JObj([(tag, JArr([h, JArr(xs)]))]) if tag == "App" =>
       VApp(read_type(s, h), types(s, xs))
@@ -380,7 +386,7 @@ pub fn recover_group(ds : List(Decl), text, key) =
       Some(preview)
     else
       let start = fresh()
-      let _reserved = map(\(_) -> fresh(), range(1, n))
+      list_each(\(_) -> fresh(), range(1, n))
       let Ok(done) =
         attempt(\() -> read_group(Supply { start = start, draws = n }, rows))
       else

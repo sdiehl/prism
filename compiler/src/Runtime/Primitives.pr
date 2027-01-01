@@ -1,5 +1,6 @@
 -- The independent frontend parses its own declarations. The differential
 -- harness checks them against the installed compiler's public index.
+import Runtime.Foreign (foreign_effect, foreign_call)
 import Data.List (concat_map, map)
 import Common.Refusal (Refusal, attempt, reject)
 import Syntax.Ast (Ty)
@@ -23,6 +24,7 @@ pub fn primitive_names() : List(String) =
       "Fail",
       "Float",
       "FloatBuf",
+      foreign_effect,
       "I32x4",
       "I64",
       "I64x2",
@@ -184,6 +186,7 @@ fn runtime() : List((String, String)) =
       ("prim_args_count", "() -> Int ! \{IO\}"),
       ("prim_entropy", "() -> Int ! \{IO\}"),
       ("prim_file_exists", "(String) -> Bool ! \{IO\}"),
+      (foreign_call, "(String, String) -> String ! \{{foreign_effect}\}"),
       ("prim_fs_call", "(Buf) -> Buf ! \{IO\}"),
       ("prim_getenv", "(String) -> String ! \{IO\}"),
       (

@@ -141,6 +141,7 @@ fn catches(env, x, arms, site) : Tree =
 pub fn normalize(env : LexicalScope, e : Sp(Expr)) : Tree =
   let plain = \(tag, atom) -> ordinary(env, e, tag, atom)
   match e.node of
+    EDefinitionScope(body) => normalize({ env | locals = [] }, body)
     EVar(n) =>
       let (k, v) = reference(env, n)
       branch(k, v, n, e.span, [])

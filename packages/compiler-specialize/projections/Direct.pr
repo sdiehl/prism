@@ -19,5 +19,5 @@ fn compare(m, interp, cases) =
       compare(m, interp, more)
 
 fn main() =
-  let raw :: cases = args() else exit(2)
-  compare(analyze(mixer(), 20000), read_tree(raw), cases)
+  let raw :: cases = args() else exit(invalid_input)
+  compare(analyze(mixer(), analysis_budget), read_tree(raw), cases)

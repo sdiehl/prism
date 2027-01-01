@@ -1,0 +1,70 @@
+-- | Each suspended continuation is an immutable function. Re-entering it
+-- starts from the captured expression and environment on every invocation.
+import Reference.Value (
+  Value, Empty, Request, Flow, Answer, Suspended, Observe, ticket, mark_used,
+  was_used
+)
+
+-- | Sequence evaluation without running later expressions before resumption.
+pub fn continue_with(
+  flow : Flow,
+  next : (Value) -> Flow ! {Observe}
+) : Flow ! {Observe} =
+  match flow of
+    Answer(v) => next(v)
+    Suspended(req, k, abandon) =>
+      Suspended(req, \(v) -> continue_with(k(v), next), abandon)
+
+fn identity_flow(v : Value) : Flow ! {Observe} = Answer(v)
+
+-- | Start with an empty continuation at the operation site.
+pub fn perform_effect(label, op, target, xs) =
+  let req =
+    Request {
+      label = label,
+      op = op,
+      target = target,
+      payload = xs,
+      skip = 0
+    }
+  Suspended(req, identity_flow, None)
+
+-- | The mask applies to every later operation in its body, including the
+-- part after an unrelated operation has suspended.
+pub fn masked(label : String, flow : Flow) : Flow =
+  match flow of
+    Answer(_) => flow
+    Suspended(req, k, abandon) =>
+      let outward =
+        if req.label == label && req.target == None then
+          { req | skip = req.skip + 1 }
+        else
+          req
+      Suspended(outward, \(v) -> masked(label, k(v)), abandon)
+
+-- | Run cleanup on normal exit, or attach it to an outgoing request.
+-- Abandonment drains the crossed scopes from inside out.
+pub fn protect(flow : Flow, finish : () -> Flow ! {Observe}) : Flow ! {Observe} =
+  match flow of
+    Answer(_) => continue_with(finish(), \(_) -> flow)
+    Suspended(req, k, pending) =>
+      let drain = \() -> match pending of { None => finish(), Some(before) => protect(before(), finish) }
+      Suspended(req, \(v) -> protect(k(v), finish), Some(drain))
+
+-- | Leaving a clause with an unused continuation owes the pending cleanup.
+-- A saved resumption can still be called after that exit.
+pub fn settle(
+  pending : Option(() -> Flow ! {Observe}),
+  resume_body : (Value) -> Flow ! {Observe},
+  clause : ((Value) -> Flow ! {Observe}) -> Flow ! {Observe}
+) : Flow ! {Observe} =
+  match pending of
+    None => clause(resume_body)
+    Some(cleanup) =>
+      let key = ticket()
+      let tracked = \(v) -> let _ = mark_used(key) in resume_body(v)
+      protect(clause(tracked)) fn
+        if was_used(key) then
+          Answer(Empty)
+        else
+          cleanup()

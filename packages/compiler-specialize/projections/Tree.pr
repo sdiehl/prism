@@ -1,65 +1,141 @@
--- Values and programs use the same representation.
+-- | Represent values and programs as integer atoms and pairs.
 pub type V = N(Int) | P(V, V) deriving (Eq, Show)
 
+-- | Return the first component of a pair, failing on an atom.
 pub fn hd(v : V) : V =
   let P(a, _) = v else panic("head of atom")
   a
 
+-- | Return the second component of a pair, failing on an atom.
 pub fn tl(v : V) : V =
   let P(_, b) = v else panic("tail of atom")
   b
 
+-- | Read an integer atom, failing on a pair.
 pub fn number(v : V) : Int =
   let N(n) = v else panic("not an integer")
   n
 
+-- | Return structural equality as a numeric truth value.
 pub fn same(a : V, b : V) =
   if a == b then
     N(1)
   else
     N(0)
 
+-- | Build an instruction from its opcode and two operands.
 pub fn node(k : Int, a : V, b : V) = P(N(k), P(a, b))
 
+-- | Read the first instruction operand.
 pub fn left(v) = hd(tl(v))
 
+-- | Read the second instruction operand.
 pub fn right(v) = tl(tl(v))
 
+-- | Read the numeric opcode of an instruction.
 pub fn tag(v) = number(hd(v))
 
+-- | Fill an unused operand with zero.
 pub let zero = N(0)
 
-pub let dyn = node(2, zero, zero)
+-- | Machine opcode for dynamic input.
+pub let op_dynamic_input = 2
 
+-- | Machine opcode for lift value.
+pub let op_lift_value = 3
+
+-- | Machine opcode for static pair.
+pub let op_static_pair = 4
+
+-- | Machine opcode for static head.
+pub let op_static_head = 5
+
+-- | Machine opcode for static tail.
+pub let op_static_tail = 6
+
+-- | Machine opcode for static equal.
+pub let op_static_equal = 7
+
+-- | Machine opcode for static if.
+pub let op_static_if = 8
+
+-- | Machine opcode for unfold call.
+pub let op_unfold_call = 9
+
+-- | Machine opcode for reset call.
+pub let op_reset_call = 10
+
+-- | Machine opcode for dynamic head.
+pub let op_dynamic_head = 12
+
+-- | Machine opcode for dynamic tail.
+pub let op_dynamic_tail = 13
+
+-- | Machine opcode for dynamic equal.
+pub let op_dynamic_equal = 14
+
+-- | Machine opcode for dynamic if.
+pub let op_dynamic_if = 15
+
+-- | Machine opcode for named call.
+pub let op_named_call = 21
+
+-- | Machine opcode for pair test.
+pub let op_pair_test = 22
+
+-- | Machine opcode for first field.
+pub let op_first_field = 23
+
+-- | Machine opcode for second field.
+pub let op_second_field = 24
+
+-- | Dataflow work budget for staging a complete program.
+pub let analysis_budget = 20000
+
+-- | Bound on the depth of compiler source emission.
+pub let render_depth = 256
+
+-- | Exit status for invalid arguments or machine input.
+pub let invalid_input = 2
+
+-- | Read the dynamic argument.
+pub let dyn = node(op_dynamic_input, zero, zero)
+
+-- | Embed a value as a literal instruction.
 pub fn lit(v) = node(0, v, zero)
 
+-- | Report invalid machine input and stop execution.
 pub fn panic(msg : String) =
   println(msg)
-  exit(2)
+  exit(invalid_input)
 
+-- | Return one for a pair and zero for an atom.
 pub fn is_pair(v) =
   match v of
     P(_, _) => N(1)
     _ => N(0)
 
 -- Total projections for object-language patterns.
+-- | Project the first component with a negative sentinel for atoms.
 pub fn field(v) =
   match v of
     P(a, _) => a
     _ => N(-1)
 
+-- | Project the second component with a negative sentinel for atoms.
 pub fn rest_of(v) =
   match v of
     P(_, b) => b
     _ => N(-1)
 
--- Avoid materializing a numeric boolean and a boxed literal on each test.
+-- | Compare the first component with an integer without allocating a value.
 pub fn head_equals(x, i) =
   match x of
     N(_) => i == -1
     P(N(c), _) => c == i
     P(_, _) => false
 
+-- | Select the pair branch without allocating a numeric truth value.
 pub fn branch_value(x) =
   match x of
     N(_) => false

@@ -1,6 +1,6 @@
 import Tree (..)
 import Guest (..)
-import Machine (prepare, run, interpreter, mixer)
+import Machine (prepare, run, mixer)
 import Generated (compile_tree)
 import Input (..)
 import Rules (rules)
@@ -19,28 +19,44 @@ fn compare_rules(xs, m, i, c) =
       else
         panic("different residual trees")
 
+let probe_budget = 100
+
+fn static_probe() =
+  let expected = 6
+  let branch = node(op_static_if, lit(N(1)), P(lit(N(expected)), dyn))
+  let m = analyze(mixer(), analysis_budget)
+  let result = run(m, analyze(branch, probe_budget), P(zero, dyn))
+  if result == lit(N(expected)) then
+    println("ok")
+  else
+    panic("static case not folded")
+
+fn compare_language(name, ss) =
+  let (m, i, c) = prepare()
+  let xs = rules(name)
+  compare_rules(xs, m, i, c)
+  let f = \(x, k) -> evaluate(xs, at(xs, 0), x, k)
+  if name == "mirror" then
+    println(show(f(sample(), limit)))
+  else
+    feed(f, ss)
+
 fn main() =
-  let name :: ss = args() else exit(2)
+  let name :: ss = args() else exit(invalid_input)
   if name == "budget" then
     println(show(analyze(mixer(), 0)))
   elif name == "dynamic-key" then
-    println(show(analyze(node(9, dyn, dyn), 100)))
+    println(show(analyze(node(op_unfold_call, dyn, dyn), probe_budget)))
   elif name == "loop-key" then
-    println(show(analyze(node(9, node(1, zero, zero), dyn), 100)))
+    println(
+        show(
+            analyze(
+                node(op_unfold_call, node(1, zero, zero), dyn),
+                probe_budget,
+              ),
+          ),
+      )
   elif name == "static" then
-    let branch = node(8, lit(N(1)), P(lit(N(6)), dyn))
-    let m = analyze(mixer(), 20000)
-    let result = run(m, analyze(branch, 100), P(zero, dyn))
-    if result == lit(N(6)) then
-      println("ok")
-    else
-      panic("static case not folded")
+    static_probe()
   else
-    let (m, i, c) = prepare()
-    let xs = rules(name)
-    compare_rules(xs, m, i, c)
-    let f = \(x, k) -> evaluate(xs, at(xs, 0), x, k)
-    if name == "mirror" then
-      println(show(f(sample(), limit)))
-    else
-      feed(f, ss)
+    compare_language(name, ss)

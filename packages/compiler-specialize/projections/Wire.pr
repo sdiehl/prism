@@ -1,6 +1,7 @@
 import Tree (..)
 import Data.String (split)
 
+-- | Write a tree as postfix integers and pair markers.
 pub fn serialize(v : V) : String =
   match v of
     N(n) => show(n)
@@ -22,4 +23,7 @@ fn parse(tokens : List(String), stack : List(V), fuel : Int) : V =
           let Some(n) = parse_int(s) else panic("bad integer")
           parse(more, N(n) :: stack, fuel - 1)
 
-pub fn read_tree(s) = parse(split(32, s), [], 8192)
+-- | Read one complete tree with a bounded token budget.
+pub fn read_tree(s) =
+  let token_budget = 8192
+  parse(split(ord(' '), s), [], token_budget)

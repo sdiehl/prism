@@ -13,6 +13,8 @@
 import Data.Foldable (elem, length)
 import Data.List (append, concat_map, filter, map)
 import Data.String (ends_with, index_of, split, starts_with, str_join)
+import Data.Set (set_from_list, set_member)
+import Usage (Role, DirectCall, AsValue, declaration_usage, lint_candidate)
 import Findings (..)
 import Limits (..)
 import Pragma (pg_allows, pg_file_allows, pg_has_doc)
@@ -40,6 +42,11 @@ pub fn lint_report(
   let file_allows = pg_file_allows(text)
   let used = rl_used_names(d.items)
   let prefix = rl_family_prefix(d.items)
+  let rows = map(rl_scope, d.items)
+  let refs = concat_map(\(row) -> row.refs, rows)
+  let mentioned = set_from_list(map(fst, refs))
+  let callbacks =
+    set_from_list(map(fst, filter(\(r) -> snd(r) /= DirectCall, refs)))
   let whole = map(
       \(f) -> (f, not(elem(f.code, file_allows))),
       rl_module_size(max_lines, text),
@@ -47,8 +54,8 @@ pub fn lint_report(
   let tagged = append(
       whole,
       concat_map(
-          \(it) -> rl_item(known, text, file_allows, used, prefix, it),
-          d.items,
+          \(row) -> rl_item(known, text, file_allows, used, prefix, (row.item, rl_unused(row, mentioned, callbacks))),
+          rows,
         ),
     )
   LintReport {
@@ -85,6 +92,60 @@ fn rl_tag_kept(t : (Finding, Bool)) : Bool = snd(t)
 
 fn rl_tag_dropped(t : (Finding, Bool)) : Bool = not(snd(t))
 
+type ScopeRow = ScopeRow {
+  item: Item,
+  refs: List((String, Role)),
+  locals: List(Finding),
+  params: List(Finding)
+}
+
+-- A direct recursive call cannot keep its own definition alive. Retain
+-- recursive value escapes for the callback exemption separately.
+fn rl_scope(it : Item) =
+  match it of
+    IDecl { decl = d, .. } =>
+      let (u, ps) = declaration_usage(d)
+      let escapes =
+        filter(\(r) -> fst(r) == d.name && snd(r) /= DirectCall, u.refs)
+      ScopeRow {
+        item = it,
+        refs = filter(\(r) -> fst(r) /= d.name, u.refs),
+        locals = u.locals,
+        params = if escapes == [] then ps else []
+      }
+    IInstance { decls = ds, .. } =>
+      let refs = concat_map(\(d) -> fst(declaration_usage(d)).refs, ds)
+      ScopeRow { item = it, refs = refs, locals = [], params = [] }
+    _ =>
+      ScopeRow {
+        item = it,
+        refs = map(\(n) -> (n, AsValue), rl_item_uses(it)),
+        locals = [],
+        params = []
+      }
+
+fn rl_unused(row : ScopeRow, mentioned, callbacks) =
+  match row.item of
+    IDecl { decl = d, declkind = kind, vis = None, .. } if (kind == "fn" || kind == "const") && not(d.is_test) && d.name /= "main" =>
+      let dead =
+        if (lint_candidate(d.name) && not(set_member(d.name, mentioned))) then
+          [
+              Finding {
+                code = fd_l0111,
+                span = d.span,
+                message = "unused private definition `{d.name}`"
+              },
+            ]
+        else
+          []
+      let params =
+        if set_member(d.name, callbacks) then
+          []
+        else
+          row.params
+      rl_flat([dead, params, row.locals])
+    _ => []
+
 -- The five document facts are computed once in `lint_report` and fan out to
 -- every item; a bundling record would only rename the width, so the
 -- parameter-count exception is carried openly instead.
@@ -95,12 +156,13 @@ fn rl_item(
   file_allows : List(String),
   used : List(String),
   prefix : Option(String),
-  it : Item
+  pair : (Item, List(Finding))
 ) : List((Finding, Bool)) =
+  let (it, extra) = pair
   let allows = append(file_allows, pg_allows(text, rl_item_span(it).lo))
   map(
-      \(f) -> (f, not(elem(f.code, allows))),
-      rl_item_raw(known, text, used, prefix, it),
+      \(f) -> (f, not(elem(f.code, allows) || f.code == fd_l0112 && elem(f.code, pg_allows(text, f.span.lo)))),
+      append(rl_item_raw(known, text, used, prefix, it), extra),
     )
 
 -- | The span an item's findings anchor to.
@@ -642,12 +704,23 @@ fn rl_item_uses(it : Item) : List(String) =
     ICanonical { cls = cls, head = head, .. } => Cons(cls, rl_ty_names(head))
     IPattern { forty = forty, viewfn = viewfn, makefn = makefn, .. } =>
       rl_flat([[forty], rl_expr_uses(viewfn), rl_opt_expr_uses(makefn)])
-    IStable { rungs = rungs, converters = converters, .. } =>
-      append(
+    IStable { rungs = rungs, converters = converters, migrations = ms, .. } =>
+      rl_flat([
           concat_map(rl_rung_uses, rungs),
           concat_map(rl_converter_uses, converters),
-        )
+          concat_map(rl_migration_uses, ms),
+        ])
     IDecl { decl = decl, .. } => rl_decl_uses(decl)
+
+fn rl_migration_uses(m : Migration) =
+  match m.route of
+    MAuto => []
+    MVersion(a, b) => concat_map(rl_direction_uses, [a, b])
+
+fn rl_direction_uses(dir : MigrationDir) =
+  match dir of
+    DAuto => []
+    DExpr(x) => rl_expr_uses(x)
 
 fn rl_ctor_uses(c : Ctor) : List(String) =
   match c.shape of
@@ -716,7 +789,8 @@ fn rl_expr_uses(e : Sp(Expr)) : List(String) =
 
 fn rl_node_uses(n : Sp(Expr)) : List(String) =
   match node_of(n) of
-    EVar(name) => [name]
+    EVar(name) | EAssign(name, _) => [name]
+    EReflect(kind, name) if kind == "fn" => [name]
     EBin(op, _, _) => [op]
     ERecord(name, _) => [name]
     ERecordUpdate(_, name, _) => [name]

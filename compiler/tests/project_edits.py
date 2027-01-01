@@ -1,7 +1,12 @@
 """Exercise graph edits and Git export in a disposable, nested project."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
+from tempfile import TemporaryDirectory
+
+from project_publication import interrupted, writers
+from project_refactor import generation
 
 
 def transactions(run, snapshot, work, manifest_name, manifest, lock):
@@ -47,8 +52,7 @@ def transactions(run, snapshot, work, manifest_name, manifest, lock):
         return patch("propose", key, replacement).strip() + "\n"
 
     def stage():
-        return Path(dict(row.split("\t") for row in
-                         patch("stage", edits).splitlines())["generation"])
+        return generation(patch("stage", edits))
 
     edits = work / "changes.jsonl"
     wrong = propose("Leaf.inc", "fn different(x : Int) = x + 1")
@@ -64,6 +68,9 @@ def transactions(run, snapshot, work, manifest_name, manifest, lock):
     before = set(store.iterdir())
     patch("stage", edits, refused="error")
     assert set(store.iterdir()) == before
+    edits.write_text(second)
+    patch("stage", edits, refused="error")
+    assert set(store.iterdir()) == before
     edits.write_text(first + second)
     saved = main.read_text()
     main.write_text(saved + "-- formatting only\n")
@@ -75,6 +82,14 @@ def transactions(run, snapshot, work, manifest_name, manifest, lock):
     patch("stage", edits, refused="logo.png differs")
     logo.write_bytes(png)
     candidate = stage()
+    # Publication must check source bytes even for definition proposals,
+    # which have no Git preimage to check. Include untouched carried files.
+    for path in (leaf, main, project / "prism.lock", project / manifest_name):
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")
+        patch("publish", edits, candidate, refused="working source conflict")
+        assert not (store / "HEAD").exists()
+        path.write_bytes(original)
     out = work / "restored"
     (out / "src").mkdir(parents=True)
     (out / "src/logo.png").write_bytes(png)
@@ -82,6 +97,15 @@ def transactions(run, snapshot, work, manifest_name, manifest, lock):
     assert (out / manifest_name).read_text() == manifest
     assert (out / "prism.lock").read_text() == lock
     assert run("run", ".", cwd=out).strip() == "41"
+    incremental = work / "incremental"
+    assert generation(patch("prime", work / "seed")) == base
+    assert generation(patch("build", edits, incremental)) == candidate
+    clean = out / "incremental"
+    run("build", "src/Main.pr", "--backend", "native", "--opt", "1",
+        "--reuse-objects", work / "cold", "-o", clean, cwd=out)
+    assert clean.read_bytes() == incremental.read_bytes()
+    assert subprocess.check_output([incremental], text=True) == "41\n"
+    assert not (store / "HEAD").exists()
     assert (out / "src/Leaf.pr").read_text().startswith("-- Keep this comment.\npub fn inc")
     run("patch", "stage", candidate, edits, cwd=project, refused="stale-generation")
     # An ordinary diff from a nested, dirty checkout must reproduce exactly
@@ -131,13 +155,14 @@ def transactions(run, snapshot, work, manifest_name, manifest, lock):
     assert "a/sample/src/Leaf.pr" in exported and "b/sample/src/Main.pr" in exported
     git("apply", "--check", "-", patch=exported)
     delta.write_text(exported)
-    imported = patch("git-import", delta)
+    alternative = propose("Leaf.inc", "fn inc(x : Int) = x + 3")
+    imported = review(run, project, base, candidate, delta, out, alternative)
     edits.write_text(imported)
     assert stage() == candidate
     export = ("git-commit", candidate, "--branch", "review", "-m", "Reviewed")
     assert not (store / "HEAD").exists()
     patch(*export, refused="")
-    edits.write_text(propose("Leaf.inc", "fn inc(x : Int) = x + 3"))
+    edits.write_text(alternative)
     other = stage()
     patch("publish", edits, candidate, refused="differs from candidate")
     assert not (store / "HEAD").exists()
@@ -150,7 +175,7 @@ def transactions(run, snapshot, work, manifest_name, manifest, lock):
     assert not (store / "HEAD").exists()
     index.write_bytes(original)
     patch("publish", edits, candidate)
-    edits.write_text(propose("Leaf.inc", "fn inc(x : Int) = x + 3"))
+    edits.write_text(alternative)
     patch("publish", edits, other, refused="stale project head")
     assert (store / "HEAD").read_text() == f"{base.name} {candidate.name}\n"
     saved = main.read_text()
@@ -189,3 +214,42 @@ def transactions(run, snapshot, work, manifest_name, manifest, lock):
     assert git("ls-tree", "review", "notes") == ""
     for name in ("Leaf.pr", "Main.pr"):
         assert git("show", f"review:sample/src/{name}") == (out / "src" / name).read_text()
+
+
+def review(run, project, base, candidate, delta, out, alternative):
+    """Hand a second reviewer only the pinned base and an ordinary Git diff."""
+    with TemporaryDirectory(dir=delta.parent) as private:
+        history = Path(private) / "history"
+        independent = history / base.name
+        shutil.copytree(base, independent)
+        edits = Path(private) / "edits"
+        assert not (history / candidate.name).exists()
+        imported = run("patch", "git-import", independent, delta, cwd=project)
+        edits.write_text(imported)
+        reviewed = generation(run("patch", "stage", independent, edits, cwd=project))
+        assert reviewed == history / candidate.name
+        assert run("patch", "git-diff", independent, reviewed, cwd=project) == delta.read_text()
+        run("patch", "publish", independent, edits, reviewed, cwd=project)
+        run("patch", "rollback", reviewed, independent, cwd=project)
+
+        def read(current):
+            # Readers must recover both halves together while the writer
+            # still holds the lock, even before it has returned success.
+            target = Path(private) / current.name
+            (target / "src").mkdir(parents=True)
+            shutil.copyfile(project / "src/logo.png", target / "src/logo.png")
+            run("store", "checkout", current, target, cwd=project)
+            expected = project if current == independent else out
+            for module in ("Leaf.pr", "Main.pr"):
+                assert (target / "src" / module).read_bytes() == (expected / "src" / module).read_bytes()
+
+        rival_plan = Path(private) / "rival"
+        rival_plan.write_text(alternative)
+        rival = generation(run("patch", "stage", independent, rival_plan, cwd=project))
+        host, watched = writers(Path(private))
+        for point in ("before", "after"):
+            interrupted(host, watched, independent, reviewed, rival, point, read)
+        run("patch", "publish", independent, rival_plan, rival, cwd=project, refused="stale project head")
+        assert generation(run("patch", "rollback", reviewed, independent, cwd=project)) == independent
+    assert not reviewed.exists() and not rival.exists() and candidate.exists()
+    return imported

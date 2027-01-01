@@ -1,0 +1,26 @@
+import Syntax.Codec (
+  CodecError, decode_tokens, decode_surface, decode_diagnostics,
+  decode_resolved, decode_tc_input
+)
+
+fn report(result : Result(a, CodecError), schema : (a) -> String) : String =
+  match result of
+    Ok(doc) => schema(doc)
+    Err(e) => "{e.path}: {e.reason}"
+
+fn observe(text : String) : String =
+  let tokens = report(decode_tokens(text), \(t) -> t.schema)
+  let surface = report(decode_surface(text), \(t) -> t.schema)
+  let diagnostics = report(decode_diagnostics(text), \(t) -> t.schema)
+  let resolved = report(decode_resolved(text), \(t) -> t.schema)
+  let input = report(decode_tc_input(text), \(t) -> t.schema)
+  "{tokens}\n{surface}\n{diagnostics}\n{resolved}\n{input}"
+
+fn documents(xs) =
+  match xs of
+    [] => ()
+    x :: rest =>
+      println(observe(x))
+      documents(rest)
+
+fn main() = documents(args())

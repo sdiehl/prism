@@ -128,9 +128,9 @@ theorem effect_unhandled {op : String} {argvs : List Rv} :
           | mask ops =>
             simp only [findHandler]
             by_cases hc : ops.contains op
-            · rw [if_pos hc]
+            · rw [ite_eq_left hc]
               exact ih (Handles.notMasked hc hns) _
-            · rw [if_neg hc]
+            · rw [ite_eq_right hc]
               exact ih (Handles.notUnmasked hc hns) _
           | handle ops rv rb env =>
             simp only [findHandler]

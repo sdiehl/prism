@@ -1,0 +1,65 @@
+-- Fixed inputs shared with StreamLaws.lean, including the largest seed.
+-- lint: allow-file(L0108)
+import Quickcheck (run_seeded, gen_at, gen_pair, gen_int)
+
+fn sample(seed : U64) : Int =
+  run_seeded(seed) fn
+    let a = rand()
+    let b = rand()
+    a * 3 + b
+
+-- Random requests must pass through both cells and the failure handler.
+fn draws(seed : U64) : Int =
+  run_seeded(seed) fn
+    var total := 0
+    var i := 0
+    while i < 4 do
+      let x =
+        handle if i == 1 then fail() else rand() with
+          never fail() => -1
+          return v => v + 1
+      total := total * 3 + x
+      i := i + 1
+    total
+
+fn pair_sum(seed : U64) : Int =
+  let (a, b) = gen_at(gen_pair(gen_int, gen_int), seed, 17)
+  a + b
+
+fn squares(n : Int) : Int =
+  var i := 0
+  var total := 0
+  while i < n do
+    total := total + i * i
+    i := i + 1
+  total
+
+fn cells(n : Int) : Int =
+  let ints = ibuf_new(n, -3i64)
+  let next = ibuf_set(ints, 0, 11i64)
+  let floats = tbuf_new(n, 1.5)
+  let changed = tbuf_set(floats, 0, 2.5)
+  if tbuf_get(floats, 0) == 1.5 && tbuf_get(changed, 0) == 2.5 then
+    int_of_i64(ibuf_get(ints, 0))
+      + int_of_i64(ibuf_get(next, 0))
+      + tbuf_len(changed)
+      + ibuf_len(next)
+  else
+    -1
+
+fn text_digest(s : String) = blake3(s)
+
+fn raw_digest(s : String) = buf_hash(buf_push(buf_of_string(s), 255))
+
+fn for_all(xs, f) =
+  match xs of
+    [] => ()
+    x :: rest =>
+      f(x)
+      for_all(rest, f)
+
+fn main() =
+  for_all([0u64, 1u64, 42u64, 18446744073709551615u64]) fn(seed)
+    println("{sample(seed)} {pair_sum(seed)} {draws(seed)}")
+  for_all([1, 2, 7, 32], \(n) -> println("{squares(n)} {cells(n)}"))
+  for_all(args(), \(s) -> println("{text_digest(s)} {raw_digest(s)}"))

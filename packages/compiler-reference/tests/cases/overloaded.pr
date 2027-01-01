@@ -1,0 +1,31 @@
+let parity = 2
+
+type Box = Box(Int)
+
+instance eqBox : Eq(Box)
+  fn eq(a, b) =
+    match (a, b) of
+      (Box(x), Box(y)) => x % parity == y % parity
+
+instance showBox : Show(Box)
+  fn show(x) =
+    match x of
+      Box(n) => "box {n}"
+
+fn main() =
+  let odd = 3
+  let even = 4
+  let interpolated = 5
+  let left = 6
+  let right = 7
+  println(Box(1) == Box(odd))
+  println(Box(1) /= Box(even))
+  println(show(Box(odd)))
+  println(Box(even))
+  println("display {Box(interpolated)}")
+  println(show([Box(left), Box(right)]))
+  let z = 0.0
+  let nan = z / z
+  println(nan == nan)
+  println(eq(nan, nan))
+  println(cmp(nan, z))

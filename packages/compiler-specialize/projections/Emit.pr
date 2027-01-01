@@ -17,9 +17,11 @@ fn print_expr(e, nrules) =
     14 => "same({go(a)}, {go(b)})"
     15 =>
       let test =
-        if tag(a) == 22 then
+        if tag(a) == op_pair_test then
           "branch_value({go(left(a))})"
-        elif tag(a) == 14 && tag(left(a)) == 23 && tag(right(a)) == 0 then
+        elif (tag(a) == op_dynamic_equal
+            && tag(left(a)) == op_first_field
+            && tag(right(a)) == 0) then
           "head_equals({go(left(left(a)))}, {number(left(right(a)))})"
         else
           "not(number({go(a)}) == 0)"
@@ -45,7 +47,7 @@ fn functions(xs, i, nrules) =
       functions(more, i + 1, nrules)
 
 fn main() =
-  let name :: lines = args() else exit(2)
+  let name :: lines = args() else exit(invalid_input)
   let xs =
     if name == "source" then
       read_rules(lines)

@@ -2,6 +2,8 @@
 -- snapshot owns the interface check. All local identities are offsets into
 -- this body's fresh supply. Constructors come from the current layouts.
 import Core (..)
+import Core.Unboxed (TupleLayout, RecordLayout)
+import Data.Foldable (length)
 import Common.Refusal (Refusal, reject, attempt)
 import Control.Fresh (fresh, run_fresh_from)
 import Data.Name (bound_name, fresh_binder, name_id)
@@ -38,10 +40,18 @@ fn write_type(t : CoreType) : Json ! {Refusal} =
     TFloat => JStr("f")
     TUnit => JStr("u")
     TTuple(xs) => JArr([JStr("tuple"), types(xs)])
+    TUnboxed(TupleLayout, xs) => JArr([JStr("unboxed"), types(xs)])
+    TUnboxed(RecordLayout(ns), xs) =>
+      JArr([JStr("record"), JArr(map(JStr, ns)), types(xs)])
     TData(n, xs) => JArr([JStr("data"), JStr(n), types(xs)])
     TThunk(x) => JArr([JStr("thunk"), write_type(x)])
     TFunction([], xs, r, []) => JArr([JStr("fn"), types(xs), write_type(r)])
     _ => reject("open type")
+
+fn read_label(j) =
+  match j of
+    JStr(name) => name
+    _ => reject("invalid field name")
 
 fn read_type(j : Json) : CoreType ! {Refusal} =
   match j of
@@ -51,6 +61,10 @@ fn read_type(j : Json) : CoreType ! {Refusal} =
     JStr(s) if s == "f" => TFloat
     JStr(s) if s == "u" => TUnit
     JArr([JStr(k), JArr(xs)]) if k == "tuple" => TTuple(map(read_type, xs))
+    JArr([JStr(k), JArr(xs)]) if k == "unboxed" =>
+      TUnboxed(TupleLayout, map(read_type, xs))
+    JArr([JStr(k), JArr(ns), JArr(xs)]) if k == "record" && length(ns) == length(xs) =>
+      TUnboxed(RecordLayout(map(read_label, ns)), map(read_type, xs))
     JArr([JStr(k), JStr(n), JArr(xs)]) if k == "data" =>
       TData(n, map(read_type, xs))
     JArr([JStr(k), x]) if k == "thunk" => TThunk(read_type(x))

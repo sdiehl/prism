@@ -15,7 +15,12 @@ pub type Level
 pub type Route = Stepwise | Fast | Bounded deriving (Eq)
 
 -- | A policy crosses the frontend boundary as an explicit argument.
-pub type Policy = Policy { level: Level, general: Bool, backend: String }
+pub type Policy = Policy {
+  level: Level,
+  general: Bool,
+  backend: String,
+  unwind: Bool
+}
 
 -- | Independent opt-in directories for checked declarations and native code.
 pub type BuildCache = BuildCache {
@@ -65,6 +70,13 @@ pub fn policy(core, general, backend) =
       || backend == "3"
       || backend == "s"
       || backend == "z") then
-    Ok(Policy { level = level, general = general, backend = backend })
+    Ok(
+        Policy {
+          level = level,
+          general = general,
+          backend = backend,
+          unwind = false
+        },
+      )
   else
     Err("expected --backend-opt 0, 1, 2, 3, s or z")

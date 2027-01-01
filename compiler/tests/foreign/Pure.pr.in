@@ -1,0 +1,2 @@
+fn illegal() : String ! {} = prim_foreign_call("read", "")
+fn main() = println(illegal())

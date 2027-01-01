@@ -1,0 +1,2 @@
+import Project (..)
+fn config() : Project = project(prim_foreign_call("name", ""), "1.0.0")

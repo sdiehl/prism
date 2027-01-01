@@ -19,6 +19,7 @@ pub fn diagnostic(err : TcError) : String =
       "incompatible rows {a} and {b}"
     OccursV(_, ty) => "infinite type involving {ty}"
     OccursRow(_, row) => "infinite row involving {row}"
+    EscapingType => "escaping type"
     DuplicateLabel(label) => "duplicate label `{label}`"
 
 -- | Classify a failed declaration for coverage.

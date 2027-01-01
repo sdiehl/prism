@@ -1,0 +1,5 @@
+fn twice(f) = concat(f(), f())
+fn illegal() : String ! {} =
+  let ask = \() -> prim_foreign_call("read", "")
+  twice(ask)
+fn main() = println(illegal())

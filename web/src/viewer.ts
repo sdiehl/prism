@@ -1669,10 +1669,10 @@ export const KINDS: Record<string, { label: string; gloss: string }> = {
 // nothing: `T`, `C`, `I` and a bare `!` are four different guesses, and three of
 // the thirteen kinds wanted `!` at once. The word costs a few pixels and needs no
 // legend; the tooltip carries the sentence the word still leaves out.
-const kindBadge = (kind: string, mark: "" | "del" | "ins" = ""): string => {
-  const k = KINDS[kind];
+export const kindBadge = (kind: string, mark: "" | "del" | "ins" = ""): string => {
+  const k = Object.hasOwn(KINDS, kind) ? KINDS[kind] : undefined;
   const tip = k ? `${k.label}: ${k.gloss}` : kind;
-  return `<span class="kind kind--${kind}${mark ? ` is-${mark}` : ""}" data-tip="${esc(tip)}">${esc(k?.label ?? kind)}</span>`;
+  return `<span class="kind kind--${k ? kind : "unknown"}${mark ? ` is-${mark}` : ""}" data-tip="${esc(tip)}">${esc(k?.label ?? kind)}</span>`;
 };
 
 // The header tags, each against the other revision's when the card has one: a
@@ -1890,7 +1890,20 @@ function wireNavigation(viewer: Viewer): void {
   });
 }
 
-// What to open: `?src=<url>` for any index a reader points at (else the standard
+export function artifactURL(raw: string, base: URL): URL {
+  const url = new URL(raw, base);
+  if (
+    url.origin !== base.origin ||
+    !["http:", "https:"].includes(url.protocol) ||
+    url.username ||
+    url.password
+  ) {
+    throw new Error("Serve indexes and diffs from the same origin as the viewer.");
+  }
+  return url;
+}
+
+// What to open: `?src=<url>` for a same-origin index (else the standard
 // library's, which is the one this site ships), and `?diff=<url>` to overlay the
 // revision it was compared against. The diff is checked against the loaded
 // index's contract: a stale or mismatched overlay would present old bodies
@@ -1898,7 +1911,10 @@ function wireNavigation(viewer: Viewer): void {
 async function load(): Promise<[Index, Revisions | null, string]> {
   const params = new URLSearchParams(location.search);
   const fetchJson = async (url: string): Promise<unknown> => {
-    const res = await fetch(url);
+    const res = await fetch(artifactURL(url, new URL(location.href)), {
+      mode: "same-origin",
+      redirect: "error",
+    });
     if (!res.ok) throw new Error(`${url}: ${res.status} ${res.statusText}`);
     return res.json();
   };

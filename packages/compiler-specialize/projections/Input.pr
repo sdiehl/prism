@@ -1,5 +1,6 @@
 import Tree (..)
 
+-- | Maximum rule calls along a single evaluation path.
 pub let limit = 512
 
 fn bytes(s, i, xs) =
@@ -8,14 +9,20 @@ fn bytes(s, i, xs) =
   else
     bytes(s, i - 1, P(N(byte_at(s, i)), xs))
 
+-- | Encode a bounded input string as a zero-terminated list of bytes.
 pub fn read_input(s) =
-  if byte_len(s) > 96 then
+  let max_bytes = 96
+  if byte_len(s) > max_bytes then
     panic("input too long")
   else
     bytes(s, byte_len(s) - 1, N(0))
 
+-- | A small asymmetric tree for the mirror example.
+-- The distinct leaf labels make accidental permutations visible.
+-- lint: allow(L0108)
 pub fn sample() = P(P(N(1), N(2)), P(N(3), N(4)))
 
+-- | Evaluate each input independently and print its result.
 pub fn feed(f, ss) =
   match ss of
     [] => ()

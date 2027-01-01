@@ -65,7 +65,7 @@ fn dependency_change(deps : Sources) =
         Some(path) => Some("shadow {path}")
         None => None
 
-fn prepare(source, search : Search, items, inputs, imports) =
+fn resolve_inputs(source, search : Search, items, inputs, imports) =
   let (rules, wired, raw) = inputs
   let base = map_err(
       \(msg) -> "{search.library}/prelude.pr: {msg}",
@@ -74,18 +74,17 @@ fn prepare(source, search : Search, items, inputs, imports) =
   let deps = read_sources(source, search, items, base)?
   let routed = intercepts_output(append(deps.library, deps.modules))
   let types = primitive_types(program_signatures(routed))?
-  Ok(
-      Session {
-        search = search,
-        rules = rules,
-        wired = wired,
-        raw = raw,
-        deps = deps,
-        imports = imports,
-        check = prepare_check(deps, base, types),
-        answers = []
-      },
-    )
+  Ok() fn
+    Session {
+      search = search,
+      rules = rules,
+      wired = wired,
+      raw = raw,
+      deps = deps,
+      imports = imports,
+      check = prepare_check(deps, base, types),
+      answers = []
+    }
 
 -- | Return the next session only on success. Never retain an error or
 -- an incomplete report. Answer identity includes the exact entry text.
@@ -98,34 +97,56 @@ pub fn check_edit(old : Option(Session), file, search : Search, rules, wired) =
 fn check_present(old, file, search : Search, rules, wired) =
   let text = read_file(file)
   let items = parse_file_items(file, text, false)?
+  let raw = prelude(search)?
+  let imports = concat_map(import_key, items)
+  let reason =
+    match old of
+      None => Some("cold")
+      Some(prior) => changed(prior, file, search, (rules, wired, raw), imports)
+  let session =
+    match (old, reason) of
+      (Some(prior), None) => Ok(prior)
+      _ =>
+        let finish = resolve_inputs(
+            (file, text),
+            search,
+            items,
+            (rules, wired, raw),
+            imports,
+          )?
+        Ok(finish())
+  let s = session?
+  match find(\(entry) -> fst(entry) == text, s.answers) of
+    Some((_, answer)) => Ok((s, "answer", answer))
+    None =>
+      let check = s.check
+      let report = check(items, text)?
+      let status =
+        match reason of
+          None => "specialized"
+          Some(why) => why
+      let answers =
+        if report.complete then
+          take(answer_limit, Cons((text, report.text), s.answers))
+        else
+          s.answers
+      Ok(({ s | answers = answers }, status, report.text))
+
+fn prelude(search : Search) =
   let path = "{search.library}/prelude.pr"
-  if not(file_exists(path)) then
-    Err("missing {path}, specify --lib DIR")
+  if file_exists(path) then
+    Ok(read_file(path))
   else
-    let raw = read_file(path)
-    let imports = concat_map(import_key, items)
-    let reason =
-      match old of
-        None => Some("cold")
-        Some(prior) =>
-          changed(prior, file, search, (rules, wired, raw), imports)
-    let session =
-      match (old, reason) of
-        (Some(prior), None) => Ok(prior)
-        _ => prepare((file, text), search, items, (rules, wired, raw), imports)
-    let s = session?
-    match find(\(entry) -> fst(entry) == text, s.answers) of
-      Some((_, answer)) => Ok((s, "answer", answer))
-      None =>
-        let check = s.check
-        let report = check(items, text)?
-        let status =
-          match reason of
-            None => "specialized"
-            Some(why) => why
-        let answers =
-          if report.complete then
-            take(answer_limit, Cons((text, report.text), s.answers))
-          else
-            s.answers
-        Ok(({ s | answers = answers }, status, report.text))
+    Err("missing {path}, specify --lib DIR")
+
+-- | Resolve only the fixed inputs. Recording can stop before inference.
+-- Replay invokes the returned thunk after validating the last request.
+pub fn prepare_imports(file, search, rules, wired, items) =
+  let raw = prelude(search)?
+  resolve_inputs(
+      (file, ""),
+      search,
+      items,
+      (rules, wired, raw),
+      concat_map(import_key, items),
+    )

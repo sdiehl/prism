@@ -1,0 +1,42 @@
+import Data.List (foldl, map)
+
+let radix = 10
+
+let middle = 2
+
+let last_digit = 3
+
+let first_pick = 4
+
+let second_pick = 5
+
+effect Pick
+  pick() : Int
+
+fn digit(x : Int) =
+  if x == middle then
+    pick()
+  else
+    x
+
+fn collect(n : Int, x : Int) = n * radix + digit(x)
+
+fn digits(xs : List(Int)) = foldl(\(n, x) -> n * radix + x, 0, xs)
+
+-- The first mapped digit is already on the driver stack when pick suspends.
+-- Both resumptions must retain it and run the remaining suffix independently.
+fn mapped(xs : List(Int)) =
+  handle digits(map(digit, xs)) with
+    pick() resume k => k(first_pick) + k(second_pick)
+    return n => n
+
+fn folded(xs : List(Int)) =
+  handle foldl(collect, 0, xs) with
+    pick() resume k => k(first_pick) + k(second_pick)
+    return n => n
+
+fn main() =
+  println(mapped([1, middle, last_digit]))
+  println(folded([1, middle, last_digit]))
+  println(mapped([]))
+  println(folded([]))

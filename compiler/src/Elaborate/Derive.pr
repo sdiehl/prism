@@ -25,7 +25,8 @@ pub type Spec = Spec { rule: Rule, layout: DataDef, span: Span }
 fn uses(id : Int, t : CoreType) : Bool =
   match t of
     TParam(n) => n == id
-    TData(_, args) | TTuple(args) => any(\(a) -> uses(id, a), args)
+    TData(_, args) | TTuple(args) | TUnboxed(_, args) =>
+      any(\(a) -> uses(id, a), args)
     _ => false
 
 let digest_class : String = "Hash"

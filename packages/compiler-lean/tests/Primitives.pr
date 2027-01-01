@@ -1,0 +1,143 @@
+import Data.List (foldl)
+
+let word_modulus = 18446744073709551616
+
+let max_word = 18446744073709551615u64
+
+let alphabet_size = 256
+
+let three_byte_lead = 225
+
+let continuation = 128
+
+let signed_count = 65i64
+
+let unsigned_count = 65u64
+
+let ascii_a = 65
+
+let eight_signed = 8i64
+
+let seven_signed = 7i64
+
+let three_signed = 3i64
+
+let two_unsigned = 2u64
+
+let inside_e = 2
+
+let inside_sun = 6
+
+let character_count = 2
+
+let fallback = 8
+
+fn signed_order(x : I64) = i64_cmp(x, 0i64)
+
+fn unsigned_order(x : U64) = u64_cmp(x, 0u64)
+
+fn slice_bytes(s : String, lo : Int, hi : Int) = prim_str_slice(s, lo, hi)
+
+fn slice_chars(s : String, start : Int, n : Int) = substring(s, start, n)
+
+fn decode_bytes(b : Buf) = string_of_buf(b)
+
+fn valid_bytes(b : Buf) = buf_utf8_valid(b)
+
+fn single_byte(n : Int) = char_at(decode_bytes(buf_push(buf_empty(), n)), 0)
+
+fn signed_shift(x : I64, amount : I64) = int_of_i64(i64_shr(x, amount))
+
+fn unsigned_shift(x : U64, amount : U64) = int_of_u64(u64_shr(x, amount))
+
+fn decimal(s : String) = parse_int(s)
+
+fn wrap(x : Int) = int_of_u64(to_u64(x + word_modulus) + max_word)
+
+fn signed_pair(x : I64, y : I64) = (int_of_i64(x / y), int_of_i64(x % y))
+
+fn unsigned_pair(x : U64, y : U64) = (int_of_u64(x / y), int_of_u64(x % y))
+
+fn guarded(x : Int, y : Int) =
+  if y == 0 then
+    x
+  else
+    x % y
+
+fn bytes(n : Int) =
+  if n < alphabet_size then
+    println(single_byte(n))
+    bytes(n + 1)
+
+let byte_8c = 140
+
+let byte_90 = 144
+
+let byte_9e = 158
+
+let byte_9f = 159
+
+let byte_a0 = 160
+
+let byte_af = 175
+
+let byte_c0 = 192
+
+let byte_e0 = 224
+
+let byte_ed = 237
+
+let byte_f0 = 240
+
+let byte_f4 = 244
+
+let overlong_three = [byte_e0, byte_9f]
+
+let surrogate = [byte_ed, byte_a0, continuation]
+
+let beyond_unicode = [byte_f4, byte_90, continuation, continuation]
+
+let truncated = [byte_f0, byte_9f]
+
+let sun = [byte_f0, byte_9f, byte_8c, byte_9e]
+
+let overlong_two = [byte_c0, byte_af]
+
+let samples =
+  [overlong_three, surrogate, beyond_unicode, truncated, sun, overlong_two]
+
+fn inspect_bytes(inputs : List(List(Int))) : Unit ! {IO} =
+  match inputs of
+    [] => ()
+    sample :: rest =>
+      let b = foldl(\(acc, byte) -> buf_push(acc, byte), buf_empty(), sample)
+      println(decode_bytes(b))
+      println(valid_bytes(b))
+      inspect_bytes(rest)
+
+fn main() =
+  bytes(0)
+  println(slice_bytes("Aé🌞", inside_e, inside_sun))
+  println(slice_chars("Aé🌞", 1, character_count))
+  let bad = buf_push(
+      buf_push(buf_push(buf_empty(), three_byte_lead), continuation),
+      ascii_a,
+    )
+  println(decode_bytes(bad))
+  println(valid_bytes(bad))
+  inspect_bytes(samples)
+  println(signed_shift(-eight_signed, signed_count))
+  println(unsigned_shift(max_word, unsigned_count))
+  println(signed_order(-1i64))
+  println(unsigned_order(max_word))
+  println(wrap(0))
+  println(decimal("  +18446744073709551616 "))
+  println(decimal("+-1"))
+  println(decimal("1_2"))
+  let (q, r) = signed_pair(-seven_signed, three_signed)
+  println(q)
+  println(r)
+  let (u, v) = unsigned_pair(max_word, two_unsigned)
+  println(u)
+  println(v)
+  println(guarded(fallback, 0))

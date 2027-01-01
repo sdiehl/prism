@@ -10,12 +10,16 @@ fn size(v : V) : Int =
     N(_) => 1
     P(a, b) => size(a) + size(b) + 1
 
+let size_mismatch = 3
+
+let output_mismatch = 4
+
 fn main() =
-  let [mode, raw, iters] = args() else exit(2)
-  let Some(n) = parse_int(iters) else exit(2)
+  let [mode, raw, iters] = args() else exit(invalid_input)
+  let Some(n) = parse_int(iters) else exit(invalid_input)
   let i = read_tree(raw)
   let d = P(i, dyn)
-  let m = analyze(mixer(), 20000)
+  let m = analyze(mixer(), analysis_budget)
   let quick = mode == "generator"
   let expected = run(m, m, d)
   if (expected == compile_tree(d) && expected == generic_mix(m, m, d)) then
@@ -36,6 +40,6 @@ fn main() =
     if total == n * size(expected) then
       println("{stop - start}")
     else
-      exit(3)
+      exit(size_mismatch)
   else
-    exit(4)
+    exit(output_mismatch)

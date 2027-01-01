@@ -1,4 +1,4 @@
--- | DWARF call frame instructions for the two native calling conventions.
+-- | DWARF call frame instructions for the native calling conventions.
 -- PC offsets come from the final relaxed instruction stream.
 -- lint: allow-file(L0108)
 import Machine.Object (
@@ -35,7 +35,46 @@ fn emit(out, bytes) = foldl(buf_push, out, bytes)
 -- Each entry length excludes the length field. Pad with DW_CFA_nop.
 fn record(out, data) = copy(put32(out, buf_len(data)), data, 0)
 
-fn common(x86, apple) =
+-- | The register numbers and frame rules that depend on the ISA.
+pub type Convention = Convention {
+  link: Int,
+  entry: List(Int),
+  pushed: List(Int),
+  anchored: List(Int),
+  popped: List(Int)
+}
+
+-- | X29 and X30 form the frame record below the stack pointer.
+pub let arm64 =
+  Convention {
+    link = 30,
+    entry = [12, 31, 0],
+    pushed = [14, 16, 157, 2, 158, 1],
+    anchored = [13, 29],
+    popped = [10, 12, 31, 0, 221, 222]
+  }
+
+-- | The call has already pushed the return address.
+pub let x86_64 =
+  Convention {
+    link = 16,
+    entry = [12, 7, 8, 144, 1, 0, 0],
+    pushed = [14, 16, 134, 2],
+    anchored = [13, 6],
+    popped = [10, 12, 7, 8, 198]
+  }
+
+-- | S0 holds the canonical frame address itself, above RA and the old S0.
+pub let riscv64 =
+  Convention {
+    link = 1,
+    entry = [12, 2, 0],
+    pushed = [14, 16, 136, 2, 129, 1],
+    anchored = [12, 8, 0],
+    popped = [10, 12, 2, 0, 200, 193]
+  }
+
+fn common(rules : Convention, apple) =
   -- zR, alignment factors 1 and -8, return register, PC-relative pointers.
   -- Darwin uses pointer width. ELF uses a signed four byte displacement.
   let head = emit(put32(buf_empty(), 0), [
@@ -45,16 +84,11 @@ fn common(x86, apple) =
       0,
       1,
       120,
-      if x86 then 16 else 30,
+      rules.link,
       1,
       if apple then 16 else 27,
     ])
-  let rules =
-    if x86 then
-      emit(head, [12, 7, 8, 144, 1, 0, 0])
-    else
-      emit(head, [12, 31, 0])
-  record(buf_empty(), rules)
+  record(buf_empty(), emit(head, rules.entry))
 
 fn advance(out, delta) =
   if delta == 0 then
@@ -72,40 +106,32 @@ fn restore(out, saved : List(Int)) =
     [] => out
     reg :: rest => buf_push(restore(out, rest), 192 + reg)
 
-fn change(out, rule, x86, saved) =
+fn change(out, rule, abi : Convention, saved) =
   match rule of
-    Pushed =>
-      if x86 then
-        emit(out, [14, 16, 134, 2])
-      else
-        emit(out, [14, 16, 157, 2, 158, 1])
-    Anchored => emit(out, [13, if x86 then 6 else 29])
+    Pushed => emit(out, abi.pushed)
+    Anchored => emit(out, abi.anchored)
     Saved(reg, depth) => uleb(buf_push(out, 128 + reg), depth)
-    Popped =>
-      -- Remember the body state. A different block can follow a return.
-      if x86 then
-        restore(emit(out, [10, 12, 7, 8, 198]), saved)
-      else
-        restore(emit(out, [10, 12, 31, 0, 221, 222]), saved)
+    -- Remember the body state. A different block can follow a return.
+    Popped => restore(emit(out, abi.popped), saved)
     ResumeFrame => buf_push(out, 11)
 
 fn instructions(rows : List((Int, Rule)), pc, end, state, out) =
   match rows of
     (at, rule) :: rest if at <= end =>
-      let (x86, saved) = state
-      let code = change(advance(out, at - pc), rule, x86, saved)
+      let (abi, saved) = state
+      let code = change(advance(out, at - pc), rule, abi, saved)
       let updated =
         match rule of
           Saved(reg, _) => reg :: saved
           _ => saved
-      instructions(rest, at, end, (x86, updated), code)
+      instructions(rest, at, end, (abi, updated), code)
     _ => (rows, out)
 
 fn entries(target, fs : List(Extent), rules, out, refs) =
   match fs of
     [] => (out, refs)
     f :: rest =>
-      let (x86, apple) = target
+      let (abi, apple) = target
       let offset = buf_len(out) + 8
       let cie = put32(buf_empty(), offset - 4)
       let size = f.end - f.start
@@ -115,7 +141,7 @@ fn entries(target, fs : List(Extent), rules, out, refs) =
         else
           put32(put32(cie, 0), size)
       let (remaining, data) =
-        instructions(rules, f.start, f.end, (x86, []), buf_push(span, 0))
+        instructions(rules, f.start, f.end, (abi, []), buf_push(span, 0))
       entries(
           target,
           rest,
@@ -125,7 +151,7 @@ fn entries(target, fs : List(Extent), rules, out, refs) =
         )
 
 -- | One common information entry and one frame description per function.
-pub fn frames(o : Object, x86 : Bool, apple : Bool) =
+pub fn frames(o : Object, abi : Convention, apple : Bool) =
   let (bytes, refs) =
-    entries((x86, apple), ranges(o), o.rules, common(x86, apple), [])
+    entries((abi, apple), ranges(o), o.rules, common(abi, apple), [])
   Table { bytes = bytes, refs = reverse(refs) }

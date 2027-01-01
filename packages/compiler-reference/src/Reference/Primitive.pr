@@ -1,0 +1,121 @@
+-- | Only built-in operations have a meaning without a dictionary.
+import Reference.Value (
+  Value, Primitive, Operation, WriteLine, WriteText, RenderInt, Invert,
+  TextLength, JoinText, AsFloat, ListLength, Variant, Number, Decimal, Truth,
+  Text, Character, Empty, Failed, Unsupported, emit, stop, printed
+)
+
+fn integers(op, a : Int, b : Int) =
+  match op of
+    _ if op == "+" => Number(a + b)
+    _ if op == "-" => Number(a - b)
+    _ if op == "*" => Number(a * b)
+    _ if (op == "/" || op == "%") && b == 0 => stop(Failed("division by zero"))
+    _ if op == "/" => Number(a / b)
+    _ if op == "%" => Number(a % b)
+    _ if op == "<" => Truth(a < b)
+    _ if op == "<=" => Truth(a <= b)
+    _ if op == ">" => Truth(a > b)
+    _ if op == ">=" => Truth(a >= b)
+    _ => stop(Unsupported("integer operator {op}"))
+
+fn decimals(op, a : Float, b : Float) =
+  match op of
+    _ if op == "+" => Decimal(a + b)
+    _ if op == "-" => Decimal(a - b)
+    _ if op == "*" => Decimal(a * b)
+    _ if op == "/" => Decimal(a / b)
+    _ if op == "<" => Truth(a < b)
+    _ if op == "<=" => Truth(a <= b)
+    _ if op == ">" => Truth(a > b)
+    _ if op == ">=" => Truth(a >= b)
+    _ => stop(Unsupported("float operator {op}"))
+
+fn equal(a, b) =
+  match (a, b) of
+    (Number(x), Number(y)) => x == y
+    (Decimal(x), Decimal(y)) => x == y
+    (Truth(x), Truth(y)) => x == y
+    (Text(x), Text(y)) | (Character(x), Character(y)) => x == y
+    (Empty, Empty) => true
+    _ => stop(Unsupported("equality requires a dictionary"))
+
+-- | Arithmetic and comparison on primitive operands.
+pub fn binary(op : String, a : Value, b : Value) =
+  if op == "==" then
+    Truth(equal(a, b))
+  elif op == "/=" then
+    Truth(not(equal(a, b)))
+  else
+    match (a, b) of
+      (Number(x), Number(y)) => integers(op, x, y)
+      (Decimal(x), Decimal(y)) => decimals(op, x, y)
+      _ => stop(Unsupported("operator {op}"))
+
+-- | Negate a number in its own representation.
+pub fn negate_value(v : Value) =
+  match v of
+    Number(n) => Number(-n)
+    Decimal(f) => Decimal(-f)
+    _ => stop(Unsupported("negation"))
+
+-- | Only consult the prelude after local and file bindings.
+pub fn resolve_primitive(name : String) =
+  match name of
+    _ if name == "println" => Primitive(WriteLine)
+    _ if name == "print" => Primitive(WriteText)
+    _ if name == "show_int" => Primitive(RenderInt)
+    _ if name == "not" => Primitive(Invert)
+    _ if name == "str_len" => Primitive(TextLength)
+    _ if name == "concat" => Primitive(JoinText)
+    _ if name == "to_float" => Primitive(AsFloat)
+    _ if name == "length" => Primitive(ListLength)
+    _ => stop(Unsupported("unknown global {name}"))
+
+fn list_length(v, count) =
+  match v of
+    Variant(name, []) if name == "Nil" => Number(count)
+    Variant(name, [_, tail]) if name == "Cons" => list_length(tail, count + 1)
+    _ => stop(Unsupported("length on a non-list"))
+
+-- | Apply one of the supported prelude operations.
+pub fn primitive(op : Operation, xs : List(Value)) =
+  match (op, xs) of
+    (WriteLine, [x]) =>
+      emit("{printed(x)}\n")
+      Empty
+    (WriteText, [x]) =>
+      emit(printed(x))
+      Empty
+    (RenderInt, [Number(n)]) => Text(show(n))
+    (AsFloat, [Number(n)]) => Decimal(to_float(n))
+    (JoinText, [Text(a), Text(b)]) => Text(concat(a, b))
+    (Invert, [Truth(b)]) => Truth(not(b))
+    (TextLength, [Text(s)]) => Number(str_len(s))
+    (ListLength, [v]) => list_length(v, 0)
+    _ => stop(Unsupported("arguments to {op}"))
+
+-- | Scalar class methods use only host primitive operations.
+pub fn builtin_method(name : String, xs : List(Value)) =
+  match xs of
+    [Number(x), Number(y)] if name == "cmp" => Number(int_cmp(x, y))
+    [Text(x), Text(y)] if name == "cmp" => Number(str_cmp(x, y))
+    [Truth(x), Truth(y)] if name == "cmp" =>
+      Number(int_cmp(if x then 1 else 0, if y then 1 else 0))
+    [Character(x), Character(y)] if name == "cmp" => Number(str_cmp(x, y))
+    -- Class equality groups NaNs together. The primitive operator stays IEEE.
+    [Decimal(x), Decimal(y)] if name == "eq" =>
+      Truth(x == y || x /= x && y /= y)
+    [Decimal(x), Decimal(y)] if name == "cmp" =>
+      if x == y || x /= x && y /= y then
+        Number(0)
+      elif x /= x || x > y then
+        Number(1)
+      else
+        Number(-1)
+    [a, b] if name == "eq" => Truth(equal(a, b))
+    [a, b] if name == "plus" => binary("+", a, b)
+    [a, b] if name == "minus" => binary("-", a, b)
+    [a, b] if name == "times" => binary("*", a, b)
+    [a] if name == "negated" => negate_value(a)
+    _ => stop(Unsupported("primitive method {name}"))

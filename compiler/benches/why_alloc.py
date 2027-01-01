@@ -90,6 +90,7 @@ def main():
     parser.add_argument("-o", "--out", required=True, type=Path)
     parser.add_argument("--backend", choices=("rust", "prism"), default="rust")
     parser.add_argument("--installed", type=Path, help="take lowered input from this installed Prism driver")
+    parser.add_argument("--lowered", type=Path, help="save the exact lowering input to the observer")
     parser.add_argument("--ownership", type=Path, help="save the checked ownership body for external analysis")
     parser.add_argument("--store", type=Path, help="record a corresponding frozen definition from this store")
     parser.add_argument("--tool", type=Path, help="already built WhyAlloc client")
@@ -125,6 +126,8 @@ def main():
             capture.write_bytes(post if args.backend == "prism" else
                                 run(COMPILER, "dump", "lowered-json", args.source, "-O", "0"))
             command = [tool, args.backend, args.function, capture]
+        if args.lowered:
+            args.lowered.write_bytes(capture.read_bytes())
         report = json.loads(run(*command, work / "plain.ll", work / "observed.ll"))
         result = measure(work, report["sites"], args.opt, args.runs, args.arg)
         result.update(format="prism-alloc-profile-v1", subject=report["subject"],

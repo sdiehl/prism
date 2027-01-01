@@ -3,89 +3,104 @@ import Compiler.Dataflow (solve, Backward)
 import Data.Map (map_lookup_default, map_from_list)
 import Tree (..)
 
+-- Conditional nodes have three children. The dynamic opcodes form a
+-- contiguous block in the same order as their static counterparts.
+let fanout = 3
+
+let dynamic_offset = op_dynamic_head - op_static_head
+
 -- Nodes depend on operands. A call also depends on the entry's result.
 -- Only input D is a dynamic parameter. Named guest calls and tests of
 -- runtime data are residual primitives. Recursion is never guessed static.
 fn graph(e, i) =
   let k = tag(e)
-  let x = 3 * i
+  let x = fanout * i
   let y = x + 1
-  let z = x + 2
-  if k <= 2 then
-    [(i, [], k == 2)]
-  elif k == 8 then
+  let z = y + 1
+  if k <= op_dynamic_input then
+    [(i, [], k == op_dynamic_input)]
+  elif k == op_static_if then
     (i, [x, y, z], false) :: append(graph(left(e), x), append(graph(hd(right(e)), y), graph(tl(right(e)), z)))
-  elif k == 5 || k == 6 || k == 10 || k == 22 || k == 23 || k == 24 then
+  elif (k == op_static_head
+      || k == op_static_tail
+      || k == op_reset_call
+      || k == op_pair_test
+      || k == op_first_field
+      || k == op_second_field) then
     let deps =
-      if k == 10 then
+      if k == op_reset_call then
         [x, 1]
       else
         [x]
-    (i, deps, k >= 22 || k == 10) :: graph(left(e), x)
-  elif k == 4 || k == 7 || k == 9 || k == 21 then
+    (i, deps, k >= op_pair_test || k == op_reset_call) :: graph(left(e), x)
+  elif (k == op_static_pair
+      || k == op_static_equal
+      || k == op_unfold_call
+      || k == op_named_call) then
     let deps =
-      if k == 9 then
+      if k == op_unfold_call then
         [x, y, 1]
       else
         [x, y]
-    (i, deps, k == 21) :: append(graph(left(e), x), graph(right(e), y))
+    (i, deps, k == op_named_call) :: append(graph(left(e), x), graph(right(e), y))
   else
     panic("unknown source form")
 
 fn descendant(key) =
-  if tag(key) == 5 || tag(key) == 6 then
+  if tag(key) == op_static_head || tag(key) == op_static_tail then
     tag(left(key)) == 1 || descendant(left(key))
   else
     false
 
 fn stage(e, i, facts, need) =
   let k = tag(e)
-  let x = 3 * i
+  let x = fanout * i
   let y = x + 1
-  let z = x + 2
+  let z = y + 1
   let late = map_lookup_default(i, true, facts)
   let result =
-    if k <= 2 then
+    if k <= op_dynamic_input then
       e
-    elif k == 8 then
+    elif k == op_static_if then
       let residual = map_lookup_default(x, true, facts)
       node(
-          if residual then 15 else 8,
+          if residual then op_dynamic_if else op_static_if,
           stage(left(e), x, facts, residual),
           P(
               stage(hd(right(e)), y, facts, late),
               stage(tl(right(e)), z, facts, late),
             ),
         )
-    elif k == 9 then
+    elif k == op_unfold_call then
       if map_lookup_default(x, true, facts) then
         panic("dynamic unfold key")
       elif not(descendant(left(e))) then
         panic("non-decreasing unfold key")
       else
         node(
-            9,
+            op_unfold_call,
             stage(left(e), x, facts, false),
             stage(right(e), y, facts, true),
           )
     else
       let opcode =
-        if late && k >= 4 && k <= 7 then
-          k + 7
+        if late && k >= op_static_pair && k <= op_static_equal then
+          k + dynamic_offset
         else
           k
       let a = stage(left(e), x, facts, late)
       let b =
-        if k == 4 || k == 7 || k == 21 then
+        if (k == op_static_pair || k == op_static_equal || k == op_named_call) then
           stage(right(e), y, facts, late)
         else
           zero
       node(opcode, a, b)
   if need && not(late) then
-    node(3, result, zero)
+    node(op_lift_value, result, zero)
   else
     result
 
+-- | Propagate dynamic dependencies and insert lifts at stage boundaries.
 pub fn analyze(e, fuel) =
   let rows = graph(e, 1)
   let edges = map(\((i, deps, _)) -> (i, deps), rows)

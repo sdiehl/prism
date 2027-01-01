@@ -1,17 +1,19 @@
--- | A first-order view of the checked Core wire format. Only the exporter
+-- | A pure view of the checked Core wire format. Only the exporter
 -- owns the original verification judgment.
 pub type Ty
   = Scalar(String)
+  | Dimension(Int)
   | Param(String)
   | Named(String, List(Ty))
   | Product(List(Ty))
-  | Comparator(Ty, Ty)
+  | TyApply(Ty, Ty)
+  | Poly(List(String), Ty)
+  | Arrow(List(Ty), Ty)
   deriving (Eq, Show)
 
 -- | One nominal datatype in constructor tag order.
 pub type Layout = Layout {
   name: String,
-  rows: Bool,
   variables: List(String),
   variants: List((String, List(Ty)))
 } deriving (Eq, Show)
@@ -27,18 +29,35 @@ pub type Pattern
   | Unpack(String, List(Option(Local)))
   deriving (Eq, Show)
 
--- | The pure first-order expression fragment used by the emitter.
+-- | An aborting operation has no reply and takes no continuation.
+pub type Operation = Operation {
+  key: String,
+  inputs: List(Ty),
+  reply: Option(Ty)
+} deriving (Eq, Show)
+
+-- | The expression fragment used by the emitter.
 pub type Expr
   = Ref(String)
   | Number(Int)
+  | WordLiteral(Int)
+  | FloatLiteral(String)
   | Truth(Bool)
   | UnitLit
   | Pack(List(Expr))
   | Construct(String, String, Int, List(Ty), List(Expr))
   | Invoke(String, List(Ty), List(Expr))
-  | Compare(Expr, Expr, Expr)
+  | ApplyPure(Expr, List(Expr))
+  | Specialize(Expr, List(Ty))
+  | Closure(List(String), List(Local), Expr)
+  | Literal(String)
+  | Builtin(String, List(Ty), List(Expr))
   | Binary(String, Expr, Expr)
   | Negative(Expr)
+  | Perform(Operation, List(Expr))
+  | Interpret(Expr, Expr, List((Operation, Expr)))
+  | Failure
+  | Recover(Expr, Local, Expr, Expr)
   | Bind(Local, Expr, Expr)
   | Choose(Expr, Expr, Expr)
   | Inspect(Ty, Expr, List((Pattern, Expr)))
@@ -50,7 +69,10 @@ pub type Definition = Definition {
   variables: List(String),
   params: List(Local),
   result: Ty,
-  body: Expr
+  body: Expr,
+  fallible: Bool,
+  families: List((String, Ty)),
+  requests: List(Operation)
 } deriving (Eq, Show)
 
 -- | Stop extraction at the first unsupported construct.

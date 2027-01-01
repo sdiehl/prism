@@ -1,5 +1,6 @@
 -- | Check resource declarations on resolved components after inference.
 -- The call graph and local identities are shared with the solver. Unknown allocation costs fail closed.
+import Runtime.Foreign (foreign_call)
 import Syntax.Ast (..)
 import Solve (VString, VThunk, CFun, CRet)
 import Syntax.Walk (expr_children)
@@ -249,7 +250,9 @@ fn var_name(x : Sp(Expr)) : List(String) =
 
 -- Operations transfer control to the handler. A method with the same
 -- spelling as a primitive still needs evidence for its implementation.
-let builtins = map(fst, primitive_signatures())
+-- Linked C code makes no stack bound promise.
+let builtins =
+  filter(\(n) -> n /= foreign_call, map(fst, primitive_signatures()))
 
 fn builtin_binding(c : Claims, n : String) =
   match selected_binding(n, c.env) of

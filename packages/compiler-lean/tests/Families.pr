@@ -1,0 +1,27 @@
+import Control.Reader (ask, local, run_reader)
+import Control.State (get, put, run_state)
+import Control.Writer (tell, run_writer)
+
+fn update() =
+  put(get() + ask())
+  tell("inside")
+
+fn action() =
+  tell("before")
+  local(\(x) -> x + 1, update)
+  (ask(), get())
+
+-- Writer sees both messages. The reader restores the original environment
+-- after local returns, while the state updated inside it survives.
+fn observe(env : Int, initial : Int) =
+  run_writer(\() -> run_state(initial, \() -> run_reader(env, action)))
+
+let first_env = 2
+
+let initial_value = 5
+
+let second_env = -4
+
+fn main() =
+  println(observe(first_env, initial_value))
+  println(observe(second_env, 0))

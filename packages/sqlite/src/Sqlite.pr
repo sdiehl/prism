@@ -1,0 +1,9 @@
+-- | Only live transactions require the linked SQLite adapter.
+pub import Sqlite.Protocol (..)
+
+-- | Execute in order, collecting all returned rows in statement order.
+-- The first SQLite error rolls back the transaction and discards all rows.
+-- Every call owns and closes its database, including on failure.
+pub fn transaction(statements : List(Statement)) : Result(List(List(SqlValue)), SqlError) ! {Foreign} =
+  let request = encode_transaction(statements)?
+  decode_reply(prim_foreign_call("sqlite.transaction", request))

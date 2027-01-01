@@ -1,5 +1,6 @@
 -- | Expand deriving clauses in source order and leave unsupported requests for checking.
 import Syntax.Ast (..)
+import Syntax.Walk (ty_free_names)
 import Data.List (map, filter, append, concat_map, zip)
 import Data.Foldable (any, length)
 import Desugar.Place (minted)
@@ -13,15 +14,7 @@ import Frontend.Deriving.Plate (plate_items, plate_refused)
 import Frontend.Deriving.Lens (derived_lens_items)
 
 -- Every variable a field type spells, however deep.
-fn type_variables(t : Ty) : List(String) =
-  match t of
-    TyVar(n) => [n]
-    TyApp(n, args) => Cons(n, concat_map(type_variables, args))
-    TyCon(_, args) => concat_map(type_variables, args)
-    TyTuple(args) => concat_map(type_variables, args)
-    TyFun(args, _, ret) => concat_map(type_variables, Cons(ret, args))
-    TyForall(_, body) => type_variables(body)
-    _ => []
+fn type_variables(t : Ty) : List(String) = ty_free_names(t, [])
 
 -- The methods a class is written as, and the prefix of its instance name.
 fn structural_methods(

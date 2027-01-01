@@ -15,7 +15,7 @@ import Data.List (
   map, split_at, foldl, filter, reverse, zip, take, is_nil, partition, append,
   concat_map
 )
-import Core.Unboxed (unboxed_tuple, unboxed_labels, unboxed_product)
+import Core.Unboxed (TupleLayout, RecordLayout)
 import Data.Set (set_insert, set_member, set_from_list)
 import Json (Json, JInt, JStr, JBool, encode)
 import Syntax.Source (Span)
@@ -103,12 +103,12 @@ fn source_type(t : CoreType) : Unit ! {Writer(CoreToken)} =
     TData(name, [element]) if name == wired_nullable =>
       tag(wired_nullable)
       source_type(element)
-    TData(name, args) if name == unboxed_tuple =>
+    TUnboxed(TupleLayout, args) =>
       tag("UnboxedTuple")
       vector(source_type, args)
-    TData(name, args) if unboxed_product(name) =>
+    TUnboxed(RecordLayout(names), args) =>
       tag("UnboxedRecord")
-      vector(named_type, zip(unboxed_labels(name), args))
+      vector(named_type, zip(names, args))
     TData(name, args) =>
       tag("Con")
       tell(Nominal(name))
@@ -661,10 +661,6 @@ fn checked_index(functions) =
   match function_index(functions) of
     Err(problem) => reject(show(problem))
     Ok(table) => table
-
--- | Apply the same verification as a wire export without building the tokens.
-pub fn verify_linked(entries : List((CoreFn, Span))) : Verified ! {Refusal} =
-  verify_module([], entries)
 
 -- | Use the module declarations at every full compilation boundary.
 pub fn verify_module(data : List(DataDef), entries : List((CoreFn, Span))) =

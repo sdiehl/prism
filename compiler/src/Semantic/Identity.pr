@@ -1,6 +1,7 @@
 -- | Definition addresses from verified, pre-optimization Core. Decline
 -- missing source contracts and unsupported calling conventions explicitly.
 import Core (..)
+import Core.Unboxed (TupleLayout, RecordLayout)
 import Core.Substitute (type_parameters)
 import Core.Verify (FunctionIndex, function_index, verify_indexed)
 import Common.Distinct (distinct)
@@ -66,6 +67,11 @@ fn atom(vars : Map(Int, String), ty : CoreType) : String ! {Refusal} =
       else
         reject("unbound semantic variable")
       name
+    TUnboxed(TupleLayout, ts) =>
+      "#({str_join(", ", map(\(t) -> atom(vars, t), ts))})"
+    TUnboxed(RecordLayout(ns), ts) =>
+      let fields = zip_with(\(n, t) -> "{n}: {atom(vars, t)}", ns, ts)
+      "#\{{str_join(", ", fields)}\}"
     TData(n, []) => n
     TData(n, ts) => "{n}({str_join(", ", map(\(t) -> atom(vars, t), ts))})"
     TTuple(ts) => "({str_join(", ", map(\(t) -> atom(vars, t), ts))})"
@@ -240,7 +246,7 @@ fn primitive_fields(
   match (op.convention, args) of
     (Unary, [v]) =>
       numbers([unary_tag, opcode(op.name, float_tags), operand(v)])
-    (Call, _) | (Effect, _) =>
+    (Call, _) | (Effect, _) | (ForeignCall, _) =>
       buf_cat(
           numbers([builtin_tag, opcode(op.name, builtin_tags)]),
           vector(map(operand, args)),

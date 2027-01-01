@@ -22,7 +22,37 @@ installGlobals();
 const { Index, Members, Mentions, Relations, Revisions } = await import("./build/viewer-model.mjs");
 const { Review, freshness, needsAttention } = await import("./build/viewer-review.mjs");
 const { packet } = await import("./build/viewer-context.mjs");
-const { KINDS, Viewer, isEditable, renderDoc } = await import("./build/viewer.mjs");
+const { KINDS, Viewer, artifactURL, kindBadge, isEditable, renderDoc } = await import(
+  "./build/viewer.mjs"
+);
+
+const base = new URL("https://example.org/view/");
+check(
+  "relative index",
+  artifactURL("index.json", base).href === "https://example.org/view/index.json",
+);
+for (const raw of ["https://other.example/index.json", "file:///index.json"]) {
+  let refused = false;
+  try {
+    artifactURL(raw, base);
+  } catch {
+    refused = true;
+  }
+  check(`refuse ${raw}`, refused);
+}
+const badge = kindBadge('A & "B"');
+check("unknown kind uses a fixed class", badge.includes('class="kind kind--unknown"'));
+check("kind is text", badge.includes("A &amp; &quot;B&quot;"));
+let invalidStatus = false;
+try {
+  new Revisions({
+    envelope: { format: "prism-index-diff-v1" },
+    entries: [{ id: "x", status: "unrecognised" }],
+  });
+} catch (err) {
+  invalidStatus = err.message === "unknown revision status";
+}
+check("unknown revision status rejected", invalidStatus);
 const { blocks, diff, textDiff } = await import("./build/viewer-diff.mjs");
 const { decodeSpans } = await import("./build/viewer-model.mjs");
 

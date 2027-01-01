@@ -4,7 +4,8 @@ open PrismContracts
 
 example : increase.ensures1 := by
   intro x _
-  simp [PrismExtract.increase]
+  apply decide_eq_true
+  change (x + 1 + 1) - x = 2
   omega
 
 example : increase.ensures2 := by

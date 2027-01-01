@@ -74,7 +74,6 @@ fn parse_infix_loop(
               if b.left < min_bp || b.compare && blocked_compare then
                 PTook(lhs, c)
               else
-                let saved = c
                 let c1 = cursor_advance(c)
                 let p2 = parse_bp(c1, depth, b.right)
                 let PTook(rhs, c2) = p2 else parsed_refused(p2)

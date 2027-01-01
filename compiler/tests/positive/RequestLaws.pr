@@ -30,8 +30,23 @@ test fn build_arguments_preserve_search_order() =
 fn check_build(inputs, row) =
   let (name, general, save) = row
   let argv = append([name, "--opt", "2"], search_args())
-  let req = Frontend(At(MachineCode(general, save), Full, false), inputs)
+  let req = Frontend(At(MachineCode(general, save, false), Full, false), inputs)
   encode_request(req) == argv && decode_request(argv) == Some(req)
+
+test fn profiling_requests_round_trip() =
+  let names = [
+      "machine-unwind",
+      "machine-unwind-general",
+      "machine-unwind-save",
+      "machine-unwind-save-general",
+    ]
+  expect_equal(
+      true,
+      all(
+          \(name) -> round_trip(append([name, "--opt", "2", "--reuse-core", "cache"], search_args())),
+          names,
+        ),
+    )
 
 test fn snowdrop_reports_remain_readable() =
   let names = [

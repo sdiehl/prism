@@ -83,7 +83,9 @@ def callback_engagement():
             if "Data.List.map" not in calls(fs[name]):
                 raise RuntimeError(f"unsafe callback specialization in {name}")
         changed, = calls(fs["changed"])
-        if "changing" not in calls(fs[changed]) or "Return" not in fs["changed"]:
+        # The fast entry can call the worker directly. The callback changes
+        # inside that worker, where the recursive call still needs a frame.
+        if "changing" not in calls(fs[changed]) or "$lower.bind" not in names_in(fs[changed], "Ctor"):
             raise RuntimeError("recursive callback replacement lost its step boundary")
         arities = {f["name"]: len(f["params"]) for f in data["core"]["fns"]}
         for captures, name in enumerate(("closed", "captured", "from_pattern")):
@@ -115,6 +117,17 @@ def callback_slots():
             raise RuntimeError("stored callback must preserve the original call")
 
 
+def walk_engagement():
+    case = TESTS / "lowering/cases/WalkReplay.pr"
+    for general in (False, True):
+        data = json.loads(dump("lowered", case, general))
+        fs = {f["name"]: f["body"] for f in data["core"]["fns"]}
+        for entry, command in (("Data.List.foldl", "$lower.fold"), ("Data.List.map", "$lower.map")):
+            body = fs[entry]
+            if (command in names_in(body, "Ctor")) == general or contains(body, "Lam") != general:
+                raise RuntimeError(f"unexpected list continuation in {entry}, general={general}")
+
+
 def list_engagement():
     case = TESTS / "lowering/cases/ListCallbacks.pr"
     for general in (False, True):
@@ -128,6 +141,19 @@ def list_engagement():
                     raise RuntimeError(f"expected recursive list worker with direct callback in {name}")
         if ("Call" in fs["accumulate"]) == general:
             raise RuntimeError("a tail fold should run directly only on the fast route")
+
+
+def fold_engagement():
+    case = TESTS / "lowering/cases/ListFolds.pr"
+    for general in (False, True):
+        data = json.loads(dump("lowered", case, general))
+        fs = {f["name"]: f["body"] for f in data["core"]["fns"]}
+        for entry, name in (("size", "length"), ("either", "any"), ("every", "all")):
+            worker = "$list." + name
+            if list(calls(fs[entry])) != [worker] or worker not in calls(fs[worker]):
+                raise RuntimeError(f"missing specialized list loop in {entry}")
+        if list(calls(fs["generic"])) != ["Data.Foldable.length"]:
+            raise RuntimeError("specialized a dynamically selected Foldable instance")
 
 
 def order_allowance():
@@ -224,8 +250,12 @@ def constructor_engagement():
             raise RuntimeError("expected private text fold only on the fast route")
         if "repeated" not in calls(fs["repeated"]):
             raise RuntimeError("observed recursive answer cannot become an accumulator")
-        if not any(n in calls(fs[n]) and contains(fs[n], "App") for n in calls(fs["suspended"])):
-            raise RuntimeError("suspending callback lost its general worker")
+        workers = list(calls(fs["suspended"]))
+        if general:
+            if not any(n in calls(fs[n]) and contains(fs[n], "App") for n in workers):
+                raise RuntimeError("suspending callback lost its general worker")
+        elif not any("$lower.map" in names_in(fs[n], "Ctor") for n in workers):
+            raise RuntimeError("suspending callback lost its map continuation")
         select, = calls(fs["select"])
         for entry in ("climb", select):
             if general:
@@ -428,6 +458,21 @@ def handler_engagement():
             raise RuntimeError(f"{case}: specialized a noncanonical handler")
 
 
+def named_tail_engagement(general):
+    mutual = TESTS / "lowering/cases/NamedTail.pr"
+    entries = json.loads(dump("lowered", mutual, general))["core"]["fns"]
+    ir = dump("llvm", mutual, general)
+    for entry, target in (("left", "right"), ("right", "left")):
+        body = next(f["body"] for f in entries if f["name"] == entry)
+        if ("$lower.transfer" in names_in(body, "Ctor")) != general:
+            raise RuntimeError(f"unexpected transfer in {entry}, general={general}")
+        if not general:
+            start = f"define i64 @prismfn_{entry}(".encode()
+            caller = ir.split(start, 1)[1].split(b"\n}", 1)[0]
+            if f"musttail call i64 @prismfn_{target}(".encode() not in caller:
+                raise RuntimeError(f"{entry} did not tail-call {target}")
+
+
 def engagement():
     handler_engagement()
     # Ask schedules read_env inside a handler and sequences its request.
@@ -437,6 +482,7 @@ def engagement():
         choose = next(f["body"] for f in module["core"]["fns"] if f["name"] == "choose")
         if ("$lower.bind" in names_in(choose, "Ctor")) != general:
             raise RuntimeError("unexpected driver frame around a completing conditional")
+        named_tail_engagement(general)
         ask = bodies("Ask", general)
         transfer = "$lower.transfer" in names_in(ask["$lower.main"], "Ctor")
         frame = "$lower.bind" in names_in(ask["read_env"], "Ctor")
@@ -460,6 +506,8 @@ def engagement():
     callback_engagement()
     callback_slots()
     list_engagement()
+    fold_engagement()
+    walk_engagement()
     recursive_allowance()
     order_allowance()
     polymorphic_walks()

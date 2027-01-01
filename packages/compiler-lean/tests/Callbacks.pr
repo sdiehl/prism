@@ -1,0 +1,61 @@
+import Data.List (map, filter, foldl)
+
+let wrapped_byte = 257
+
+let lambda_width = 2
+
+let past_end = 4
+
+let divisor = 3
+
+let modulus = 2
+
+fn signed(n : Int) = n / divisor + n % modulus
+
+fn transform(xs : List(Int), offset : Int) =
+  let ys = map(\(x) -> x + offset, xs)
+  foldl(\(n, x) -> n + x, 0, filter(\(x) -> x > 0, ys))
+
+fn text(s : String) =
+  let xs = array_push(array_push(array_empty(), "λ"), s)
+  let t = string_of_array(xs)
+  let b = buf_slice(
+      buf_append_str(buf_push(buf_empty(), wrapped_byte), t),
+      1,
+      lambda_width,
+    )
+  let delta =
+    if str_eq(t, "λé") then
+      1
+    else
+      0
+  byte_at(t, 1)
+    + byte_at(t, -1)
+    + byte_at(t, past_end)
+    + str_len(t)
+    + byte_len(t)
+    + array_len(xs)
+    + buf_len(b)
+    + delta
+    + str_cmp(s, "a")
+
+fn read_at(i : Int) =
+  let xs = array_push(array_empty(), 1)
+  array_get(xs, i) + buf_get(buf_push(buf_empty(), -1), i)
+
+fn countdown(n : Int) : Int =
+  if n <= 0 then
+    1
+  else
+    countdown(n - 1)
+
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
+fn noisy(xs : List(Int)) = map(\(x) -> println(x), xs)
+
+fn main() =
+  println(signed(-divisor - lambda_width))
+  println(transform([-divisor, 1, lambda_width], lambda_width))
+  println(text("é"))
+  println(read_at(0))
+  println(countdown(lambda_width))

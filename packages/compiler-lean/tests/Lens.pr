@@ -1,0 +1,10 @@
+import Control.State (run_state)
+import Data.Optic (lens, gets_at, set_at)
+
+fn focus(n : Int) : (Int, (Int, Int)) =
+  let first = lens(fst, \(pair, value) -> (value, snd(pair)))
+  run_state((n, -n)) fn
+    set_at(first, n + 1)
+    gets_at(first)
+
+fn main() = println(focus(1))

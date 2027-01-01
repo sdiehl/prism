@@ -1,0 +1,248 @@
+-- | Selection, branch reach, relocations and unwind rules for RV64.
+-- lint: allow-file(L0108)
+import Test (expect_equal)
+import Machine.IR (
+  Function, Block, Return, Reg, Imm, ordinary, Compare, Less, Branch, Call,
+  External, Word, Unary, FloatToInt, TailCall, MustTail, Data, WordDatum
+)
+import Machine.Object (assemble, Mark, Near, Far, Plain, Object, Saved)
+import Machine.ELF (object_file, RiscV64)
+import Machine.Unwind (frames, riscv64)
+import Machine.RiscV as R
+import Machine.RiscV.Branches (resolve, expand, jump_size)
+import Machine.RiscV.Select (select_functions, constant, address, transfer)
+import Machine.Select (collect, Asm)
+import Common.Refusal (attempt)
+import Data.Map (map_empty, map_insert)
+import Data.List (append, reverse, map, range, replicate, filter_map)
+
+let nop = 0x00000013
+
+let equal = 0x00628063
+
+fn byte_at(buf : Buf, i : Int) = buf_get(buf, i)
+
+fn word_at(buf : Buf, i : Int) =
+  byte_at(buf, i)
+    + 256 * byte_at(buf, i + 1)
+    + 65536 * byte_at(buf, i + 2)
+    + 16777216 * byte_at(buf, i + 3)
+
+fn words(o : Object) =
+  map(\(i) -> word_at(o.text, 4 * i), range(0, buf_len(o.text) / 4))
+
+fn function(n, body, term) =
+  Function {
+    name = "f",
+    params = range(0, n),
+    convention = ordinary(n),
+    blocks = [Block { label = "entry", body = body, term = term }]
+  }
+
+fn selected(f) =
+  attempt(\() -> words(assemble(select_functions([f], true), [])))
+
+fn loaded(n) =
+  attempt(\() -> words(assemble([("f", collect(\() -> constant(10, n)))], [])))
+
+-- Every expected word below comes from llvm-mc, with branch and jump targets
+-- written as byte offsets.
+test fn constants_choose_the_shortest_sign_extended_form() =
+  -- addi / addi / lui / lui, addiw / lui, addiw / lui
+  expect_equal(loaded(2047), Ok([0x7ff00513]))
+  expect_equal(loaded(0 - 2048), Ok([0x80000513]))
+  expect_equal(loaded(4096), Ok([0x00001537]))
+  expect_equal(loaded(2048), Ok([0x00001537, 0x8005051b]))
+  expect_equal(loaded(2147483647), Ok([0x80000537, 0xfff5051b]))
+  expect_equal(loaded(0 - 2147483648), Ok([0x80000537]))
+
+-- Bits up to a width, read as a two's complement field.
+fn field(w : Int, low : Int, width : Int) : Int =
+  let modulus = pow(2, width)
+  (w / pow(2, low) % modulus + modulus) % modulus
+
+fn signed(n : Int, width : Int) : Int =
+  if n >= pow(2, width - 1) then
+    n - pow(2, width)
+  else
+    n
+
+-- Execute a constant sequence from the definition of each instruction.
+fn execute(ws : List(Int), value : Int) : Int =
+  match ws of
+    [] => value
+    w :: rest =>
+      let low = signed(field(w, 20, 12), 12)
+      let from =
+        if field(w, 15, 5) == 0 then
+          0
+        else
+          value
+      let next =
+        match (field(w, 0, 7), field(w, 12, 3)) of
+          (0x37, _) => signed(field(w, 12, 20) * 4096, 32)
+          (0x1b, 0) => signed(field(from + low, 0, 32), 32)
+          (0x13, 0) => signed(field(from + low, 0, 64), 64)
+          (0x13, 1) => signed(field(from * pow(2, field(w, 20, 6)), 0, 64), 64)
+          _ => 0 - 1
+      execute(rest, next)
+
+test fn wide_constants_evaluate_to_their_value() =
+  let edge = pow(2, 63)
+  let values = [
+      2147483648,
+      0 - 2147483649,
+      4294967295,
+      4294967296,
+      edge - 1,
+      edge - 2048,
+      edge - 2049,
+      0 - edge,
+      1 - edge,
+      0x123456789abcdef0,
+      0 - 0x123456789abcdef0,
+      0x7ff8000000000000,
+    ]
+  let results = attempt(
+      \() -> map(\(n) -> execute(words(assemble([("f", collect(\() -> constant(10, n)))], [])), 0), values),
+    )
+  expect_equal(results, Ok(values))
+
+test fn an_unsigned_word_keeps_its_bits() =
+  expect_equal(loaded(pow(2, 64) - 1), Ok([0xfff00513]))
+
+fn padding(n : Int) = replicate(n, Plain(nop))
+
+fn resolved(items) =
+  attempt() fn
+    filter_map(
+        \(i) -> match i of { Plain(w) if w /= nop => Some(w), _ => None },
+        resolve(items),
+      )
+
+fn forward(item, n) = resolved(item :: append(padding(n), [Mark("l")]))
+
+fn backward(item, n) = resolved(Mark("l") :: append(padding(n), [item]))
+
+test fn conditional_branches_widen_at_their_reach() =
+  let item = Near(equal, 0, "l")
+  -- beq t0,t1,4084 / bne t0,t1,8; j 4096
+  expect_equal(forward(item, 1020), Ok([0x7e628ae3]))
+  expect_equal(forward(item, 1023), Ok([0x00629463, 0x0000106f]))
+  -- beq t0,t1,-4096 / bne t0,t1,8; j -4104
+  expect_equal(backward(item, 1024), Ok([0x80628063]))
+  expect_equal(backward(item, 1025), Ok([0x00629463, 0xff9fe06f]))
+
+-- Expand a branch at a position whose label is at zero.
+fn far_back(item, size : Int, position : Int) =
+  let table = map_insert("l", 0, map_empty)
+  attempt() fn
+    filter_map(
+        \(i) -> match i of { Plain(w) => Some(w), _ => None },
+        reverse(expand(item, size, table, position)),
+      )
+
+test fn jumps_widen_at_one_mebibyte() =
+  let mebibyte = 1048576
+  let edges = [0 - mebibyte, 0 - mebibyte - 4, mebibyte - 4, mebibyte]
+  expect_equal(map(jump_size, edges), [4, 8, 4, 8])
+  let jump = Far(0x0000006f, "l")
+  -- j -1048576 / auipc t1,-256; jalr zero,-4(t1)
+  expect_equal(far_back(jump, 4, mebibyte), Ok([0x8000006f]))
+  expect_equal(far_back(jump, 8, mebibyte + 4), Ok([0xfff00317, 0xffc30067]))
+  -- bne t0,t1,12; auipc t1,-256; jalr zero,-8(t1)
+  expect_equal(far_back(Near(equal, 0, "l"), 12, mebibyte + 4), Ok([
+      0x00629663,
+      0xfff00317,
+      0xff830067,
+    ]))
+
+fn choice() =
+  { function(1, [], Return(Reg(0)))
+  | blocks = [
+        Block {
+          label = "entry",
+          body = [Compare(1, Less, Reg(0), Imm(7))],
+          term = Branch(Reg(1), "yes", "no")
+        },
+        Block { label = "yes", body = [], term = Return(Imm(1)) },
+        Block { label = "no", body = [], term = Return(Imm(0)) },
+      ]
+  }
+
+test fn a_single_use_comparison_branches_over_the_fallthrough() =
+  -- mv t3,a0 / li t1,7 / bge t3,t1,12 / li a0,1 / ret / li a0,0 / ret
+  expect_equal(selected(choice()), Ok([
+      0x00050e13,
+      0x00700313,
+      0x006e5663,
+      0x00100513,
+      0x00008067,
+      0x00000513,
+      0x00008067,
+    ]))
+
+test fn a_missing_number_converts_to_zero() =
+  let f = function(1, [Unary(1, FloatToInt, Reg(0))], Return(Reg(1)))
+  match selected(f) of
+    -- feq.d of a register with itself is zero exactly for NaN.
+    Ok(ws) =>
+      expect_equal(
+          length(
+              filter_map(
+                  \(w) -> if field(w, 25, 7) == 0x51 then Some(w) else None,
+                  ws,
+                ),
+            ),
+          1,
+        )
+    Err(e) => expect_equal(show(e), "")
+
+fn tail(n) =
+  { function(n, [], TailCall(MustTail, "g", map(\(i) -> Reg(i), range(0, n))))
+  | name = "f"
+  }
+
+test fn a_guaranteed_tail_call_never_becomes_a_call() =
+  let refused =
+    selected(function(1, [], TailCall(MustTail, "g", replicate(9, Imm(1)))))
+  expect_equal(refused, Err("guaranteed tail call to g exceeds incoming area"))
+  match selected(tail(9)) of
+    Err(e) => expect_equal(e, "")
+    Ok(ws) =>
+      -- auipc t1 / jr t1, with no jalr that links.
+      let links = filter_map(
+          \(w) -> if field(w, 0, 12) == 0x0e7 then Some(w) else None,
+          ws,
+        )
+      expect_equal(links, [])
+
+fn references() : Unit ! {Asm} =
+  address(10, "data")
+  transfer("call", false)
+  transfer("jump", true)
+
+fn half(buf : Buf, at : Int) = word_at(buf, at) % 65536
+
+test fn relocations_pair_the_low_half_with_a_local_label() =
+  let data = Data { name = "data", items = [WordDatum(1)] }
+  let result = attempt(\() -> assemble([("f", collect(references))], [data]))
+  match result of
+    Err(e) => expect_equal(show(e), "")
+    Ok(o) =>
+      let buf = object_file(RiscV64, o)
+      let sections = word_at(buf, 40)
+      let rela = word_at(buf, sections + 3 * 64 + 24)
+      let row =
+        \(i) -> (word_at(buf, rela + 24 * i), word_at(buf, rela + 24 * i + 8))
+      -- PCREL_HI20, PCREL_LO12_I, CALL_PLT, CALL_PLT
+      expect_equal(map(row, range(0, 4)), [(0, 23), (4, 24), (8, 19), (16, 19)])
+      -- EM_RISCV, then the double-float ABI alone.
+      expect_equal((half(buf, 18), word_at(buf, 48)), (243, 4))
+
+test fn saved_registers_follow_the_frame_record() =
+  let f = function(1, [Call(Some(1), External("g"), [], Word)], Return(Reg(0)))
+  let result = attempt(
+      \() -> let o = assemble(select_functions([f], true), []) in let saves = filter_map(\((_, rule)) -> match rule of { Saved(r, depth) => Some((r, depth)), _ => None }, o.rules) in (saves, length(frames(o, riscv64, false).refs)),
+    )
+  expect_equal(result, Ok(([(9, 4)], 1)))

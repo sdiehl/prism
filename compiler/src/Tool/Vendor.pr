@@ -1,4 +1,5 @@
 -- | Reconstruct a local dependency closure in the portable source bundle format.
+import Common.Install (installation)
 import Data.Maybe (unwrap_or)
 import Store.Index (object_path)
 import Store.Object (scheme)
@@ -151,7 +152,7 @@ fn bundle_local(
   let lock = read_lock(file)
   let runtime =
     if lock.runtime == "" then
-      read_lock("{getenv("PRISM_HOME")}/lib/compiler.lock").runtime
+      read_lock(installation().lock).runtime
     else
       lock.runtime
   if not(is_digest(runtime)) then
@@ -226,7 +227,7 @@ fn add_digest(home : String, file, h : String, signed_name : String) =
   let lock = read_lock(lockfile)
   let runtime =
     if lock.runtime == "" then
-      read_lock("{getenv("PRISM_HOME")}/lib/compiler.lock").runtime
+      read_lock(installation().lock).runtime
     else
       lock.runtime
   let top = Need(name, h)

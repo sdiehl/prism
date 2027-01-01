@@ -88,6 +88,19 @@ test fn shadowing_preserves_binding_identity() =
   let q = single("fn f(a) = match a of\n  Some(b) => b\n  None => a")
   check_law(p.alpha == q.alpha, "pattern")
 
+test fn definition_scope_ignores_caller_bindings() =
+  let items = parsed("fn f(x) = x")
+  let [IDecl { decl = d, .. }] = items else fail_with("expected function")
+  let scoped = { d.body | node = EDefinitionScope(d.body) }
+  let original = implementation(environment("test", items), d)
+  let global_ref =
+    implementation(environment("test", items), { d | body = scoped })
+  check_law(global_ref.alpha /= original.alpha, "default captured a local")
+  check_law(
+      global_ref.alpha == single("fn f(y) = x").alpha,
+      "global name changed",
+    )
+
 test fn reuse_repeated_holes() =
   let g = generalize(
       single("fn f(x) = (x + 1, x + 1)"),

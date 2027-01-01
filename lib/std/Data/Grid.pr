@@ -47,11 +47,15 @@ fn put_entry(
   else
     t
 
+-- Selected by the compiler for indexing.
+-- lint: allow(L0111)
 fn at_grid(t : Tensor(Float, s), key : List(Int), h : Int, w : Int) : Float =
   match key of
     [i, j] => entry(t, i, j, h, w)
     _ => fail()
 
+-- Selected by the compiler for indexing.
+-- lint: allow(L0111)
 fn grid_set(
   t : Tensor(Float, s),
   key : List(Int),

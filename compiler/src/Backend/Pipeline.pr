@@ -7,10 +7,10 @@ import Common.Refusal (attempt)
 import Ownership.Groups (cached_program)
 import Ownership.Pipeline (with_conventions)
 import LLVM.Print (render)
-import Backend.Emit (emit_module)
+import Backend.Emit (emit_module, emit_with_tables)
 import Proc (command, collect, run_proc, Feed, NoInput)
 import Data.List (append)
-import Backend.Link (release_flags, link_result)
+import Backend.Link (release_flags, link_result, host_inputs, no_binding)
 
 -- | Validate the lowered worker response before native ownership analysis.
 fn prepared_input(document) =
@@ -35,9 +35,9 @@ pub fn analyzed_groups(dir, report, document) =
   cached_program(dir, raw, late, report)
 
 -- | Emit LLVM for a program that can reuse verified function groups.
-pub fn group_ir(dir, report, document) =
+pub fn group_ir(dir, report, document, unwind) =
   let (checked, _) = analyzed_groups(dir, report, document)?
-  let llvm = emit_module(checked)?
+  let llvm = emit_with_tables(checked, unwind)?
   Ok(render(llvm))
 
 -- | Drop analysis data before emitting code.
@@ -53,18 +53,16 @@ pub fn emit_native_ir(mode, document) =
 
 -- | Pass LLVM either through stdin or from an explicit saved artifact.
 pub fn link_ir(runtime : String, out, cc, opt, input) =
+  link_with_binding(runtime, out, cc, (opt, no_binding), input)
+
+-- | Link a host LLVM build with its explicit foreign inputs.
+pub fn link_with_binding(runtime, out, cc, options, input) =
+  let (opt, binding) = options
   let (paths, feed) =
     match input of
       None => (["{out}.ll"], NoInput)
       Some(ir) => (["-x", "ir", "-", "-x", "none"], Feed(buf_of_string(ir)))
-  let libraries = [
-      "{runtime}/libprism_rt.a",
-      "{runtime}/libprism_libm.a",
-      "-lm",
-      "-pthread",
-      "-o",
-      out,
-    ]
+  let libraries = host_inputs(runtime, out, binding)
   let flags = "-Wno-override-module" :: opt :: append(release_flags(cc, opt), append(paths, libraries))
   let cmd = command(cc, flags)
   let output = run_proc(\() -> collect({ cmd | input = feed }))

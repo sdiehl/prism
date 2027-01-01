@@ -1,0 +1,55 @@
+-- | A failed subpattern discards all bindings made during this attempt.
+-- No columns are grouped and no facts are carried between arms.
+import Syntax.Ast (..)
+import Reference.Value (
+  Value, Number, Decimal, Truth, Character, TupleValue, Variant, RecordValue,
+  Observe, tick, lookup, integer
+)
+
+-- | On success return the extended lexical scope.
+pub fn bind_pattern(
+  p : Sp(Pat),
+  v : Value,
+  env : List((String, Value))
+) : Option(List((String, Value))) ! {Observe} =
+  tick()
+  match (p.node, v) of
+    (PWild, _) => Some(env)
+    (PVar(name), _) => Some((name, v) :: env)
+    (PInt(text, suffix), Number(n)) if integer(text, suffix) == n => Some(env)
+    (PInt(text, suffix), Decimal(n)) if parse_float(show(integer(text, suffix))) == n =>
+      Some(env)
+    (PFloat(text), Decimal(n)) if parse_float(text) == n => Some(env)
+    (PBool(b), Truth(actual)) if b == actual => Some(env)
+    (PChar(c), Character(actual)) if c == actual => Some(env)
+    (PTuple(ps), TupleValue(xs)) => components(ps, xs, env)
+    (PCtor(name, ps), Variant(tag, xs)) if name == tag =>
+      components(ps, xs, env)
+    (PRecord(name, ps, _), RecordValue(tag, fields)) if name == tag =>
+      record_fields(ps, fields, env)
+    (POr(ps), _) => alternative(ps, v, env)
+    _ => None
+
+fn alternative(ps, v, env) =
+  match ps of
+    [] => None
+    p :: rest =>
+      match bind_pattern(p, v, env) of
+        None => alternative(rest, v, env)
+        hit => hit
+
+fn components(ps, xs, env) =
+  match (ps, xs) of
+    ([], []) => Some(env)
+    (p :: more, x :: rest) =>
+      let Some(next) = bind_pattern(p, x, env) else None
+      components(more, rest, next)
+    _ => None
+
+fn record_fields(ps : List(PatField), fields, env) =
+  match ps of
+    [] => Some(env)
+    p :: rest =>
+      let Some(x) = lookup(p.name, fields) else None
+      let Some(next) = bind_pattern(p.pat, x, env) else None
+      record_fields(rest, fields, next)

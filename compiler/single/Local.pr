@@ -1,5 +1,6 @@
 -- | Service requests in this process unless a caller selected another
 -- worker, for example when comparing two bootstrap stages.
+import Common.Install (installation)
 import Driver.FrontendService (frontend_request)
 import Driver.Request (FrontendRequest)
 
@@ -7,8 +8,8 @@ pub fn local_request(path : String, req : FrontendRequest) =
   run_io(\(_) -> dispatch(path, req))
 
 fn dispatch(path, req) =
-  if (path == "{getenv("PRISM_HOME")}/bin/frontend"
-      && getenv("PRISM_FRONTEND") == "") then
+  let paths = installation()
+  if path == paths.worker && not(paths.external_worker) then
     match frontend_request(req) of
       Ok((output, true)) => Some(Ok(output))
       Ok((output, false)) => Some(Err(output))

@@ -1,4 +1,5 @@
 import Data.Foldable (any, length)
+import Data.List.Traversal (each_some)
 import Data.List (reverse)
 import Data.Maybe (is_some)
 import Data.String (..)
@@ -41,15 +42,6 @@ pub fn need(o : Option(a), k : (a) -> Option(b)) : Option(b) =
   match o of
     Some(x) => k(x)
     None => None
-
--- | Render every element or abandon the whole attempt.
-pub fn each_some(f : (a) -> Option(b), xs : List(a)) : Option(List(b)) =
-  match xs of
-    [] => Some([])
-    x :: rest =>
-      with y <- need(f(x))
-      with ys <- need(each_some(f, rest))
-      Some(Cons(y, ys))
 
 -- | Keep a candidate that fits at the starting column.
 pub fn fitting(o : Option(String), col : Int) : Option(String) =

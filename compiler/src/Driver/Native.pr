@@ -32,7 +32,7 @@ import Common.Refusal (Refusal, or_reject, reject)
 import Lower.Lift (lift_terms)
 import Runtime.Layout (runtime_layout)
 import Ownership.Pipeline (own_selected, with_conventions)
-import Backend.Emit (emit_module)
+import Backend.Emit (emit_with_tables)
 import LLVM.Print (render)
 
 -- | Even an unoptimized build checks the linked program.
@@ -182,13 +182,13 @@ pub fn browser_module(ops, data, entries) =
 -- | Native builds go directly from checked terms through verified ownership.
 -- Saved phase artifacts are side outputs and never become compiler inputs.
 pub fn machine_module(options, ops, data, entries) =
-  let (level, route, save) = options
+  let (level, route, save, unwind) = options
   let (chosen, _) = select_program(level, data, entries, false)
   let lowered =
     lower_module(route, ops, data, for_lowering(level, route, chosen))
   let raw = lift_terms(runtime_layout(), fst(lowered))
   let checked = or_reject(own_selected("reuse", raw, level /= Raw))
-  let ir = render(or_reject(emit_module(checked)))
+  let ir = render(or_reject(emit_with_tables(checked, unwind)))
   if save then
     let core = checked_document(ops, data, fst(chosen))
     let capture = encode(document(lowered, level /= Raw, [], ([], [])))

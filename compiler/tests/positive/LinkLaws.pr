@@ -1,4 +1,7 @@
-import Backend.Link (link_target, section_flags)
+import Backend.Link (
+  link_target, section_flags, ForeignLink, no_binding, validate_binding,
+  host_inputs
+)
 import Backend.Cross (Cross, cross_request, cross_driver)
 import Test (expect_equal)
 
@@ -25,6 +28,16 @@ test fn cross_links_need_a_known_target_and_llvm() =
       "--target requires the llvm backend, not native",
       refusal(cross_request(linux, "native")),
     )
+  let riscv = { linux | triple = "riscv64-linux-gnu" }
+  expect_equal("", refusal(cross_request(riscv, "native-scan")))
+  expect_equal(
+      "riscv64-linux-gnu requires a native backend, not llvm",
+      refusal(cross_request(riscv, "llvm")),
+    )
+  expect_equal(
+      "riscv64-linux-gnu requires a native backend, not wasm",
+      refusal(cross_request(riscv, "wasm")),
+    )
   expect_equal(
       "--sysroot requires --target",
       refusal(cross_request({ linux | triple = "", sysroot = "/sdk" }, "llvm")),
@@ -39,4 +52,60 @@ test fn a_linux_sysroot_replaces_zig() =
   expect_equal(
       (false, ["--target=aarch64-linux-gnu", "--sysroot=/sdk", "-fuse-ld=lld"]),
       cross_driver({ linux | sysroot = "/sdk" }),
+    )
+
+test fn host_bindings_preserve_object_and_library_order() =
+  let binding =
+    ForeignLink { object_file = "local files/sql.o", library = "sqlite3" }
+  expect_equal("", refusal(validate_binding(binding, true)))
+  expect_equal("", refusal(validate_binding(no_binding, false)))
+  let ordinary =
+    ["rt/libprism_rt.a", "rt/libprism_libm.a", "-lm", "-pthread", "-o", "app"]
+  expect_equal(ordinary, host_inputs("rt", "app", no_binding))
+  expect_equal(
+      binding.object_file :: ordinary,
+      host_inputs("rt", "app", { binding | library = "" }),
+    )
+  expect_equal(
+      [
+          "local files/sql.o",
+          "rt/libprism_rt.a",
+          "rt/libprism_libm.a",
+          "-lsqlite3",
+          "-lm",
+          "-pthread",
+          "-o",
+          "app",
+        ],
+      host_inputs("rt", "app", binding),
+    )
+
+test fn host_bindings_refuse_unsupported_targets_and_driver_options() =
+  let binding = ForeignLink { object_file = "local.o", library = "" }
+  expect_equal(
+      "--foreign-object requires a host LLVM or native build",
+      refusal(validate_binding(binding, false)),
+    )
+  expect_equal(
+      "--link-library requires --foreign-object",
+      refusal(validate_binding({ no_binding | library = "sqlite3" }, true)),
+    )
+  expect_equal(
+      "--link-library expects a library name",
+      refusal(validate_binding({ binding | library = "../library" }, true)),
+    )
+  let invalid = "--foreign-object expects a .o file"
+  expect_equal(
+      invalid,
+      refusal(validate_binding({ binding | object_file = "file.c" }, true)),
+    )
+  expect_equal(
+      invalid,
+      refusal(validate_binding({ binding | object_file = "-option.o" }, true)),
+    )
+  expect_equal(
+      invalid,
+      refusal(
+          validate_binding({ binding | object_file = "@response.o" }, true),
+        ),
     )

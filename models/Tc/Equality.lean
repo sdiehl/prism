@@ -91,11 +91,11 @@ once `mask<E>` can repeat a label). -/
 theorem labelLe_trans
     (a b c : String × List Ty) : labelLe a b = true → labelLe b c = true → labelLe a c = true := by
   simp only [labelLe, decide_eq_true_eq]
-  exact String.le_trans
+  exact Std.le_trans
 
 theorem labelLe_total (a b : String × List Ty) : (labelLe a b || labelLe b a) = true := by
   simp only [labelLe, Bool.or_eq_true, decide_eq_true_eq]
-  exact String.le_total (labelKey a) (labelKey b)
+  exact Std.le_total
 
 private abbrev Label := String × List Ty
 

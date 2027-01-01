@@ -1,0 +1,27 @@
+-- Alternate named entries under a multi-shot handler. Each replay must
+-- observe its own argument and return through the pending addition.
+effect Pick
+  pick() : Int
+
+fn left(n : Int) : Int ! {Pick} =
+  if n == 0 then
+    pick()
+  else
+    right(n - 1)
+
+fn right(n : Int) : Int ! {Pick} =
+  if n == 0 then
+    pick() + 1
+  else
+    left(n - 1)
+
+let depth = 100001
+
+let second_pick = 2
+
+fn main() =
+  let answer =
+    handle left(depth) with
+      pick() resume k => k(1) + k(second_pick)
+      return n => n
+  println(answer)

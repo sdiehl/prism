@@ -1,0 +1,174 @@
+-- | Common block order, switch strategy and tail-call policy for the two
+-- ELF selectors. Hooks emit instructions under the target's own ABI.
+import Machine.IR (
+  Block, Class, Inst, Test, Value, Compare, Reg, Branch, Switch, Return, Jump,
+  Recur, TailCall, MustTail, Unreachable, consecutive, Void, Double, callee_name
+)
+import Machine.Select (
+  Asm, Frame, issue_item, local_only, linear_cases, halves, word_arguments
+)
+import Machine.Object (Mark, TableEntry)
+import Common.Refusal (Refusal, reject)
+import Data.List (sort_by, split_at)
+import Data.Foldable (length)
+
+-- | Register numbers and condition codes are local to each target.
+pub type Selector = Selector {
+  registers: Int,
+  result: Int,
+  scratch: Int,
+  value: (Frame, Int, Value) -> Unit ! {Asm, Refusal},
+  instruction: (Frame, Inst) -> Unit ! {Asm, Refusal},
+  stage: (Frame, List(Value), Int) -> Unit ! {Asm, Refusal},
+  arguments: (Frame, List((Class, Value)), Int, Int, Int) -> Unit ! {Asm, Refusal},
+  leave: (Frame) -> Unit ! {Asm, Refusal},
+  finish: (Frame) -> Unit ! {Asm, Refusal},
+  restore: (Frame) -> Unit ! {Asm},
+  transfer: (String, Bool) -> Unit ! {Asm},
+  jump: (String) -> Unit ! {Asm},
+  branch: (Int, String) -> Unit ! {Asm},
+  invert: (Int) -> Int,
+  truth: (Frame, Value) -> Int ! {Asm, Refusal},
+  fused: (Frame, Test, Value, Value) -> Option(Int) ! {Asm, Refusal},
+  pivot: (Int, Bool, String) -> Unit ! {Asm, Refusal},
+  table: (Int, Int, String) -> Unit ! {Asm, Refusal},
+  trap: () -> Unit ! {Asm}
+}
+
+-- | Each ABI assigns the arguments and converts an FP result to word bits.
+-- A discarded result never needs that conversion.
+pub fn emit_call(frame : Frame, result, site, send, bind) : Unit ! {Asm, Refusal} =
+  let (name, xs) = site
+  send(frame, xs, callee_name(name))
+  match result of
+    (None, _) => ()
+    (Some(_), Void) => reject("a void call has a result")
+    (Some(r), kind) => bind(frame, r, kind == Double)
+
+fn entries(cs : List((Int, String)), slot_index : Int) : Unit ! {Asm} =
+  match cs of
+    [] => ()
+    (_, target) :: rest =>
+      issue_item(TableEntry(slot_index, target))
+      entries(rest, slot_index + 1)
+
+fn switch_code(
+  target_ops : Selector,
+  prefix,
+  cs : List((Int, String)),
+  other
+) : Unit ! {Asm, Refusal} =
+  let sorted = sort_by(\(x, y) -> cmp(fst(x), fst(y)), cs)
+  let count = length(sorted)
+  match sorted of
+    (first, _) :: _ if count > linear_cases && consecutive(sorted, first) =>
+      (target_ops.table)(first, count, other)
+      entries(sorted, 0)
+    _ => dispatch(target_ops, prefix, sorted, other)
+
+fn dispatch(
+  target_ops : Selector,
+  prefix : String,
+  cs : List((Int, String)),
+  other : String
+) : Unit ! {Asm, Refusal} =
+  match cs of
+    [] => (target_ops.jump)(other)
+    (n, target) :: rest if length(cs) <= linear_cases =>
+      (target_ops.pivot)(n, false, target)
+      dispatch(target_ops, prefix, rest, other)
+    _ =>
+      let (left, right) = split_at(length(cs) / halves, cs)
+      match right of
+        [] => reject("empty upper half of a switch")
+        (key, _) :: _ =>
+          let label = "{prefix}.from.{key}"
+          (target_ops.pivot)(key, true, label)
+          dispatch(target_ops, prefix, left, other)
+          issue_item(Mark(label))
+          dispatch(target_ops, prefix, right, other)
+
+fn jump(ops : Selector, label, next) =
+  if next /= Some(label) then
+    (ops.jump)(label)
+
+fn branch(ops : Selector, cc, yes, no, next) =
+  if next == Some(yes) then
+    (ops.branch)((ops.invert)(cc), no)
+  else
+    (ops.branch)(cc, yes)
+    jump(ops, no, next)
+
+fn end_block(
+  ops : Selector,
+  frame : Frame,
+  b : Block,
+  next
+) : Unit ! {Asm, Refusal} =
+  match b.term of
+    Return(a) =>
+      (ops.value)(frame, ops.result, a)
+      (ops.finish)(frame)
+    Jump(label) => jump(ops, label, next)
+    Branch(a, yes, no) => branch(ops, (ops.truth)(frame, a), yes, no, next)
+    Switch(a, other, cs) =>
+      (ops.value)(frame, ops.scratch, a)
+      switch_code(ops, b.label, cs, other)
+    Recur(xs) =>
+      if length(xs) > ops.registers + frame.incoming then
+        reject("recursive arguments exceed the incoming area")
+      (ops.stage)(frame, xs, 0)
+      (ops.jump)("")
+    TailCall(mode, name, xs) =>
+      if length(xs) <= ops.registers + frame.incoming then
+        (ops.stage)(frame, xs, 0)
+        (ops.leave)(frame)
+        (ops.transfer)(name, true)
+        (ops.restore)(frame)
+      elif mode == MustTail then
+        reject("guaranteed tail call to {name} exceeds incoming area")
+      else
+        (ops.arguments)(frame, word_arguments(xs), 0, 0, 0)
+        (ops.transfer)(name, false)
+        (ops.finish)(frame)
+    Unreachable => (ops.trap)()
+
+fn instructions(
+  ops : Selector,
+  frame : Frame,
+  counts,
+  code : List(Inst),
+  exit_info : (Block, Option(String))
+) : Unit ! {Asm, Refusal} =
+  let (b, next) = exit_info
+  match code of
+    [] => end_block(ops, frame, b, next)
+    i :: rest =>
+      match (i, rest, b.term) of
+        (Compare(d, t, a, right), [], Branch(Reg(r), yes, no)) if d == r && local_only(counts, d, 1) =>
+          match (ops.fused)(frame, t, a, right) of
+            Some(cc) => branch(ops, cc, yes, no, next)
+            None =>
+              (ops.instruction)(frame, i)
+              end_block(ops, frame, b, next)
+        _ =>
+          (ops.instruction)(frame, i)
+          instructions(ops, frame, counts, rest, exit_info)
+
+-- | Mark blocks in order and omit branches to the following block.
+pub fn blocks(
+  ops : Selector,
+  frame : Frame,
+  counts,
+  bs : List(Block)
+) : Unit ! {Asm, Refusal} =
+  match bs of
+    [] => ()
+    b :: rest =>
+      let next =
+        match rest of
+          [] => None
+          h :: _ => Some(h.label)
+      issue_item(Mark(b.label))
+      instructions(ops, frame, counts, b.body, (b, next))
+      blocks(ops, frame, counts, rest)

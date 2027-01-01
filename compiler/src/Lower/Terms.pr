@@ -26,6 +26,8 @@ pub type Instruction
   | TailTransfer(Term)
   | WithConsumer(Term, WordValue)
   | WithNext(Term, String, Term)
+  | FoldStep(WordValue, WordValue, WordValue, WordValue)
+  | MapStep(WordValue, WordValue, WordValue)
   | RunArrow(WordValue, WordValue, WordValue)
 
 -- | A request retains its queue and abandonment obligation when forwarded.
@@ -42,6 +44,9 @@ pub type SavedFrame
   = HandlerFrame(WordValue, WordValue)
   | NextFrame(WordValue, WordValue)
   | SuffixFrame(WordValue, WordValue)
+  | FoldFrame(WordValue, WordValue, WordValue)
+  | MapFrame(WordValue, WordValue, WordValue)
+  | ConsFrame(WordValue, WordValue)
   | StopFrame
 
 -- | A constructor may ignore fields without changing the block layout.

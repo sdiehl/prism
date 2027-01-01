@@ -1,10 +1,11 @@
 -- | Typed Core. A computation's result type is explicit.
 -- Suspensions and callable closures are distinct even at arity zero.
+import Runtime.Foreign (foreign_effect)
 import Data.Name (Binder, Name, bound_name, fresh_binder)
 import Control.Fresh (Fresh)
 import Data.List (map, take, foldr, foldl, concat_map, zip)
 import Data.Foldable (elem)
-import Core.Unboxed (unboxed_product)
+import Core.Unboxed (ProductLayout)
 
 -- | Namespace for lexical Core binders.
 pub type LocalSpace = LocalTag
@@ -30,7 +31,8 @@ pub type CoreType
   | TRow(List(CoreEffect))
   | TApply(CoreType, List(CoreType))
   | TNat(Int)
-  deriving (Eq, Show)
+  | TUnboxed(ProductLayout, List(CoreType))
+  deriving (Eq, Show, Plate)
 
 -- | Constructor tag and field order within a nominal type.
 pub type Variant = Variant {
@@ -71,6 +73,7 @@ pub type Value
   | Var(Name(LocalSpace), CoreType, List(CoreType))
   | Thunk(Comp)
   | Packed(Variant, List(CoreType), List(Value))
+  deriving (Plate)
 
 -- | A computation paired with its result type.
 pub type Comp = Comp { result: CoreType, node: CompNode } deriving (Plate)
@@ -99,6 +102,7 @@ pub type Convention
   | Effect
   | Port
   | Unary
+  | ForeignCall
   deriving (Eq)
 
 -- | A runtime primitive named by its backend operation. The type
@@ -202,7 +206,7 @@ pub type CoreError
 -- | The field types of an unboxed product, in written order.
 pub fn unboxed_parts(t : CoreType) : Option(List(CoreType)) =
   match t of
-    TData(name, ts) if unboxed_product(name) => Some(ts)
+    TUnboxed(_, ts) => Some(ts)
     _ => None
 
 -- | The closed module has an independent layout and primitive inventory.
@@ -384,7 +388,9 @@ pub let io_row = [NamedEffect("IO", [])]
 
 -- | Effects intrinsic to the runtime calling convention.
 pub fn builtin_row(op : BuiltinOp) =
-  if op.convention == Effect || op.convention == Port then
+  if op.convention == ForeignCall then
+    [NamedEffect(foreign_effect, [])]
+  elif op.convention == Effect || op.convention == Port then
     io_row
   else
     []

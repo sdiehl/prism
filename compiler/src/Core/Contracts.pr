@@ -1,5 +1,6 @@
 -- | The verifier instantiates the declared primitive types independently
 -- of the arguments supplied by a call site.
+import Runtime.Foreign (foreign_call)
 import Core (..)
 import Runtime.Primitives (primitive_types, primitive_signatures)
 import Syntax.Ast (..)
@@ -18,6 +19,7 @@ pub fn runtime_index() : Map(String, (String, Convention, Bool)) =
   map_from_list(flatten([
       rows(Call, false, pure_calls()),
       rows(Effect, false, effect_calls()),
+      rows(ForeignCall, false, [(foreign_call, "ForeignCall")]),
       rows(Unary, false, float_calls()),
       rows(Port, false, port_calls()),
       rows(Call, true, generic_calls()),

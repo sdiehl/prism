@@ -16,7 +16,7 @@ PROBES = {
     # Incr enables intercepted output in the linked frontend. The ordinary
     # Main root checks the same artifact reporters with direct console IO.
     "SessionGraph.pr": ("Driver.Repl", "Incr"),
-    "QueryGraph.pr": ("Execution.Protocol", "Optimize.Query"),
+    "QueryGraph.pr": ("Execution.Protocol", "Optimize.Query", "Driver.CheckReplay"),
 }
 ENTRIES = (*TOOLS, "Browser.pr", "Driver.pr", "Emit.pr", *PROBES)
 SCHEMA = "prism.compiler-pack/1"

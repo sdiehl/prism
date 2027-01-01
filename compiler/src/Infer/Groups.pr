@@ -1,5 +1,7 @@
 -- | Check recursive components and publish checked interfaces.
 
+import Runtime.Foreign (foreign_effect)
+import Data.List.Traversal (list_each)
 import Infer.Coverage (
   Checked, ReportMode, CheckOnly, CheckJson, CheckCoverage, ShowSchemes,
   SessionValue, DocCheck, CheckProofs, is_slice, elaborates
@@ -339,7 +341,7 @@ pub fn check_group(
       { run | statuses = append(failures, run.statuses) }
     Err(err) => group_failure(run, inputs, context, err)
     Ok(done) =>
-      let _entries = map(
+      list_each(
           \(pair) -> check_entry(fst(pair), snd(snd(pair)), context),
           zip(inputs, done),
         )
@@ -357,7 +359,7 @@ pub fn check_group(
               _ => false
           _ => false
       if context.validating && not(checked) then
-        let _validated = map(
+        list_each(
             \(pair) -> validate_body(fst(pair), snd(snd(pair)), owner_of(fst(pair).decl)),
             zip(inputs, done),
           )
@@ -389,6 +391,7 @@ fn check_entry(
     (Some(name), VThunk(CFun([], CRet(_, row)))) if name == "main" =>
       let allowed = [
           "IO",
+          foreign_effect,
           "Fail",
           "Exn",
           "Console",

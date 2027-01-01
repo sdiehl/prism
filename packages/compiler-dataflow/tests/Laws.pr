@@ -3,8 +3,11 @@ import Data.Map (map_from_list, map_to_list)
 import Data.List (reverse)
 import Test (expect, expect_equal)
 
+-- Graph edges and seed values use the same block IDs.
+-- lint: allow(L0108)
 let cfg = [(0, [2, 1, 2]), (1, [3]), (2, [3]), (3, [1]), (4, [])]
 
+-- lint: allow(L0108)
 let seed =
   map_from_list([(0, true), (1, false), (2, false), (3, false), (4, false)])
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.44.0 - Aurora
+
+- Prism improved its own compiler over four successive generations.
+- On Apple Silicon, the driver build used 17.7% fewer instructions.
+- It allocated 857 million fewer closures (42.8%).
+- It allocated 55.3 GB less memory (29.1%) and emitted byte-identical LLVM.
+- The first three generations cut driver compile time from 71.8 s to 64.7 s.
+- Prism now specializes `length`, `any` and `all` on lists.
+- Omitting unwind tables cut the macOS arm64 compiler by 15% to 17.3 MiB.
+- Use `prism build --unwind-tables` for profiling with LLVM.
+- Lean checked all 1,212 pure library functions studied, 537 with fuel bounds.
+- Prism extracted all 48 public functions in its type solver to Lean.
+- Lean proved first-order unification sound for scoped solver requests.
+- The `Foreign` effect tracks calls to linked C adapters through callbacks.
+- The guest compiler records a SQLite query and replays it without SQLite.
+- An independent surface interpreter checks elaboration against Core.
+- Prism generates, reduces and replays programs where the two disagree.
+- Graph publication rejects stale checkouts and recovers interrupted writes.
+- Try experimental RISC-V builds with `--target riscv64-linux-gnu`.
+
 ## 0.43.0 - Evergreen
 
 - Prism implements all three Futamura projections for staged guest languages.

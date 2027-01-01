@@ -521,7 +521,7 @@ fn emit_module(
       let functions = map(fst, resolved)
       check_fragment(data, map(snd, map_to_list(slots)), functions)
       ("", functions)
-    EmitMachine(_, _, _) =>
+    EmitMachine(_, _, _, _) =>
       let closed =
         match live of
           Some(state) => snapshot(data, slots, state.values, resolved)
@@ -615,8 +615,8 @@ fn output_module(
           verify_module(data, program),
         )
     EmitBrowser => browser_module(ops, data, program)
-    EmitMachine(level, route, save) =>
-      machine_module((level, route, save), ops, data, program)
+    EmitMachine(level, route, save, unwind) =>
+      machine_module((level, route, save, unwind), ops, data, program)
     EmitNative(level, route, detail) =>
       native_module(
           (level, route, detail == SaveCore, None),

@@ -116,9 +116,10 @@ fn write_docs(source, dir, opts : DocOptions) =
 
 fn report_source(source) =
   let aim = package_action(\() -> target(source))?
-  let opts = Policy { level = Standard, general = false, backend = "0" }
+  let opts =
+    Policy { level = Standard, general = false, backend = "0", unwind = false }
   let types = frontend(aim.entry, ReportRequest(TypesOutput))
-  pipeline_report(aim.entry, types, \() -> frontend(aim.entry, At(MachineCode(false, true), opts.level, false))) fn
+  pipeline_report(aim.entry, types, \() -> frontend(aim.entry, At(MachineCode(false, true, false), opts.level, false))) fn
     frontend(aim.entry, ReportRequest(ObserveOutput))
 
 fn check_style(names, json, advisory, interpret) =

@@ -47,3 +47,9 @@ teleport-tcp *flags:
 [group('machine')]
 native-fixed-point *flags: stage0
     PRISM="{{compiler}}" python3 scripts/native_fixed_point.py {{flags}}
+
+# Compare both RISC-V allocators against the host using --runner, or just link.
+[group('machine')]
+[positional-arguments]
+riscv-check image *options:
+    image="$1"; shift; python3 tests/machine/riscv.py "$image/bin/prism" "$@"

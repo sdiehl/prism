@@ -1,0 +1,111 @@
+import Control.Writer (Writer, run_writer, tell)
+import Data.List.Traversal (list_each, each_some, indexed)
+import Common.Install (resolve_install)
+import Data.List (map)
+import Desugar.Place (minted_pat)
+import Desugar.Synonyms (clear_synonyms)
+import Frontend.Deriving (derive_items)
+import Syntax.Ast (
+  CField, CPositional, Ctor, EffLabel, Row, TyVar, TyCon, TyInt, TyFun, TyUsage,
+  TyUnboxedRecord, TyUnboxedTuple, TyForall, POr, PVar, PTuple, IInstance,
+  IData, ISynonym, Deriving, KType
+)
+import Syntax.Source (Span)
+import Syntax.Walk (
+  ty_children, ty_map, ty_free_names, pat_children, pat_bindings
+)
+import Test (expect_equal)
+
+test fn row_arguments_and_hidden_fields_are_walked() =
+  let row =
+    Row {
+      labels = [EffLabel { name = "State", args = [TyVar("s")] }],
+      tail = None
+    }
+  let field = CField { name = "item", ty = TyUsage(TyVar("x"), ["once"]) }
+  let result = TyUnboxedTuple([TyUnboxedRecord([field])])
+  let f = TyFun([TyVar("a")], row, result)
+  expect_equal(ty_free_names(TyForall(["a"], f), []), ["s", "x"])
+  let replace = \(_) -> TyInt
+  expect_equal(
+      ty_children(ty_map(replace, f)) == map(replace, ty_children(f)),
+      true,
+    )
+
+test fn alternatives_share_binders_but_keep_both_syntax_trees() =
+  let x = minted_pat(PVar("x"))
+  let y = minted_pat(PVar("y"))
+  let p =
+    minted_pat(POr([minted_pat(PTuple([x, y])), minted_pat(PTuple([y, x]))]))
+  let [_, _] = pat_children(p) else fail()
+  expect_equal(map(fst, pat_bindings(p)), ["x", "y"])
+
+test fn deriving_sees_usage_and_synonyms_inside_unboxed_records() =
+  let span = Span { lo = 0, hi = 1 }
+  let synonym =
+    ISynonym {
+      name = "Hidden",
+      params = ["b"],
+      ty = TyUnboxedRecord([CField { name = "v", ty = TyVar("b") }]),
+      span = span,
+      vis = None,
+      dep = None
+    }
+  let wrapped = TyUsage(TyVar("a"), ["once"])
+  let shape = CPositional([
+      TyUnboxedRecord([CField { name = "r", ty = TyCon("Hidden", [wrapped]) }]),
+    ])
+  let boxed =
+    IData {
+      nt = false,
+      name = "Box",
+      params = ["a"],
+      param_kinds = [KType],
+      ctors = [Ctor { name = "Box", shape = shape, span = span }],
+      derivs = [Deriving { name = "Serialize", span = span }],
+      span = span,
+      vis = None,
+      dep = None
+    }
+  let [_, expanded] = clear_synonyms([synonym, boxed]) else fail()
+  match expanded of
+    IData { ctors = [Ctor { shape = CPositional([ty]), .. }], .. } =>
+      let expected = TyUnboxedRecord([CField { name = "v", ty = wrapped }])
+      expect_equal(
+          ty == TyUnboxedRecord([CField { name = "r", ty = expected }]),
+          true,
+        )
+    _ => fail()
+  match derive_items([expanded]) of
+    [_, IInstance { context = [need], .. }] =>
+      expect_equal(need.ty == TyVar("a"), true)
+    _ => fail()
+
+test fn overrides_preserve_the_installed_companions() =
+  let base = resolve_install("/opt/p", "", "", "")
+  let custom = resolve_install(base.home, "worker", "stdlib", "rt")
+  expect_equal((base.worker, base.lib), ("/opt/p/bin/frontend", "/opt/p/lib"))
+  expect_equal((custom.worker, custom.lib, custom.runtime), (
+      "worker",
+      "stdlib",
+      "rt",
+    ))
+  expect_equal((custom.lock, custom.store_host), (base.lock, base.store_host))
+  expect_equal(
+      resolve_install(base.home, base.worker, "", "").external_worker,
+      true,
+    )
+  expect_equal(resolve_install("", "", "", "").has_library, false)
+
+fn nonzero(n : Int) : Option(Int) ! {Writer(Int)} =
+  tell(n)
+  if n == 0 then
+    None
+  else
+    Some(n)
+
+test fn visits_stop_at_first_absent_answer() =
+  expect_equal(run_writer(\() -> each_some(nonzero, [1, 0, 1])), (None, [1, 0]))
+  expect_equal(snd(run_writer(\() -> list_each(nonzero, [1, 0, 1]))), [1, 0, 1])
+  expect_equal(each_some(\(x) -> Some(x + 1), [0, 1]), Some([1, 2]))
+  expect_equal(indexed(["left", "right"]), [(0, "left"), (1, "right")])

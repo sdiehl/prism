@@ -1,0 +1,400 @@
+-- | A direct, call-by-value semantics for closed, well-typed surface programs.
+-- Keep this independent of Core, its evaluator and the pattern compiler.
+import Syntax.Ast (..)
+import Data.Foldable (length, find, any, elem)
+import Data.List (map, foldr, reverse, is_nil, zip)
+import Data.String (str_join)
+import Reference.Value (
+  MapValues, FoldValues, SortValues, Scope, Dictionary, Declared, ClassMethod,
+  Flow, Answer, Suspended, Perform, Resume, Endpoint, ticket, mark_used,
+  was_used, Value, Number, Decimal, Truth, Text, Character, Empty, TupleValue,
+  Variant, RecordValue, Closure, Constructor, Primitive, Fault, Failed,
+  Unsupported, Exhausted, Observe, emit, tick, stop, lookup, integer, truth,
+  printed, display
+)
+import Reference.Lists (map_values, fold_values, sort_values)
+import Reference.Dictionary (evidence_for, method_dictionary, select_instances)
+import Reference.Flow (perform_effect, continue_with, masked)
+import Reference.Handler (handle_body)
+import Reference.Pattern (bind_pattern)
+import Reference.Primitive (
+  resolve_primitive, primitive, binary, negate_value, builtin_method
+)
+
+-- | Output survives failure. The result can contain a closure.
+-- lint: allow(L0203)
+pub type Observation = Observation {
+  result: Result(Value, Fault),
+  output: String,
+  steps: Int
+}
+
+fn constructor(name, arity) =
+  if arity == 0 then
+    Variant(name, [])
+  else
+    Constructor(name, arity)
+
+let cons_arity = 2
+
+fn builtin(scope : Scope, name) =
+  match name of
+    _ if name == "map" => MapValues
+    _ if name == "foldl" => FoldValues
+    _ if name == "sort_by_ord" => SortValues([], scope.given_dicts)
+    _ if name == "fmap" => ClassMethod("Functor", name, [], scope.given_dicts)
+    _ if name == "cmp" || name == "int_cmp" =>
+      ClassMethod(
+          "Ord",
+          "cmp",
+          if name == "int_cmp" then ["ordInt"] else [],
+          scope.given_dicts,
+        )
+    _ if name == "eq" => ClassMethod("Eq", name, [], scope.given_dicts)
+    _ if name == "show" => ClassMethod("Show", name, [], scope.given_dicts)
+    _ if elem(name, ["plus", "minus", "times", "negated"]) =>
+      ClassMethod("Num", name, [], scope.given_dicts)
+    _ if name == "fail" => Perform("Fail", name, None)
+    _ if name == "Nil" || name == "None" => Variant(name, [])
+    _ if name == "Some" || name == "Ok" || name == "Err" => Constructor(name, 1)
+    _ if name == "Cons" => Constructor(name, cons_arity)
+    _ => resolve_primitive(name)
+
+fn global(
+  scope : Scope,
+  name : String,
+  items : List(Item)
+) : Value ! {Observe} =
+  match items of
+    [] => builtin(scope, name)
+    IDecl { decl = d, declkind = kind, .. } :: _ if d.name == name =>
+      if not(is_nil(d.wheres)) then
+        stop(Unsupported("local helpers in {name}"))
+      elif kind == "const" then
+        let Answer(v) = evaluate({ scope | locals = [] }, d.body)
+        else
+          stop(Unsupported("effectful constant"))
+        v
+      else
+        Declared(d, [])
+    IClass { name = cls, methods = ms, .. } :: rest =>
+      if any(\(m : Method) -> m.name == name, ms) then
+        ClassMethod(cls, name, [], scope.given_dicts)
+      else
+        global(scope, name, rest)
+    IEffect { name = label, ops = ops, .. } :: rest =>
+      if any(\(op : EffOp) -> op.name == name, ops) then
+        Perform(label, name, None)
+      else
+        global(scope, name, rest)
+    IData { ctors = cs, .. } :: rest =>
+      match find(\(c : Ctor) -> c.name == name, cs) of
+        Some(Ctor { shape = CPositional(ts), .. }) =>
+          constructor(name, length(ts))
+        Some(_) => stop(Unsupported("positional use of record {name}"))
+        None => global(scope, name, rest)
+    _ :: rest => global(scope, name, rest)
+
+fn variable(scope : Scope, name) =
+  match lookup(name, scope.locals) of
+    Some(value) => value
+    None => global(scope, name, scope.items)
+
+-- The parser leaves an unsuffixed integral literal in an explicitly
+-- floating position as EInt until the type is supplied by its context.
+fn annotated(ty : Option(Ty), v : Value) =
+  match (ty, v) of
+    (Some(TyFloat), Number(n)) => Decimal(to_float(n))
+    _ => v
+
+fn parameters(
+  ps : List(Param),
+  xs : List(Value),
+  env : List((String, Value))
+) : List((String, Value)) ! {Observe} =
+  match (ps, xs) of
+    ([], []) => env
+    (p :: more, raw :: rest) =>
+      let x = annotated(p.ty, raw)
+      let next =
+        match p.pat of
+          None => (p.name, x) :: env
+          Some(pat) =>
+            let Some(bound) = bind_pattern(pat, x, env)
+            else
+              stop(Failed("parameter mismatch"))
+            bound
+      parameters(more, rest, next)
+    _ => stop(Unsupported("function arity"))
+
+fn call_decl(
+  scope : Scope,
+  d : Decl,
+  dicts : List(Dictionary),
+  xs
+) : Flow ! {Observe} =
+  evaluate(
+      { scope | locals = parameters(d.params, xs, []), given_dicts = dicts },
+      d.body,
+    )
+
+fn dispatch(scope : Scope, cls, name, names, xs) : Flow ! {Observe} =
+  let dict = method_dictionary(scope, cls, name, names, xs)
+  match find(\(d : Decl) -> d.name == name, dict.methods) of
+    Some(d) => call_decl(scope, d, dict :: dict.context, xs)
+    None if is_nil(dict.methods) =>
+      match xs of
+        [values] if cls == "Show" => Answer(Text(shown_builtin(scope, values)))
+        _ => Answer(builtin_method(name, xs))
+    None => stop(Unsupported("missing {cls}.{name}"))
+
+fn shown_builtin(scope : Scope, values : Value) : String ! {Observe} =
+  match values of
+    Variant(tag, _) if tag == "Cons" || tag == "Nil" =>
+      "[{str_join(", ", shown_elements(scope, values))}]"
+    _ => display(values)
+
+fn shown_elements(scope : Scope, xs : Value) : List(String) ! {Observe} =
+  match xs of
+    Variant(tag, []) if tag == "Nil" => []
+    Variant(tag, [x, tail]) if tag == "Cons" =>
+      shown(scope, x) :: shown_elements(scope, tail)
+    _ => stop(Unsupported("malformed list"))
+
+fn shown(scope : Scope, v : Value) : String ! {Observe} =
+  let Answer(Text(s)) = dispatch(scope, "Show", "show", [], [v])
+  else
+    stop(Unsupported("invalid Show result"))
+  s
+
+-- Interpolation uses Show, while println renders constructors structurally.
+fn segment(scope : Scope, v : Value) : String ! {Observe} =
+  match v of
+    Variant(_, _) | RecordValue(_, _) => shown(scope, v)
+    _ => printed(v)
+
+fn operator(scope : Scope, op, x, y) : Flow ! {Observe} =
+  match x of
+    Variant(_, _) | RecordValue(_, _) =>
+      if op == "==" || op == "/=" then
+        continue_with(dispatch(scope, "Eq", "eq", [], [x, y])) fn(b)
+          Answer(Truth(if op == "==" then truth(b) else not(truth(b))))
+      elif elem(op, ["<", ">", "<=", ">="]) then
+        continue_with(dispatch(scope, "Ord", "cmp", [], [x, y])) fn(order)
+          Answer(binary(op, order, Number(0)))
+      elif op == "+" then
+        dispatch(scope, "Num", "plus", [], [x, y])
+      elif op == "-" then
+        dispatch(scope, "Num", "minus", [], [x, y])
+      elif op == "*" then
+        dispatch(scope, "Num", "times", [], [x, y])
+      else
+        stop(Unsupported("operator {op}"))
+    _ => Answer(binary(op, x, y))
+
+fn invoke(scope : Scope, callee : Value, xs : List(Value)) : Flow ! {Observe} =
+  match callee of
+    Closure(ps, body, captured, dicts) =>
+      evaluate(
+          { scope | locals = parameters(ps, xs, captured), given_dicts = dicts },
+          body,
+        )
+    Declared(d, names) =>
+      call_decl(scope, d, evidence_for(scope, d, names, xs), xs)
+    ClassMethod(cls, name, names, env) =>
+      dispatch({ scope | given_dicts = env }, cls, name, names, xs)
+    Constructor(name, n) if n == length(xs) => Answer(Variant(name, xs))
+    MapValues =>
+      let [f, values] = xs else stop(Unsupported("map arity"))
+      map_values(values, \(v) -> invoke(scope, f, [v]))
+    FoldValues =>
+      let [f, initial, values] = xs else stop(Unsupported("foldl arity"))
+      fold_values(values, initial, \(acc, v) -> invoke(scope, f, [acc, v]))
+    SortValues(names, env) =>
+      let [values] = xs else stop(Unsupported("sort_by_ord arity"))
+      let cmp_value = ClassMethod("Ord", "cmp", names, env)
+      sort_values(values, \(a, b) -> invoke(scope, cmp_value, [a, b]))
+    Primitive(op) => Answer(primitive(op, xs))
+    Perform(label, op, target) =>
+      match xs of
+        Endpoint(key) :: rest => perform_effect(label, op, Some(key), rest)
+        _ => perform_effect(label, op, target, xs)
+    Resume(k) =>
+      let [v] = xs else stop(Failed("resumption arity"))
+      k(v)
+    _ => stop(Unsupported("application"))
+
+fn arguments(
+  scope : Scope,
+  es : List(Sp(Expr)),
+  done : (List(Value)) -> Flow ! {Observe}
+) : Flow ! {Observe} =
+  match es of
+    [] => done([])
+    e :: rest =>
+      continue_with(evaluate(scope, e)) fn(x)
+        arguments(scope, rest, \(xs) -> done(x :: xs))
+
+-- A guard can suspend. Its continuation owns the choice of body or next arm.
+fn select_arm(
+  scope : Scope,
+  value : Value,
+  arms : List(Arm)
+) : Flow ! {Observe} =
+  match arms of
+    [] => stop(Failed("non-exhaustive match"))
+    arm :: rest =>
+      match bind_pattern(arm.pat, value, scope.locals) of
+        None => select_arm(scope, value, rest)
+        Some(env) =>
+          let branch = { scope | locals = env }
+          match arm.guard of
+            None => evaluate(branch, arm.body)
+            Some(g) =>
+              continue_with(evaluate(branch, g)) fn(v)
+                if truth(v) then
+                  evaluate(branch, arm.body)
+                else
+                  select_arm(scope, value, rest)
+
+fn cons_value(x, xs) = Variant("Cons", [x, xs])
+
+fn field(scope, r, name) =
+  match r of
+    Endpoint(key) =>
+      let Perform(label, op, _) = global(scope, name, scope.items)
+      else
+        stop(Unsupported("named operation {name}"))
+      Answer(Perform(label, op, Some(key)))
+    RecordValue(_, fs) =>
+      let Some(v) = lookup(name, fs) else stop(Failed("missing field {name}"))
+      Answer(v)
+    _ => stop(Unsupported("field access"))
+
+fn evaluate(scope : Scope, e : Sp(Expr)) : Flow ! {Observe} =
+  tick()
+  match e.node of
+    EInt(s, suffix) => Answer(Number(integer(s, suffix)))
+    EFloat(s) => Answer(Decimal(parse_float(s)))
+    EChar(c) => Answer(Character(c))
+    EStr(s) => Answer(Text(s))
+    EBool(b) => Answer(Truth(b))
+    EUnit => Answer(Empty)
+    EVar(name) => Answer(variable(scope, name))
+    EDefinitionScope(body) => evaluate({ scope | locals = [] }, body)
+    EAnn(body, ty) =>
+      continue_with(evaluate(scope, body)) fn(v)
+        Answer(annotated(Some(ty), v))
+    ELet(name, rhs, body) =>
+      continue_with(evaluate(scope, rhs)) fn(v)
+        evaluate({ scope | locals = (name, v) :: scope.locals }, body)
+    ELam(ps, body) => Answer(Closure(ps, body, scope.locals, scope.given_dicts))
+    ECall(Sp { node = EMarker(marker), .. }, es) if marker == "interp" =>
+      arguments(scope, es) fn(xs)
+        Answer(Text(str_join("", map(\(v) -> segment(scope, v), xs))))
+    EInst(f, names) =>
+      continue_with(evaluate(scope, f)) fn(v)
+        Answer(select_instances(v, names))
+    ECall(f, es) =>
+      continue_with(evaluate(scope, f)) fn(callee)
+        arguments(scope, es, \(xs) -> invoke(scope, callee, xs))
+    EPipe(input, f) =>
+      continue_with(evaluate(scope, f)) fn(callee)
+        arguments(scope, [input], \(xs) -> invoke(scope, callee, xs))
+    EIf(test, yes, no) =>
+      continue_with(evaluate(scope, test)) fn(v)
+        evaluate(scope, if truth(v) then yes else no)
+    ENeg(x) =>
+      continue_with(evaluate(scope, x), \(v) -> Answer(negate_value(v)))
+    EBin(op, lhs, rhs) =>
+      continue_with(evaluate(scope, lhs)) fn(x)
+        if op == "&&" then
+          if truth(x) then
+            evaluate(scope, rhs)
+          else
+            Answer(Truth(false))
+        elif op == "||" then
+          if truth(x) then
+            Answer(Truth(true))
+          else
+            evaluate(scope, rhs)
+        else
+          continue_with(evaluate(scope, rhs), \(y) -> operator(scope, op, x, y))
+    EList(es) =>
+      arguments(scope, es) fn(xs)
+        Answer(foldr(cons_value, Variant("Nil", []), xs))
+    ECons(x, xs) =>
+      continue_with(evaluate(scope, x)) fn(head_value)
+        continue_with(evaluate(scope, xs)) fn(tail_value)
+          Answer(cons_value(head_value, tail_value))
+    ETuple(es) => arguments(scope, es, \(xs) -> Answer(TupleValue(xs)))
+    ERecord(tag, es) =>
+      let names = map(\(f : NamedExpr) -> f.name, es)
+      let exprs = map(\(f : NamedExpr) -> f.value, es)
+      arguments(scope, exprs, \(vs) -> Answer(RecordValue(tag, zip(names, vs))))
+    EField(r, name) =>
+      continue_with(evaluate(scope, r), \(v) -> field(scope, v, name))
+    EMatch(scrutinee, arms) =>
+      continue_with(evaluate(scope, scrutinee)) fn(v)
+        select_arm(scope, v, arms)
+    EHandle(body, arms, _) => handle_body(evaluate, scope, None, body, arms)
+    ENamedHandle(name, body, arms) =>
+      handle_body(evaluate, scope, Some(name), body, arms)
+    EMask(label, body) => masked(label, evaluate(scope, body))
+    _ => stop(Unsupported("expression at byte {e.span.lo}"))
+
+fn check_items(items : List(Item)) =
+  match items of
+    [] => ()
+    IClass {
+      ..
+    } :: rest | IInstance {
+      ..
+    } :: rest | ICanonical {
+      ..
+    } :: rest | IEffect {
+      ..
+    } :: rest | IDecl {
+      ..
+    } :: rest | IData { .. } :: rest | ISynonym { .. } :: rest =>
+      check_items(rest)
+    _ => stop(Unsupported("module requires imports or dictionaries"))
+
+fn start(items : List(Item)) =
+  check_items(items)
+  let scope = Scope { items = items, locals = [], given_dicts = [] }
+  match invoke(scope, variable(scope, "main"), []) of
+    Answer(v) => v
+    Suspended(req, _, _) => stop(Failed("unhandled {req.label}.{req.op}"))
+
+-- | Evaluate the supplied items. One unit buys one expression or pattern.
+pub fn run_reference(items : List(Item), budget : Int) : Observation =
+  var fresh_key := 0
+  var resumed := []
+  var remaining := budget
+  var output := []
+  let result =
+    handle start(items) with
+      ticket() resume k =>
+        fresh_key := fresh_key + 1
+        k(fresh_key)
+      mark_used(key) resume k =>
+        resumed := key :: resumed
+        k(())
+      was_used(key) resume k => k(elem(key, resumed))
+      tick() resume k =>
+        if remaining <= 0 then
+          Err(Exhausted)
+        else
+          remaining := remaining - 1
+          k(())
+      emit(s) resume k =>
+        output := s :: output
+        k(())
+      never stop(reason) => Err(reason)
+      return v => Ok(v)
+  Observation {
+    result = result,
+    output = str_join("", reverse(output)),
+    steps = budget - remaining
+  }

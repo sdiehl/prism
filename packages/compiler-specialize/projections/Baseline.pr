@@ -36,8 +36,8 @@ fn render(e : V, fuel : Int, generic : Bool) : String =
       _ => panic("not residual compiler code")
 
 fn main() =
-  let m = analyze(mixer(), 20000)
+  let m = analyze(mixer(), analysis_budget)
   println("import Tree (..)")
   println(
-      "pub fn generic_mix(home : V, s : V, env : V) : V = {render(m, 256, true)}",
+      "pub fn generic_mix(home : V, s : V, env : V) : V = {render(m, render_depth, true)}",
     )

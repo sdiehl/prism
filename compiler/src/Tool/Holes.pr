@@ -1,4 +1,5 @@
 -- | Bounded expression generation and source-preserving hole replacement.
+import Data.List.Traversal (list_each)
 import Driver.Request (CheckEdit)
 import Syntax.Ast (..)
 import Syntax.Parse (parse_source)
@@ -205,7 +206,7 @@ fn report(ctx : Context, site : Site, options, temp) =
   let choices = verified(ctx, temp, site, pool, if depth < 0 then length(pool) else limit)?
   if not(json) then
     println("?{site.name} at {ctx.file}:{line}:{col} : {expected}")
-    let _display = map(\(x) -> println("  {x}"), choices)
+    list_each(\(x) -> println("  {x}"), choices)
     if is_nil(choices) && depth >= 0 then
       println("  no candidates within depth {depth}")
   let saved =

@@ -1,4 +1,5 @@
 -- | The interpreter owns checked definitions, executable Core and runtime values.
+import Common.Install (installation)
 import FirstEdit (start_edit)
 import System.Terminal (
   Input, read_input, Line, EndOfInput, Interrupted, InputError
@@ -290,7 +291,7 @@ fn compiled(t : Tools, s : Session, expr : String) =
     else
       ""
   let program = "{code.source}\nfn main() =\n  let answer = session_result()\n  let rendered = {code.renderer}\n  println(concat(rendered, {quoted(suffix)}))"
-  let ir = query(t, s, program, EmitMachine(Standard, Fast, false))?
+  let ir = query(t, s, program, EmitMachine(Standard, Fast, false, false))?
   let cc = c_compiler()?
   link_ir(t.runtime, t.binary, cc, "-O0", Some(ir))?
   let status = launch(t.binary, [])?
@@ -765,9 +766,9 @@ fn repl(quiet) =
     banner()
   else
     println("prism {compiler_version} | :help for commands")
-  let home = getenv("PRISM_HOME")
-  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
-  let lib = setting("PRISM_LIB", "{home}/lib")
+  let paths = installation()
+  let worker = paths.worker
+  let lib = paths.lib
   scratch() fn(dir)
     let file = "{dir}/Session.pr"
     let finish = start_edit("prism> ", commands)
@@ -780,7 +781,7 @@ fn repl(quiet) =
         lib = lib,
         prepare = prepare,
         binary = "{dir}/program",
-        runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+        runtime = paths.runtime
       }
     prompt(
         tools,

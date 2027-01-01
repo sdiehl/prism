@@ -1,5 +1,6 @@
 -- | Read a frozen store without creating a lock, shard or VERSION file.
 -- Reverse edges are an index, not proof of a complete transitive closure.
+import Data.List.Traversal (list_each)
 import Store.Object (Definition, valid_digest, decode_definition, scheme)
 import Data.Bytes (bytes_to_string, read_bytes)
 import Data.List (flatten, map, filter, foldl, is_nil)
@@ -173,7 +174,7 @@ fn read_entry(index : Index, h : String) =
     reject("missing cache entry {h}")
   let d = or_reject(decode_definition(h, read_bytes(file)))
   -- Recursive calls appear in the body, but the name graph omits self edges.
-  let _checks = map(
+  list_each(
       \(dep) -> check_reverse(index, h, dep),
       filter(\(dep) -> dep /= h, d.outgoing),
     )

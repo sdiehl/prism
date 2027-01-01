@@ -161,7 +161,7 @@ pub fn check_loaded(source, mode, save, prelude_data, deps : Sources) =
 pub fn render_output(mode, report : Report) =
   let output =
     match mode of
-      EmitMachine(_, _, _) | RunExample => report.text
+      EmitMachine(_, _, _, _) | RunExample => report.text
       _ => "{report.text}\n"
   (output, report.complete)
 

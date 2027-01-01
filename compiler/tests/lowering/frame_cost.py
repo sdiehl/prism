@@ -67,6 +67,8 @@ def workloads():
         yield name, (ROOT / "fixtures/core" / (name + ".pr")).read_text(), trace
     for name, trace in [("DeepFresh", b"100000\n"), ("DeepMap", b"10000\n")]:
         yield name, (ROOT / "tests/lowering/cases" / (name + ".pr")).read_text(), trace
+    yield "NamedTail", (ROOT / "tests/lowering/cases/NamedTail.pr").read_text(), b"5\n"
+    yield "WalkReplay", (ROOT / "tests/lowering/cases/WalkReplay.pr").read_text(), b"296\n296\n0\n0\n"
     yield "Choice", (ROOT / "fixtures/core/Choice.pr").read_text(), b"42\n"
     branches = ROOT / "tests/lowering/cases/ResumeBranches.pr"
     yield "ResumeBranches", branches.read_text(), b"cleanup\n21\ncleanup\n41\n"
@@ -89,11 +91,12 @@ def main():
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--check-costs", action="store_true",
                         help="require unchanged general costs and no fast allocation increases")
-    parser.add_argument("--require", choices=("frames", "indirect"), default="frames")
+    parser.add_argument("--require", choices=("frames", "indirect", "transfers"), default="frames")
     args = parser.parse_args()
     fired = 0
+    pending = set(args.only or [])
     for name, src, trace in workloads():
-        if args.only and name not in args.only:
+        if args.only and name not in pending:
             continue
         for level in map(int, args.levels.split(",")):
             for general in (False, True):
@@ -112,10 +115,17 @@ def main():
                 delta = sum(a[2]["sites"][k] - b[2]["sites"][k]
                             for k in ("$lower.bind", "$lower.install"))
                 calls = a[2]["sites"]["indirect"] - b[2]["sites"]["indirect"]
-                fired += max(0, delta if args.require == "frames" else calls)
+                transfers = a[2]["sites"]["$lower.transfer"] - b[2]["sites"]["$lower.transfer"]
+                reductions = dict(frames=delta, indirect=calls, transfers=transfers)
+                fired += max(0, reductions[args.require])
                 print(json.dumps(dict(case=name, level=level, general=general, removed=delta,
-                                      indirect_removed=calls,
+                                      indirect_removed=calls, transfers_removed=transfers,
                                       before=a[2], after=b[2])), flush=True)
+        pending.discard(name)
+        if args.only and not pending:
+            break
+    if pending:
+        raise ValueError(f"unknown workloads: {sorted(pending)}")
     if not fired:
         raise ValueError(f"no reduction observed for {args.require}")
 

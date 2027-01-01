@@ -1,6 +1,6 @@
 import Tree (..)
 
--- Mutually recursive first-order programs over integer leaves and binary trees.
+-- | First-order expressions over integer leaves and binary trees.
 pub type Expr
   = Arg
   | Atom(Int)
@@ -12,17 +12,37 @@ pub type Expr
   | Peek(Int, Expr, Expr)
   deriving (Eq, Show)
 
+-- | Encoding of the fork expression.
+pub let guest_fork = 2
+
+-- | Encoding of the split expression.
+pub let guest_split = 3
+
+-- | Encoding of the first expression.
+pub let guest_first = 4
+
+-- | Encoding of the second expression.
+pub let guest_second = 5
+
+-- | Encoding of the call expression.
+pub let guest_call = 6
+
+-- | Encoding of the peek expression.
+pub let guest_peek = 7
+
+-- | Encode one guest expression for the staged interpreter.
 pub fn encode(e : Expr) : V =
   match e of
     Arg => node(0, zero, zero)
     Atom(n) => node(1, N(n), zero)
-    Fork(a, b) => node(2, encode(a), encode(b))
-    Split(a, b) => node(3, encode(a), encode(b))
-    First => node(4, zero, zero)
-    Second => node(5, zero, zero)
-    Call(i, a) => node(6, N(i), encode(a))
-    Peek(c, a, b) => node(7, N(c), P(encode(a), encode(b)))
+    Fork(a, b) => node(guest_fork, encode(a), encode(b))
+    Split(a, b) => node(guest_split, encode(a), encode(b))
+    First => node(guest_first, zero, zero)
+    Second => node(guest_second, zero, zero)
+    Call(i, a) => node(guest_call, N(i), encode(a))
+    Peek(c, a, b) => node(guest_peek, N(c), P(encode(a), encode(b)))
 
+-- | Look up a zero-based guest function index.
 pub fn at(xs : List(a), i : Int) : a =
   let a :: more = xs else panic("bad function reference")
   if i == 0 then
@@ -30,7 +50,7 @@ pub fn at(xs : List(a), i : Int) : a =
   else
     at(more, i - 1)
 
--- A direct, unstaged interpreter. Fuel counts rule calls on a path.
+-- | Interpret an expression directly with a fuel limit on rule calls.
 pub fn evaluate(rules, e, x, fuel) =
   let go = \(expr) -> evaluate(rules, expr, x, fuel)
   match e of

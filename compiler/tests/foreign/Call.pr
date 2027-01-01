@@ -1,0 +1,16 @@
+import Data.String (str_slice)
+
+fn invoke(f : (String, String) -> String ! {Foreign}, op, request) =
+  f(op, request)
+
+fn main() =
+  let call = \(op, data) -> prim_foreign_call(op, data)
+  match args() of
+    [mode] => println(invoke(call, mode, ""))
+    _ =>
+      let op = str_slice("aechob", 1, 5)
+      let bytes = concat("λ", concat(show_char(chr(0)), "z"))
+      let first = invoke(call, op, bytes)
+      invoke(call, op, "")
+      let again = invoke(call, op, bytes)
+      println(first == bytes && again == first)

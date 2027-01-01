@@ -53,7 +53,8 @@ pub fn report_mode(output : Output, selected) =
     PlanOutput(compare) => EmitPlan(level, compare)
     OptimizedOutput => EmitOptimized
     SitesOutput(general) => AllocationSites(level, convention(general), None)
-    MachineCode(general, save) => EmitMachine(level, convention(general), save)
+    MachineCode(general, save, unwind) =>
+      EmitMachine(level, convention(general), save, unwind)
     NativeOutput(general) => EmitNative(level, convention(general), SaveCore)
     DebugOutput(general) => EmitNative(level, convention(general), DebugLines)
     LoweredOutput(general) => EmitNative(level, convention(general), LowerOnly)
@@ -67,4 +68,5 @@ pub fn report_mode(output : Output, selected) =
     DocsOutput(false) => DocCheck
     TestOutput(SuiteOutput, general) =>
       EmitNative(level, convention(general), LowerOnly)
-    TestOutput(_, general) => EmitMachine(level, convention(general), false)
+    TestOutput(_, general) =>
+      EmitMachine(level, convention(general), false, false)

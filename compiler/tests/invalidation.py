@@ -12,13 +12,14 @@ out of the key, or with failures hidden, the comparison must object. Each such
 history is reduced, saved and replayed:
 
     python3 tests/invalidation.py IMAGE [--output DIR]
+    python3 tests/invalidation.py IMAGE --generate SEED --output DIR
     python3 tests/invalidation.py IMAGE --against OTHER_IMAGE  # baseline comparison only
     python3 tests/invalidation.py IMAGE --compare OTHER_IMAGE  # also run all cache checks
     python3 tests/invalidation.py IMAGE --replay DIR/fault.json
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import errno
 import hashlib
 from itertools import count
@@ -26,12 +27,15 @@ import json
 import os
 from pathlib import Path
 import re
+from random import Random
 import resource
 import shutil
 import signal
 import subprocess
 import tempfile
 from time import monotonic, sleep
+
+from reuse_receipt import HITS, clear_history, hit, miss, receipt, verify
 
 ENTRY = "Main.pr"
 APP = "app"
@@ -59,7 +63,7 @@ class Step:
     expect: Expect | None = None
     flags: tuple = ()
     library: str = ""
-    import_action: str = ""
+    imports: dict = field(default_factory=dict)
 
 
 def says(*lines):
@@ -136,10 +140,10 @@ SCENARIOS = {
     "checked import": history(
         {"Main.pr": "import Leaf (plus)\nfn main() = println(plus(41))\n",
          "Leaf.pr": "pub fn plus(x : Int) : Int = x + 1\n"},
-        ("initial", {}, says(42), dict(import_action="miss Leaf.plus")),
-        ("consumer", {"Main.pr": ("41", "11")}, says(12), dict(import_action="hit Leaf.plus")),
-        ("provider", {"Leaf.pr": ("+ 1", "+ 2")}, says(13), dict(import_action="miss Leaf.plus")),
-        ("undo", {"Leaf.pr": ("+ 2", "+ 1")}, says(12), dict(import_action="hit Leaf.plus")),
+        ("initial", {}, says(42), dict(imports=miss("Leaf.plus"))),
+        ("consumer", {"Main.pr": ("41", "11")}, says(12), dict(imports=hit("Leaf.plus"))),
+        ("provider", {"Leaf.pr": ("+ 1", "+ 2")}, says(13), dict(imports=miss("Leaf.plus"))),
+        ("undo", {"Leaf.pr": ("+ 2", "+ 1")}, says(12), dict(imports=hit("Leaf.plus"))),
     ),
     "layout": history(
         CHAIN,
@@ -151,10 +155,10 @@ SCENARIOS = {
     ),
     "private body": history(
         CHAIN,
-        ("initial", {}, says(42), dict(import_action="miss Middle.value")),
-        ("private value", {"Leaf.pr": ("41", "57")}, says(58), dict(import_action="hit Middle.value")),
+        ("initial", {}, says(42), dict(imports=miss("Middle.value"))),
+        ("private value", {"Leaf.pr": ("41", "57")}, says(58), dict(imports=hit("Middle.value"))),
         ("public body", {"Leaf.pr": ("= private_value()", "= private_value() * 2")}, says(115),
-         dict(import_action="hit Middle.value")),
+         dict(imports=hit("Middle.value"))),
         ("undo", {"Leaf.pr": (" * 2", "")}, says(58)),
     ),
     "declarations": history(
@@ -171,9 +175,9 @@ SCENARIOS = {
     ),
     "recursive group": history(
         CYCLE,
-        ("initial", {}, says(1), dict(import_action="bypass Ping.ping")),
+        ("initial", {}, says(1), dict(imports={"Ping.ping": "bypass: no published contract"})),
         ("far member", {"Pong.pr": ("ping(n - 1)", "ping(n - 1) + 5")}, says(11),
-         dict(import_action="bypass Pong.pong")),
+         dict(imports={"Pong.pong": "bypass: no published contract"})),
         ("near member", {"Ping.pr": ("then 1", "then 2")}, says(12)),
         ("type", {"Pong.pr": ("then 0", "then false")}, Expect(code="check", at="Pong.pong, Ping.ping: type mismatch")),
     ),
@@ -189,9 +193,9 @@ SCENARIOS = {
     ),
     "library": history(
         LIBRARY,
-        ("initial", {}, says(1), dict(library="one", import_action="miss Data.Answer.answer")),
-        ("other library", {}, says(2), dict(library="two", import_action="miss Data.Answer.answer")),
-        ("return", {}, says(1), dict(library="one", import_action="hit Data.Answer.answer")),
+        ("initial", {}, says(1), dict(library="one", imports=miss("Data.Answer.answer"))),
+        ("other library", {}, says(2), dict(library="two", imports=miss("Data.Answer.answer"))),
+        ("return", {}, says(1), dict(library="one", imports=hit("Data.Answer.answer"))),
     ),
     "repair": history(
         CHAIN,
@@ -247,6 +251,7 @@ class Compiler:
     def __init__(self, exe, *, reuse_core=False):
         self.exe = exe
         self.reuse_core = reuse_core
+        self.reused = set()
 
     def __call__(self, args, step, cwd, env, made=()):
         for name in made:
@@ -255,12 +260,16 @@ class Compiler:
                 (cwd / name).rename(cwd / f"{name}.previous")
         warm = self.reuse_core and args[0] == "build"
         if warm:
+            clear_history(cwd / "imports")
             args = ("build", "--reuse-core", str(cwd / "imports"), *args[1:])
         done = subprocess.run([self.exe, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=TIMEOUT)
-        if warm and step.import_action:
-            message = f"checked import {step.import_action}".encode()
-            assert message in done.stderr, (step.name, done.stderr)
+        if warm and not done.returncode:
+            if step.imports:
+                verify(cwd / "imports", step.imports)
+            if "--save-temps" in step.flags:
+                for row in receipt(cwd / "imports")["modules"]:
+                    self.reused.update(name for name, action in row["decisions"].items() if action in HITS)
         files = {name: (cwd / name).read_bytes() for name in made if (cwd / name).is_file()}
         return Outcome(done.returncode, done.stdout, done.stderr, files)
 
@@ -378,7 +387,12 @@ def observe(compiler, step, cwd, env, *, reuse, last=OBSERVATIONS[-1]):
 
     def built():
         nonlocal build
-        build = run("build", "--json", *step.flags, ENTRY, "-o", APP, made=(APP,))
+        products = (APP,)
+        if "--save-temps" in step.flags:
+            products += (APP + ".core", APP + ".lowered", APP + ".ll")
+        build = run("build", "--json", *step.flags, ENTRY, "-o", APP, made=products)
+        if build.status and not build.stdout:
+            return [build.status, build.stderr.decode(errors="replace")]
         return [build.status, diagnostics(build.stdout, env["HOME"]) if build.status else []]
 
     def checked():
@@ -403,6 +417,11 @@ def observe(compiler, step, cwd, env, *, reuse, last=OBSERVATIONS[-1]):
     for name in OBSERVATIONS[:OBSERVATIONS.index(last) + 1]:
         if name in ("check", "diagnostics", "build") or build.status == 0:
             seen[name] = observers[name]()
+    # A separate dump can be correct even if the build reused stale IR.
+    if "--save-temps" in step.flags and build is not None and not build.status:
+        for suffix in (".core", ".lowered", ".ll"):
+            product = build.files.get(APP + suffix)
+            seen["build" + suffix] = sha(product) if product else None
     return json.loads(json.dumps(seen))
 
 
@@ -534,6 +553,77 @@ def scenario(lab, compiler, name):
     return "\n".join([name, *report])
 
 
+def generate(seed):
+    """Compose edits in a seeded order. Evaluate the expected answer independently."""
+    rng = Random(seed)
+    left, right, delta, scale = rng.sample(range(2, 100), 4)
+    files = {
+        "Leaf.pr": f"fn base() = {left}\npub fn answer() = base()\n",
+        "Other.pr": f"pub fn answer() = {right}\n",
+        "Middle.pr": "import Leaf as A\nimport Other as B\npub fn value() = A.answer()\n",
+        ENTRY: f"import Middle (value)\nfn main() = println(value() * {scale})\n",
+    }
+    initial = Step("initial", files.copy(), says(left * scale))
+    yield initial
+    provider, effect = "Leaf", False
+    edits = ["body", "caller", "redirect", "effect", "rename", "comment"]
+    rng.shuffle(edits)
+    for edit in edits:
+        if edit == "body":
+            left += delta
+            files["Leaf.pr"] = files["Leaf.pr"].replace(f"= {left - delta}\n", f"= {left}\n")
+        elif edit == "caller":
+            scale += 1
+            files[ENTRY] = files[ENTRY].replace(f"* {scale - 1}", f"* {scale}")
+        elif edit == "redirect":
+            provider = "Other"
+            files["Middle.pr"] = files["Middle.pr"].replace("A.answer()", "B.answer()")
+        elif edit == "effect":
+            effect = True
+            files["Middle.pr"] = files["Middle.pr"].replace("value() = ", 'value() = let _ = println("tick") in ')
+        elif edit == "rename":
+            files["Leaf.pr"] = files["Leaf.pr"].replace("base()", "offset()")
+        else:
+            files["Middle.pr"] = "-- shifted source positions\n" + files["Middle.pr"]
+        value = (left if provider == "Leaf" else right) * scale
+        yield Step(edit, files.copy(), says("tick", value) if effect else says(value))
+    # Break a reachable binding, then repair the type and both consumers together.
+    bad = files | {"Other.pr": "pub fn answer() = absent\n"}
+    yield Step("unbound", bad, Expect(code="E2000", file="Other.pr", at="absent"))
+    files["Other.pr"] = "pub fn answer() = true\n"
+    files[ENTRY] = "import Middle (value)\nfn main() = println(value())\n"
+    yield Step("new interface", files.copy(), says("tick", "true"))
+    yield Step("undo", initial.files, initial.expect)
+
+
+def campaign(lab, seed, output):
+    flags = ("--backend", "llvm", "--save-temps")
+    steps = [replace(step, flags=flags) for step in generate(seed)]
+    worker = Compiler(lab.exe, reuse_core=True)
+    print(f"Generated edit seed {seed}", flush=True)
+    for index, (step, clean, warm, name) in enumerate(lab.replay(worker, steps)):
+        if name:
+            reason = verdict(name, clean, warm)
+            output.mkdir(parents=True, exist_ok=True)
+            path = output / f"edits-{seed}.json"
+            # Save before trying reductions. A timeout must leave a replayable history.
+            reduced = steps[:index + 1]
+            save(path, "generated", reason, reduced)
+            for i in reversed(range(index)):
+                candidate = reduced[:i] + reduced[i + 1:]
+                if lab.failure(worker, candidate) == reason:
+                    reduced = candidate
+                    save(path, "generated", reason, reduced)
+            raise AssertionError((step.name, reason, "replay with --replay", str(path)))
+        expected(step, clean)
+        if not step.expect.code:
+            assert all(clean.get("build" + ext) for ext in (".core", ".lowered", ".ll")), step.name
+        print(f"  {step.name}: clean and warm agree", flush=True)
+    local = {name for name in worker.reused if name.split(".")[0] + ".pr" in steps[0].files}
+    assert local, f"seed {seed} exercised no project reuse"
+    print(f"Reused {len(local)} project definitions")
+
+
 def smaller(steps):
     """Offer histories with one step, one file or one source line removed."""
     for i in range(len(steps)):
@@ -566,7 +656,11 @@ def save(path, fault, reason, steps):
 
 def load(path):
     data = json.loads(path.read_text())
-    steps = [Step(**dict(s, flags=tuple(s["flags"]))) for s in data["steps"]]
+    steps = []
+    for row in data["steps"]:
+        # Older reductions included the old stderr expectation. Replay compares results.
+        row.pop("import_action", None)
+        steps.append(Step(**dict(row, flags=tuple(row["flags"]))))
     return data["fault"], data["reason"], steps
 
 
@@ -585,6 +679,9 @@ def challenge(lab, fault, output):
 
 def replay(lab, path):
     fault, reason, steps = load(path)
+    if fault == "generated":
+        assert reason and lab.failure(Compiler(lab.exe, reuse_core=True), steps) == reason, path
+        return
     assert lab.failure(Cached(lab.oracle, fault), steps) == reason, path
     # The same history must pass without the fault.
     assert lab.failure(Cached(lab.oracle), steps) is None, path
@@ -746,10 +843,13 @@ def main():
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare", type=Path, help="also compare the clean answers to a pinned image")
     comparison.add_argument("--against", type=Path, help="compare with an independent compiler image")
+    comparison.add_argument("--generate", type=int, metavar="SEED", help="test one generated edit history")
     comparison.add_argument("--replay", type=Path, help="replay one saved reproducer")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(WORKERS) as pool:
         lab = Laboratory(args.image.resolve(), Path(tmp).resolve())
+        if args.generate is not None:
+            return campaign(lab, args.generate, args.output or Path("target/invalidation"))
         if args.replay:
             replay(lab, args.replay)
             return print(f"{args.replay} reproduces")

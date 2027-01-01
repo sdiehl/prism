@@ -1,3 +1,4 @@
+import Data.List.Traversal (each_some)
 import Data.List (append, map)
 import Data.String (..)
 import Syntax.Ast (..)
@@ -13,7 +14,7 @@ import Syntax.Format.Ops (
 import Syntax.Format.Text (line_width, indent_unit)
 import Syntax.Source (..)
 import Syntax.Format.Expr.Shape (
-  item_nest, close_nest, op_nest, need, each_some, start_of, end_of, split_last,
+  item_nest, close_nest, op_nest, need, start_of, end_of, split_last,
   wants_break, Shape, SPath, SRecv, SDot, SInst, SPlain, is_with_call,
   call_shape, dot_recv_parens, callee_parens
 )

@@ -1,11 +1,12 @@
 -- | Never paste source identifiers as Lean syntax. Quoted components keep
 -- keyword names and module paths distinct from the generated local names.
 import Compiler.Lean.Model (
-  Ty, Scalar, Param, Named, Product, Comparator, Layout, Refusal, reject
+  Ty, Dimension, Scalar, Param, Named, Product, Arrow, Poly, TyApply, Layout,
+  Refusal, reject
 )
 import Data.Char (is_alnum)
-import Data.Foldable (length)
-import Data.List (append, map, range, reverse, zip)
+import Data.Foldable (length, elem)
+import Data.List (append, map, range, reverse, zip, foldl)
 import Data.String (str_join, split)
 
 let underscore = 95
@@ -13,6 +14,8 @@ let underscore = 95
 let apostrophe = 39
 
 let dot = 46
+
+let dollar = 36
 
 let at_sign = 64
 
@@ -23,7 +26,12 @@ fn valid(s : String, i : Int) : Bool =
     true
   else
     let c = byte_at(s, i)
-    (is_alnum(c) || c == underscore || c == apostrophe) && valid(s, i + 1)
+    (is_alnum(c)
+      || c == underscore
+      || c == apostrophe
+      || c == dollar
+      || c == at_sign)
+      && valid(s, i + 1)
 
 fn validate(s) =
   if s == "" || s == "_root_" || not(valid(s, 0)) then
@@ -59,6 +67,8 @@ pub fn application(name : String, items : List(String)) =
 -- | Deterministic positions for generated binders.
 pub fn indices(xs : List(a)) = range(0, length(xs))
 
+fn scoped_params(vs) = reverse(type_params(vs))
+
 fn type_params(vs) = zip(vs, map(\(i) -> "a{i}", indices(vs)))
 
 -- | Print the type parameters in declaration order.
@@ -67,26 +77,101 @@ pub fn variables(vs) =
     [] => ""
     _ => str_join(" ", map(snd, type_params(vs)))
 
+-- Constructor variables in dictionary signatures are applied to one or
+-- more types. Recover their arity from the checked application spine.
+fn arity(key : String, depth : Int, t : Ty) : Int =
+  match t of
+    Param(k) if k == key => depth
+    TyApply(head, part) => max(arity(key, depth + 1, head), arity(key, 0, part))
+    Named(_, ts) | Product(ts) => max_arity(key, ts)
+    Arrow(ts, result) => max_arity(key, result :: ts)
+    Poly(_, body) => arity(key, 0, body)
+    _ => 0
+
+fn max_arity(key : String, ts : List(Ty)) : Int =
+  foldl(\(n, t) -> max(n, arity(key, 0, t)), 0, ts)
+
+-- | Preserve the order of explicit type arguments at each instantiation.
+pub fn binders(outer : List(String), vs : List(String), ts : List(Ty), implicit) =
+  str_join(
+      " ",
+      map(
+          \(p) -> binder(length(outer) + fst(p), snd(p), ts, implicit),
+          zip(indices(vs), vs),
+        ),
+    )
+
+fn binder(i : Int, key, ts, implicit) =
+  let n = max_arity(key, ts)
+  let kind = str_join(" → ", map(\(_) -> "Type", range(0, n + 1)))
+  let decl = "a{i} : {kind}"
+  if implicit then
+    "\{{decl}\}"
+  else
+    "({decl})"
+
 fn type_name(name) =
-  if name == "List" || name == "Option" then
+  if name == "Buf" then
+    "_root_.ByteArray"
+  elif name == "List" || name == "Option" || name == "Array" then
     "_root_.{name}"
   else
     "PrismExtract.{datatype(name)}"
 
--- | Translate a first-order type in its parameter scope.
-pub fn type_text(vs : List(String), t : Ty) : String ! {Refusal} =
-  let render = \(x) -> type_text(vs, x)
+-- | A module shares one computation type, including callback results.
+pub type Mode
+  = Total
+  | Guarded
+  | Requests(List(String), List(String))
+  deriving (Eq, Show)
+
+-- | Bounded computations distinguish faults from an exhausted call budget.
+pub fn result_text(t : String, limited) =
+  match limited of
+    Total => t
+    Guarded => "(_root_.Except ExtractionStop {t})"
+    Requests(params, _) => application("«#Run»", append(params, [t]))
+
+-- | Extra type arguments for datatypes with stored computations.
+pub fn callback_params(mode, key) =
+  match mode of
+    Requests(params, owners) if elem(key, owners) => params
+    _ => []
+
+-- | Translate a type in its parameter scope.
+pub fn type_text(vs : List(String), t : Ty, limited : Mode) : String ! {Refusal} =
+  let render = \(x) -> type_text(vs, x, limited)
   match t of
-    Scalar(k) if k == "Int" || k == "Unit" || k == "Bool" => "_root_.{k}"
+    Dimension(n) => "(_root_.Fin {n})"
+    Scalar(k) if k == "Int" || k == "Unit" || k == "Bool" || k == "Float" =>
+      "_root_.{k}"
+    Scalar(k) if k == "I64" || k == "U64" => "(_root_.BitVec 64)"
+    Named(k, []) if k == "IntBuf" => "(_root_.Array (_root_.BitVec 64))"
+    Named(k, []) if k == "FloatBuf" => "(_root_.Array _root_.Float)"
+    Scalar(k) if k == "Str" => "_root_.String"
+    Scalar(k) if k == "Char" => "_root_.Int"
     Scalar(k) => reject("unsupported scalar {k}")
     Param(k) =>
-      let Some(x) = assoc_get(type_params(vs), k)
+      let Some(x) = assoc_get(scoped_params(vs), k)
       else
         reject("unbound type parameter {k}")
       x
-    Named(k, ts) => application(type_name(k), map(render, ts))
-    Comparator(input, result) =>
-      "({render(input)} → {render(input)} → {render(result)})"
+    TyApply(head, part) => application(render(head), [render(part)])
+    Poly(keys, body) =>
+      let params = binders(vs, keys, [body], false)
+      "(∀ {params}, {type_text(append(vs, keys), body, limited)})"
+    Named(k, ts) =>
+      application(
+          type_name(k),
+          append(callback_params(limited, k), map(render, ts)),
+        )
+    Arrow(input, result) =>
+      let inputs_list =
+        if input == [] then
+          ["_root_.Unit"]
+        else
+          map(render, input)
+      "({str_join(" → ", append(inputs_list, [result_text(render(result), limited)]))})"
     Product(ts) =>
       if length(ts) < minimum_tuple then
         reject("tuple requires at least two fields")
@@ -122,25 +207,33 @@ fn check_builtin(d : Layout) =
   if d.variants /= expected then
     reject("incompatible built-in layout")
 
-fn variant_line(d : Layout, pair) =
+fn variant_line(d : Layout, pair, limited) =
   let (key, fields) = pair
-  let parts = map(\(ty) -> type_text(d.variables, ty), fields)
-  let result = application(datatype(d.name), map(snd, type_params(d.variables)))
+  let parts = map(\(ty) -> type_text(d.variables, ty, limited), fields)
+  let result = application(
+      datatype(d.name),
+      append(
+          callback_params(limited, d.name),
+          map(snd, type_params(d.variables)),
+        ),
+    )
   let arrows = str_join(" → ", append(parts, [result]))
   "  | {short_name(key)} : {arrows}"
 
 -- | Validate built-ins or generate a fresh inductive declaration.
-pub fn inductive_text(d : Layout) : List(String) ! {Refusal} =
-  if d.rows then
-    reject("row-polymorphic datatype")
+pub fn inductive_text(d : Layout, limited) : List(String) ! {Refusal} =
   if d.name == "List" || d.name == "Option" then
     check_builtin(d)
     []
   else
+    let keys = append(
+        callback_params(limited, d.name),
+        map(snd, type_params(d.variables)),
+      )
     let params =
-      if d.variables == [] then
+      if keys == [] then
         ""
       else
-        " ({variables(d.variables)} : Type)"
-    let lines = map(\(v) -> variant_line(d, v), d.variants)
+        " ({str_join(" ", keys)} : Type)"
+    let lines = map(\(v) -> variant_line(d, v, limited), d.variants)
     ["inductive {datatype(d.name)}{params} where\n{str_join("\n", lines)}"]

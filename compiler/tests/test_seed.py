@@ -32,6 +32,8 @@ class Seed(unittest.TestCase):
             for module in ("Ast", "Walk", "Codec/Encode", "Codec/Nodes"):
                 source = root / "src/Syntax" / (module + ".pr")
                 self.assertIn("EDefinitionScope", source.read_text())
+            self.assertIn("backward_growing_sets", (root / "src/Data/Dataflow.pr").read_text())
+            self.assertIn("list_each", (root / "src/Data/List/Traversal.pr").read_text())
 
     def test_formatter_matches_current_library(self):
         with TemporaryDirectory() as tmp:

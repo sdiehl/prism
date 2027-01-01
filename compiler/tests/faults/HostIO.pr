@@ -3,7 +3,11 @@ import Proc (..)
 fn main() =
   let input = read_file("/dev/stdin")
   if input == "deadline" then
-    let c = command("/bin/sh", ["-c", "(sleep 1 && touch late) & wait"])
-    let _r = run_proc(\() -> collect({ c | deadline_ms = Some(150) }))
-    ()
+    -- The grandchild holds the pipe until termination. A missed kill
+    -- also leaves an observable side effect, even after the shell exits.
+    let script = "(exec 3>watch; echo ready >&3; sleep 1 && touch late) & wait"
+    let c = command("/bin/sh", ["-c", script])
+    let r = run_proc(\() -> collect({ c | deadline_ms = Some(150) }))
+    if r.status /= DeadlineExceeded then
+      exit(1)
   println(input)

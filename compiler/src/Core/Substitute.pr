@@ -1,7 +1,7 @@
 -- | Instantiate Core types and rows, including the parameters of nested closures.
 import Core (..)
 import Data.List (append, concat_map, map, zip, zip_with)
-import Data.Foldable (length)
+import Data.Foldable (length, any)
 
 -- | Substitute type arguments while leaving row parameters open.
 pub fn replace_types(env : List((Int, CoreType)), t : CoreType) : CoreType =
@@ -13,12 +13,30 @@ pub fn specialize_type(
   rows : List((Int, List(CoreEffect))),
   t : CoreType
 ) : CoreType =
+  if needs_rewrite(env, t) then
+    instantiate_type(env, rows, t)
+  else
+    t
+
+-- A closed branch can be shared without rebuilding it. Applications and
+-- rows must still normalize even when their parameter lists are empty.
+fn needs_rewrite(env : List((Int, CoreType)), t : CoreType) : Bool =
   match t of
+    TParam(n) => any(\(p) -> fst(p) == n, env)
+    TFunction(_, _, _, _) | TRow(_) | TApply(_, _) => true
+    TThunk(body) => needs_rewrite(env, body)
+    TUnit | TInt | TString | TBool | TFloat | TNat(_) => false
+    _ => any(\(x) -> needs_rewrite(env, x), children(t))
+
+fn instantiate_type(env, rows, t : CoreType) : CoreType =
+  match t of
+    TUnboxed(layout, xs) =>
+      TUnboxed(layout, map(\(x) -> specialize_type(env, rows, x), xs))
     TTuple(xs) => TTuple(map(\(x) -> specialize_type(env, rows, x), xs))
     TParam(n) => replacement(n, env)
     TData(name, args) =>
       TData(name, map(\(arg) -> specialize_type(env, rows, arg), args))
-    TThunk(result) => TThunk(specialize_type(env, rows, result))
+    TThunk(result) => TThunk(instantiate_type(env, rows, result))
     TFunction(ids, args, result, row) =>
       TFunction(
           ids,
@@ -46,30 +64,16 @@ pub fn apply_type(head : CoreType, args : List(CoreType)) : CoreType =
 -- | The row variables a type mentions, in the order it mentions them.
 pub fn open_tails(t : CoreType) : List(Int) =
   match t of
-    TTuple(ts) | TData(_, ts) => concat_map(open_tails, ts)
-    TThunk(body) => open_tails(body)
     TFunction(_, args, result, row) =>
       append(concat_map(open_tails, append(args, [result])), row_tails(row))
     TRow(row) => row_tails(row)
-    TApply(head, args) => concat_map(open_tails, Cons(head, args))
-    _ => []
+    _ => concat_map(open_tails, children(t))
 
--- | The type variables a type mentions, in the order it mentions them.
+-- | Include parameters under named effects in both functions and row literals.
 pub fn type_parameters(t : CoreType) : List(Int) =
   match t of
     TParam(id) => [id]
-    TTuple(ts) | TData(_, ts) => concat_map(type_parameters, ts)
-    TThunk(body) => type_parameters(body)
-    TFunction(_, args, result, row) =>
-      append(
-          concat_map(type_parameters, append(args, [result])),
-          concat_map(
-              \(l) -> match l of { NamedEffect(_, ts) => concat_map(type_parameters, ts), _ => [] },
-              row,
-            ),
-        )
-    TApply(head, args) => concat_map(type_parameters, Cons(head, args))
-    _ => []
+    _ => concat_map(type_parameters, children(t))
 
 fn row_tails(row : List(CoreEffect)) : List(Int) =
   concat_map(
@@ -158,6 +162,8 @@ fn respelled_like(want : CoreType, got : CoreType) : CoreType =
               row,
             )
         _ => want
+    (TUnboxed(l, xs), TUnboxed(r, ys)) if l == r && length(xs) == length(ys) =>
+      TUnboxed(l, zip_with(respelled_like, xs, ys))
     (TTuple(xs), TTuple(ys)) if length(xs) == length(ys) =>
       TTuple(zip_with(respelled_like, xs, ys))
     (TData(n, xs), TData(m, ys)) if n == m && length(xs) == length(ys) =>

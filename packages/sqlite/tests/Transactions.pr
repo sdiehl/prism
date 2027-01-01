@@ -1,0 +1,94 @@
+import Sqlite (..)
+import Data.Bytes (bytes_eq, bytes_empty, hex_decode)
+
+let constraint_error = 19
+
+let mismatch_error = 20
+
+let authorization_error = 23
+
+let range_error = 25
+
+fn failed(message : String) =
+  eprintln(message)
+  exit(1)
+
+fn round_trip() =
+  let Some(raw) = hex_decode("00ff090a") else failed("invalid test blob")
+  let text = "λ\tline\nO'Reilly"
+  let low = -9223372036854775808
+  let high = 9223372036854775807
+  let result = transaction([
+      Statement("CREATE TABLE data(i INTEGER, r REAL, t TEXT, b BLOB, n)", []),
+      Statement("INSERT INTO data VALUES (?, ?, ?, ?, ?)", [
+          SqlInt(low),
+          SqlReal(1.5),
+          SqlText(text),
+          SqlBlob(blob(raw)),
+          SqlNull,
+        ]),
+      Statement("SELECT i, r, t, b, n FROM data", []),
+      Statement("SELECT ?, ?, ?, ?", [
+          SqlInt(high),
+          SqlReal(1.0),
+          SqlText(""),
+          SqlBlob(blob(bytes_empty)),
+        ]),
+    ])
+  match result of
+    Ok(
+      [
+        [SqlInt(i), SqlReal(r), SqlText(t), SqlBlob(b), SqlNull],
+        [SqlInt(j), SqlReal(s), SqlText(blank), SqlBlob(empty)]
+      ]
+    ) =>
+      if (blank /= ""
+          || i /= low
+          || j /= high
+          || t /= text
+          || r /= 1.5
+          || s /= 1.0) then
+        failed("unexpected SQLite scalar")
+      if (not(
+            bytes_eq(blob_bytes(b), raw)
+              && bytes_eq(blob_bytes(empty), bytes_empty),
+          )) then
+        failed("unexpected SQLite blob")
+    Err(reason) => failed(show(reason))
+    _ => failed("unexpected row shape or column types")
+
+fn expect_code(statements, expected) =
+  match transaction(statements) of
+    Err(SqliteError(code, message)) if code == expected && message /= "" => ()
+    Err(reason) => failed("unexpected error: {show(reason)}")
+    Ok(_) => failed("failed transaction returned rows")
+
+fn request_format() =
+  let request = encode_transaction([Statement("SELECT ?", [SqlReal(1.0)])])
+  let Ok(line) = request else failed("encoding a real failed")
+  if line /= "53454c454354203f\tR1.0" then
+    failed("unexpected statement encoding")
+
+fn main() =
+  request_format()
+  let Ok([]) = transaction([]) else failed("empty transaction failed")
+  let Err(InvalidStatement(_)) = transaction([Statement("", [])])
+  else
+    failed("accepted empty SQL")
+  round_trip()
+  expect_code([Statement("SELECT * FROM data", [])], 1)
+  expect_code([Statement("SELECT ?", [])], range_error)
+  let too_large = 9223372036854775808
+  expect_code([Statement("SELECT ?", [SqlInt(too_large)])], range_error)
+  expect_code([Statement("SELECT 1; SELECT 2", [])], mismatch_error)
+  expect_code([Statement("COMMIT", [])], authorization_error)
+  expect_code(
+      [
+          Statement("CREATE TABLE ids(id INTEGER PRIMARY KEY)", []),
+          Statement("INSERT INTO ids VALUES (1)", []),
+          Statement("SELECT * FROM ids", []),
+          Statement("INSERT INTO ids VALUES (1)", []),
+        ],
+      constraint_error,
+    )
+  println("SQLite transactions passed")

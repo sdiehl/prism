@@ -42,7 +42,7 @@ def stamp(path, *, independent=False):
 
 # Recovery releases remain usable after the development version changes.
 # The current compiler must also be able to rebuild itself.
-RECOVERY_VERSIONS = ("0.38.0", "0.39.0", "0.40.0", "0.41.0", "0.42.0")
+RECOVERY_VERSIONS = ("0.38.0", "0.39.0", "0.40.0", "0.41.0", "0.42.0", "0.43.0")
 
 
 def predecessor_version(stamp, current):

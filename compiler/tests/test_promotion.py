@@ -19,7 +19,8 @@ class Promotion(unittest.TestCase):
                         conclusion="success", path=".github/workflows/ci.yml")
         self.jobs = [
             dict(name=name, head_sha=self.sha, run_id=12, run_attempt=1, conclusion="success",
-                 steps=[dict(name=promotion.PINNED_INPUTS, conclusion="success")])
+                 steps=[dict(name=step, conclusion="success")
+                        for step in (promotion.PINNED_INPUTS, promotion.GENERAL_CORPUS)])
             for name in promotion.required_jobs()
         ]
         self.artifacts = [
@@ -45,6 +46,14 @@ class Promotion(unittest.TestCase):
             job["steps"] = []
         with self.assertRaisesRegex(ValueError, "pinned reference"):
             promotion.check_jobs(self.run, self.jobs)
+
+    def test_full_general_corpus_required(self):
+        for branch, jobs in (("main", self.jobs), ("v0.44.0", self.release_jobs())):
+            corpus = next(j for j in jobs if " / corpus on " in j["name"])
+            for result in ("failure", "skipped", None):
+                corpus["steps"] = [dict(name=promotion.GENERAL_CORPUS, conclusion=result)] if result else []
+                with self.subTest(branch=branch, result=result), self.assertRaisesRegex(ValueError, "general corpus"):
+                    promotion.check_jobs(dict(self.run, head_branch=branch), jobs)
 
     def test_retry_only_replaces_rerun_jobs(self):
         first = self.jobs[0]
@@ -86,3 +95,70 @@ class Promotion(unittest.TestCase):
                 promotion.select(self.repo, self.sha)
             retry[0]["conclusion"] = "success"
             self.assertEqual(promotion.select(self.repo, self.sha), self.run["id"])
+
+    def release_jobs(self):
+        steps = ["Reproduce native objects and executables",
+                 "Qualify optimization, ownership and both code generators"]
+        return [dict(self.jobs[0], name=name, steps=self.jobs[0]["steps"] +
+                     [dict(name=s, conclusion="success") for s in steps])
+                for name in promotion.required_jobs(release=True)]
+
+    def test_only_the_matching_release_branch_can_qualify(self):
+        run = dict(self.run, head_branch="v0.44.0")
+        promotion.check_run(run, self.repo, self.sha, self.sha, "v0.44.0")
+        with self.assertRaises(ValueError):
+            promotion.check_run(run, self.repo, self.sha, self.sha, "v0.45.0")
+        jobs = self.release_jobs()
+        promotion.check_jobs(run, jobs)
+        for job in jobs:
+            if job["name"] not in set(promotion.required_jobs()):
+                with self.subTest(name=job["name"]), self.assertRaises(ValueError):
+                    promotion.check_jobs(run, [j for j in jobs if j != job])
+            if "Legacy routes" in job["name"]:
+                step = next(s for s in job["steps"] if s["name"] == "Reproduce native objects and executables")
+                step["conclusion"] = "skipped"
+                with self.assertRaisesRegex(ValueError, "full qualification"):
+                    promotion.check_jobs(run, jobs)
+                step["conclusion"] = "success"
+
+    def test_no_mixed_or_ambiguous_evidence(self):
+        for change in (dict(run_id=13), dict(head_sha="changed"), {}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                promotion.check_jobs(self.run, self.jobs + [dict(self.jobs[0], **change)])
+        with self.assertRaisesRegex(ValueError, "duplicate artifact"):
+            promotion.check_artifacts(self.run, self.artifacts + self.artifacts[:1])
+
+    def test_release_dispatch_after_landing(self):
+        run = dict(self.run, head_branch="v0.44.0")
+        runs = [dict(run, head_branch="unrelated"), run, self.run]
+        jobs = self.release_jobs()
+        main = [self.sha, self.sha]
+
+        def api(cmd):
+            path = cmd[-1]
+            if "workflows/ci.yml" in path:
+                return json.dumps(dict(workflow_runs=runs))
+            if path.endswith("commits/main"):
+                return json.dumps(dict(sha=main.pop(0)))
+            if "/jobs?" in path:
+                return json.dumps(dict(jobs=jobs, total_count=len(jobs)))
+            self.assertIn("/artifacts?", path)
+            return json.dumps(dict(artifacts=self.artifacts, total_count=len(self.artifacts)))
+
+        with patch.object(promotion.subprocess, "check_output", side_effect=api):
+            self.assertEqual(promotion.select(self.repo, self.sha, "0.44.0"), 12)
+            main.extend([self.sha, "moved"])
+            with self.assertRaisesRegex(ValueError, "main moved"):
+                promotion.select(self.repo, self.sha, "0.44.0")
+            run["conclusion"] = "failure"
+            main.append(self.sha)
+            with self.assertRaisesRegex(ValueError, "dispatch full CI"):
+                promotion.select(self.repo, self.sha, "0.44.0")
+
+    def test_every_host_needs_a_successful_predecessor_build(self):
+        for host in promotion.HOSTS:
+            name = f"platform ({host}) / Build the split compiler"
+            rest = [j for j in self.jobs if j["name"] != name]
+            for extra in ([], [dict(self.jobs[0], name=name, conclusion="failure")]):
+                with self.subTest(host=host, extra=extra), self.assertRaisesRegex(ValueError, "split compiler"):
+                    promotion.check_jobs(self.run, rest + extra)
