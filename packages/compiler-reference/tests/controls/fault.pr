@@ -1,0 +1,5 @@
+fn divide(n : Int) = 1 / n
+
+fn main() =
+  println("started")
+  println(divide(0))

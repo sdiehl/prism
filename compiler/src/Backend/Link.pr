@@ -2,7 +2,55 @@
 -- assuming that the compiler's own platform determines the object format.
 import Reports.Process (failure)
 import Proc (command, run_proc, collect, check, text, Outcome)
-import Data.String (contains, trim)
+import Data.String (contains, trim, chars, starts_with, ends_with)
+import Data.List (append)
+import Data.Char (is_alnum)
+import Data.Foldable (all)
+
+-- | A host binding supplies prism_foreign_v1 and optionally needs one library.
+pub type ForeignLink = ForeignLink { object_file: String, library: String }
+
+-- | Ordinary builds and recorded executions link only the runtime.
+pub let no_binding = ForeignLink { object_file = "", library = "" }
+
+fn library_name(name) =
+  all(
+      \(c) -> is_alnum(ord(c)) || c == '_' || c == '-' || c == '.' || c == '+',
+      chars(name),
+    )
+
+-- | Keep object paths distinct from driver options and response files.
+pub fn validate_binding(binding : ForeignLink, host) =
+  let file = binding.object_file
+  if file == "" && binding.library == "" then
+    Ok(())
+  elif file == "" then
+    Err("--link-library requires --foreign-object")
+  elif not(host) then
+    Err("--foreign-object requires a host LLVM or native build")
+  elif (starts_with("-", file)
+      || starts_with("@", file)
+      || not(ends_with(".o", file))) then
+    Err("--foreign-object expects a .o file")
+  elif not(library_name(binding.library)) then
+    Err("--link-library expects a library name")
+  else
+    Ok(())
+
+-- | Keep the binding before the archives and its dependencies after it.
+pub fn host_inputs(runtime : String, out, binding : ForeignLink) =
+  let system_flags = ["-lm", "-pthread", "-o", out]
+  let libraries =
+    if binding.library == "" then
+      system_flags
+    else
+      "-l{binding.library}" :: system_flags
+  let archives =
+    append(["{runtime}/libprism_rt.a", "{runtime}/libprism_libm.a"], libraries)
+  if binding.object_file == "" then
+    archives
+  else
+    binding.object_file :: archives
 
 -- | Unknown triples retain the portable link command.
 pub type LinkTarget = DarwinLink | LinuxLink | PortableLink deriving (Eq)

@@ -800,10 +800,6 @@ fn specialize_definition(plan, d : Definition) =
       return result => result
   ({ f | body = body }, d.span)
 
--- | Return the checked-program candidate and workers requiring step calls.
-pub fn callbacks(entries : List((CoreFn, Span))) : (List((CoreFn, Span)), List(String)) ! {Fresh} =
-  callbacks_with(entries, true)
-
 -- | Specialize callbacks under the selected optimization policy.
 pub fn callbacks_with(
   program : List((CoreFn, Span)),

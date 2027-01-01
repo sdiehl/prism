@@ -84,14 +84,14 @@ fn visit(c : Context, action : Visit(Value)) : Value ! {Build} =
     TakeCell(x) => invoke_name(c, take_symbol, [x])
     ReuseCell(token, tag, xs) => allocate(c, reuse_symbol, [token], tag, xs)
 
-fn emit_function(c, name, params, body) =
+fn emit_function(c : Context, name, params, body) =
   let sig = words(length(params))
   or_reject(
       define_with(
           name,
           External,
           sig,
-          [],
+          c.attributes,
           \() -> emit_body((word, \(key) -> PtrAsInt(key, i64)), \(op) -> visit(c, op), split, map_empty, (name, params, parameters(length(params)), body)),
         ),
     )
@@ -112,14 +112,14 @@ fn dispatch_body(c, fs : List(Lifted)) =
   invoke_name(c, apply_error_symbol, [])
   finish(Unreachable)
 
-fn dispatcher(c, table, n) =
+fn dispatcher(c : Context, table, n) =
   let fs = applicable(table, n)
   or_reject(
       define_with(
           apply_symbol(n),
           Internal,
           words(n + 1),
-          [],
+          c.attributes,
           \() -> dispatch_body(c, fs),
         ),
     )
@@ -133,9 +133,9 @@ fn string_data(layout : Layout, pair) =
   let placement = Placement { section = None, alignment = Some(layout.word) }
   PlacedData(literal_name(id), Private, Constant, cell, placement)
 
-fn generate(p : Program) =
+fn generate(p : Program, unwind) =
   let table = dispatch_table(p)
-  let c = context(p, table)
+  let c = context(p, table, unwind)
   let strings = map(\(pair) -> string_data(p.layout, pair), p.strings)
   let entries = map(\(f) -> direct(c, f), p.entries)
   let lambdas = map(\(f) -> lifted(c, f), p.lambdas)
@@ -152,4 +152,8 @@ fn generate(p : Program) =
 
 -- | Emit a complete word-ABI module, refusing unsupported operations.
 pub fn emit_module(p : Program) : Result(Module, String) =
-  attempt(\() -> generate(p))
+  emit_with_tables(p, false)
+
+-- | Profiling builds retain unwind metadata without changing the call ABI.
+pub fn emit_with_tables(p : Program, unwind : Bool) : Result(Module, String) =
+  attempt(\() -> generate(p, unwind))

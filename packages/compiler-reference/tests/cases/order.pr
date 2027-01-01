@@ -1,0 +1,30 @@
+fn walk(n : Int) : Bool =
+  if n == 0 then
+    true
+  else
+    skip(n - 1)
+
+fn skip(n : Int) : Bool =
+  if n == 0 then
+    false
+  else
+    walk(n - 1)
+
+fn mark(n : Int) =
+  println(n)
+  n
+
+-- Keep the literal operands in the surface interpreter fixture.
+-- lint: allow(L0108)
+fn main() =
+  let x = 9
+  let pair = (mark(1), mark(2))
+  let answer =
+    match pair of
+      (x, 0) => x
+      (x, _) if mark(x) < 0 => x
+      (_, y) => x + y
+  println(answer)
+  println(false && mark(3) == 3)
+  println(true || mark(4) == 4)
+  println(walk(10))

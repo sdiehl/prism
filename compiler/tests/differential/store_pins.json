@@ -1,0 +1,54 @@
+{
+  "base": {
+    "names": {
+      "caller": "9e8e3beced7975eddc2f375194e40855b6c38b456bc26d1017cd09a2835ccc8a",
+      "leaf": "3f6962f7590b09f59f1c2ec0489b78dd12f791cea9e573ba6d1a6842af7c3f4d",
+      "main": "d7931e30455df7af287ff9bfe2bca146066efb2ccaa04c6b7784b5176dec3e75"
+    },
+    "namespace": "9309cf91c1d59536fd62ca73d441239e65d30b88f72e70941cf10b6a38a17f97",
+    "payload": "60749c811f392658ed97b79493b7c9dfbf2989c191b62ec2e26796815ef5a223"
+  },
+  "edited": {
+    "names": {
+      "call_it": "458807e013a63e079b05696736b508abbdbe906984bb5ff88c05af06e750d41b",
+      "caller": "b80da4ef323ba36a7c6bb7250289d78fde9628945bb230c4d040d35938052a7e",
+      "greet": "c2cb7fb9ffcc9c5671e19973bf04bbde0c20c21652fee3dfcb8ada72d418cf96",
+      "is_even_rec": "ea2666ba95761a94956831c403fe8415689be008020a272940bc8628fc04c31d",
+      "is_odd_rec": "1a46f429287725a8e06f3e90b7a0d063922ec9ca7e079fede1f39bbf32501315",
+      "leaf": "b6daeb586358b4a66e15ef553a1daf193fb22c6cca30cd0c5627bea857e616b6",
+      "main": "22fcd3c3f95d04755e39c7811814981c63bc6611c91b15bf2f2ec77bcad252dd",
+      "mention": "9e92be0cfeb44ab89a577d2b0c42b2531cacbbb9df40dd4d3cf96f7351432ddf",
+      "pair_up": "5ec2dbb6e7938cd776e14d642969fb6c2c192e6e0ce46f447f2e982d9869c17a",
+      "same": "8d0bbbcae2c3f1e1b984e17faf209a1ce6f55886e5c63a978fd48918faa4df0a",
+      "self_rec": "8e1693c9f69d52ad96035e779be1ada25d8fce54a458c08ad9923991caa57731",
+      "split_up": "8ed8766c8ca78092f2f036ab3606b12a9ea3a7f7a2e05de520f91d3bdebc2a3d",
+      "through": "cbc734e48ecfc74c71fa617d15392886f2c122be7034d731c482fb1f8c307ed0"
+    },
+    "namespace": "559517480cf4e5cf057dacc93b51f4065f696acc92517b60eb36c43f3451bfc0",
+    "payload": "05848f4473c1dc1256eb5556f2a1b663407ca67d93a4e842e0e3ac6d55f50c02"
+  },
+  "handlers": {
+    "names": {
+      "Extra.extra": "cff093c4e186e588cafb9f4f6fb0fba2ae493de15337dfde25f45d9b409b67a8",
+      "Extra@project": "9db3f1d2dfe42a443e37dc757d85d8df341642f707d08afa2774d4efb50e05e2",
+      "answer": "2594a3570207fc210dfa6dcf0d1c7b34a30dc790da2504470e62c17ff58f558e",
+      "implicit": "7b858b73bd4c65b73a2f9d1cc4662e3dce97f469298852a5cc414745f445ccef",
+      "main": "7d5647ffbf2c0a444623610f065f0ab399e3930192bec538d84632f9c8e0833e",
+      "request": "f7c9881549c57eb0a559bcd9e218662f6f220f57f9bfcaaf1a6af99e633c1dce"
+    },
+    "namespace": "af9420eb8dcdc134acfb9aa4e1e263c195681b9bea8b837243bae87cb7a3e321",
+    "payload": "d779799d72cb7c1ecc790f3ae0987d6e3f19956ebaa7d086e4f71c3fda99b01a"
+  },
+  "imports": {
+    "names": {
+      "Extra.extra": "b994f96d25a89c2d08cc27cc323436d05889e05b1eb8b95b0b87570d010ecd3e",
+      "Extra@bump": "36f40b821a0c1580edfd3cc04acb6604c346c442639063ccde1e8f6aa70bcf7a",
+      "caller": "cb509899ab95efa18001cf9f080cad2e73670680c7ae4cb9f1f43882b459b6ff",
+      "id_open": "f72ecac2574080fa2b993c2e7a3cd90ef45c00f5f5b9d6d29793279925f01cf3",
+      "leaf": "a4f5cdb2872d0a292ee87d8cca8eb6f065ae01aeab3ad686495b1c541b92ec87",
+      "main": "a97fc9e6a51c95b3c6d6e4d243d46e6145fe26e576e722b9f1f176e3ac6ee3da"
+    },
+    "namespace": "dac27a83409c7b02efc7533d756784cd43794d399a60dc41bb9d17528cc80052",
+    "payload": "1752e30568e06fa944a62512371e32a6b45cb81827a8e55016461d83577de6fb"
+  }
+}

@@ -20,6 +20,8 @@ _Static_assert(sizeof(long) == WORD, "mobility requires the Prism word ABI");
 #define CPU 1
 #elif defined(__x86_64__)
 #define CPU 2
+#elif defined(__riscv) && __riscv_xlen == 64
+#define CPU 3
 #else
 #define CPU 0
 #endif

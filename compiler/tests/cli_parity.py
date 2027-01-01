@@ -142,6 +142,13 @@ test fn offline() = exit(3)
     native = run("lint", "--native", *flags)
     assert json.loads(native)["findings"]
     assert run("lint", "--interpret", *flags) == native
+    # Exercise the installed default rules, including the denial exit status.
+    unused = work / "Unused.pr"
+    unused.write_text("fn orphan(input) = let discarded = 1 in ()\nfn main() = ()\n")
+    findings = run("lint", "--json", unused, success=False)
+    assert sorted(f["code"] for f in json.loads(findings)["findings"]) == ["L0111", "L0112", "L0113"]
+    assert run("lint", "--native", "--json", unused, success=False) == findings
+    assert run("lint", "--interpret", "--json", unused, success=False) == findings
     holes = work / "Partial.pr"
     holes.write_text('fn main() = if args_count() == 0 then println("?answer") else ?answer\n')
     run("run", holes, success=False)

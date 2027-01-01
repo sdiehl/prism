@@ -4,8 +4,9 @@ import Syntax.Ast (..)
 import Syntax.Walk (expr_any, expr_children)
 import Verify.Logic (Scope, checked, actuals, predicates, term, share, enclose)
 import Data.Map (map_member, map_lookup)
+import Data.Maybe (is_some)
 import Data.List (append, map)
-import Data.Foldable (elem, length, all)
+import Data.Foldable (elem, length, all, any)
 
 -- | A proof goal under branch assumptions, before adding entry requirements.
 pub type Goal = Goal {
@@ -51,13 +52,44 @@ fn goal(ctx : Context, label : String, claim, ranking) =
 fn total_operator(op) =
   elem(op, ["+", "-", "*", "==", "/=", "<", "<=", ">", ">=", "&&", "||"])
 
-fn unsafe_node(functions, seen, locals : List(String), part : Sp(Expr)) : Bool =
+-- The same operator spelling can call a user dictionary. Only accept
+-- operands whose primitive type follows from the checked syntax. Nested
+-- calls and operators are independently visited by both traversals.
+fn scalar(ty : Option(Ty)) =
+  match ty of
+    Some(TyInt) | Some(TyBool) => true
+    _ => false
+
+fn primitive(functions : Map(String, Decl), known, e : Sp(Expr)) : Bool =
+  match e.node of
+    EInt(_, SufNone) | EBool(_) => true
+    EVar(name) => known(name)
+    EAnn(_, ty) => scalar(Some(ty))
+    ECall(Sp { node = EVar(name), .. }, _) =>
+      match map_lookup(name, functions) of
+        Some(d) => scalar(d.ret)
+        None => false
+    EBin(op, _, _) => total_operator(op)
+    ENeg(_) => true
+    EIf(_, a, b) =>
+      primitive(functions, known, a) && primitive(functions, known, b)
+    _ => false
+
+fn unsafe_node(functions, seen, params : List(Param), part : Sp(Expr)) : Bool =
+  let known =
+    \(name) -> any(\(p : Param) -> p.name == name && scalar(p.ty), params)
   match part.node of
     ECall(Sp { node = EVar(f), .. }, _) =>
-      elem(f, locals) || not(safe_helper(functions, f, seen))
-    EBin(op, _, _) => not(total_operator(op))
-    EInt(_, _) | EBool(_) | EVar(_) | EIf(_, _, _) | EAnn(_, _) | ENeg(_) =>
-      false
+      any(\(p : Param) -> p.name == f, params)
+        || not(safe_helper(functions, f, seen))
+    EBin(op, a, b) =>
+      not(
+          total_operator(op)
+            && primitive(functions, known, a)
+            && primitive(functions, known, b),
+        )
+    ENeg(x) => not(primitive(functions, known, x))
+    EInt(_, _) | EBool(_) | EVar(_) | EIf(_, _, _) | EAnn(_, _) => false
     _ => true
 
 fn safe_helper(
@@ -71,9 +103,8 @@ fn safe_helper(
     match map_lookup(name, functions) of
       Some(d) if d.totality == Some("assume") => true
       Some(d) =>
-        let locals = map(\(p) -> p.name, d.params)
         let unsafe_part =
-          \(x) -> unsafe_node(functions, name :: seen, locals, x)
+          \(x) -> unsafe_node(functions, name :: seen, d.params, x)
         let plain = \(p : Param) -> match (p.pat, p.dflt) of { (None, None) => true, _ => false }
         length(d.wheres) == 0
           && all(plain, d.params)
@@ -173,6 +204,14 @@ pub fn calls(ctx : Context, e : Sp(Expr)) : Result(List(Goal), String) =
           Err("function {name} escapes direct verification")
       EBin(op, _, _) if not(total_operator(op)) =>
         Err("partial operation {op} needs a definedness proof")
-      EBin(_, _, _) | ENeg(_) | EAnn(_, _) => scan_calls(ctx, expr_children(e))
+      EBin(_, _, _) | ENeg(_) =>
+        let operands = expr_children(e)
+        let known = \(name) -> map_member(name, ctx.scope.locals)
+        if (is_some(ctx.ranking)
+            && not(all(\(x) -> primitive(ctx.functions, known, x), operands))) then
+          Err("operator dispatch has no independent termination proof")
+        else
+          scan_calls(ctx, operands)
+      EAnn(_, _) => scan_calls(ctx, expr_children(e))
       EBool(_) | EInt(_, _) => Ok([])
       _ => Err("unsupported call context at byte {e.span.lo}")

@@ -1,4 +1,5 @@
 -- | Optional reports run before the command creates an executable.
+import Data.List.Traversal (list_each)
 import Tool.Global (Globals)
 import Tool.Host (ensure_dir)
 import Tool.Atomic (publish_text)
@@ -87,7 +88,7 @@ pub fn name_report(flags : List(String), text) =
       Some(_) => map_empty
   let visit = \(state, a) -> visit_in(flags, names, hashes, state, a)
   let (_, findings) = foldl(visit, (map_empty, []), project.definitions)
-  let _shown = map(\(p) -> eprintln("warning: {snd(p)}"), findings)
+  list_each(\(p) -> eprintln("warning: {snd(p)}"), findings)
   if (any(\(p) -> fst(p) == "strict" || elem("--deny-warnings", flags), findings)) then
     Err("warnings denied")
   else

@@ -84,6 +84,8 @@ fn scoped_write(initial : Int, next : Int) : (Int, Int) =
 
 -- Run the same computation with a recording handler. Each digit marks
 -- one event. The read returns the prefix visible when it resumes.
+-- The decimal trace is checked digit by digit against the independent interpreter.
+-- lint: allow(L0108)
 fn resume_trace(initial : Int, next : Int) : (Int, Int) =
   var events := 0
   let prefix =
@@ -101,6 +103,31 @@ fn resume_trace(initial : Int, next : Int) : (Int, Int) =
         v
   (prefix, events)
 
+fn matched(x : Int, y : Int) : Int =
+  let choice =
+    if x < y then
+      Some(y)
+    else
+      None
+  handle get() with
+    get() resume k =>
+      match choice of
+        Some(value) => k(value)
+        None => k(x)
+    put(_v) resume k => k(())
+    return v => v
+
+-- Distinct offsets distinguish the two return clauses in the extracted example.
+-- lint: allow(L0108)
+fn forwarded(x : Int) : Int =
+  handle (handle checked(get()) + 1 with {
+      never fail() => 0,
+      return v => v + 2
+    }) with
+    get() resume k => k(x)
+    put(_v) resume k => k(())
+    return v => v + 3
+
 fn observe(a : Int, b : Int) =
   let (x, y) = exchange(a, b)
   let (s, t) = write_read(a, b)
@@ -109,7 +136,7 @@ fn observe(a : Int, b : Int) =
   let result = recover(a, b)
   let (seen, restored) = scoped_write(a, b)
   let (prefix, events) = resume_trace(a, b)
-  "{x} {y} {s} {t} {u} {v} {next} {result} {seen} {restored} {prefix} {events}"
+  "{x} {y} {s} {t} {u} {v} {next} {result} {seen} {restored} {prefix} {events} {matched(a, b)} {forwarded(a)}"
 
 fn number(s) =
   let Some(n) = parse_int(s) else exit(1)

@@ -1,0 +1,96 @@
+-- | Recover the type arguments that can be observed without a typechecker.
+-- Match surface annotations to the constructor structure of actual values.
+import Syntax.Ast (..)
+import Data.List (map, zip, filter, append)
+import Data.Foldable (find, length, all)
+import Reference.Value (
+  Shape, Scalar, Family, Product, Unknown, Value, Number, Decimal, Truth,
+  Character, Text, Empty, Variant, TupleValue, RecordValue, lookup
+)
+
+-- | Project the variable bindings from a head or a formal argument.
+pub fn bindings(ty : Ty, actual : Shape) : List((String, Shape)) =
+  match (ty, actual) of
+    (_, Unknown) => []
+    (TyVar(name), _) => [(name, actual)]
+    (TyCon(n, ts), Family(m, xs)) if n == m => pairs(ts, xs)
+    (TyTuple(ts), Product(xs)) => pairs(ts, xs)
+    (TyUsage(t, _), _) => bindings(t, actual)
+    _ => []
+
+fn pairs(ts, xs) = gather(zip(ts, xs))
+
+fn gather(ps : List((Ty, Shape))) : List((String, Shape)) =
+  match ps of
+    [] => []
+    (t, x) :: rest => append(bindings(t, x), gather(rest))
+
+-- | A type variable appears more than once when several arguments provide
+-- evidence. Prefer a populated type to an empty list's unknown element.
+pub fn substitute(ty : Ty, env : List((String, Shape))) : Shape =
+  match ty of
+    TyVar(n) =>
+      let candidates = filter(\(pair) -> fst(pair) == n, env)
+      match find(\(pair) -> complete(snd(pair)), candidates) of
+        Some((_, shape)) => shape
+        None =>
+          match candidates of
+            (_, first) :: _ => first
+            [] => Unknown
+    TyCon(n, ts) => Family(n, map(\(t) -> substitute(t, env), ts))
+    TyTuple(ts) => Product(map(\(t) -> substitute(t, env), ts))
+    TyUsage(body, _) => substitute(body, env)
+    _ => Scalar(ty)
+
+fn complete(t : Shape) : Bool =
+  match t of
+    Unknown => false
+    Family(_, xs) | Product(xs) => all(complete, xs)
+    Scalar(_) => true
+
+-- | A head matches by constructor. Resolution checks the context separately.
+pub fn matches(ty : Ty, shape : Shape) : Bool =
+  match (ty, shape) of
+    (TyVar(_), _) => true
+    (TyCon(n, _), Family(m, _)) => n == m
+    (TyTuple(ts), Product(xs)) => length(ts) == length(xs)
+    (_, Scalar(actual)) => ty == actual
+    _ => false
+
+fn declared(items : List(Item), name, args0, fields, file) : Shape =
+  match items of
+    [] => Unknown
+    IData { name = family, params = names, ctors = cs, .. } :: rest =>
+      match find(\(c : Ctor) -> c.name == name, cs) of
+        None => declared(rest, name, args0, fields, file)
+        Some(c) =>
+          let env =
+            match c.shape of
+              CPositional(ts) =>
+                pairs(ts, map(\(v) -> shape_of(file, v), args0))
+              CRecord(fs) =>
+                let get_field = \(f : CField) -> match lookup(f.name, fields) of { Some(v) => shape_of(file, v), None => Unknown }
+                pairs(map(\(f : CField) -> f.ty, fs), map(get_field, fs))
+          Family(family, map(\(n) -> substitute(TyVar(n), env), names))
+    _ :: rest => declared(rest, name, args0, fields, file)
+
+-- | Reconstruct nominal heads from declarations, never from printed values.
+pub fn shape_of(items : List(Item), v : Value) : Shape =
+  match v of
+    Number(_) => Scalar(TyInt)
+    Decimal(_) => Scalar(TyFloat)
+    Text(_) => Scalar(TyStr)
+    Truth(_) => Scalar(TyBool)
+    Character(_) => Scalar(TyChar)
+    Empty => Scalar(TyUnit)
+    TupleValue(xs) => Product(map(\(x) -> shape_of(items, x), xs))
+    Variant(n, [x, _]) if n == "Cons" => Family("List", [shape_of(items, x)])
+    Variant(n, []) if n == "Nil" => Family("List", [Unknown])
+    Variant(n, [x]) if n == "Some" => Family("Option", [shape_of(items, x)])
+    Variant(n, []) if n == "None" => Family("Option", [Unknown])
+    Variant(n, xs) => declared(items, n, xs, [], items)
+    RecordValue(n, fs) => declared(items, n, [], fs, items)
+    _ => Unknown
+
+-- | Bind all annotated parameters before resolving any requirements.
+pub fn infer_arguments(file, ts, xs) = pairs(ts, map(\(x) -> shape_of(file, x), xs))

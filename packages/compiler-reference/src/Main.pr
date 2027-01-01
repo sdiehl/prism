@@ -1,0 +1,3 @@
+import Reference.Command (command)
+
+fn main() = command(\(items) -> items)

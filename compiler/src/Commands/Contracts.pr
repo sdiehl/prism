@@ -1,6 +1,6 @@
 -- | Turn the frontend's checked, paired clauses into named propositions.
 -- Only the frontend builds clause syntax. No user-supplied Lean is read.
-import Compiler.Lean (generate)
+import Compiler.Lean (generate_total)
 import Compiler.Lean.Model (Refusal, reject, attempt)
 import Compiler.Lean.Types (qualified, application, indices)
 import Data.Foldable (elem)
@@ -65,7 +65,7 @@ pub fn contract_module(packet, roots) =
   if schema /= "prism.contract-core/1" then
     Err("unknown contract Core schema")
   else
-    let (code, definitions) = generate(core, roots)?
+    let (code, definitions) = generate_total(core, roots)?
     let selected = filter(\(name) -> elem(name, roots), definitions)
     let goals = attempt(\() -> concat_map(\(name) -> statements(rows, name), selected))?
     let body = str_join("\n\n", map(fst, goals))

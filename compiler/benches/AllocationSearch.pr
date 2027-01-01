@@ -1,0 +1,111 @@
+-- Join the direct definitions and the IR from one checked lowering. The
+-- external sampler validates the complete allocator sequence before ranking.
+import Backend.Capture (unpack_report)
+import Backend.Emit (emit_module)
+import Backend.Mangle (native_symbol)
+import Backend.Pipeline (verified_program)
+import Common.Refusal (attempt, or_reject, reject)
+import Compiler.Explain (SelfHosted, explain, report_json)
+import Lowered (Entry)
+import Lowered.AllocationBody (action_body)
+import Tool.Origins (decisions, without_origins)
+import WhyAlloc (save)
+import ReuseTrial (changed)
+import Compiler.Rewrite (Premise)
+import Tool.Evidence (field)
+import Data.List (map, filter)
+import Json (JStr, JInt, JBool, JObj, JArr, JNull, encode, decode)
+
+fn pure_leaf(row) =
+  let (_, d) = row
+  match ((
+        field(d, "local"),
+        field(d, "cleanup"),
+        field(d, "effects"),
+        field(d, "calls"),
+      )) of
+    (JBool(true), JBool(false), JArr([]), JArr([])) => true
+    _ => false
+
+fn leaves(doc) =
+  let JArr(first :: _) = field(doc, "analysis") else reject("missing analysis")
+  let JStr(phase) = field(first, "pass") else reject("missing phase")
+  if phase /= "linked" then
+    reject("missing linked facts")
+  let JObj(defs) = field(first, "definitions")
+  else
+    reject("missing definitions")
+  map(fst, filter(pure_leaf, defs))
+
+-- A proposed body still needs whole-program verification and measurement.
+fn plan(f : Entry, subject, calls, row) =
+  match ((
+        field(row, "outcome"),
+        field(row, "origin_id"),
+        field(row, "origin"),
+        field(row, "site"),
+      )) of
+    (
+      JStr(kind),
+      JStr(origin),
+      JArr([JStr(owner), JInt(lo), JInt(hi)]),
+      JStr(site)
+    ) if kind == "missing_evidence" && owner == f.name && lo >= 0 && hi > lo =>
+      let premise = Premise {
+        origin = origin,
+        subject = subject,
+        site = site,
+        leaves = calls
+      }
+      match attempt(\() -> changed(f, premise)) of
+        Ok(entry) =>
+          JObj([
+              (
+                  "edited_body",
+                  JStr(
+                      blake3(encode(without_origins(action_body(entry.body)))),
+                    ),
+                ),
+            ])
+        Err(msg) => JObj([("refusal", JStr(msg))])
+    _ => JNull
+
+fn inventory(f : Entry, unit, linked, calls) =
+  let tree = action_body(f.body)
+  let body = without_origins(tree)
+  let report = explain(SelfHosted, f.name, "rebuild", body, unit)
+  if report.truncated || not(is_nil(report.sites)) then
+    let Ok(doc) = decode(report_json(report)) else reject("invalid report")
+    let points = decisions(tree, linked, doc)
+    let JArr(rows) = field(points, "sites") else reject("missing coordinates")
+    println(encode(JObj([
+        ("symbol", JStr(native_symbol(f.name))),
+        ("report", doc),
+        ("coordinates", points),
+        (
+            "plans",
+            JArr(map(\(row) -> plan(f, report.subject, calls, row), rows)),
+          ),
+      ])))
+
+fn entries(fs, unit, linked, calls) =
+  match fs of
+    [] => ()
+    f :: rest =>
+      inventory(f, unit, linked, calls)
+      entries(rest, unit, linked, calls)
+
+fn process(argv) =
+  let [capture, plain] = argv else reject("expected SITES LLVM")
+  let (core, lowered) = or_reject(unpack_report(read_file(capture)))
+  let program = or_reject(verified_program("reuse", lowered))
+  save(plain, or_reject(emit_module(program)))
+  let Ok(doc) = decode(lowered) else reject("invalid lowering")
+  entries(program.entries, blake3(lowered), JStr(blake3(core)), leaves(doc))
+
+fn main() =
+  match attempt(\() -> process(args())) of
+    Ok(_) => ()
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)

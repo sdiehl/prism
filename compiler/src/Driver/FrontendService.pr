@@ -1,4 +1,5 @@
 -- | Serve typed requests for both the embedded frontend and the standalone worker.
+import Common.Install (installation)
 import Frontend.Highlight (highlight)
 import Json (decode, JArr, JStr)
 import Reports.Problem (problem)
@@ -77,12 +78,9 @@ fn check_json(lib, dirs, file, warnings) =
 -- The installed driver passes --lib. Direct worker calls can use an
 -- unpacked image or an explicit library without a source checkout.
 fn default_library() =
-  let lib = getenv("PRISM_LIB")
-  let home = getenv("PRISM_HOME")
-  if lib /= "" then
-    lib
-  elif home /= "" then
-    "{home}/lib"
+  let paths = installation()
+  if paths.has_library then
+    paths.lib
   else
     "lib"
 

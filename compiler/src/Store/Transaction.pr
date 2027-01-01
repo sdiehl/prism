@@ -1,5 +1,7 @@
 -- | Immutable shards precede the atomic ref index. Patch writers hold the
 -- reference-compatible index lock across judgment and publication.
+import Data.List.Traversal (list_each)
+import Common.Install (installation)
 import Path (Path, path, join, relative, path_str, parent)
 import Filesystem (
   Fs, FsError, IsDirectory, inspect, read_at, make_dir, remove_all, move_over,
@@ -175,8 +177,8 @@ fn install(txn : Txn, item : (String, (Buf) -> Bool)) =
         sure(move_over(staged, home))
 
 fn host(argv) =
-  let home = getenv("PRISM_HOME")
-  let _result = or_reject(utility("{home}/bin/store-host", argv))
+  let paths = installation()
+  let _result = or_reject(utility(paths.store_host, argv))
   ()
 
 -- | Flush the whole generation before a ref can mention it.
@@ -197,7 +199,7 @@ pub fn replace_durable(dest : Path, text : String) =
 pub fn forget_journal(file : String) = host(["forget", file])
 
 fn publish(txn : Txn) =
-  let _objects = map(\(h) -> install(txn, h), reverse(txn.objects))
+  list_each(\(h) -> install(txn, h), reverse(txn.objects))
   if not(is_nil(txn.objects)) then
     host(
         Cons(
@@ -287,7 +289,7 @@ fn write_snapshot(stage, dest, contents : Generation, objects) =
   let index = at(stage, ["index"])
   sure(make_dir(index))
   sure(write_whole(at(stage, ["VERSION"]), buf_of_string(contents.version)))
-  let _writes = map(\((h, bytes)) -> write_shard(stage, h, bytes), objects)
+  list_each(\((h, bytes)) -> write_shard(stage, h, bytes), objects)
   sure(write_whole(at(index, ["names"]), buf_of_string(contents.names)))
   sure(write_whole(at(index, ["deps"]), buf_of_string(contents.deps)))
   sure(write_whole(at(index, ["canonical"]), buf_of_string(contents.seal)))
@@ -304,7 +306,7 @@ fn write_snapshot(stage, dest, contents : Generation, objects) =
           ["index", "deps"],
           ["index", "canonical"],
         ]
-      let _same = map(
+      list_each(
           \(parts) -> compare_snapshot(stage, dest, parts),
           append(files, checks),
         )

@@ -28,6 +28,10 @@ def stage_reference(src):
         lib = Path(folder) / "lib"
         seed.sources("lib", lib, release=True)
         shutil.copytree(lib / "std/Syntax", src / "Syntax", dirs_exist_ok=True)
+        # The reference library predates these compiler-facing helpers.
+        for module in ("Data/Dataflow.pr", "Data/List/Traversal.pr"):
+            (src / module).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(lib / "std" / module, src / module)
 
 
 def build():

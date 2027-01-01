@@ -118,8 +118,50 @@ def structural(run, snapshot, work, manifest, lock, leaf, main):
     binary = work / "program"
     run("build", "src/Main.pr", "-o", binary, cwd=restored)
     assert subprocess.check_output([binary], text=True) == "42\ntrue\ncircle\n"
+    # The checkout still matches the original generation. A later hand
+    # edit must not be mistaken for that deliberately unprojected base.
+    source = src / "Main.pr"
+    old = source.read_bytes()
+    source.write_bytes(old + b"-- hand edit\n")
+    patch("publish", changed, batch, final, refused="working source conflict")
+    assert head.read_text() == f"{base.name} {changed.name}\n"
+    source.write_bytes(old)
     patch("publish", changed, batch, final)
     patch("rollback", final, base, refused="predecessor")
     patch("rollback", final, changed)
     assert head.read_text() == f"{final.name} {changed.name}\n"
     assert (src / "Leaf.pr").read_text() == leaf + '\nfn obsolete() = 0\n'
+
+
+def instance_change(run, snapshot, work):
+    """Removing a derived instance invalidates an unchanged importing caller."""
+    src = work / "src"
+    src.mkdir(parents=True)
+    (src / "Leaf.pr").write_text("pub type Ticket = Ticket(Int) deriving (Show)\n\n"
+                                 "pub fn ticket(x : Int) = Ticket(x)\n")
+    (src / "Main.pr").write_text("import Leaf (ticket, Ticket)\n\n"
+                                 "fn main() = println(show(ticket(7)))\n")
+    store = work / "history"
+    base = Path(snapshot(run, store, src, "Main.pr")["generation"])
+    raw, edits = work / "plan", work / "edits"
+    program = work / "program"
+
+    def patch(verb, *args, refused=None):
+        return run("patch", verb, base, *args, cwd=src, refused=refused)
+
+    remove = dict(op="replace", target="data Leaf.Ticket", source="pub type Ticket = Ticket(Int)")
+    caller = dict(op="replace", target="def main",
+                  source="fn main() = println(match ticket(7) of { Ticket(n) => n })")
+    assert generation(patch("prime", work / "seed")) == base
+    raw.write_text(json.dumps([remove]))
+    edits.write_text(patch("refactor", raw))
+    before = set(store.iterdir())
+    patch("build", edits, program, refused="E3012")
+    assert set(store.iterdir()) == before and not program.exists()
+    raw.write_text(json.dumps([remove, caller]))
+    edits.write_text(patch("refactor", raw))
+    candidate = generation(patch("build", edits, program))
+    assert subprocess.check_output([program], text=True) == "7\n"
+    assert not (store / "HEAD").exists()
+    assert generation(patch("publish", edits, candidate)) == candidate
+    assert generation(run("patch", "rollback", candidate, base, cwd=src)) == base

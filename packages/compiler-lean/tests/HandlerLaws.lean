@@ -64,3 +64,13 @@ theorem trace_detects_temporary_write (s n : Int) :
 #print axioms write_read_law
 #print axioms recover_law
 #print axioms fail_skips_return
+
+theorem match_resumes_once (x y : Int) : matched x y = if x < y then y else x := by
+  by_cases h : x < y <;> simp [matched, h]
+
+theorem forwarded_returns (x : Int) :
+    forwarded x = if x < 0 then 3 else x + 1 + 2 + 3 := by
+  by_cases h : x < 0 <;> simp [forwarded, h]
+
+#print axioms match_resumes_once
+#print axioms forwarded_returns

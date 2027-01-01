@@ -162,7 +162,14 @@ fn compilation(request) =
     CheckAction(Check(file, _, _, _, _)) =>
       Some((
           file,
-          Ok(Policy { level = Standard, general = false, backend = "0" }),
+          Ok(
+              Policy {
+                level = Standard,
+                general = false,
+                backend = "0",
+                unwind = false
+              },
+            ),
         ))
     BuildAction(Extract(file, _, _, _)) => Some((file, policy("0", false, "0")))
     Watched(inner) => compilation(inner)

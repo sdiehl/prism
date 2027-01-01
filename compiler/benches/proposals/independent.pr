@@ -1,0 +1,24 @@
+-- The direct branch already recycles its argument. Each other branch has
+-- an independent allocation. Keep one call shared to exercise fallback.
+type Cell = Label(String)
+
+fn render(pair : (String, Int), mode : Int) =
+  if mode == 0 then
+    let (s, _) = pair
+    Label(s)
+  elif mode == 1 then
+    let (s, _) = pair
+    Label(concat(s, "!"))
+  else
+    let (s, _) = pair
+    Label(concat("?", s))
+
+let prefix_mode = 2
+
+fn main() =
+  println(render(("direct", 0), 0))
+  println(render(("suffix", 1), 1))
+  println(render(("prefix", 0), prefix_mode))
+  let shared = ("keep", 0)
+  println(render(shared, 1))
+  println(shared)

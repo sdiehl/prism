@@ -1,3 +1,5 @@
+import Data.List.Traversal (list_each)
+import Common.Install (installation)
 import Cli (arg_str, opt_str, opt_int, switch, build4, ap_p)
 import Tool.Execution (launch)
 import Tool.World (licenses)
@@ -11,7 +13,7 @@ import Tool.Verify (verify_file)
 import Driver.Source (frontend, frontend_check, watched_checker, with_target)
 import Driver.Request (InterfacesOutput, ProofsOutput, DiagnosticsRequest)
 import Data.String (str_slice, starts_with, trim, split, str_join)
-import Data.List (partition, map)
+import Data.List (partition)
 import Commands.Arguments (leaf, tuple4, either_flag)
 import Commands.Context (
   newline_byte, package_query, warning_diagnostic, bundle_for
@@ -135,7 +137,7 @@ fn check_text(source, cold, stats, quiet) =
 
 fn display_check(warnings, detail, stats, quiet) =
   if not(quiet) && getenv("PRISM_WARN_SHADOWING") /= "0" then
-    let _shown = map(show_warning, warnings)
+    list_each(show_warning, warnings)
     ()
   if stats then
     let message =
@@ -173,7 +175,7 @@ fn json_save(source, quiet) =
       options
     else
       Cons(source, options)
-  let code = launch("{getenv("PRISM_HOME")}/bin/compiler", "check" :: "--json" :: flags)?
+  let code = launch(installation().compiler, "check" :: "--json" :: flags)?
   if code == 0 || code == 1 then
     Ok(())
   else
@@ -183,7 +185,7 @@ fn json_save(source, quiet) =
 pub fn watch_check(source, cold, stats, json, quiet) =
   if json then
     repeat_command(source, \() -> json_save(source, quiet))
-  elif cold || getenv("PRISM_FRONTEND") /= "" then
+  elif cold || installation().external_worker then
     repeat_command(source, \() -> check_text(source, cold, stats, quiet))
   else
     let check = watched_checker(source)

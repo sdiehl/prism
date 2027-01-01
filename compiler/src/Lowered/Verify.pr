@@ -1,12 +1,13 @@
 -- | Structural checks for a closed word program before backend emission.
 -- A word of unknown provenance carries no callable or nominal type proof.
+import Data.List.Traversal (list_each)
 import Lowered (..)
 import Runtime.Primitive (select_primitive, Unsupported)
 import Ownership.Names (bindings)
 import Common.Refusal (Refusal, reject, attempt)
 import Data.Foldable (length, elem)
 import Data.Index (index_by)
-import Data.List (append, foldl, map)
+import Data.List (append, foldl)
 import Data.Map (map_empty, map_insert, map_lookup)
 
 type Shape = Unknown | Callable(Int) | Block(Int, Int)
@@ -46,14 +47,14 @@ fn atom(t : Tables, env : Map(String, Shape), a : Atom) : Shape ! {Refusal} =
         None => reject("unknown literal {id}")
         Some(_) => Unknown
     Product(tag, _, xs) =>
-      let _fields = map(\(v) -> atom(t, env, v), xs)
+      list_each(\(v) -> atom(t, env, v), xs)
       Block(tag, length(xs))
     Closure(id, names) =>
       match map_lookup(id, t.lifted) of
         None => reject("unknown closure {id}")
         Some(f) =>
           count("closure {id} captures", length(f.captures), length(names))
-          let _values = map(\(x) -> lookup(env, x), names)
+          list_each(\(x) -> lookup(env, x), names)
           Callable(length(f.params))
 
 fn slots(shape, pat) =
@@ -78,7 +79,7 @@ fn action(
       match map_lookup(name, t.entries) of
         None => reject("unknown entry {name}")
         Some(f) => count(name, length(f.params), length(xs))
-      let _args = map(read, xs)
+      list_each(read, xs)
       Unknown
     Apply(f, xs) =>
       let n = length(xs)
@@ -88,7 +89,7 @@ fn action(
         Unknown => ()
       if not(elem(n, t.arities)) then
         reject("missing application dispatcher {n}")
-      let _args = map(read, xs)
+      list_each(read, xs)
       Unknown
     Choose(a, y, n) =>
       let _cond = read(a)
@@ -98,7 +99,7 @@ fn action(
     Inspect(a, arms) =>
       let shape = read(a)
       let check = \(arm) -> check_arm(t, env, shape, arm)
-      let _arms = map(check, arms)
+      list_each(check, arms)
       Unknown
     BinaryOp(_, a, b) =>
       let _left = read(operand_atom(a))
@@ -108,14 +109,14 @@ fn action(
       match select_primitive(op, xs) of
         (Unsupported, _) => reject("invalid primitive {op}/{length(xs)}")
         _ => ()
-      let _args = map(read, xs)
+      list_each(read, xs)
       Unknown
     BuiltinCall(op, xs) =>
       let Some(spec) = map_lookup(op, t.builtins)
       else
         reject("unknown builtin {op}")
       count(op, length(spec.inputs), length(xs))
-      let _args = map(read, xs)
+      list_each(read, xs)
       Unknown
     Initialize(a, b) =>
       let _cell = read(a)
@@ -151,8 +152,8 @@ pub fn verify_bodies(
           arities = p.applications
         }
       let visit = \(xs, b) -> action(t, introduce(map_empty, xs), b)
-      let _entries = map(\(f : Entry) -> visit(f.params, f.body), direct)
-      let _lifted = map(
+      list_each(\(f : Entry) -> visit(f.params, f.body), direct)
+      list_each(
           \(f : Lifted) -> visit(append(f.captures, f.params), f.body),
           lifted_bodies,
         )

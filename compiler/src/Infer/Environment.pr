@@ -362,7 +362,7 @@ fn label_layouts(labels : List(Label), rest : List(String)) : List(String) =
 
 fn layout(t : VTy, rest : List(String)) : List(String) =
   match t of
-    VTuple(xs) => layouts(xs, rest)
+    VTuple(xs) | VUnboxed(_, xs) => layouts(xs, rest)
     VCon(n, args) => Cons(n, layouts(args, rest))
     VThunk(CFun(args, CRet(ret, row))) =>
       layout(ret, layouts(args, label_layouts(row.labels, rest)))

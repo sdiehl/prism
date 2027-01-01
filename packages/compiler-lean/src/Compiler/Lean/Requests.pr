@@ -1,0 +1,139 @@
+-- | Lean requires uniform parameters in recursive occurrences. A request
+-- carrying a thunk returning bytes cannot mention Run Bytes inside Run a.
+-- Give delayed computations their own tree with a fixed answer type.
+import Compiler.Lean.Model (Operation, Arrow, Refusal, reject)
+import Compiler.Lean.Types (Total, Requests, type_text, variables, indices)
+import Data.List (map, zip, filter_map)
+import Data.Foldable (any, all)
+import Data.String (str_join)
+
+fn delayed(op : Operation) =
+  match op.inputs of
+    [Arrow([], result)] => Some(result)
+    _ => None
+
+fn arguments_text(op : Operation) =
+  str_join("", map(\(j) -> "x{j} ", indices(op.inputs)))
+
+fn tree_arm(vs, suffix : String, tree : String, pair : (Int, Operation)) =
+  let (i, op) = pair
+  let args_text =
+    match delayed(op) of
+      Some(_) => "(_root_.Unit → «#Delayed»{suffix}) → "
+      None =>
+        str_join("", map(\(t) -> "{type_text(vs, t, Total)} → ", op.inputs))
+  let rest =
+    match op.reply of
+      None => ""
+      Some(t) => "({type_text(vs, t, Total)} → {tree}) → "
+  "  | op{i} : {args_text}{rest}{tree}"
+
+-- Relabel just the continuation spine. Passing a delayed input through a
+-- request never evaluates it, including when a memo creates another memo.
+fn convert_arm(relabel : String, pair : (Int, Operation)) =
+  let (i, op) = pair
+  let xs = arguments_text(op)
+  match op.reply of
+    None => "  | .op{i} {xs}=> .op{i} {xs}"
+    Some(_) => "  | .op{i} {xs}k => .op{i} {xs}(fun v => {relabel} (k v))"
+
+fn convert(
+  name : String,
+  suffix : String,
+  input : String,
+  output : String,
+  entries
+) =
+  let implicit =
+    if suffix == "" then
+      ""
+    else
+      " \{{suffix} : Type\}"
+  str_join("\n", [
+      "def {name}{implicit} (x : {input}) : {output} :=",
+      "  match x with",
+      "  | .ok a => .ok a",
+      "  | .error e => .error e",
+      str_join("\n", map(\(entry) -> convert_arm(name, entry), entries)),
+      "termination_by structural x",
+    ])
+
+fn request_line(vs, suffix : String, pair : (Int, Operation)) =
+  let (i, op) = pair
+  let mode = Requests(map(\(j) -> "a{j}", indices(vs)), [])
+  let args_text =
+    str_join("", map(\(t) -> "{type_text(vs, t, mode)} → ", op.inputs))
+  let (continuation, pattern_tail, resume) =
+    match op.reply of
+      None => ("", "", "")
+      Some(t) =>
+        (
+            "({type_text(vs, t, Total)} → «#Run»{suffix} α) → ",
+            "k",
+            "(fun v => fold (k v) done h)",
+          )
+  let xs = arguments_text(op)
+  let signature = "{args_text}{continuation}«#Run»{suffix} α"
+  let (forward, forwarded) =
+    match delayed(op) of
+      None => ("«#Run».op{i}", xs)
+      Some(_) =>
+        (
+            "fun th => «#Run».op{i} (fun u => «#delay» (th u))",
+            "(fun u => «#force» (x0 u)) ",
+          )
+  (
+      "  op{i} : {signature} := {forward}",
+      "  | .op{i} {xs}{pattern_tail} => h.op{i} {forwarded}{resume}",
+    )
+
+-- | Generate the request tree and fold. Each clause receives the already
+-- handled continuation and leaves unrelated operations untouched.
+pub fn request_support(vs, ops : List(Operation)) : String ! {Refusal} =
+  let names = variables(vs)
+  let suffix =
+    if vs == [] then
+      ""
+    else
+      " {names}"
+  let params =
+    if vs == [] then
+      ""
+    else
+      " ({names} : Type)"
+  let entries = zip(indices(ops), ops)
+  let arms = \(tree) -> str_join("\n", map(\(entry) -> tree_arm(vs, suffix, tree, entry), entries))
+  let (before, after) =
+    match filter_map(delayed, ops) of
+      [] => ("", "")
+      answer :: rest =>
+        if not(all(\(t) -> t == answer, rest)) then
+          reject("incompatible delayed result types")
+        let t = type_text(vs, answer, Total)
+        let tree = "«#Delayed»{suffix}"
+        let run = "«#Run»{suffix} {t}"
+        let delayed_tree = "inductive «#Delayed»{params} where\n  | ok : {t} → {tree}\n  | error : ExtractionStop → {tree}\n{arms(tree)}\n\n"
+        let save = convert("«#delay»", suffix, run, tree, entries)
+        let load = convert("«#force»", suffix, tree, run, entries)
+        (delayed_tree, "\n{save}\n\n{load}\n")
+  let lines = map(\(p) -> request_line(vs, suffix, p), entries)
+  let parts = \(get_line) -> str_join("\n", map(get_line, lines))
+  str_join("\n", [
+      "{before}inductive «#Run»{params} (α : Type) where",
+      "  | ok : α → «#Run»{suffix} α",
+      "  | error : ExtractionStop → «#Run»{suffix} α",
+      arms("«#Run»{suffix} α"),
+      after,
+      "structure «#Arms»{params} (α : Type) where",
+      "  stop : ExtractionStop → «#Run»{suffix} α := «#Run».error",
+      parts(fst),
+      "",
+      "def «#Run».fold \{α β{suffix} : Type\} (x : «#Run»{suffix} α) (done : α → «#Run»{suffix} β) (h : «#Arms»{suffix} β) : «#Run»{suffix} β :=",
+      "  match x with",
+      "  | .error e => h.stop e",
+      "  | .ok a => done a",
+      parts(snd),
+      if any(\(op) -> op.reply /= None, ops) then "termination_by structural x" else "",
+      "",
+      "def «#Run».bind \{α β{suffix} : Type\} (x : «#Run»{suffix} α) (f : α → «#Run»{suffix} β) := «#Run».fold x f \{\}",
+    ])

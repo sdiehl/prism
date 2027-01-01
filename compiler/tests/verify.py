@@ -79,6 +79,28 @@ fn absolute(x : Int) : Int
 """)
     assert shadow.returncode, shadow
 
+    bare = run("total fn bad(n : Int) : Int = bad(n)\n")
+    assert bare.returncode and "pending" in bare.stderr and "bad" in bare.stderr, bare
+
+    overloaded = """type Token = Token
+fn spin(n : Int) : Bool = spin(n)
+instance eqToken : Eq(Token)
+  fn eq(_a, _b) = spin(0)
+fn same(a : Token, b : Token) : Bool = a == b
+fn indirect() : Bool = same(Token, Token)
+fn hidden() : Bool = Token == Token
+total fn ranked(n : Int) : Bool requires n >= 0 decreases n = """
+    for body in ("Token == Token", "indirect()", "hidden()"):
+        result = run(overloaded + body + "\n")
+        assert result.returncode and "pending" in result.stderr, result
+
+    primitive = run("""fn same(a : Int, b : Int) : Bool = a == b
+total fn ranked(n : Int) : Bool requires n >= 0 decreases n = same(n, 0)
+""")
+    assert primitive.returncode == 0 and "ranking entry: verified" in primitive.stdout, primitive
+    mixed = run("total fn bare(n : Int) : Int ensures |r| r == n = n\n")
+    assert mixed.returncode and "pending" in mixed.stderr and "ensures 1: verified" in mixed.stdout, mixed
+
     countdown = """total fn down(n : Int) : Int
   requires n >= 0
   decreases n

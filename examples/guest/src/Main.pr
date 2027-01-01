@@ -1,0 +1,9 @@
+import Guest (shifted, Sample, sample_input)
+
+fn main() =
+  match shifted(sample_input) of
+    Ok(Sample(values, slots, answer)) =>
+      println("{values} values, {slots} slots, result {answer}")
+    Err(reason) =>
+      eprintln(reason)
+      exit(1)

@@ -154,13 +154,13 @@ def replay (s : Facts) : (e : Expr) → Trace → Option (Checked s e)
           let t ← replay s yes arm
           return ⟨t.tree, by
             intros; simp only [eval, p.sound, q.sound, numeral ha, numeral hb,
-              seq, if_pos h, t.sound]⟩
+              seq, ite_eq_left h, t.sound]⟩
         else
           guard (take = false)
           let f ← replay s no arm
           return ⟨f.tree, by
             intros; simp only [eval, p.sound, q.sound, numeral ha, numeral hb,
-              seq, if_neg h, f.sound]⟩
+              seq, ite_eq_right h, f.sound]⟩
       | _, _ => none
   | .bind k a b, .substitute j l r => do
       guard (k = j)

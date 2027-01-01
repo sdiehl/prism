@@ -5,6 +5,14 @@ fn climb(xs : List(Int)) : List(Int) =
     [] => []
     x :: rest => x + 1 :: climb(rest)
 
+-- Exercise the right fold directly, independent of the prelude list printer.
+fn pieces(render : (String) -> String, xs : List(String)) : String =
+  match xs of
+    [] => ""
+    x :: rest => concat(render(x), pieces(render, rest))
+
+fn rendered(xs) = pieces(\(s) -> concat(s, "!"), xs)
+
 fn labels(xs : List(Int)) = map(\(x) -> show(x), xs)
 
 fn select(xs : List(Int)) = filter(\(x) -> x > 0, xs)
@@ -28,6 +36,7 @@ fn main() =
   println(show(climb(ys)))
   println(show(select(ys)))
   println(show(labels(xs)))
+  println(rendered(labels(xs)))
   println(show(xs))
   println(show(repeated(xs)))
   println(show(climb([])))

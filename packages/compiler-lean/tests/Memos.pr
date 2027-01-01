@@ -1,0 +1,16 @@
+import Incr (run_incr, incr_input, incr_get, incr_set, incr_memo)
+import Wire (bytes_of_buf, wire_len)
+
+fn observe() =
+  run_incr() fn
+    let key = incr_input(bytes_of_buf(buf_of_string("a")))
+    -- Forcing this unused memo would change the first observed length.
+    let _unused = incr_memo(
+        \() -> let _ = incr_set(key, bytes_of_buf(buf_empty())) in incr_get(key),
+      )
+    let cached = incr_memo(\() -> incr_get(key))
+    let before = wire_len(incr_get(cached))
+    incr_set(key, bytes_of_buf(buf_of_string("abc")))
+    (before, wire_len(incr_get(cached)))
+
+fn main() = println(observe())

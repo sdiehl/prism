@@ -1,10 +1,15 @@
 -- Compare the complete check report against the ordinary full checker.
+import Driver.CheckReplay (
+  Config, Prefix, Probe, Source, Residual, candidate, record_prefix,
+  fingerprint, specialize_check
+)
 import Driver.CheckSession (Session, check_edit)
 import Driver.Incremental (incremental)
 import Driver.Frontend (wired_types)
 import Frontend.Resolve (Search)
-import Data.String (split, str_join, trim)
-import Json (encode, JArr, JStr, JInt)
+import Data.String (split, str_join, trim, starts_with)
+import Json (encode, decode, JArr, JStr, JInt)
+import Data.List (append)
 
 let newline_byte = 10
 
@@ -58,7 +63,12 @@ fn cycle_check(
       match baseline of
         Ok((why, _)) => why
         Err(_) => "error"
-    if (answer /= expected || (status == "error") /= (decision == "error")) then
+    let agrees =
+      match baseline of
+        Ok((why, _)) if why == "hit" => decision /= "error"
+        Ok((_, text)) => expected == Ok(text)
+        Err(msg) => expected == Err(msg)
+    if answer /= expected || not(agrees) then
       eprintln("check disagreement {decision} {status}")
       exit(1)
     println(encode(JArr([
@@ -67,9 +77,110 @@ fn cycle_check(
         JInt(middle - start),
         JInt(next - middle),
         JInt(finish - next),
+        JStr(verdict(answer)),
       ])))
     cycle_check(file, search, cache, saved)
 
+fn verdict(report : Result(String, String)) =
+  match report of
+    Ok(text) => "ok:{blake3(text)}"
+    Err(msg) => "error:{blake3(msg)}"
+
+fn demand(test, message) =
+  if not(test) then
+    eprintln(message)
+    exit(1)
+
+fn refused(result, reason) =
+  match result of
+    Err(msg) => demand(starts_with(reason, msg), "{reason} expected, got {msg}")
+    Ok(_) => demand(false, "accepted {reason}")
+
+fn controls(c : Config, sample, p : Prefix, residual : Residual) =
+  let pin = residual.pin
+  let run = residual.run
+  let file = c.file
+  let tail = candidate(file, sample)
+  let first :: rest = p.frames else exit(usage_error)
+  let changed = { c | rules = "{c.rules}!" }
+  refused(specialize_check(changed, sample, p, pin), "stale check prefix")
+  let roots = { c | search = Search("other", []) }
+  refused(specialize_check(roots, sample, p, pin), "stale check prefix")
+  let wrong = { p | frames = Source(file, "") :: rest }
+  refused(specialize_check(c, sample, wrong, pin), "stale check prefix")
+  -- Re-pin malformed inputs to exercise request checking past the digest.
+  let short = { p | frames = [first] }
+  let extra = { p | frames = append(p.frames, [first]) }
+  refused(
+      specialize_check(c, sample, short, fingerprint(c, short)),
+      "exhausted prefix",
+    )
+  refused(
+      specialize_check(c, sample, wrong, fingerprint(c, wrong)),
+      "prefix mismatch",
+    )
+  refused(
+      specialize_check(c, sample, extra, fingerprint(c, extra)),
+      "trailing prefix",
+    )
+  refused(run("stale", tail), "stale check prefix")
+  refused(run(pin, []), "exhausted candidate probe")
+  refused(run(pin, [Probe(file, true)]), "exhausted candidate read")
+  refused(run(pin, [Probe(file, false)]), "{file}: file not found")
+  refused(run(pin, candidate("another", sample)), "candidate probe mismatch")
+  refused(
+      run(pin, [Probe(file, true), Source("another", sample)]),
+      "candidate read mismatch",
+    )
+  refused(run(pin, append(tail, tail)), "trailing candidate requests")
+  refused(
+      run(pin, candidate(file, "import Unseen\n{sample}")),
+      "imports changed",
+    )
+
+-- Once ready, even the entry text arrives through the caller. No files
+-- are consulted in this loop, including on a refused continuation.
+fn requests(file : String, residual : Residual) : Unit ! {Console, IO} =
+  let line = read_line()
+  if line /= "" then
+    let Ok(JArr([JStr(pin), JStr(text)])) = decode(line) else exit(usage_error)
+    let run = residual.run
+    let start = prim_mono_now()
+    let answer = run(pin, candidate(file, text))
+    let elapsed = prim_mono_now() - start
+    println(encode(JArr([JStr(verdict(answer)), JInt(elapsed)])))
+    requests(file, residual)
+
+fn freeze(file, lib, rules) =
+  let config = Config {
+    file = file,
+    search = Search(lib, []),
+    rules = rules,
+    wired = wired_types
+  }
+  let sample = read_file(file)
+  let start = prim_mono_now()
+  let prefix = record_prefix(config, sample)?
+  let pin = fingerprint(config, prefix)
+  let recorded = prim_mono_now()
+  println(encode(JArr([JStr(pin), JInt(recorded - start)])))
+  -- Wait for the harness to detach both the checkout and the library.
+  let approved = trim(read_line())
+  let begin = prim_mono_now()
+  let residual = specialize_check(config, sample, prefix, approved)?
+  let ready = prim_mono_now()
+  controls(config, sample, prefix, residual)
+  println(encode(JArr([JInt(residual.consumed), JInt(ready - begin)])))
+  requests(file, residual)
+  Ok(())
+
 fn main() =
-  let [file, lib, cache] = args() else exit(usage_error)
-  cycle_check(file, Search(lib, []), cache, None)
+  match args() of
+    [mode, file, lib, rules] if mode == "freeze" =>
+      match freeze(file, lib, rules) of
+        Ok(_) => ()
+        Err(msg) =>
+          eprintln(msg)
+          exit(1)
+    [file, lib, cache] => cycle_check(file, Search(lib, []), cache, None)
+    _ => exit(usage_error)

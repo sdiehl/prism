@@ -11,125 +11,122 @@ pub let sp = 31
 -- | Base of the current frame.
 pub let frame_pointer = 29
 
--- | Return address of the current call.
-pub let link_register = 30
-
 -- Each opcode is the instruction word with every operand field zero.
 
 -- Wide moves.
-let movz_op = 3531603968
+let movz_op = 0xd2800000
 
-let movk_op = 4068474880
+let movk_op = 0xf2800000
 
-let movn_op = 2457862144
+let movn_op = 0x92800000
 
 -- Register arithmetic and logic.
-let add_op = 2332033024
+let add_op = 0x8b000000
 
-let sub_op = 3405774848
+let sub_op = 0xcb000000
 
-let and_op = 2315255808
+let and_op = 0x8a000000
 
-let orr_op = 2852126720
+let orr_op = 0xaa000000
 
-let eor_op = 3388997632
+let eor_op = 0xca000000
 
-let asr_op = 2596284416
+let asr_op = 0x9ac02800
 
-let lsl_op = 2596282368
+let lsl_op = 0x9ac02000
 
-let cmp_op = 3942645760
+let cmp_op = 0xeb000000
 
 -- Immediate arithmetic.
-let add_imm_op = 2432696320
+let add_imm_op = 0x91000000
 
-let sub_imm_op = 3506438144
+let sub_imm_op = 0xd1000000
 
-let cmp_imm_op = 4043309056
+let cmp_imm_op = 0xf1000000
 
 let word_width = 64
 
 let top_bit = word_width - 1
 
-let asr_imm_op = 2470445056
+let asr_imm_op = 0x93400000
 
-let lsl_imm_op = 3544186880
+let lsl_imm_op = 0xd3400000
 
 -- Conditional set.
-let cset_op = 2594113504
+let cset_op = 0x9a9f07e0
 
 -- Memory.
-let ldr_op = 4181721088
+let ldr_op = 0xf9400000
 
-let str_op = 4177526784
+let str_op = 0xf9000000
 
-let push_frame_op = 2847898621
+let push_frame_op = 0xa9bf7bfd
 
-let pop_frame_op = 2831252477
+let pop_frame_op = 0xa8c17bfd
 
 -- Control.
-let ret_op = 3596551104
+let ret_op = 0xd65f03c0
 
-let brk_op = 3558866944
+let brk_op = 0xd4200000
 
-let b_op = 335544320
+let b_op = 0x14000000
 
-let bl_op = 2483027968
+let bl_op = 0x94000000
 
-let b_cond_op = 1409286144
+let b_cond_op = 0x54000000
 
-let cbnz_op = 3036676096
+let cbnz_op = 0xb5000000
 
-let cbz_op = 3019898880
+let cbz_op = 0xb4000000
 
-let tbnz_high_op = 3070230528
+let tbnz_high_op = 0xb7000000
 
 let high_half = 32
 
 let test_bit_shift = 19
 
-let tbnz_low_op = 922746880
+let tbnz_low_op = 0x37000000
 
-let adr_op = 268435456
+let adr_op = 0x10000000
 
-let ldrsw_indexed_op = 3097524224
+let ldrsw_indexed_op = 0xb8a07800
 
-let br_op = 3592355840
+let br_op = 0xd61f0000
 
-let adrp_op = 2415919104
+let adrp_op = 0x90000000
 
 -- Floating point.
-let fmov_to_float_op = 2657550336
+let fmov_to_float_op = 0x9e670000
 
-let fmov_to_word_op = 2657484800
+let fmov_to_word_op = 0x9e660000
 
-let fadd_op = 509618176
+let fadd_op = 0x1e602800
 
-let fsub_op = 509622272
+let fsub_op = 0x1e603800
 
-let fmul_op = 509609984
+let fmul_op = 0x1e600800
 
-let fdiv_op = 509614080
+let fdiv_op = 0x1e601800
 
-let fcmp_op = 509616128
+let fcmp_op = 0x1e602000
 
-let fabs_op = 509657088
+let fabs_op = 0x1e60c000
 
-let fneg_op = 509689856
+let fneg_op = 0x1e614000
 
-let fsqrt_op = 509722624
+let fsqrt_op = 0x1e61c000
 
-let frintm_op = 509952000
+let frintm_op = 0x1e654000
 
-let frintp_op = 509919232
+let frintp_op = 0x1e64c000
 
-let frinta_op = 510017536
+let frinta_op = 0x1e664000
 
-let frintz_op = 509984768
+let frintz_op = 0x1e65c000
 
-let scvtf_op = 2657222656
+let scvtf_op = 0x9e620000
 
-let fcvtzs_op = 2658664448
+let fcvtzs_op = 0x9e780000
 
 -- Bit positions of the operand fields.
 let rn_shift = 5

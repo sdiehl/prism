@@ -1,0 +1,9 @@
+-- | Raw native imports retain a distinct capability through inference
+-- and Core verification. There is no implicit IO or replay handler.
+pub let foreign_effect = "Foreign"
+
+-- | Surface binding for a statically linked adapter.
+pub let foreign_call = "prim_foreign_call"
+
+-- | The native ABI is supplied only by the live runtime archive.
+pub let foreign_symbol = "prism_prim_foreign_call"

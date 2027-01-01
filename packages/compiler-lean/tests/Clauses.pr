@@ -3,12 +3,16 @@ logic fn diff(x : Int, y : Int) : Int =
   let x = x + 1
   x - y
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn increase(x : Int) : Int
   requires x >= 0
   ensures |r| diff(r, x) == 2
   ensures |r| r > 0
   = x + 1
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn negate_if(b : Bool, x : Int) : Int
   requires b || x /= 0
   ensures |r| if b then r == -x else r == x
@@ -18,14 +22,20 @@ fn negate_if(b : Bool, x : Int) : Int
     else
       x
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn zero() : Int
   ensures |r| r == 0
   = 0
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn wrong(x : Int) : Int
   ensures |r| r > x
   = x
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn nonlinear(x : Int) : Int
   ensures |r| r >= 0
   = x * x

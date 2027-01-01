@@ -1,7 +1,11 @@
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn again(n : Int) : Int = again(n)
 
 fn divide(x : Int, y : Int) = x / y
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn safe_ratio(x : Int) = divide(1, x)
 
 fn even_test(n : Int) : Bool =
@@ -16,20 +20,28 @@ fn odd_test(n : Int) : Bool =
   else
     even_test(n - 1)
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn apply_to(f, x) = f(x)
 
 fn main() = println(1)
 
 type LogEntry = Message(String) | Silent
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn report(n : Int) =
   if n == 0 then
     Silent
   else
     Message("ok")
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn identity_number(n : Int) = n
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn wrong_branch(xs : List(Int)) : Int =
   match xs of
     [] => 0
@@ -41,4 +53,24 @@ fn wrong_branch(xs : List(Int)) : Int =
 
 type Nest(a) = Shallow(a) | Deep(Nest((a, a)))
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn keep_nest(x : Nest(Int)) = x
+
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
+fn walk(pair : (Int, Int)) : Int =
+  match pair of
+    (x, n) =>
+      if n <= 0 then
+        x
+      else
+        walk((x + 1, n - 1))
+
+type LeftSide(a) = LeftEnd | Across(RightSide((a, a)))
+
+type RightSide(a) = RightEnd | Back(LeftSide(a))
+
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
+fn nonuniform(x : LeftSide(Int)) = x

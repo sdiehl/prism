@@ -1,20 +1,36 @@
 -- | Local reductions at the point where a driver frame is introduced.
 -- Leave the general route intact as an independent execution oracle.
 import Lower.Terms (
-  Term, SequenceTerm, Decide, BranchOn, Issue, Complete, RequestStep,
+  Term, NamedCall, SequenceTerm, Decide, BranchOn, Issue, Complete, RequestStep,
   TailTransfer, WithConsumer, WithNext, WLambda, WLocal, bound, ret, ref,
   closure
 )
 import Data.List (map)
-import Data.Foldable (all)
+import Data.Foldable (all, length)
 import Lower.Drive (jump, chain, push)
 import Lower.Steps (continue_packet)
 
--- A surrounding frame schedules its action in the driver loop. One
--- transfer directly inside it would only schedule the same action again.
-fn scheduled(a : Term) =
+-- | A driver frame starts a fresh turn. A callback can enter one named
+-- function before returning a command. Named entries can keep forwarding
+-- only at equal arity, where both backends guarantee a tail call.
+pub type Turn = DriverTurn | CallbackTurn | NamedTurn(Int)
+
+fn allowed(turn, action) =
+  match (turn, action) of
+    (DriverTurn, _) => true
+    (CallbackTurn, NamedCall(_, _)) => true
+    (NamedTurn(n), NamedCall(_, args)) => n == length(args)
+    _ => false
+
+-- | Follow result positions only. Leave the first ineligible transfer
+-- intact, including indirect calls that could reenter a callback.
+pub fn scheduled(turn : Turn, a : Term) =
   match a of
-    Issue(TailTransfer(inner)) => inner
+    Issue(TailTransfer(inner)) if allowed(turn, inner) => inner
+    SequenceTerm(first, x, rest) => bound(first, x, scheduled(turn, rest))
+    Decide(c, yes, no) => Decide(c, scheduled(turn, yes), scheduled(turn, no))
+    BranchOn(v, arms) =>
+      BranchOn(v, map(\(arm) -> (fst(arm), scheduled(turn, snd(arm))), arms))
     _ => a
 
 -- Without a surrounding frame an arbitrary call still needs a bounce.
@@ -57,8 +73,15 @@ fn next(a, x, body) =
           -- Deliver the packet directly to the existing queue helper.
           -- The continuation binds x itself, so the temporary cannot
           -- capture any of its free variables.
-          bound(a, x, continue_packet(ref(x), closure([x], body)))
-        _ => chain(scheduled(a), x, body)
+          bound(
+              a,
+              x,
+              continue_packet(
+                  ref(x),
+                  closure([x], scheduled(DriverTurn, body)),
+                ),
+            )
+        _ => chain(scheduled(DriverTurn, a), x, scheduled(DriverTurn, body))
 
 -- | Fold a single frame without crossing a call or prompt.
 pub fn reduce(t : Term) =
@@ -68,6 +91,6 @@ pub fn reduce(t : Term) =
       match (a, f) of
         (_, WLambda([x], body)) if completes(a) => bound(a, x, body)
         (Issue(RequestStep(_)), WLambda([x], body)) => bound(a, x, body)
-        _ => push(scheduled(a), f)
+        _ => push(scheduled(DriverTurn, a), f)
     Issue(TailTransfer(inner)) => tail(inner)
     _ => t

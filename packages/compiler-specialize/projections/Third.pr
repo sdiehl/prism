@@ -4,11 +4,13 @@ import Render (render, receipt)
 import Binding (analyze)
 
 fn main() =
-  let m = analyze(mixer(), 20000)
+  let m = analyze(mixer(), analysis_budget)
   let g = run(m, m, P(m, dyn))
   if args() == ["receipt"] then
     println("def mixer : V := {receipt(m)}")
     println("def generator : V := {receipt(g)}")
   else
     println("import Tree (..)")
-    println("pub fn compile_tree(input_code : V) : V = {render(g, 256)}")
+    println(
+        "pub fn compile_tree(input_code : V) : V = {render(g, render_depth)}",
+      )

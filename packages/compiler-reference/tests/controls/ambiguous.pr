@@ -1,0 +1,14 @@
+let scale = 10
+
+class Rank(a)
+  rank : (a) -> Int
+
+instance baseRank : Rank(Int)
+  fn rank(n) = n + 1
+
+instance altRank : Rank(Int)
+  fn rank(n) = n * scale
+
+fn main() =
+  println("started")
+  println(rank(1))

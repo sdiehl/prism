@@ -1,5 +1,6 @@
 -- | Reuse local transformations between whole-program validation and emission.
 -- Group boundaries are storage boundaries, never call graph boundaries.
+import Common.Install (installation)
 import Lowered (Program, Entry, Lifted)
 import Lowered.Verify (verify, verify_bodies)
 import Optimize.Late (simplify_program)
@@ -213,7 +214,7 @@ fn transform(raw : Program, late, cache, report) =
 
 -- | Missing caches are optional. A verifier refusal must reach the caller.
 pub fn cached_program(dir : String, raw, late : Bool, report) =
-  let compiler = "{getenv("PRISM_HOME")}/bin/compiler"
+  let compiler = installation().compiler
   if not(file_exists(compiler)) then
     if report then
       eprintln("function groups bypass: compiler identity unavailable")

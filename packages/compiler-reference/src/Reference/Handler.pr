@@ -1,0 +1,102 @@
+-- | A deep handler intercepts the next operation of its body. Clauses run
+-- outside the delimiter. Only a resumption reinstalls it.
+import Syntax.Ast (..)
+import Data.Foldable (find)
+import Data.List (zip, append)
+import Reference.Value (
+  Scope, Value, Resume, Endpoint, Flow, Answer, Suspended, Request, Observe,
+  ticket, lookup, stop, Failed
+)
+import Reference.Flow (continue_with, settle, protect)
+
+type Handler = Handler {
+  outer: Scope,
+  target: Option(Int),
+  arms: List(HandlerArm),
+  constants: List((String, Value)),
+  run: (Scope, Sp(Expr)) -> Flow ! {Observe}
+}
+
+fn accepts(arm, op) =
+  match arm of
+    HOp(n, _, _, _) | HOnce(n, _, _) | HNever(n, _, _) | HVal(n, _) => n == op
+    _ => false
+
+fn returned(h : Handler, v) =
+  match (find(\(a) -> match a of { HReturn(_, _) => true, _ => false }, h.arms)) of
+    Some(HReturn(name, body)) =>
+      (h.run)({ h.outer | locals = (name, v) :: h.outer.locals }, body)
+    _ => Answer(v)
+
+fn extend(h : Handler, names, xs) =
+  { h.outer | locals = append(zip(names, xs), h.outer.locals) }
+
+fn clause(
+  h : Handler,
+  req : Request,
+  arm : HandlerArm,
+  k : (Value) -> Flow ! {Observe}
+) : Flow ! {Observe} =
+  match arm of
+    HOp(_, names, binder, body) =>
+      (h.run)(extend(h, binder :: names, Resume(k) :: req.payload), body)
+    HOnce(_, names, body) =>
+      continue_with((h.run)(extend(h, names, req.payload), body), k)
+    HNever(_, names, body) => (h.run)(extend(h, names, req.payload), body)
+    HVal(name, _) =>
+      let Some(v) = lookup(name, h.constants)
+      else
+        stop(Failed("missing handler value"))
+      k(v)
+    _ => stop(Failed("invalid operation clause"))
+
+fn intercept(h : Handler, flow : Flow) : Flow ! {Observe} =
+  match flow of
+    Answer(v) => returned(h, v)
+    Suspended(req, k, pending) =>
+      let reenter = \(v) -> intercept(h, k(v))
+      let arm =
+        find(\(a) -> accepts(a, req.op) && h.target == req.target, h.arms)
+      match arm of
+        None => Suspended(req, reenter, pending)
+        Some(_) if req.skip > 0 =>
+          Suspended({ req | skip = req.skip - 1 }, reenter, pending)
+        Some(a) =>
+          settle(pending, reenter, \(resume_fn) -> clause(h, req, a, resume_fn))
+
+fn install(
+  h : Handler,
+  rest : List(HandlerArm),
+  scope,
+  body
+) : Flow ! {Observe} =
+  match rest of
+    HVal(name, rhs) :: more =>
+      continue_with((h.run)(h.outer, rhs)) fn(v)
+        install({ h | constants = (name, v) :: h.constants }, more, scope, body)
+    _ :: more => install(h, more, scope, body)
+    [] =>
+      let result = intercept(h, (h.run)(scope, body))
+      match (find(\(a) -> match a of { HFinally(_) => true, _ => false }, h.arms)) of
+        Some(HFinally(cleanup)) =>
+          protect(result, \() -> (h.run)(h.outer, cleanup))
+        _ => result
+
+-- | Allocate a fresh identity only for a named installation. A val clause
+-- is evaluated before the body, once per installation.
+pub fn handle_body(run, scope : Scope, named, body, arms) : Flow ! {Observe} =
+  let (target, inner) =
+    match named of
+      None => (None, scope)
+      Some(name) =>
+        let key = ticket()
+        (Some(key), { scope | locals = (name, Endpoint(key)) :: scope.locals })
+  let h =
+    Handler {
+      run = run,
+      outer = scope,
+      target = target,
+      arms = arms,
+      constants = []
+    }
+  install(h, arms, inner, body)

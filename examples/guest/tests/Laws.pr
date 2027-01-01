@@ -1,0 +1,34 @@
+import Test (expect_equal, expect)
+import Allocate (allocate, run_guest)
+import Guest (Sample, shifted)
+import Compiler.Specialize (Input, Slot, Bind, Times, Plus, Binary, Num, IfLess)
+import Compiler.Specialize.Interpret (interpret)
+import Data.List (map)
+
+test fn last_reads_reuse_storage() =
+  expect_equal(Ok(Sample(5, 3, 56)), shifted(4))
+  expect_equal(Ok(Sample(5, 3, 0)), shifted(-3))
+
+test fn aliases_and_shadowing() =
+  let square = Binary(Times, Slot(1), Slot(1))
+  let inner = Bind(0, square, Binary(Plus, Slot(0), Slot(1)))
+  let expr = Bind(0, Input, Bind(1, Slot(0), inner))
+  let Ok(p) = allocate(expr, 128) else fail()
+  let xs = [-7, 0, 1, 13, 2 ^ 70]
+  expect_equal(
+      map(\(x) -> interpret(expr, [], x), xs),
+      map(\(x) -> run_guest(p, x), xs),
+    )
+
+test fn returned_value_stays_live() =
+  let expr = Bind(0, Input, Bind(1, Binary(Plus, Slot(0), Num(7)), Slot(0)))
+  let Ok(p) = allocate(expr, 128) else fail()
+  expect_equal(Ok(9), run_guest(p, 9))
+
+test fn incomplete_evidence_refuses() =
+  expect(is_err(allocate(Input, 1)), "visit budget")
+  expect(is_err(allocate(Slot(1), 16)), "missing binding")
+  expect(
+      is_err(allocate(IfLess(Input, Input, Input, Input), 16)),
+      "unsupported branch",
+    )

@@ -1,0 +1,166 @@
+-- | Resolve a class from its surface declaration, local evidence, the
+-- canonical designation and the contexts of matching instance heads.
+import Syntax.Ast (..)
+import Data.List (filter, append, zip)
+import Data.Foldable (find, elem)
+import Reference.Value (
+  Value, Scope, Shape, Family, Scalar, Unknown, Dictionary, SortValues,
+  ClassMethod, Declared, Observe, stop, Unsupported
+)
+import Reference.Shape (
+  bindings, matches, substitute, shape_of, infer_arguments
+)
+
+let resolution_limit = 32
+
+fn named_method(items : List(Item), cls, name) =
+  match items of
+    [] => None
+    IClass { name = owner, param = param, methods = ms, .. } :: _ if cls == owner =>
+      match find(\(m : Method) -> m.name == name, ms) of
+        Some(Method { ty = TyFun(ts, _, _), .. }) => Some((param, ts))
+        _ => None
+    _ :: rest => named_method(rest, cls, name)
+
+-- | An explicit selection belongs to this application alone.
+pub fn select_instances(value : Value, names) =
+  match value of
+    SortValues([], env) => SortValues(names, env)
+    Declared(d, []) => Declared(d, names)
+    ClassMethod(cls, name, [], evidence) =>
+      ClassMethod(cls, name, names, evidence)
+    _ => stop(Unsupported("instance selection on an indirect binding"))
+
+fn designated(items : List(Item), cls, actual) =
+  match items of
+    [] => None
+    ICanonical { cls = owner, head = ty, name = n, .. } :: _ if owner == cls && matches(ty, actual) =>
+      Some(n)
+    _ :: rest => designated(rest, cls, actual)
+
+fn prelude_instance(cls, actual) =
+  match actual of
+    Family(name, _) if cls == "Show" && name == "List" => Some("showList")
+    Family(name, _) if cls == "Show" && name == "Option" => Some("showOption")
+    _ => scalar_instance(cls, actual)
+
+fn scalar_instance(cls, actual) =
+  let suffix =
+    match actual of
+      Scalar(TyInt) => "Int"
+      Scalar(TyFloat) => "Float"
+      Scalar(TyStr) => "Str"
+      Scalar(TyBool) => "Bool"
+      Scalar(TyChar) => "Char"
+      Scalar(TyUnit) => "Unit"
+      _ => ""
+  if suffix == "" then
+    None
+  elif cls == "Eq" then
+    Some("eq{suffix}")
+  elif cls == "Ord" then
+    Some("ord{suffix}")
+  elif cls == "Show" then
+    Some("show{suffix}")
+  elif cls == "Num" && elem(suffix, ["Int", "Float"]) then
+    Some("num{suffix}")
+  else
+    None
+
+fn candidates(items : List(Item), cls, shape, wanted) =
+  let accepts = \(item) -> match item of { IInstance { name = n, cls = c, head = h, .. } => c == cls && matches(h, shape) && (wanted == None || wanted == Some(n)), _ => false }
+  filter(accepts, items)
+
+-- Empty constructors have no element to inspect. A recursive instance
+-- retains its original dictionary on the empty tail.
+fn compatible(known, actual) =
+  match (known, actual) of
+    (Family(a, _), Family(b, [Unknown])) => a == b
+    _ => known == actual
+
+fn choose(
+  scope : Scope,
+  cls : String,
+  shape : Shape,
+  explicit : Option(String),
+  depth : Int
+) : Dictionary ! {Observe} =
+  if depth <= 0 then
+    stop(Unsupported("recursive instance context for {cls}"))
+  let local = find(
+      \(d : Dictionary) -> d.cls == cls && compatible(d.shape, shape),
+      scope.given_dicts,
+    )
+  match (explicit, local) of
+    (None, Some(d)) => d
+    _ =>
+      let wanted =
+        match explicit of
+          Some(_) => explicit
+          None => designated(scope.items, cls, shape)
+      let builtin = prelude_instance(cls, shape)
+      let native = builtin /= None && (wanted == None || wanted == builtin)
+      match candidates(scope.items, cls, shape, wanted) of
+        [] if native =>
+          Dictionary { cls = cls, shape = shape, methods = [], context = [] }
+        [IInstance { head = ty, context = requirements, decls = ds, .. }] if not(native) =>
+          let env = bindings(ty, shape)
+          let ctx = resolve(scope, env, requirements, [], depth - 1)
+          Dictionary { cls = cls, shape = shape, methods = ds, context = ctx }
+        [] => stop(Unsupported("no matching instance for {cls}"))
+        _ => stop(Unsupported("ambiguous instance for {cls}"))
+
+fn resolve(
+  scope : Scope,
+  env,
+  needs : List(Constraint),
+  names : List(String),
+  depth
+) : List(Dictionary) ! {Observe} =
+  match (needs, names) of
+    ([], []) => []
+    ([], _) => stop(Unsupported("too many explicit dictionaries"))
+    (c :: rest, _) =>
+      let (selected, more) =
+        match names of
+          [] => (None, [])
+          n :: ns => (Some(n), ns)
+      let ty = substitute(c.ty, env)
+      let d = choose(scope, c.cls, ty, selected, depth)
+      d :: resolve(scope, env, rest, more, depth)
+
+fn arguments_of(items, pairs : List((Param, Value))) =
+  match pairs of
+    [] => []
+    (p, x) :: rest =>
+      let more = arguments_of(items, rest)
+      match p.ty of
+        Some(t) => append(bindings(t, shape_of(items, x)), more)
+        None => more
+
+-- | Bind only the dictionaries required by the callee. An unconstrained
+-- global function must not inherit the caller's local overrides.
+pub fn evidence_for(scope : Scope, d : Decl, names, xs) =
+  match (d.constraints, names) of
+    ([], []) => []
+    _ =>
+      let env = arguments_of(scope.items, zip(d.params, xs))
+      resolve(scope, env, d.constraints, names, resolution_limit)
+
+-- | Resolve the class parameter wherever it occurs in the method arguments.
+pub fn method_dictionary(scope : Scope, cls, name, names, xs) =
+  let ty =
+    match named_method(scope.items, cls, name) of
+      Some((param, ts)) =>
+        substitute(TyVar(param), infer_arguments(scope.items, ts, xs))
+      None =>
+        match xs of
+          [_, x] if cls == "Functor" => shape_of(scope.items, x)
+          x :: _ => shape_of(scope.items, x)
+          [] => Unknown
+  let selected =
+    match names of
+      [] => None
+      [n] => Some(n)
+      _ => stop(Unsupported("multiple overrides for {name}"))
+  choose(scope, cls, ty, selected, resolution_limit)

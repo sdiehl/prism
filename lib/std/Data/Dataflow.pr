@@ -1,10 +1,14 @@
 -- | Monotone forward and backward dataflow on a directed graph.
 -- Supply one seed per node and a transfer from joined incoming facts.
--- The visit budget bounds iteration, raising Fail on exhaustion.
+-- The seeded solvers raise Fail on exhaustion. The pure growing-set
+-- solver returns None and stores only nonempty sets.
 import Data.Graph (graph_reverse, graph_successors)
 import Data.Fixpoint (fix_at, fix_least_within)
 import Data.Lattice (Semilattice, lat_joins)
 import Data.List (map)
+import Data.Map (map_empty, map_insert, map_keys, map_lookup_default)
+import Data.Set (set_empty, set_size, set_unions)
+import Data.Worklist (Worklist, work_empty, work_extend, work_pop)
 
 fn solve_flow(
   budget : Int,
@@ -35,3 +39,52 @@ pub fn backward(
   transfer : (k, v) -> v ! {Fail | e}
 ) : Map(k, v) ! {Fail | e} given Ord(k), Semilattice(v) =
   solve_flow(budget, graph, seed, transfer)
+
+-- | Backward set analysis from empty facts. Transfer must be pure and
+-- monotone under subset inclusion. Each key in graph starts pending.
+-- Absent facts (including successors outside graph) denote empty sets.
+-- Return None if the queue has not drained within budget visits.
+pub fn backward_growing_sets(
+  budget : Int,
+  graph : Map(k, List(k)),
+  transfer : (k, Map(a, Unit)) -> Map(a, Unit)
+) : Option(Map(k, Map(a, Unit))) given Ord(k), Ord(a) =
+  let pending = work_extend(work_empty(), map_keys(graph))
+  grow_sets(budget, (graph, graph_reverse(graph)), transfer, pending, map_empty)
+
+-- Starting at bottom, each successor can only grow. Monotonicity then
+-- makes the old set a subset of the recomputed one, even on back edges.
+-- Equal sizes prove equality without a second union or subset scan.
+fn grow_sets(
+  budget : Int,
+  edges : (Map(k, List(k)), Map(k, List(k))),
+  transfer : (k, Map(a, Unit)) -> Map(a, Unit),
+  pending : Worklist(k),
+  facts : Map(k, Map(a, Unit))
+) : Option(Map(k, Map(a, Unit))) given Ord(k), Ord(a) =
+  match work_pop(pending) of
+    None => Some(facts)
+    Some((key, rest)) =>
+      if budget <= 0 then
+        None
+      else
+        let (graph, preds) = edges
+        let outgoing = set_unions(
+            map(
+                \(dest) -> map_lookup_default(dest, set_empty, facts),
+                graph_successors(graph, key),
+              ),
+          )
+        let next = transfer(key, outgoing)
+        let old = map_lookup_default(key, set_empty, facts)
+        if set_size(next) == set_size(old) then
+          grow_sets(budget - 1, edges, transfer, rest, facts)
+        else
+          let more = work_extend(rest, graph_successors(preds, key))
+          grow_sets(
+              budget - 1,
+              edges,
+              transfer,
+              more,
+              map_insert(key, next, facts),
+            )

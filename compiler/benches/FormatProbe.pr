@@ -1,0 +1,6 @@
+-- Run the compiler's formatter against a staged, pinned source file.
+import Syntax.Format (format)
+
+fn main() =
+  let Ok(out) = format(read_file("input.txt")) else exit(1)
+  print(out)

@@ -1,0 +1,21 @@
+import Data.Foldable as F
+
+type Tree(a) = Node(a, Forest(a))
+
+type Forest(a) = EmptyForest | MoreTrees(Tree(a), Forest(a))
+
+fn size(tree : Tree(a)) : Int =
+  match tree of
+    Node(_, children) => 1 + count_forest(children)
+
+fn count_forest(trees : Forest(a)) : Int =
+  match trees of
+    EmptyForest => 0
+    MoreTrees(t, rest) => size(t) + count_forest(rest)
+
+fn measure(xs : List(Int)) = F.length(xs)
+
+fn main() =
+  let t = Node(1, MoreTrees(Node(0, EmptyForest), EmptyForest))
+  println(size(t))
+  println(measure([0, 1, 0]))

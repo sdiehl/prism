@@ -1,9 +1,9 @@
 -- | Generate a Lean module from selected definitions in a checked Core
 -- export. Returning source makes no claim that Lean has accepted it.
 import Data.List (map)
-import Compiler.Lean.Model (attempt)
+import Compiler.Lean.Model (attempt, reject)
 import Compiler.Lean.Read (document)
-import Compiler.Lean.Plan (plan)
+import Compiler.Lean.Plan (plan, bounded)
 import Compiler.Lean.Emit (module_text)
 
 -- | Extract the transitive closure of the requested definition names.
@@ -12,7 +12,15 @@ pub fn extract(text : String, roots : List(String)) : Result(String, String) =
   Ok(body)
 
 -- | Include the dependency closure in emission order for provenance reports.
-pub fn generate(text : String, roots : List(String)) =
+pub fn generate(text : String, roots : List(String)) = translate(text, roots, true)
+
+-- | Contract goals must never silently acquire a fuel hypothesis.
+pub fn generate_total(text : String, roots : List(String)) =
+  translate(text, roots, false)
+
+fn translate(text, roots, allow_bounded) =
   attempt() fn
     let program = plan(document(text), roots)
+    if not(allow_bounded) && bounded(program) then
+      reject("contract extraction requires total definitions")
     (module_text(program), map(\(f) -> f.name, program.functions))

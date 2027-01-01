@@ -1,0 +1,21 @@
+import Project (..)
+
+fn config() : Project =
+  { project("guest-allocation", "0.1.0")
+  | authors = ["Stephen Diehl"]
+  , maintainers = ["stephen.m.diehl@gmail.com"]
+  , license = MIT
+  , description = Some("Guest register allocation using compiler-liveness.")
+  , entry = "src/Main.pr"
+  , dependencies = [
+        path_dependency("sqlite", "../../packages/sqlite"),
+        path_dependency(
+            "compiler-specialize",
+            "../../packages/compiler-specialize",
+          ),
+        path_dependency(
+            "compiler-liveness",
+            "../../packages/compiler-liveness",
+          ),
+      ]
+  }

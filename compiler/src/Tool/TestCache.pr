@@ -1,5 +1,6 @@
 -- | Optional local executable reuse. A private directory is trusted like
 -- the build tree. No verdicts, guest inputs or test output are cached.
+import Common.Install (Install)
 import Common.Refusal (attempt)
 import Data.Bytes (bytes_to_string, read_bytes)
 import Data.Foldable (all)
@@ -10,7 +11,7 @@ import Driver.Request (Frontend, At, Inputs, TestOutput, encode_request)
 import Json (JArr, JStr, JNull, encode, decode)
 import Tool.Atomic (publish_bytes, publish_text)
 import Tool.Evidence (digest_of)
-import Tool.Host (ensure_dir, utility, setting, c_compiler)
+import Tool.Host (ensure_dir, utility, c_compiler)
 
 -- | Shared by all batches in a single test invocation.
 pub type Cache = Cache {
@@ -33,7 +34,7 @@ fn strings(xs) = JArr(map(JStr, xs))
 -- normally by the caller and contributes its ordered source roots.
 pub fn prepare_cache(
   dir : String,
-  home : String,
+  paths : Install,
   search : (String, List(String)),
   policy : Policy,
   steps : Int
@@ -42,15 +43,15 @@ pub fn prepare_cache(
   let Ok(cc) = c_compiler() else None
   let Ok(target) = utility(cc, ["-dumpmachine"]) else None
   let Ok(cwd) = utility("/bin/pwd", ["-P"]) else None
-  let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+  let runtime = paths.runtime
   let tools = [
-      "{home}/bin/compiler",
-      "{home}/bin/frontend",
+      paths.compiler,
+      paths.worker,
       cc,
       "{runtime}/libprism_rt.a",
       "{runtime}/libprism_libm.a",
     ]
-  if (getenv("PRISM_FRONTEND") /= ""
+  if (paths.external_worker
       || not(all(\(exists) -> exists, map(file_exists, tools)))) then
     None
   else

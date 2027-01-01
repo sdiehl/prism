@@ -1,5 +1,7 @@
 -- | Seed, check and generalize mutually recursive declarations.
 
+import Data.List.Traversal (list_each)
+import Core.Unboxed (TupleLayout, RecordLayout)
 import Infer.Nullable (check_nullable)
 import Infer.Scoped (check_once)
 import Control.Fresh (Fresh)
@@ -77,25 +79,6 @@ fn check_rigid_rows(
                 rigid_site(decl, name),
                 "constrained signature row {name}",
               )
-
--- | Infer a declaration in its surrounding environment.
-pub fn infer_decl(
-  decl : Decl,
-  constant : Bool,
-  env : List(EnvEntry),
-  ctors : List(CtorInfo)
-) : Result(Inferred, TcError) ! {Fresh} =
-  run_tc(\() -> infer_decl_action(decl, constant, env, ctors))
-
-fn infer_decl_action(
-  decl : Decl,
-  constant : Bool,
-  env : List(EnvEntry),
-  ctors : List(CtorInfo)
-) : Inferred ! {Solve(Sol), TcFail, Fresh} =
-  let seed = seed_decl(decl, constant, env)
-  let scope = Cons(seed_binding(seed), env)
-  finish_decl(seed, check_seed(seed, scope, ctors), env, ctors)
 
 -- The parameters, result and latent row stay live until all bodies in the
 -- component have constrained them. Only then can a member be generalized.
@@ -222,8 +205,8 @@ fn check_contract(seed : Seed, scope : InferScope) =
     ([], []) => ()
     _ =>
       let local = { scope | env = seed.locals, record_types = false }
-      let _pre = map(\(e) -> obligation(e, VBool, local), d.reqs)
-      let _post = map(
+      list_each(\(e) -> obligation(e, VBool, local), d.reqs)
+      list_each(
           \(c : Ensure) -> obligation(c.expr, VBool, { local | env = env_put(c.binder, mono(seed.result), seed.locals) }),
           d.enss,
         )
@@ -273,7 +256,7 @@ pub fn finish_body(
   record : Bool,
   ctors : List(CtorInfo)
 ) : Inferred ! {Solve(Sol), TcFail, Fresh} =
-  let _defaults = map(default_int, evidence)
+  list_each(default_int, evidence)
   finish_defaulted(seed, evidence, env, record, ctors)
 
 -- | A strict in-place claim also promises bounded stack use.
@@ -498,6 +481,18 @@ pub fn wire_type(ids : Map(Int, Int), t : VTy) : Json =
     VBool => JStr("Bool")
     VUnit => JStr("Unit")
     VString => JStr("Str")
+    VUnboxed(TupleLayout, args) =>
+      JObj([("UnboxedTuple", JArr(map(\(x) -> wire_type(ids, x), args)))])
+    VUnboxed(RecordLayout(names), args) =>
+      JObj([
+          (
+              "UnboxedRecord",
+              JArr([
+                  JArr(map(JStr, names)),
+                  JArr(map(\(x) -> wire_type(ids, x), args)),
+                ]),
+            ),
+        ])
     VCon(name, args) =>
       JObj([
           (
@@ -566,7 +561,7 @@ fn wire_row(ids : Map(Int, Int), row : Solve.Row) : List(Json) =
   [JArr(labels), tail]
 
 -- | Version of the structural scheme encoding.
-pub fn scheme_contract() : String = "prism-scheme-structural-v6"
+pub fn scheme_contract() : String = "prism-scheme-structural-v7"
 
 fn edges_of(
   d : Decl,
@@ -628,7 +623,7 @@ pub fn scalar_boundary(
 ) =
   run_tc() fn
     let seed = seed_decl(input.decl, input.constant, input.scope)
-    let _params = map(\(ty) -> unify_v(ty, VInt), seed.params)
+    list_each(\(ty) -> unify_v(ty, VInt), seed.params)
     unify_v(seed.result, result)
     let values = append(map(\(node) -> NodeType(node, VInt), operands), [
         NodeType(input.decl.body, result),
@@ -652,10 +647,6 @@ pub fn witness_packet(info : Inferred) =
       { info | scheme = { s | body = VTuple(map(snd, info.nodes)) } },
     )
 
--- | Infer mutually recursive declarations together.
-pub fn infer_group(inputs : List(SourceDecl)) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
-  infer_group_nodes(inputs, false)
-
 -- | Infer a recursive group with optional per-expression evidence.
 pub fn infer_group_nodes(
   inputs : List(SourceDecl),
@@ -670,7 +661,7 @@ pub fn infer_group_nodes(
     )
   -- A numeric use in a sibling can still constrain a shared parameter.
   -- Commit every default before quantifying any member of this component.
-  let _defaults = map(\(events) -> map(default_int, events), checked)
+  list_each(\(events) -> map(default_int, events), checked)
   map(
       \(p) -> finish_input(fst(fst(p)), snd(fst(p)), snd(p), record),
       zip(pairs, checked),

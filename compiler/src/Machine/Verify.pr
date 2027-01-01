@@ -2,17 +2,13 @@
 -- lint: allow(L0106)
 import Machine.IR (..)
 import Control.Validate (Validate, dispute, exec_validate)
-import Data.Graph (graph_reverse, graph_successors)
-import Data.Worklist (Worklist, work_empty, work_extend, work_pop)
+import Data.Dataflow (backward_growing_sets)
 import Data.List (map, foldl, foldr, flatten, take, replicate)
 import Data.Foldable (length, elem)
-import Data.Map (
-  map_empty, map_from_list, map_insert, map_keys, map_lookup, map_member,
-  map_lookup_default
-)
+import Data.Map (map_from_list, map_lookup, map_member, map_lookup_default)
 import Data.Set (
   set_empty, set_insert, set_delete, set_member, set_from_list, set_to_list,
-  set_size, set_unions
+  set_size
 )
 
 -- A bound on how often a loop can grow the live set of one block.
@@ -239,46 +235,6 @@ fn live_in(
     Some(b) => foldr(step, read(live_out, term_inputs(b.term)), body_of(b))
     None => live_out
 
--- The pending FIFO deduplicates predecessors without copying the queue.
--- A block can schedule itself again after it is popped. Starting at the
--- empty set, the transfer only grows as successor sets grow, so size
--- detects every change even across back edges.
--- lint: allow(L0103)
-fn solve(
-  budget : Int,
-  graph : Map(String, List(String)),
-  preds : Map(String, List(String)),
-  table : Map(String, Block),
-  pending : Worklist(String),
-  live : Map(String, Map(Int, Unit))
-) : Option(Map(String, Map(Int, Unit))) =
-  match work_pop(pending) of
-    None => Some(live)
-    Some((label, rest)) =>
-      if budget <= 0 then
-        None
-      else
-        let outgoing = set_unions(
-            map(
-                \(dest) -> map_lookup_default(dest, set_empty, live),
-                graph_successors(graph, label),
-              ),
-          )
-        let next = live_in(table, label, outgoing)
-        let old = map_lookup_default(label, set_empty, live)
-        if set_size(next) == set_size(old) then
-          solve(budget - 1, graph, preds, table, rest, live)
-        else
-          let more = work_extend(rest, graph_successors(preds, label))
-          solve(
-              budget - 1,
-              graph,
-              preds,
-              table,
-              more,
-              map_insert(label, next, live),
-            )
-
 fn check_unassigned(f : Function, rs : List(Int)) : Unit ! {Validate(String)} =
   match rs of
     [] => ()
@@ -290,9 +246,14 @@ fn check_unassigned(f : Function, rs : List(Int)) : Unit ! {Validate(String)} =
 -- assignment reaches it. Only the parameters may be.
 fn check_flow(f : Function, entry : Block, table) : Unit ! {Validate(String)} =
   let graph = map_from_list(map(edges, f.blocks))
-  let pending = work_extend(work_empty(), map_keys(table))
   let budget = visits_per_block * (length(f.blocks) + 1)
-  match (solve(budget, graph, graph_reverse(graph), table, pending, map_empty)) of
+  -- Killing definitions and adding reads preserves subset inclusion.
+  let solution = backward_growing_sets(
+      budget,
+      graph,
+      \(label, outgoing) -> live_in(table, label, outgoing),
+    )
+  match solution of
     None => dispute("{f.name}: the register analysis did not converge")
     Some(live) =>
       let entering = map_lookup_default(entry.label, set_empty, live)

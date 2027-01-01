@@ -1,0 +1,9 @@
+-- Exercise the compiler's actual input to elaboration before name resolution.
+import Data.List (map)
+import Desugar.Place (redeclared)
+import Frontend.Desugar (expand_items, desugar_decl)
+import Reference.Command (command)
+
+fn main() =
+  command() fn(items)
+    map(\(item) -> redeclared(desugar_decl, item), expand_items(items))

@@ -47,7 +47,7 @@ pub type CandidateMode = CheckEdit | SemanticEdit | BehaviorEdit deriving (Eq)
 -- | Select a test suite, an individual module or a batch.
 pub type TestKind = SuiteOutput | MachineTests | BatchTests deriving (Eq)
 
--- | MachineCode selects the general convention and saved artifacts independently.
+-- | MachineCode selects general lowering, saved artifacts and unwind tables.
 pub type Output
   = IndexOutput(Bool)
   | GraphOutput
@@ -68,7 +68,7 @@ pub type Output
   | PlanOutput(Bool)
   | OptimizedOutput
   | SitesOutput(Bool)
-  | MachineCode(Bool, Bool)
+  | MachineCode(Bool, Bool, Bool)
   | NativeOutput(Bool)
   | DebugOutput(Bool)
   | LoweredOutput(Bool)
@@ -111,10 +111,14 @@ fn spelling(output : Output) =
     OptimizedOutput => "optimized"
     SitesOutput(false) => "sites"
     SitesOutput(true) => "sites-general"
-    MachineCode(false, false) => "machine"
-    MachineCode(true, false) => "machine-general"
-    MachineCode(false, true) => "machine-save"
-    MachineCode(true, true) => "machine-save-general"
+    MachineCode(false, false, false) => "machine"
+    MachineCode(false, false, true) => "machine-unwind"
+    MachineCode(true, false, false) => "machine-general"
+    MachineCode(true, false, true) => "machine-unwind-general"
+    MachineCode(false, true, false) => "machine-save"
+    MachineCode(false, true, true) => "machine-unwind-save"
+    MachineCode(true, true, false) => "machine-save-general"
+    MachineCode(true, true, true) => "machine-unwind-save-general"
     NativeOutput(false) => "native"
     DebugOutput(false) => "debug-lines"
     DebugOutput(true) => "debug-lines-general"
@@ -161,10 +165,14 @@ let outputs : List(Output) =
       OptimizedOutput,
       SitesOutput(false),
       SitesOutput(true),
-      MachineCode(false, false),
-      MachineCode(true, false),
-      MachineCode(false, true),
-      MachineCode(true, true),
+      MachineCode(false, false, false),
+      MachineCode(false, false, true),
+      MachineCode(true, false, false),
+      MachineCode(true, false, true),
+      MachineCode(false, true, false),
+      MachineCode(false, true, true),
+      MachineCode(true, true, false),
+      MachineCode(true, true, true),
       NativeOutput(false),
       DebugOutput(false),
       DebugOutput(true),
@@ -260,7 +268,7 @@ fn configured(out, level, lib, rest) =
       let allowed =
         match out of
           TypesOutput | CheckOutput => defer
-          MachineCode(_, _) | NativeOutput(_) => true
+          MachineCode(_, _, _) | NativeOutput(_) => true
           DebugOutput(_) | LoweredOutput(_) | BoundedOutput => true
           SitesOutput(_) | SessionOutput(_) => true
           CoreOutput | ReadableCoreOutput | PlanOutput(_) => true
@@ -302,6 +310,7 @@ fn header(cmd, args0 : List(String)) : Option((Operation, List(String))) =
       let Some(level) = parse_level(value) else None
       match out of
         MachineCode(
+          _,
           _,
           _
         ) | NativeOutput(

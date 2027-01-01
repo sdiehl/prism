@@ -1,5 +1,7 @@
 import Project (..)
 
+-- Package entry point.
+-- lint: allow(L0111)
 fn config() : Project =
   { project("compiler-analysis", "0.1.0")
   | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]

@@ -1,0 +1,255 @@
+-- | Recognize strict left folds before callback lifting. A Foldable method
+-- can be overridden, so check the selected evidence and the recursion it
+-- forwards to, including the order of the arguments.
+import Control.Fresh (Fresh, run_fresh)
+import Core (..)
+import Core.Substitute (replace_types)
+import Data.List (filter_map, zip)
+import Data.Map (map_lookup, map_from_list, map_member, map_empty)
+import Data.Name (bound_name)
+import Optimize.Facts (refers)
+import Syntax.Source (Span)
+
+type Walk = Count | Test(Bool)
+
+type Spine = Spine { nil_tag: Variant, cons_tag: Variant, item: Int }
+
+type Rule = Rule {
+  walk: Walk,
+  worker: CoreFn,
+  variables: List(Int),
+  input: CoreType
+}
+
+-- | Only consumers proved to have a supported body enter the lookup table.
+opaque type Folds = Folds(Map(String, Rule))
+
+let left_method = "$prelude.$instance.foldableList.fold_l"
+
+let right_method = "$prelude.$instance.foldableList.fold_r"
+
+let list_fold = "Data.List.foldl"
+
+fn forwarded(ps : List(Local), vs : List(Value)) =
+  match (ps, vs) of
+    ([a, b, c], [x, y, z]) => refers(x, a) && refers(y, b) && refers(z, c)
+    _ => false
+
+fn spine(index : Map(String, CoreFn)) =
+  let Some(method) = map_lookup(left_method, index) else None
+  let Direct(target, _, _, vs, _) = method.body.node else None
+  if target /= list_fold || not(forwarded(method.params, vs)) then
+    None
+  else
+    let Some(f) = map_lookup(target, index) else None
+    list_shape(f)
+
+fn list_shape(f : CoreFn) =
+  let [step, zero, xs] = f.params else None
+  let TData(list_name, [TParam(item)]) = xs.ty else None
+  let Switch(v, [(Unpack(nil_tag, _, []), empty), (Unpack(cons_tag, _, [Some(h), Some(t)]), arm)]) =
+    f.body.node
+  else
+    None
+  let Return(z) = empty.node else None
+  if (list_name == "List"
+      && nil_tag.parent == list_name
+      && cons_tag.parent == list_name
+      && refers(v, xs)
+      && refers(z, zero)
+      && folds_head(arm, step, zero, h, t)) then
+    Some(Spine { nil_tag = nil_tag, cons_tag = cons_tag, item = item })
+  else
+    None
+
+fn folds_head(arm : Comp, step, zero, h, t) =
+  let Bind(first, next, rest) = arm.node else false
+  let App(Comp { node = Force(g), .. }, [a, b]) = first.node else false
+  let Direct(name, _, _, [fn_arg, acc, tail_value], _) = rest.node else false
+  name == list_fold
+    && refers(g, step)
+    && refers(a, zero)
+    && refers(b, h)
+    && refers(fn_arg, step)
+    && refers(acc, next)
+    && refers(tail_value, t)
+
+fn predicate(test, skipped : Comp, invoked : Comp, item, p) =
+  let Return(BoolVal(value)) = skipped.node else false
+  let App(Comp { node = Force(g), .. }, [x]) = invoked.node else false
+  value == test && refers(g, p) && refers(x, item)
+
+fn reduction(params, initial, acc, item, body : Comp) =
+  match (params, initial, body.node) of
+    ([], IntVal(0), IntPrim(IntAdd, v, IntVal(1))) if refers(v, acc) =>
+      Some(Count)
+    ([p], BoolVal(seed), IfThenElse(v, yes, no)) if refers(v, acc) =>
+      let (skip, invoke) =
+        if seed then
+          (no, yes)
+        else
+          (yes, no)
+      if predicate(not(seed), skip, invoke, item, p) then
+        Some(Test(seed))
+      else
+        None
+    _ => None
+
+-- Match the complete consumer. In particular, neither method may be
+-- inspected or applied anywhere else, even inside the callback.
+fn consumer(f : CoreFn) =
+  let Bind(rhs, cb, call) = f.body.node else None
+  let App(Comp { node = Force(Var(k, _, [_, _, TRow([])])), .. }, [step, initial, input]) =
+    call.node
+  else
+    None
+  let _ :: method :: rest = f.params else None
+  let Some((extra, xs)) = operands(rest) else None
+  if (k /= bound_name(method.binder) || not(refers(step, cb) && refers(input, xs))) then
+    None
+  else
+    reduce_step(extra, initial, rhs, xs.ty)
+
+fn reduce_step(extra, initial, rhs : Comp, input) =
+  let Return(Thunk(lam)) = rhs.node else None
+  let Lam([], [acc, item], body) = lam.node else None
+  let Some(walk) = reduction(extra, initial, acc, item, body) else None
+  Some((walk, input))
+
+fn operands(rest : List(Local)) =
+  match rest of
+    [list] => Some(([], list))
+    [p, list] =>
+      let TThunk(TFunction([], [_], TBool, [])) = p.ty else None
+      Some(([p], list))
+    _ => None
+
+fn symbol(walk) =
+  match walk of
+    Count => "$list.length"
+    Test(true) => "$list.all"
+    Test(false) => "$list.any"
+
+fn term(t, n) = Comp { result = t, node = n }
+
+-- Use normal Core calls. In particular, no host loop runs a predicate
+-- outside the handler stack. Callback lifting still needs its own proof.
+fn worker(shape : Spine, walk : Walk) : CoreFn ! {Fresh} =
+  let a = TParam(shape.item)
+  let xs = local("xs", TData("List", [a]))
+  let tail_value = local("tail", xs.ty)
+  let name = symbol(walk)
+  let recur = \(x) -> Direct(name, [a], [], [x, use_local(tail_value)], [])
+  let (param, empty, head_slot, step) =
+    match walk of
+      Count =>
+        let n = local("count", TInt)
+        let next = local("next", TInt)
+        let add = term(TInt, IntPrim(IntAdd, use_local(n), IntVal(1)))
+        let go = term(TInt, recur(use_local(next)))
+        (
+            n,
+            term(TInt, Return(use_local(n))),
+            None,
+            term(TInt, Bind(add, next, go)),
+          )
+      Test(seed) =>
+        let ty = TFunction([], [a], TBool, [])
+        let p = local("test", TThunk(ty))
+        let h = local("head", a)
+        let answer = local("answer", TBool)
+        let invoke =
+          term(TBool, App(term(ty, Force(use_local(p))), [use_local(h)]))
+        let go = term(TBool, recur(use_local(p)))
+        let done = term(TBool, Return(BoolVal(not(seed))))
+        let (yes, no) =
+          if seed then
+            (go, done)
+          else
+            (done, go)
+        let choose = term(TBool, IfThenElse(use_local(answer), yes, no))
+        (
+            p,
+            term(TBool, Return(BoolVal(seed))),
+            Some(h),
+            term(TBool, Bind(invoke, answer, choose)),
+          )
+  let arms = [
+      (Unpack(shape.nil_tag, [a], []), empty),
+      (Unpack(shape.cons_tag, [a], [head_slot, Some(tail_value)]), step),
+    ]
+  CoreFn {
+    name = name,
+    variables = [shape.item],
+    rows = [],
+    params = [param, xs],
+    row = [],
+    body = term(empty.result, Switch(use_local(xs), arms))
+  }
+
+fn relevant(f : CoreFn) =
+  let name = f.name
+  if (name == left_method
+      || name == list_fold
+      || name == symbol(Count)
+      || name == symbol(Test(false))
+      || name == symbol(Test(true))) then
+    Some((name, f))
+  else
+    None
+
+-- | Workers share one polymorphic loop per reduction across all callers.
+pub fn fold_plan(entries : List((CoreFn, Span))) =
+  let index = map_from_list(filter_map(\(pair) -> relevant(fst(pair)), entries))
+  let Some(shape) = spine(index) else Folds(map_empty)
+  Folds(
+      map_from_list(
+          filter_map(\(pair) -> recognize(index, shape, fst(pair)), entries),
+        ),
+    )
+
+fn recognize(index, shape, f : CoreFn) =
+  let Some((walk, input)) = consumer(f) else None
+  if map_member(symbol(walk), index) then
+    None
+  else
+    Some((
+        f.name,
+        Rule {
+          walk = walk,
+          worker = run_fresh(\() -> worker(shape, walk)),
+          variables = f.variables,
+          input = input
+        },
+      ))
+
+fn evidence(lam : Comp, expected) =
+  let Lam(_, ps, body) = lam.node else false
+  let Direct(name, _, _, vs, _) = body.node else false
+  name == expected && forwarded(ps, vs)
+
+-- | Match literal method closures only. A forwarded dictionary can still
+-- select an instance at run time, so leave that call intact.
+pub fn list_call(plan, c : Comp) =
+  let Folds(rules) = plan
+  let Direct(name, ts, [], Thunk(r) :: Thunk(l) :: rest, []) = c.node else None
+  let Some(rule) = map_lookup(name, rules) else None
+  let TData(list_name, [a]) = replace_types(zip(rule.variables, ts), rule.input)
+  else
+    None
+  if (list_name /= "List"
+      || not(evidence(l, left_method) && evidence(r, right_method))) then
+    None
+  else
+    match (rule.walk, rest) of
+      (Count, [xs]) =>
+        Some((
+            rule.worker,
+            { c | node = Direct(rule.worker.name, [a], [], [IntVal(0), xs], []) },
+          ))
+      (Test(_), [_, _]) =>
+        Some((
+            rule.worker,
+            { c | node = Direct(rule.worker.name, [a], [], rest, []) },
+          ))
+      _ => None

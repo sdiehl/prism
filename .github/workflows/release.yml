@@ -52,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(cat compiler/compiler-version)
-          run=$(python3 compiler/scripts/promotion.py)
+          run=$(VERSION="$version" python3 compiler/scripts/promotion.py)
           echo "run=$run" >> "$GITHUB_OUTPUT"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then

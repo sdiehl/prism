@@ -1,0 +1,43 @@
+-- | Build with --opt 2 --backend native-scan --backend-opt 0 and run with
+-- PRISM_ALLOC_STATS=1. Half the substitutions miss the entire type. The
+-- other half change only the right branch. The checksum must be 5500.
+import Core (CoreType, TTuple, TThunk, TData, TInt, TFloat, TParam, TBool)
+import Core.Substitute (replace_types)
+
+let fixed_depth = 48
+
+let variable_depth = 12
+
+let repetitions = 1000
+
+let replaced = 10
+
+let period = 2
+
+fn deep(n : Int, t : CoreType) : CoreType =
+  if n == 0 then
+    t
+  else
+    deep(n - 1, TThunk(t))
+
+fn build(n) =
+  TTuple([
+      deep(fixed_depth, TData("Fixed", [TInt, TFloat])),
+      deep(variable_depth, TParam(n)),
+    ])
+
+fn check(t : CoreType) =
+  match t of
+    TTuple([_, x]) => check(x)
+    TThunk(x) => check(x)
+    TParam(n) => n
+    TBool => replaced
+    _ => 0
+
+fn trial(t, n, total) =
+  if n == 0 then
+    total
+  else
+    trial(t, n - 1, total + check(replace_types([(n % period, TBool)], t)))
+
+fn main() = println(trial(build(1), repetitions, 0))

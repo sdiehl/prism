@@ -4,6 +4,7 @@
 -- reached twice becomes a local function of the values it still reads.
 import Control.Fresh (Fresh)
 import Core (..)
+import Elaborate.Literal (literal_head)
 import Core.Substitute (field_types)
 import Elaborate.Types (layouts_named)
 import Data.List (..)
@@ -171,12 +172,6 @@ fn boolean_rows(
 ) : List(Clause) ! {Refusal} =
   concat_map(\(row) -> boolean_row(x, flag, row), rows)
 
-fn same_literal(p : Pat, q : Pat) =
-  match (p, q) of
-    (PInt(a, _), PInt(b, _)) | (PFloat(a), PFloat(b)) | (PChar(a), PChar(b)) =>
-      a == b
-    _ => false
-
 -- The rows that remain once the column is known to equal the literal,
 -- or known to differ from it. A row that names another literal can still
 -- match a value that differs from this one.
@@ -195,10 +190,11 @@ fn literal_row(
   row : Clause
 ) : List(Clause) ! {Refusal} =
   let q = first_pat(row)
-  let covered = plain(q) || same_literal(p, q)
+  let same = literal_head(p, x.ty == TFloat) == literal_head(q, x.ty == TFloat)
+  let covered = plain(q) || same
   if equal && covered then
     [consume(x, row, [])]
-  elif equal || same_literal(p, q) then
+  elif equal || same then
     []
   else
     [row]

@@ -1,0 +1,138 @@
+-- | Choose a reach for every branch and resolve it to a displacement.
+-- Conditional branches reach 4 KiB and JAL reaches 1 MiB. Placing each
+-- label as if every branch had its longest form bounds all distances from
+-- above, so a form chosen against that layout still reaches afterwards.
+-- lint: allow(L0106)
+-- lint: allow-file(L0108)
+import Machine.Object (Item, Octets, Mark, Unwind, Near, Far, Plain)
+import Machine.Arm64 (pow2)
+import Machine.RiscV as R
+import Data.List (reverse, append)
+import Data.Foldable (length)
+import Data.Map (map_empty, map_insert, map_lookup)
+import Common.Refusal (Refusal, reject)
+
+let word = 4
+
+let conditional_bits = 13
+
+let jump_bits = 21
+
+-- | T1 is free at every branch and carries the target of a far jump.
+let far_register = 6
+
+fn reaches(delta : Int, bits : Int) : Bool =
+  let reach = pow2(bits - 1)
+  delta >= 0 - reach && delta < reach
+
+fn longest(item : Item) : Int =
+  match item of
+    Mark(_) | Unwind(_) => 0
+    Octets(bs) => length(bs)
+    Near(_, _, _) => 3 * word
+    Far(_, _) => 2 * word
+    _ => word
+
+fn labels(
+  items : List((Item, Int)),
+  position : Int,
+  table : Map(String, Int)
+) : Map(String, Int) =
+  match items of
+    [] => table
+    (Mark(l), _) :: rest =>
+      labels(rest, position, map_insert(l, position, table))
+    (_, size) :: rest => labels(rest, position + size, table)
+
+fn target(table : Map(String, Int), l : String) : Int ! {Refusal} =
+  match map_lookup(l, table) of
+    Some(position) => position
+    None => reject("no block {l}")
+
+-- | The bytes of a jump. A widened conditional jumps from its second word.
+pub fn jump_size(delta : Int) : Int =
+  if reaches(delta, jump_bits) then
+    word
+  else
+    2 * word
+
+-- lint: allow(L0105)
+fn choose(
+  items : List((Item, Int)),
+  table : Map(String, Int),
+  position : Int,
+  acc : List((Item, Int))
+) : List((Item, Int)) ! {Refusal} =
+  match items of
+    [] => reverse(acc)
+    (item, size) :: rest =>
+      let chosen =
+        match item of
+          Near(_, _, l) =>
+            let delta = target(table, l) - position
+            if reaches(delta, conditional_bits) then
+              word
+            else
+              word + max(jump_size(delta), jump_size(delta - word))
+          Far(_, l) => jump_size(target(table, l) - position)
+          _ => size
+      choose(rest, table, position + size, (item, chosen) :: acc)
+
+fn short(w : Int, delta : Int, bits : Int, offset) : Item ! {Refusal} =
+  if reaches(delta, bits) then
+    Plain(w + offset(delta))
+  else
+    reject("a branch of {delta} bytes is out of range")
+
+fn jump(w : Int, delta : Int, size : Int) : List(Item) ! {Refusal} =
+  if size == word then
+    [short(w, delta, jump_bits, R.jump_offset)]
+  else
+    let (page, low) = R.split(delta)
+    [
+        Plain(R.jalr(R.zero, far_register, low)),
+        Plain(R.auipc(far_register, page)),
+      ]
+
+-- | Each expansion is reversed, since the caller accumulates backwards.
+pub fn expand(
+  item : Item,
+  size : Int,
+  table : Map(String, Int),
+  position : Int
+) : List(Item) ! {Refusal} =
+  match item of
+    Near(w, _, l) =>
+      let delta = target(table, l) - position
+      if size == word then
+        [short(w, delta, conditional_bits, R.branch_offset)]
+      else
+        let skip = Plain(R.invert(w) + R.branch_offset(size))
+        append(jump(R.jal(R.zero), delta - word, size - word), [skip])
+    Far(w, l) => jump(w, target(table, l) - position, size)
+    _ => [item]
+
+-- lint: allow(L0105)
+fn emit(
+  items : List((Item, Int)),
+  table : Map(String, Int),
+  position : Int,
+  acc : List(Item)
+) : List(Item) ! {Refusal} =
+  match items of
+    [] => reverse(acc)
+    (item, size) :: rest =>
+      let code = expand(item, size, table, position)
+      emit(rest, table, position + size, append(code, acc))
+
+-- lint: allow(L0105)
+fn measured(items : List(Item), acc : List((Item, Int))) : List((Item, Int)) =
+  match items of
+    [] => reverse(acc)
+    item :: rest => measured(rest, (item, longest(item)) :: acc)
+
+-- | Replace the symbolic branches of one function with encoded words.
+pub fn resolve(items : List(Item)) : List(Item) ! {Refusal} =
+  let bounds = measured(items, [])
+  let sized = choose(bounds, labels(bounds, 0, map_empty), 0, [])
+  emit(sized, labels(sized, 0, map_empty), 0, [])

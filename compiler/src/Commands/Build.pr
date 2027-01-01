@@ -14,6 +14,7 @@ import Driver.Request (
 )
 import Driver.Policy (Policy, BuildCache)
 import Backend.Cross (Cross)
+import Backend.Link (ForeignLink)
 import Machine.Pipeline (machine_text)
 import Commands.Arguments (leaf, settings, generator)
 import Commands.Context (package_action)
@@ -21,12 +22,37 @@ import Commands.Watch (watchable)
 
 -- | Arguments for build commands.
 pub type BuildRequest
-  = Build(String, String, Result(Policy, String), ((Bool, Bool, String), Cross), BuildCache)
+  = Build(String, String, Result(Policy, String), ((Bool, Bool, String), Cross, ForeignLink), BuildCache)
   | Extract(String, String, String, (Bool, Bool))
   | CleanBuild(String)
   | Dump(String, String, Result(Policy, String), Bool)
 
 fn build_request(s) = \(o) -> \(l) -> \(k) -> Build(s, o, l, fst(k), snd(k))
+
+fn build_inputs(flags) =
+  \(cross) -> \(cache) -> \(binding) -> ((flags, cross, binding), cache)
+
+fn binding_options() =
+  build2(
+      \(file) -> \(lib) -> ForeignLink { object_file = file, library = lib },
+      opt_str(
+          "foreign-object",
+          "",
+          "FILE.o",
+          " Link a host object providing prism_foreign_v1 (source file builds only)",
+          "",
+        ),
+      opt_str(
+          "link-library",
+          "",
+          "NAME",
+          " Link NAME with --foreign-object",
+          "",
+        ),
+    )
+
+fn with_unwind(selection : Result(Policy, String)) =
+  \(unwind) -> match selection of { Err(msg) => Err(msg), Ok(opts) => Ok({ opts | unwind = unwind }) }
 
 fn build_options(file, out, level, general) =
   let save =
@@ -35,9 +61,17 @@ fn build_options(file, out, level, general) =
       build_request,
       file,
       out,
-      settings(level, general, "2"),
-      build3(
-          \(flags) -> \(cross) -> \(dir) -> ((flags, cross), dir),
+      build2(
+          with_unwind,
+          settings(level, general, "2"),
+          switch(
+              "unwind-tables",
+              "",
+              "Keep LLVM unwind tables and non-leaf frame pointers for profiling",
+            ),
+        ),
+      build4(
+          build_inputs,
           build3(
               \(s) -> \(j) -> \(b) -> (s, j, b),
               save,
@@ -50,7 +84,7 @@ fn build_options(file, out, level, general) =
                   "target",
                   "",
                   "TRIPLE",
-                  "Cross-compile with LLVM (x86_64-linux-gnu, aarch64-linux-gnu or x86_64-apple-macosx13)",
+                  "Cross-compile with LLVM (x86_64-linux-gnu, aarch64-linux-gnu, x86_64-apple-macosx13) or experimental --backend native (riscv64-linux-gnu)",
                   "",
                 ),
               opt_str(
@@ -85,6 +119,7 @@ fn build_options(file, out, level, general) =
                   "",
                 ),
             ),
+          binding_options(),
         ),
     )
 
@@ -109,7 +144,10 @@ fn dump(phase, source, opts : Policy, json) =
       let text = frontend(source, lowered)?
       machine_text(text)
     _ if phase == "llvm" =>
-      frontend(source, At(MachineCode(general, false), opts.level, false))
+      frontend(
+          source,
+          At(MachineCode(general, false, false), opts.level, false),
+        )
     _ => Err("Codegen Error[E7403]: dump: unknown phase {phase}")
 
 fn finish_json(result, json) =
@@ -175,5 +213,5 @@ pub fn execute_build(request : BuildRequest) =
         match level of
           Err(msg) => Err(msg)
           Ok(chosen) => requested_build(source, out, chosen, flags, cache)
-      let ((_, json, _), _) = flags
+      let ((_, json, _), _, _) = flags
       finish_json(result, json)

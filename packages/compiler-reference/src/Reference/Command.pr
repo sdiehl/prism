@@ -1,0 +1,37 @@
+import Syntax.Ast (Item)
+import Syntax.Parse (parse_source)
+import Reference (run_reference)
+import Reference.Value (Failed, Unsupported, Exhausted)
+
+let default_budget = 10000
+
+let unsupported = 2
+
+let exhausted = 3
+
+fn abort_run(code, message) =
+  eprintln(message)
+  exit(code)
+
+-- | Run one file with the caller’s choice of surface expansion.
+pub fn command(expand : (List(Item)) -> List(Item)) =
+  let (file, budget) =
+    match args() of
+      [file] => (file, default_budget)
+      [file, limit] =>
+        let Some(n) = parse_int(limit)
+        else
+          abort_run(unsupported, "expected a step budget")
+        (file, n)
+      _ => abort_run(unsupported, "usage: reference FILE [STEPS]")
+  let items =
+    match parse_source(read_file(file)) of
+      Ok(items) => items
+      Err(problem) => abort_run(unsupported, show(problem))
+  let obs = run_reference(expand(items), budget)
+  print(obs.output)
+  match obs.result of
+    Ok(_) => ()
+    Err(Unsupported(s)) => abort_run(unsupported, "unsupported: {s}")
+    Err(Failed(s)) => abort_run(1, "failed: {s}")
+    Err(Exhausted) => abort_run(exhausted, "step budget exhausted")

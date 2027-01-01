@@ -1,13 +1,73 @@
-"""Compare in-process checks with ordinary incremental and cold reports."""
+"""Compare offline replay, live sessions, incremental checks and cold reports."""
 import argparse
+from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import shutil
+from statistics import median
 import subprocess
 from tempfile import TemporaryDirectory
 
 COMPILER = Path(__file__).resolve().parents[1]
+
+
+@contextmanager
+def session(worker, *args):
+    with subprocess.Popen([worker, *args], text=True, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=dict(os.environ, PRISM_CHECK_LEAKS="1")) as proc:
+        def exchange(request=None):
+            if request is not None:
+                proc.stdin.write(request + "\n")
+                proc.stdin.flush()
+            line = proc.stdout.readline()
+            if not line:
+                raise RuntimeError(proc.stderr.read())
+            return json.loads(line)
+
+        try:
+            yield exchange
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=30)
+        errors = proc.stderr.read()
+        if proc.returncode or errors.splitlines() != ["prism: 0 cells leaked"]:
+            raise RuntimeError(proc.returncode, errors)
+
+
+def replay(worker, file, lib, rules, batch, prior):
+    """One process-local checker per fixed environment. Remove the real
+    sources after recording, even when testing a malformed candidate."""
+    with session(worker, "freeze", file, lib, rules) as check:
+        pin, capture = check()
+        if len(pin) != 64 or pin == prior:
+            raise ValueError(("unchanged or invalid pin", pin))
+        directory = file.parent / "offline"
+        directory.mkdir(exist_ok=True)
+        hidden = [path for path in (file, lib, file.parent / "Local.pr") if path.exists()]
+        for path in hidden:
+            path.rename(directory / path.name)
+        try:
+            frames, setup = check(pin)
+            if frames <= 0:
+                raise ValueError("empty replay prefix")
+            if prior:
+                stale, _ = check(json.dumps([prior, batch[0][0]]))
+                if not stale.startswith("error:") or stale == batch[0][1]:
+                    raise ValueError("accepted an obsolete check pin")
+            for source, expected, row in batch:
+                got, elapsed = check(json.dumps([pin, source]))
+                if got != expected:
+                    raise ValueError(("residual disagrees", row["edit"], got, expected))
+                row.update(residual_ns=elapsed, prefix_frames=frames)
+        finally:
+            for path in hidden:
+                (directory / path.name).rename(path)
+        batch[0][2].update(record_ns=capture, specialize_ns=setup)
+        print("prefix", frames, "requests", capture, setup, "ns", flush=True)
+        return pin
 
 
 def exercise(worker, library, tmp):
@@ -30,55 +90,71 @@ instance sizeInt : Size(Int)
     assert changed != original
     imported = 'import Local (..)\n' + original + '\nfn count(x : Int) = size_of(x)\n'
     rows = []
-    with subprocess.Popen([worker, file, lib, tmp / "cache"], text=True,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          env=dict(os.environ, PRISM_CHECK_LEAKS="1")) as proc:
-        def check(label, source, want, rules="current"):
+    batch = []
+    pin = None
+    current = sha256(worker.read_bytes()).hexdigest()
+    revised = current + ":revised"
+
+    def finish(rules=current):
+        nonlocal pin
+        pin = replay(worker, file, lib, rules, batch, pin)
+        batch.clear()
+
+    with session(worker, file, lib, tmp / "cache") as live:
+        def check(label, source, want, rules=current):
             file.write_text(source)
-            proc.stdin.write(rules + "\n")
-            proc.stdin.flush()
-            line = proc.stdout.readline()
-            if not line:
-                raise RuntimeError(label, proc.stderr.read())
-            decision, baseline, session, incremental, cold = json.loads(line)
+            decision, baseline, session_ns, incremental, cold, answer = live(rules)
             decision = decision.split(" ", 1)[0]
             if decision != want:
-                raise ValueError((label, want, line))
+                raise ValueError((label, want, decision))
             rows.append(dict(edit=label, decision=decision, baseline=baseline,
-                             session_ns=session, incremental_ns=incremental, cold_ns=cold))
-            print(label, decision, session, incremental, cold, flush=True)
+                             session_ns=session_ns, incremental_ns=incremental, cold_ns=cold))
+            batch.append((source, answer, rows[-1]))
+            print(label, decision, session_ns, incremental, cold, flush=True)
 
-        try:
-            check("initial", original, "cold")
-            check("repeat", original, "answer")
-            check("body", changed, "specialized")
-            check("revert", original, "answer")
-            check("invalid", original + "\nfn bad() = missing_name\n", "error")
-            check("repair", changed, "answer")
-            for i in range(5):
-                check(f"body-{i}", original.replace(':{s}', f':{{s}}{i}'), "specialized")
-            check("evicted", original, "specialized")
-            check("import", imported, "imports")
-            check("import-body", imported + "\nfn twice(x : Int) = count(x) + count(x)\n", "specialized")
-            module.write_text(instance.replace("= x", "= x + 1"))
-            check("instance", imported, "dependency")
-            module.write_text(instance.split("instance")[0])
-            check("lost-instance", imported, "error")
-            module.write_text(instance)
-            check("restored", imported, "dependency")
-            (tmp / "Local.pr").write_text(instance)
-            check("shadow", imported, "shadow")
-            check("rules", imported, "rules", "revised")
-            with (lib / "prelude.pr").open("a") as stream:
-                stream.write("\n-- changed\n")
-            check("prelude", imported, "prelude", "revised")
-        finally:
-            if proc.poll() is None:
-                proc.stdin.close()
-            proc.wait(timeout=30)
-        errors = proc.stderr.read()
-        if proc.returncode or errors.splitlines() != ["prism: 0 cells leaked"]:
-            raise RuntimeError(proc.returncode, errors)
+        check("initial", original, "cold")
+        check("repeat", original, "answer")
+        check("body", changed, "specialized")
+        check("revert", original, "answer")
+        check("invalid", original + "\nfn bad() = missing_name\n", "error")
+        check("syntax", original + "\nfn broken(\n", "error")
+        check("repair", changed, "answer")
+        for i in range(5):
+            check(f"body-{i}", original.replace(':{s}', f':{{s}}{i}'), "specialized")
+        check("evicted", original, "specialized")
+        finish()
+        check("import", imported, "imports")
+        check("import-body", imported + "\nfn twice(x : Int) = count(x) + count(x)\n", "specialized")
+        check("class-import", imported.replace("Local (..)", "Local (Size)"), "specialized")
+        check("missing-export", imported.replace("Local (..)", "Local (absent)"), "error")
+        check("visible-again", imported, "answer")
+        finish()
+        module.write_text(instance.replace("= x", "= x + 1"))
+        check("instance", imported, "dependency")
+        finish()
+        module.write_text(instance.split("instance")[0])
+        check("lost-instance", imported, "error")
+        finish()
+        module.write_text(instance)
+        check("restored", imported, "dependency")
+        finish()
+        (tmp / "Local.pr").write_text(instance)
+        check("shadow", imported, "shadow")
+        finish()
+        check("rules", imported, "rules", revised)
+        finish(revised)
+        with (lib / "prelude.pr").open("a") as stream:
+            stream.write("\n-- changed\n")
+        check("prelude", imported, "prelude", revised)
+        finish(revised)
+    edits = [row for row in rows if row["decision"] == "specialized"]
+    for key in ("residual_ns", "session_ns", "incremental_ns", "cold_ns"):
+        print("changed entry median", key, median(row[key] for row in edits))
+    # Include recording and validation once per changed environment.
+    setup = sum(row.get("record_ns", 0) + row.get("specialize_ns", 0) for row in rows)
+    print("whole sequence ns", "replay", setup + sum(row["residual_ns"] for row in rows),
+          "session", sum(row["session_ns"] for row in rows),
+          "incremental", sum(row["incremental_ns"] for row in rows))
     return rows
 
 

@@ -1,18 +1,24 @@
 import Budget (Cost, viable)
 import Test (fail_with)
 
+let baseline_units = 1000
+
+let cell_total = 100
+
 let base =
   Cost {
-    cpu = 1000,
-    wall = 1000,
-    peak = 1000,
-    bytes = 1000,
-    cells = 100
+    cpu = baseline_units,
+    wall = baseline_units,
+    peak = baseline_units,
+    bytes = baseline_units,
+    cells = cell_total
   }
 
 let prior = (base, base, base)
 
-let smaller = { base | bytes = 990 }
+let minimum_saving = 10
+
+let smaller = { base | bytes = baseline_units - minimum_saving }
 
 fn expect(ok, message) =
   if ok then

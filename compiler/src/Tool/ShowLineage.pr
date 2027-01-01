@@ -1,4 +1,5 @@
 -- | Read only the supplied sidecar. Rendering never opens paths named in it.
+import Common.Install (installation)
 import Data.Bytes (read_bytes, bytes_to_string)
 import Data.Sha256 (sha256_hex)
 import Tool.Lineage (run_graph)
@@ -237,8 +238,7 @@ fn verify_files(dir, files) =
     n :: rest =>
       let p = field(n, "payload")
       let JStr(path) = field(p, "path") else Err("missing file path")
-      let cmd =
-        command("{getenv("PRISM_HOME")}/bin/store-host", ["regular", dir, path])
+      let cmd = command(installation().store_host, ["regular", dir, path])
       let output =
         run_proc(\() -> collect({ cmd | stdout_policy = Capture(max_capture) }))
       let Ok(data) = check(output) else Err("unsafe or missing file {path}")
@@ -308,8 +308,7 @@ fn local_file(dir : String, name : String) =
       str_slice(name, byte_len(prefix), byte_len(name))
     else
       name
-  let cmd =
-    command("{getenv("PRISM_HOME")}/bin/store-host", ["regular", dir, rel])
+  let cmd = command(installation().store_host, ["regular", dir, rel])
   let result =
     run_proc(\() -> collect({ cmd | stdout_policy = Capture(max_capture) }))
   let Ok(_) = check(result) else Err("unsafe or missing replay file {name}")

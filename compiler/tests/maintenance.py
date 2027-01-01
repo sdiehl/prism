@@ -1,27 +1,47 @@
 """Exercise maintenance commands on throwaway data with only the installed image."""
+import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from store import restore, shard
+if __package__:
+    from .harness import RUN, add_selection, replace_once, run, scenarios
+    from .store import restore, shard
+else:
+    from harness import RUN, add_selection, replace_once, run, scenarios
+    from store import restore, shard
 
 
-def exercise(image, root):
-    store = root / "store"
-    restore(store)
-    env = dict(HOME=str(root), PATH=os.environ["PATH"], PRISM_STORE_PATH=str(store))
+class Workspace:
+    def __init__(self, image, root):
+        self.image = image
+        self.root = root
+        self.store = root / "store"
+        restore(self.store)
+        self.env = dict(HOME=str(root), PATH=os.environ["PATH"], PRISM_STORE_PATH=str(self.store))
 
-    def run(*args, cwd=root, fails=False):
-        p = subprocess.run([image / "bin/prism", *args], cwd=cwd, env=env,
-                           capture_output=True, timeout=120)
-        if not (0 < p.returncode < 126 if fails else p.returncode == 0):
-            raise AssertionError((args, p.returncode, p.stdout[:300], p.stderr[:500]))
-        return p.stdout
+    def prism(self, *args, cwd=None, fails=False):
+        status = range(1, 126) if fails else 0
+        return run([self.image / "bin/prism", *args], cwd=cwd or self.root,
+                   env=self.env, expect=status).stdout
 
+    def main_source(self):
+        source = self.root / "Main.pr"
+        source.write_text("fn main() = println(42)\n")
+        return source
+
+
+def require(condition, reason):
+    if not condition:
+        raise AssertionError(reason)
+
+
+def publication(ws):
+    root, store, image = ws.root, ws.store, ws.image
     host = image / "bin/store-host"
     if not host.is_file():
         host = root / "bin/store-host"
@@ -36,10 +56,13 @@ def exercise(image, root):
     dest = store / "existing"
     dest.write_bytes(b"old")
     for args in (["replace", stage, link / dest.name], ["forget", link / dest.name]):
-        result = subprocess.run([host, *args], capture_output=True)
-        assert result.returncode == 1 and dest.read_bytes() == b"old"
-        assert stage.read_bytes() == b"new"
-    dest.unlink()
+        run([host, *args], cwd=root, env=ws.env, expect=1, timeout=RUN)
+        require(dest.read_bytes() == b"old", "refusal changed destination")
+        require(stage.read_bytes() == b"new", "refusal consumed staged file")
+
+
+def collection(ws):
+    store = ws.store
 
     def age(layer, char, content):
         path = store / shard(layer, char * 64)
@@ -58,135 +81,191 @@ def exercise(image, root):
     binding = age("queries/test", "e", "prism-query-index-v1\n" + "b"*64 + "\n")
     os.utime(binding)
     stale = age("queries/test", "f", "bad")
-    run("store", "gc", fails=True)
-    assert dead.exists()
+    ws.prism("store", "gc", fails=True)
+    require(dead.exists(), "malformed binding allowed collection")
     stale.write_text("prism-query-index-v1\n" + "a"*64 + "\n")
     os.utime(stale, (1, 1))
-    assert b"would remove 1 query bindings, 1 objects, 1 metadata" in run("store", "gc", "--dry-run")
-    assert dead.exists() and stale.exists()
+    require(b"would remove 1 query bindings, 1 objects, 1 metadata" in ws.prism("store", "gc", "--dry-run"),
+            "incorrect GC preview")
+    require(dead.exists() and stale.exists(), "dry run deleted data")
     partial = store / "index/.tmp.txn..abcdefgh/value"
     partial.parent.mkdir()
     partial.write_bytes(b"interrupted")
-    run("store", "gc", "--dry-run")
-    assert partial.read_bytes() == b"interrupted"
+    ws.prism("store", "gc", "--dry-run")
+    require(partial.read_bytes() == b"interrupted", "dry run changed interrupted transaction")
     unexpected = partial.with_name("unknown")
     unexpected.touch()
-    run("store", "gc", fails=True)
+    ws.prism("store", "gc", fails=True)
     unexpected.unlink()
     journal = store / "index/pending-test"
     journal.touch()
-    run("store", "gc", fails=True)
+    ws.prism("store", "gc", fails=True)
     journal.unlink()
     link = store / shard("objects", "0"*64)
     link.parent.mkdir(exist_ok=True)
     link.symlink_to(dead)
-    run("store", "gc", fails=True)
-    assert dead.exists()
+    ws.prism("store", "gc", fails=True)
+    require(dead.exists(), "symlink refusal deleted an object")
     link.unlink()
-    run("store", "gc")
-    assert not any(p.exists() for p in (dead, stale, meta))
-    assert all(p.exists() for p in (ref, pinned, binding, recent))
-    run("store", "read", store, "caller")
+    ws.prism("store", "gc")
+    require(not any(p.exists() for p in (dead, stale, meta)), "orphaned data survived collection")
+    require(all(p.exists() for p in (ref, pinned, binding, recent)), "retained data was deleted")
+    ws.prism("store", "read", store, "caller")
 
-    source = root / "Main.pr"
-    source.write_text("fn main() = println(42)\n")
-    run("index", source.name, "-o", source.name, fails=True)
-    run("index", source.name)
+
+def source_index(ws):
+    root = ws.root
+    source = ws.main_source()
+    ws.prism("index", source.name, "-o", source.name, fails=True)
+    ws.prism("index", source.name)
     index = json.loads((root / "target/index.json").read_bytes())
-    assert index["defs"][0]["name"] == "main"
-    assert index["defs"][0]["source"].strip() == source.read_text().strip()
-    run("index", source.name, "--check")
-    assert b"println" not in run("index", source.name, "--no-source", "-o", "redacted.json")
-    assert "println" not in (root / "redacted.json").read_text()
+    require(index["defs"][0]["name"] == "main", "missing main definition")
+    require(index["defs"][0]["source"].strip() == source.read_text().strip(),
+            "index does not preserve the source")
+    ws.prism("index", source.name, "--check")
+    require(b"println" not in ws.prism("index", source.name, "--no-source", "-o", "redacted.json"),
+            "redacted output leaked source")
+    require("println" not in (root / "redacted.json").read_text(), "redacted file leaked source")
     other = root / "Other.pr"
     other.write_text("fn main() = println(43)\n")
-    run("index", other.name, "--check", fails=True)
-    assert b"1 changed" in run("diff", source.name, other.name)
-    assert b"1 unchanged" in run("diff", source.name, source.name)
-    assert json.loads(run("bootstrap", "check", source.name, "--json"))["ok"]
-    run("bootstrap", "check", source.name, "--against", image, fails=True)
+    ws.prism("index", other.name, "--check", fails=True)
+    require(b"1 changed" in ws.prism("diff", source.name, other.name), "missed changed definition")
+    require(b"1 unchanged" in ws.prism("diff", source.name, source.name),
+            "missed unchanged definition")
+
+
+def bootstrap(ws):
+    image = ws.image
+    source = ws.main_source()
+    require(json.loads(ws.prism("bootstrap", "check", source.name, "--json"))["ok"],
+            "bootstrap report failed")
+    ws.prism("bootstrap", "check", source.name, "--against", image, fails=True)
     if os.uname().machine in ("aarch64", "arm64"):
-        assert b"identical across LLVM, native" in run("store", "attest", source.name)
-    run("docs", source.name, "-o", "docs")
-    run("docs", source.name, "-o", "docs", "--verify-manifest")
+        require(b"identical across LLVM, native" in ws.prism("store", "attest", source.name),
+                "missing native agreement")
+
+
+def viewer(ws):
+    root, env = ws.root, ws.env
+    source = ws.main_source()
+    ws.prism("docs", source.name, "-o", "docs")
+    ws.prism("docs", source.name, "-o", "docs", "--verify-manifest")
     viewer = root / "viewer"
     viewer.write_text('#!/bin/sh\nprintf %s "$1" > viewed\n')
     viewer.chmod(0o755)
     env["BROWSER"] = str(viewer)
-    run("docs", source.name, "-o", "docs", "--open")
-    assert (root / "viewed").read_text() == "docs/index.md"
+    ws.prism("docs", source.name, "-o", "docs", "--open")
+    require((root / "viewed").read_text() == "docs/index.md", "incorrect viewer argument")
+
+
+def doctests(ws):
+    root = ws.root
     stale = root / "stale.pr"
     stale.write_text("-- | Example.\n-- ```prism\n-- 1 + 1\n-- ```\n-- ```output\n-- 999\n-- ```\npub fn noop(x) = x\n")
     original = stale.read_bytes()
-    run("docs", "--test", stale.name, fails=True)
-    assert stale.read_bytes() == original
+    ws.prism("docs", "--test", stale.name, fails=True)
+    require(stale.read_bytes() == original, "test mode rewrote example")
     for accept in ("--accept", "--bless"):
         stale.write_bytes(original)
-        run("docs", "--test", accept, stale.name, fails=True)
-        assert stale.read_bytes() == original.replace(b"999", b"2")
-    run("docs", "--test", stale.name)
+        ws.prism("docs", "--test", accept, stale.name, fails=True)
+        require(stale.read_bytes() == replace_once(original, b"999", b"2"),
+                "incorrect accepted output")
+    ws.prism("docs", "--test", stale.name)
     stale.write_text("-- | Test.\n-- ```prism\n-- # import Data.List (head)\n-- println(head([1,2]))\n-- ```\n-- ```output\n-- Some(1)\n-- ```\npub fn noop(x) = x\n")
-    run("docs", "--test", stale.name)
+    ws.prism("docs", "--test", stale.name)
+
+
+def library_index(ws):
+    root = ws.root
     for name in ["Foo", "Bar"]:
         (root / (name + ".pr")).write_text(f"pub fn {name.lower()}(x : Int) = x + 1\n")
-        run("index", "--as-library", name + ".pr", "-o", name + ".json")
-    run("index", "--merge", "Foo.json", "Bar.json", "--no-source", "--title", "Both", "-o", "both.json")
+        ws.prism("index", "--as-library", name + ".pr", "-o", name + ".json")
+    ws.prism("index", "--merge", "Foo.json", "Bar.json", "--no-source", "--title", "Both", "-o", "both.json")
     merged = json.loads((root / "both.json").read_bytes())
-    assert merged["envelope"]["title"] == "Both"
-    assert [row["id"] for row in merged["defs"]] == ["Foo.foo", "Bar.bar"]
-    assert all(row["source"] is None for row in merged["defs"] + merged["modules"])
-    run("index", "--merge", "Foo.json", "Foo.json", fails=True)
-    summary = run("index", "--diff", "Foo.json", "Bar.json")
-    assert b"1 moved" in summary and b"Bar.bar  (was Foo.foo)" in summary
-    delta = json.loads(run("index", "--diff", "Foo.json", "Bar.json", "-o", "-"))
-    assert delta["envelope"]["counts"]["moved"] == 1
-    assert delta["entries"][0]["old_id"] == "Foo.foo"
-    doc = "docs/docs.prl"
-    graph = json.loads((root / doc).read_bytes())
+    require(merged["envelope"]["title"] == "Both", "incorrect merged title")
+    require([row["id"] for row in merged["defs"]] == ["Foo.foo", "Bar.bar"],
+            "wrong merged definitions")
+    require(all(row["source"] is None for row in merged["defs"] + merged["modules"]),
+            "merge leaked source")
+    ws.prism("index", "--merge", "Foo.json", "Foo.json", fails=True)
+    summary = ws.prism("index", "--diff", "Foo.json", "Bar.json")
+    require(b"1 moved" in summary and b"Bar.bar  (was Foo.foo)" in summary,
+            "move absent in summary")
+    delta = json.loads(ws.prism("index", "--diff", "Foo.json", "Bar.json", "-o", "-"))
+    require(delta["envelope"]["counts"]["moved"] == 1, "wrong move count")
+    require(delta["entries"][0]["old_id"] == "Foo.foo", "wrong previous identity")
+
+
+def relocation(ws):
+    root, image, env = ws.root, ws.image, ws.env
+    source = ws.main_source()
+    ws.prism("docs", source.name, "-o", "docs")
     # Relocation is transparent, but a same-length stdlib change invalidates the graph.
     lib = root / "relocated"
     if (image / "lib").is_dir():
         shutil.copytree(image / "lib", lib)
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-        import seed
-        seed.sources("lib", lib, release=True)
+        try:
+            import seed
+            seed.sources("lib", lib, release=True)
+        finally:
+            sys.path.pop(0)
     env["PRISM_LIB"] = str(lib) + "/"
-    run("docs", source.name, "-o", "docs", "--verify-manifest")
+    ws.prism("docs", source.name, "-o", "docs", "--verify-manifest")
     unit = lib / "std/Data/List.pr"
     unit.write_bytes(unit.read_bytes() + b"\n-- a\n")
-    run("docs", source.name, "-o", "docs", "--verify-manifest", fails=True)
-    run("docs", source.name, "-o", "different")
+    ws.prism("docs", source.name, "-o", "docs", "--verify-manifest", fails=True)
+    ws.prism("docs", source.name, "-o", "different")
     unit.write_bytes(unit.read_bytes()[:-2] + b"b\n")
-    run("docs", source.name, "-o", "different", "--verify-manifest", fails=True)
-    del env["PRISM_LIB"]
-    same = json.loads(run("diff", doc, doc, "--json"))
-    assert same["preserved"] and not any(same[k] for k in ("moved", "added", "removed"))
+    ws.prism("docs", source.name, "-o", "different", "--verify-manifest", fails=True)
+
+
+def lineage(ws):
+    root = ws.root
+    source = ws.main_source()
+    ws.prism("docs", source.name, "-o", "docs")
+    doc = "docs/docs.prl"
+    graph = json.loads((root / doc).read_bytes())
+    same = json.loads(ws.prism("diff", doc, doc, "--json"))
+    require(same["preserved"] and not any(same[k] for k in ("moved", "added", "removed")),
+            "identical graph differs")
     artifact = next(n["payload"]["path"] for n in graph["nodes"] if n["kind"] == "artifact")
-    a = json.loads(run("lineage", "why", doc, artifact, "--json"))
-    assert a == json.loads(run("why-output", "docs/docs", artifact, "--json"))
-    assert a["selected"]["payload"]["path"] == artifact and a["compiler"]
-    run("why-output", doc)
-    run("lineage", "verify", doc, "--certify", "proof")
-    run("lineage", "check-cert", "proof", doc)
+    a = json.loads(ws.prism("lineage", "why", doc, artifact, "--json"))
+    require(a == json.loads(ws.prism("why-output", "docs/docs", artifact, "--json")),
+            "lineage aliases disagree")
+    require(a["selected"]["payload"]["path"] == artifact and a["compiler"],
+            "missing artifact or compiler")
+    ws.prism("why-output", doc)
+    ws.prism("lineage", "verify", doc, "--certify", "proof")
+    ws.prism("lineage", "check-cert", "proof", doc)
     (root / "bad").write_bytes((root / "proof").read_bytes() + b"!")
-    run("lineage", "check-cert", "bad", doc, fails=True)
-    run("lineage", "why", doc, "missing", fails=True)
+    ws.prism("lineage", "check-cert", "bad", doc, fails=True)
+    ws.prism("lineage", "why", doc, "missing", fails=True)
     page = root / "docs" / artifact
     original = page.read_bytes()
     page.write_bytes(original + b"!")
-    run("docs", source.name, "-o", "docs", "--verify-manifest", fails=True)
-    run("lineage", "verify", doc, fails=True)
-    run("lineage", "check-cert", "proof", doc, fails=True)
+    ws.prism("docs", source.name, "-o", "docs", "--verify-manifest", fails=True)
+    ws.prism("lineage", "verify", doc, fails=True)
+    ws.prism("lineage", "check-cert", "proof", doc, fails=True)
     page.unlink()
     (root / "outside").write_bytes(original)
     page.symlink_to("../outside")
-    run("lineage", "verify", doc, fails=True)
-    run("pkg", "export", source.name, "-o", "out")
-    assert (root / "out/Main.pr").read_text() == source.read_text()
-    namespace = run("store", "namespace", source.name).strip()
-    assert (root / "out/Main.namespace").read_bytes().endswith(b"root\t" + namespace + b"\n")
+    ws.prism("lineage", "verify", doc, fails=True)
 
+
+def namespace_export(ws):
+    root = ws.root
+    source = ws.main_source()
+    ws.prism("pkg", "export", source.name, "-o", "out")
+    require((root / "out/Main.pr").read_text() == source.read_text(), "export changed source")
+    namespace = ws.prism("store", "namespace", source.name).strip()
+    require((root / "out/Main.namespace").read_bytes().endswith(b"root\t" + namespace + b"\n"),
+            "export namespace mismatch")
+
+
+def stable_migrations(ws):
+    root = ws.root
     stable = root / "Save.pr"
     stable.write_text("""import Wire (..)
 stable Save {
@@ -201,28 +280,33 @@ stable Save {
 }
 fn main() = println("ok")
 """)
-    preview = run("store", "lock", stable.name)
+    preview = ws.prism("store", "lock", stable.name)
     lock = root / "Save.pr.stable-lock"
-    assert not lock.exists()
+    require(not lock.exists(), "preview wrote a lock")
     # Independent reference identities from the three-rung Save fixture.
     family = json.loads(preview)["families"]["Save"]
-    assert family["routes"][0]["route"] == "0625826ced5ee381435dee8f40a1610b34c872e371a09c6f7b6e99946ea452fb"
-    run("store", "lock", stable.name, "--accept")
-    assert json.loads(lock.read_bytes()) == json.loads(preview)
-    run("store", "lock", stable.name)
-    stable.write_text(stable.read_text().replace("30", "31"))
-    run("store", "lock", stable.name, fails=True)
-    assert lock.read_bytes() == preview
+    require(family["routes"][0]["route"] == "0625826ced5ee381435dee8f40a1610b34c872e371a09c6f7b6e99946ea452fb",
+            "migration route changed")
+    ws.prism("store", "lock", stable.name, "--accept")
+    require(json.loads(lock.read_bytes()) == json.loads(preview),
+            "accepted lock differs from preview")
+    ws.prism("store", "lock", stable.name)
+    stable.write_text(replace_once(stable.read_text(), "30", "31"))
+    ws.prism("store", "lock", stable.name, fails=True)
+    require(lock.read_bytes() == preview, "stale check modified lock")
 
     prior = stable.read_bytes()
-    run("store", "wire", stable.name)
-    assert stable.read_bytes() == prior
-    run("store", "wire", stable.name, "--accept")
+    ws.prism("store", "wire", stable.name)
+    require(stable.read_bytes() == prior, "preview froze source")
+    ws.prism("store", "wire", stable.name, "--accept")
     frozen = stable.read_bytes()
-    assert frozen.count(b'frozen "') == 2
-    run("store", "wire", stable.name, "--accept")
-    assert stable.read_bytes() == frozen
+    require(frozen.count(b'frozen "') == 2, "expected two frozen migrations")
+    ws.prism("store", "wire", stable.name, "--accept")
+    require(stable.read_bytes() == frozen, "freeze was not idempotent")
 
+
+def toml_dependency(ws):
+    root, image = ws.root, ws.image
     # The reference CLI produces this bundle from the same UTF-8 bytes.
     toml = root / "toml"
     (toml / "dep/src").mkdir(parents=True)
@@ -240,24 +324,28 @@ entry = "src/Main.pr"
     (toml / "dep/src/Hello.pr").write_text('pub fn hello() = "λ"\n')
     config = toml / "prism.toml"
     config.write_text(template.format("app") + '\n[dependencies]\ndep = { path = "dep" }\n')
-    run("pkg", "vendor", "dep", cwd=toml)
-    assert "prism-core-hash-v2:" in config.read_text()
+    ws.prism("pkg", "vendor", "dep", cwd=toml)
+    require("prism-core-hash-v2:" in config.read_text(), "missing pinned dependency")
     std = (toml / "prism.lock").read_text().splitlines()[1].split("\t")[-1]
     receipt = image / "build.json"
     if receipt.is_file():
         info = json.loads(receipt.read_text())
-        assert std == info.get("abi", info.get("stdlib"))
+        require(std == info.get("abi", info.get("stdlib")), "unexpected standard library identity")
     if std == "66386c40e7bccbe5838b68726b91afe2eb7416edb1d68ca76b3794b4c78e4a50":
-        assert "a0e523fafaea8768f72ab1986203a2deb9c0032a5c94b7775ddd81d87fa23375" in config.read_text()
+        require("a0e523fafaea8768f72ab1986203a2deb9c0032a5c94b7775ddd81d87fa23375" in config.read_text(),
+                "bundle identity changed")
 
     pin = config.read_text().split("prism-core-hash-v2:")[1][:64]
     config.write_text(template.format("app"))
-    run("pkg", "add", pin, cwd=toml)
-    assert pin in config.read_text() and "dep =" in config.read_text()
+    ws.prism("pkg", "add", pin, cwd=toml)
+    require(pin in config.read_text() and "dep =" in config.read_text(), "add lost dependency")
     before = config.read_bytes()
-    run("pkg", "add", "invalid", cwd=toml, fails=True)
-    assert config.read_bytes() == before
+    ws.prism("pkg", "add", "invalid", cwd=toml, fails=True)
+    require(config.read_bytes() == before, "failed add changed configuration")
 
+
+def offline_restore(ws):
+    root, store = ws.root, ws.store
     for name, dep in (("leaf", ""), ("util", "leaf"), ("app", "util")):
         project = root / name
         (project / "src").mkdir(parents=True)
@@ -269,31 +357,62 @@ fn config() : Project =
     (root / "leaf/src/Leaf.pr").write_text('pub fn message() = "λ"\n')
     (root / "util/src/Util.pr").write_text("import Leaf (message)\npub fn answer() = message()\n")
     (project / "src/Main.pr").write_text("import Util (answer)\nfn main() = println(answer())\n")
-    run("pkg", "vendor", "other", "../util", cwd=project, fails=True)
-    assert not (project / "prism.lock").exists()
-    run("pkg", "vendor", "util", cwd=project)
-    assert "pinned_dependency" in (project / "prism.pr").read_text()
+    ws.prism("pkg", "vendor", "other", "../util", cwd=project, fails=True)
+    require(not (project / "prism.lock").exists(), "wrong dependency created lock")
+    ws.prism("pkg", "vendor", "util", cwd=project)
+    require("pinned_dependency" in (project / "prism.pr").read_text(),
+            "vendor did not pin dependency")
     manifest = project / "prism.pr"
     pin = manifest.read_text().split("prism-core-hash-v2:")[1][:64]
     manifest.write_text(manifest.read_text().split("dependencies = ")[0] + "dependencies = [] }\n")
-    run("pkg", "add", "prism-core-hash-v2:" + pin, cwd=project)
-    assert '"util"' in manifest.read_text() and pin in manifest.read_text()
+    ws.prism("pkg", "add", "prism-core-hash-v2:" + pin, cwd=project)
+    require('"util"' in manifest.read_text() and pin in manifest.read_text(),
+            "add lost util dependency")
     shutil.rmtree(root / "leaf")
     shutil.rmtree(root / "util")
     vendor = project / "vendor"
-    assert len(list(vendor.glob("*.bundle"))) == 2
+    require(len(list(vendor.glob("*.bundle"))) == 2, "missing transitive bundle")
     for bundle in vendor.glob("*.bundle"):
-        assert (store / shard("objects", bundle.stem)).read_bytes() == bundle.read_bytes()
+        require((store / shard("objects", bundle.stem)).read_bytes() == bundle.read_bytes(),
+                "stored bytes differ")
     shutil.rmtree(vendor)
-    run("pkg", "vendor", "util", cwd=project)
-    run("check", "src/Main.pr", cwd=project)
-    run("build", "src/Main.pr", "-o", "offline", cwd=project)
-    assert subprocess.check_output([project / "offline"], cwd=project, env=env) == "λ\n".encode()
+    ws.prism("pkg", "vendor", "util", cwd=project)
+    ws.prism("check", "src/Main.pr", cwd=project)
+    ws.prism("build", "src/Main.pr", "-o", "offline", cwd=project)
+    require(run([project / "offline"], cwd=project, env=ws.env, timeout=RUN).stdout == "λ\n".encode(),
+            "restored program output changed")
     next(vendor.glob("*.bundle")).write_text("corrupt")
-    run("pkg", "vendor", "util", cwd=project, fails=True)
-    print("Store maintenance, lineage, namespace export and offline restoration passed")
+    ws.prism("pkg", "vendor", "util", cwd=project, fails=True)
+
+
+CASES = (publication, collection, source_index, bootstrap, viewer, doctests, library_index,
+         relocation, lineage, namespace_export, stable_migrations, toml_dependency, offline_restore)
+
+
+def in_workspace(case, image, root):
+    case(Workspace(image, root))
+
+
+def cases(image):
+    return {case.__name__: partial(in_workspace, case, image) for case in CASES}
+
+
+def exercise(image, root):
+    """Allow callers to supply the parent directory of the disposable cases."""
+    for case in cases(image).values():
+        with TemporaryDirectory(dir=root) as folder:
+            case(Path(folder))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    add_selection(parser)
+    args = parser.parse_args(argv)
+    scenarios(cases(args.image.resolve()), args.cases, list_only=args.list)
+    if not args.list and not args.cases:
+        print("Store maintenance, lineage, namespace export and offline restoration passed")
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory() as tmp:
-        exercise(Path(sys.argv[1]).resolve(), Path(tmp))
+    main()

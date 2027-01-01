@@ -1,6 +1,8 @@
 -- Check the grammar adapter, including exact byte anchors. The parser gets
 -- no synthetic tokens for a comment-only line.
-import Refract.Layout (..)
+import Refract.Layout (
+  opener, carrier, opening, closing, heading, Offside, lay_out
+)
 import Refract.Trivia (split_trivia)
 import Test (expect_equal)
 

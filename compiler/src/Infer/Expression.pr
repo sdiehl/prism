@@ -1,5 +1,6 @@
 -- | Bidirectional checking of expressions, patterns and handler clauses.
 
+import Data.List.Traversal (list_each)
 import Infer.Scoped (check_once, pattern_binders)
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Control.Writer (Writer, run_writer, tell, tells)
@@ -12,7 +13,7 @@ import Syntax.Ast (..)
 import Syntax.Source (Span)
 import Infer.Literal (check_magnitude)
 import Solve (..)
-import Core.Unboxed (unboxed_tuple, unboxed_record)
+import Core.Unboxed (TupleLayout, RecordLayout)
 import Infer.Environment (
   want_t1_binding, want_record_constructor, want_t1_operation, InstanceInfo,
   EnvEntry, BDeferredHoles, mono, lookup_scheme, instance_get, env_put,
@@ -576,12 +577,12 @@ fn infer_aggregate(
         _ => VTuple(infer_exprs(checking(), items, ambient, scope))
     EUnboxedTuple(items) =>
       tell(Applied("UnboxedTuple"))
-      VCon(unboxed_tuple, infer_exprs(checking(), items, ambient, scope))
+      VUnboxed(TupleLayout, infer_exprs(checking(), items, ambient, scope))
     EUnboxedRecord(fields) =>
       distinct_fields(fields)
       tell(Applied("UnboxedRecord"))
-      VCon(
-          unboxed_record(map(\(f : NamedExpr) -> f.name, fields)),
+      VUnboxed(
+          RecordLayout(map(\(f : NamedExpr) -> f.name, fields)),
           infer_exprs(
               checking(),
               map(\(f : NamedExpr) -> f.value, fields),
@@ -839,7 +840,7 @@ fn infer_arms(
                 )) then
               [arm]
             else
-              let _checks = map(
+              list_each(
                   \(env) -> check_alternative(env, arm, result, ambient, scope),
                   envs,
                 )

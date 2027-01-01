@@ -206,7 +206,8 @@ fn lock_source(file, accept) =
 fn attest_program(file) =
   let text = bundle(file)?
   let root = store_action(text, "namespace", "", "")?
-  let opts = Policy { level = Standard, general = false, backend = "0" }
+  let opts =
+    Policy { level = Standard, general = false, backend = "0", unwind = false }
   scratch() fn(dir)
     attest(dir, trim(root)) fn(out, backend)
       build(file, out, opts, (false, false, backend))

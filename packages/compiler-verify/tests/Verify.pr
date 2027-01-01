@@ -1,0 +1,133 @@
+import Compiler.Verify (verify_edit)
+import Compiler.Rewrite (Premise, Edit, FinalValue, propose)
+import Json (JObj, JArr, JStr, JInt, encode)
+import Test (fail_with)
+
+fn ref(x) = JObj([("Var", JStr(x))])
+
+fn step(a, x, b) = JObj([("Bind", JArr([a, JStr(x), b]))])
+
+fn ret(x) = JObj([("Return", x)])
+
+let parent = ref("pair")
+
+let release = JObj([("Drop", parent)])
+
+let concat_text =
+  JObj([("Builtin", JArr([JStr("Concat"), JArr([ref("a"), ref("b")])]))])
+
+let premise =
+  Premise {
+    subject = "decision",
+    origin = "span",
+    site = "root/arm0/rest/rest/0",
+    leaves = []
+  }
+
+fn arm(inner) =
+  let pat = JObj([("Tuple", JArr([JStr("a"), JStr("b")]))])
+  JObj([("Case", JArr([parent, JArr([JArr([pat, inner])])]))])
+
+fn cell(value) = JObj([("Ctor", JArr([JStr("tag 0"), JInt(0), JArr([value])]))])
+
+fn base(compute) =
+  step(release, "_", step(compute, "text", ret(cell(ref("text")))))
+
+fn replacement(token, compute, value) =
+  let spend = JObj([("Reuse", JArr([JStr(token), cell(value)]))])
+  JObj([
+      (
+          "WithReuse",
+          JObj([
+              ("token", JStr(token)),
+              ("freed", parent),
+              ("body", step(compute, "text", spend)),
+            ]),
+        ),
+    ])
+
+fn expect(result : Result(Unit, String), why : String) =
+  match result of
+    Err(msg) if msg == why => ()
+    Err(msg) => fail_with("expected {why}, got {msg}")
+    Ok(_) => fail_with("expected {why}")
+
+test fn checked_edit() =
+  let old = arm(base(concat_text))
+  let Ok(edit) = propose(premise, old) else fail_with("missing edit")
+  let new = arm(replacement(edit.token, concat_text, ref("text")))
+  let Ok(_) = verify_edit(premise, old, new, edit)
+  else
+    fail_with("valid edit refused")
+  expect(
+      verify_edit({ premise | subject = "other" }, old, new, edit),
+      "stale subject",
+    )
+  expect(
+      verify_edit({ premise | origin = "other" }, old, new, edit),
+      "stale origin",
+    )
+  expect(
+      verify_edit(premise, old, new, { edit | token = "text" }),
+      "token capture",
+    )
+  expect(verify_edit(premise, old, new, { edit | capacity = 0 }), "wrong shell")
+  let free = arm(replacement(edit.token, concat_text, ref("unbound")))
+  expect(verify_edit(premise, old, free, edit), "unrelated change")
+
+-- Construct malicious proposals directly, independently of the search.
+let tuple_width = 2
+
+fn forged(old, depth, evidence) =
+  Edit {
+    premise = evidence,
+    body_hash = blake3(encode(old)),
+    parent = "pair",
+    token = "fresh",
+    prefix = depth,
+    position = FinalValue,
+    capacity = tuple_width,
+    words = 1
+  }
+
+fn resume_with(value) =
+  JObj([("App", JArr([ret(ref("resume")), JArr([value])]))])
+
+test fn resumption_barrier() =
+  let call = resume_with(ref("a"))
+  let old = arm(base(call))
+  let new = arm(replacement("fresh", call, ref("text")))
+  expect(
+      verify_edit(premise, old, new, forged(old, 0, premise)),
+      "token crosses control or resumption",
+    )
+
+test fn live_alias_after_resumption() =
+  let call = step(resume_with(ref("a")), "_", ret(ref("alias")))
+  let old = arm(step(ret(parent), "alias", base(call)))
+  let new =
+    arm(step(ret(parent), "alias", replacement("fresh", call, ref("text"))))
+  let data = { premise | site = "root/arm0/rest/rest/rest/0" }
+  expect(verify_edit(data, old, new, forged(old, 1, data)), "live tuple alias")
+
+-- Vary the token independently of the proposer. The checker must admit
+-- fresh renamings and refuse a different token at the consumption site.
+fn token_law(i : Int) =
+  let old = arm(base(concat_text))
+  let token = "scratch{i}"
+  let edit = { forged(old, 0, premise) | token = token }
+  let new = arm(replacement(token, concat_text, ref("text")))
+  let Ok(_) = verify_edit(premise, old, new, edit)
+  else
+    fail_with("fresh token rejected {i}")
+  let wrong = arm(replacement("wrong{i}", concat_text, ref("text")))
+  match verify_edit(premise, old, wrong, edit) of
+    Err(_) => ()
+    Ok(_) => fail_with("wrong token accepted {i}")
+
+fn check_tokens(n : Int) =
+  if n > 0 then
+    token_law(n)
+    check_tokens(n - 1)
+
+test fn generated_token_laws() = check_tokens(4)

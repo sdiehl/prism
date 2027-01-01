@@ -31,7 +31,7 @@ pub type Traversal = Traversal {
 fn mentions(t : CoreType, name : String) : Bool =
   match t of
     TData(n, args) => n == name || any(\(a) -> mentions(a, name), args)
-    TTuple(ts) => any(\(a) -> mentions(a, name), ts)
+    TTuple(ts) | TUnboxed(_, ts) => any(\(a) -> mentions(a, name), ts)
     TThunk(b) => mentions(b, name)
     TFunction(_, args, x, _) => any(\(a) -> mentions(a, name), Cons(x, args))
     _ => false

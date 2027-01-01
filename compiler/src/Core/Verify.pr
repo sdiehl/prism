@@ -1,4 +1,6 @@
 -- | Recheck typed Core against lexical scope, sibling signatures and module contracts.
+import Data.List.Traversal (list_each)
+import Core.Unboxed (RecordLayout)
 import Core (..)
 import Core.Substitute (
   replace_types, specialize_type, bind_parameters, field_types, substitute_row,
@@ -44,13 +46,10 @@ fn check_type_rows(scope : Scope, t : CoreType) : Unit ! {InvalidCore} =
       check_row(inner, row)
       check_type_rows(inner, result)
       check_types(inner, args)
-    TTuple(ts) | TData(_, ts) => check_types(scope, ts)
-    TThunk(body) => check_type_rows(scope, body)
+    TUnboxed(RecordLayout(names), ts) if length(names) /= length(ts) =>
+      reject_core(WrongArity)
     TRow(row) => check_row(scope, row)
-    TApply(head, ts) =>
-      check_type_rows(scope, head)
-      check_types(scope, ts)
-    _ => ()
+    _ => check_types(scope, children(t))
 
 fn extend(scope : Scope, x : Local) : Scope ! {InvalidCore} =
   check_type_rows(scope, x.ty)
@@ -377,7 +376,7 @@ fn direct_type(
     reject_core(WrongArity)
   if not(length(target.rows) == length(effects)) then
     reject_core(WrongArity)
-  let _checked = map(\(r) -> check_row(scope, r), effects)
+  list_each(\(r) -> check_row(scope, r), effects)
   let rows = zip(target.rows, effects)
   let sub = zip(target.variables, types)
   let expected = substitute_row(sub, rows, target.row)
@@ -448,7 +447,7 @@ fn check_clause(
           && length(r.types) == length(r.op.variables),
       )) then
     reject_core(WrongArity)
-  let _args = map(\(p) -> expect_type(fst(p), snd(p).ty), zip(ts, arm.params))
+  list_each(\(p) -> expect_type(fst(p), snd(p).ty), zip(ts, arm.params))
   expect_type(
       TThunk(TFunction([], [request_result(r)], result, row)),
       arm.resume.ty,

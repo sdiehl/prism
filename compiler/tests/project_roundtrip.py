@@ -14,7 +14,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from project_edits import transactions
-from project_refactor import structural
+from project_refactor import instance_change, structural
 from project_pack import ENTRIES, PROBES, check_library, pack, record, restore, unpack
 
 COMPILER = Path(__file__).resolve().parents[1]
@@ -411,6 +411,7 @@ def main():
             controls(run, directory, name)
             transactions(run, snapshot, directory / "transactions", name, manifest, LOCK)
         structural(run, snapshot, work / "structural", MANIFEST, LOCK, LEAF, MAIN)
+        instance_change(run, snapshot, work / "instance")
         (work / "private").mkdir()
         private_operations(run, work / "private")
         if options.controls_only:

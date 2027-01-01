@@ -14,7 +14,7 @@ import Solve (..)
 import Quickcheck (..)
 import Control.Solve (Solve, sv_root, sv_solution)
 import Control.Fresh (Fresh, run_fresh)
-import Data.Name (Name, Binder, fresh_binder, bound_name)
+import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
 import Data.List (reverse, foldl, append)
 import Data.Foldable (length)
 import Test (expect_equal)
@@ -984,3 +984,16 @@ test fn signature_constraints_share_variable_names() =
   let body = VTuple([VMeta(23), VMeta(9)])
   let scheme = Scheme { tyvars = [], rowvars = [], body = body }
   expect_equal("(a, b) given Eq(b)", show_signature(scheme, [("Eq", VMeta(9))]))
+
+test fn searches_skip_only_the_scope_of_the_matching_binder() =
+  let b = run_fresh(mint_ty)
+  let n = bound_name(b)
+  let inner = VForall(b, VTuple([VVar(n), VMeta(1)]))
+  expect_equal(v_has_name(inner, name_id(n)), false)
+  expect_equal(v_has_name(VApp(inner, [VVar(n)]), name_id(n)), true)
+  expect_equal(free_ty_metas_v(inner), [1])
+  let (r, _) = run_fresh(quantified_rows)
+  let tail = bound_name(r)
+  let row = Row { labels = [], tail = TailVar(tail) }
+  expect_equal(v_has_name(VRowForall(r, VRow(row)), name_id(tail)), false)
+  expect_equal(row_has_name(row, name_id(tail)), true)

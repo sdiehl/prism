@@ -2,12 +2,13 @@
 
 -- The emitter is written in the vocabulary of the IR builder.
 -- lint: allow-file(L0106)
+import Data.List.Traversal (indexed)
 import LLVM.IR (..)
 import LLVM.Builder (..)
 import Lowered (Layout, Program)
 import Backend.WordABI (Types, Dispatch, signatures, field_offset)
 import Data.Map (map_lookup)
-import Data.List (map, replicate, range, zip, append)
+import Data.List (map, replicate, range, append)
 import Data.Foldable (length)
 import Common.Refusal (reject)
 
@@ -15,16 +16,29 @@ import Common.Refusal (reject)
 pub type Context = Context {
   layout: Layout,
   functions: Map(String, Signature),
-  tags: Map(Int, Int)
+  tags: Map(Int, Int),
+  attributes: List(Attr)
 }
 
 -- | Portable direct entry point.
 pub fn words(n) = signature(i64, replicate(n, i64))
 
 -- | Bind the same signatures and closure tags at definitions and uses.
-pub fn context(p : Program, table : Dispatch) =
+pub fn context(p : Program, table : Dispatch, unwind : Bool) =
   let functions = signatures(p, Types(i64, Ptr, F64, Void), signature)
-  Context { layout = p.layout, functions = functions, tags = table.tags }
+  -- Effects transfer control through the driver. Even in profiling builds,
+  -- neither the runtime nor a foreign adapter may unwind through Prism.
+  let attributes =
+    if unwind then
+      [NoUnwind, UnwindTable, StringAttr("frame-pointer", "non-leaf")]
+    else
+      [NoUnwind]
+  Context {
+    layout = p.layout,
+    functions = functions,
+    tags = table.tags,
+    attributes = attributes
+  }
 
 -- | Runtime discriminant shared by closure construction and application.
 pub fn closure_tag(c : Context, id) =
@@ -35,7 +49,7 @@ pub fn closure_tag(c : Context, id) =
 -- | External runtime declarations.
 pub fn externals(c : Context) =
   let names = map(runtime_name, c.layout.runtime)
-  map(\(name) -> Declare(name, required(c, name), []), names)
+  map(\(name) -> Declare(name, required(c, name), [NoUnwind]), names)
 
 fn required(c : Context, name : String) =
   match map_lookup(name, c.functions) of
@@ -98,7 +112,7 @@ pub fn allocate(c : Context, allocator, args, tag, xs) =
 -- | Initialize a cell supplied by either the allocator or an arena.
 pub fn fill(c : Context, p, tag, xs) =
   store(word(tag), address(p, c.layout.tag))
-  map(\(pair) -> store_slot(c, p, pair), zip(range(0, length(xs)), xs))
+  map(\(pair) -> store_slot(c, p, pair), indexed(xs))
   build(Convert(PtrToInt, p, i64))
 
 fn store_slot(c, p, pair) =

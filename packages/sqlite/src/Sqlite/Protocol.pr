@@ -1,0 +1,143 @@
+-- | Prepared statements executed together on a fresh in-memory SQLite database.
+import Data.Bytes (
+  Bytes, bytes_eq, bytes_to_string, hex_decode, hex_encode, string_to_bytes
+)
+import Data.List (map, reverse)
+import Data.Foldable (any)
+import Data.Result (ok_of_option)
+import Data.String (contains, split, starts_with, str_join, str_slice)
+import Json (decode_lossy, JFloat)
+
+-- | A SQLite binary value with bytewise equality.
+opaque type Blob = Blob(Bytes)
+
+-- | Wrap existing bytes without changing their representation.
+pub fn blob(bytes : Bytes) : Blob = Blob(bytes)
+
+-- | Recover the original bytes, including embedded zeroes.
+pub fn blob_bytes(value : Blob) : Bytes =
+  let Blob(bytes) = value
+  bytes
+
+instance eqBlob : Eq(Blob)
+  fn eq(a, b) = bytes_eq(blob_bytes(a), blob_bytes(b))
+
+instance showBlob : Show(Blob)
+  fn show(value) = "X'{hex_encode(blob_bytes(value))}'"
+
+-- | SQLite storage classes. Integers must fit in signed 64 bits and reals
+-- must be finite. Text is UTF-8 and blobs preserve arbitrary bytes.
+pub type SqlValue
+  = SqlInt(Int)
+  | SqlReal(Float)
+  | SqlText(String)
+  | SqlBlob(Blob)
+  | SqlNull
+  deriving (Eq, Show)
+
+-- | One SQL statement and its bound values in SQLite parameter index order.
+pub type Statement = Statement(String, List(SqlValue)) deriving (Eq, Show)
+
+-- | SQLite returns a numeric result code and message. Invalid statements
+-- and malformed replies detected by this module have distinct errors.
+pub type SqlError
+  = SqliteError(Int, String)
+  | InvalidStatement(String)
+  | InvalidReply(String)
+  deriving (Eq, Show)
+
+fn encode_text(text) = hex_encode(string_to_bytes(text))
+
+-- show_float omits the decimal point on integral values.
+fn encode_real(x) =
+  let text = show_float(x)
+  if (contains(".", text) || contains("e", text) || contains("E", text)) then
+    text
+  else
+    "{text}.0"
+
+fn encode_value(value) =
+  match value of
+    SqlInt(n) => "I{show_int(n)}"
+    SqlReal(x) => "R{encode_real(x)}"
+    SqlText(text) => "T{encode_text(text)}"
+    SqlBlob(value_bytes) => "B{hex_encode(blob_bytes(value_bytes))}"
+    SqlNull => "N"
+
+fn encode_statement(stmt) =
+  let Statement(sql, values) = stmt
+  str_join("\t", encode_text(sql) :: map(encode_value, values))
+
+fn decode_bytes(text) =
+  ok_of_option(InvalidReply("invalid hexadecimal bytes"), hex_decode(text))
+
+fn decode_text(text) =
+  let bytes = decode_bytes(text)?
+  ok_of_option(InvalidReply("invalid UTF-8"), bytes_to_string(bytes))
+
+fn decode_real(text) =
+  match decode_lossy(text) of
+    Ok(JFloat(x)) if x - x == 0.0 => Ok(SqlReal(x))
+    _ => Err(InvalidReply("invalid real"))
+
+fn decode_value(field) =
+  let body = str_slice(field, min(1, byte_len(field)), byte_len(field))
+  if field == "N" then
+    Ok(SqlNull)
+  elif starts_with("I", field) then
+    let n = ok_of_option(InvalidReply("invalid integer"), parse_int(body))?
+    Ok(SqlInt(n))
+  elif starts_with("R", field) then
+    decode_real(body)
+  elif starts_with("T", field) then
+    let text = decode_text(body)?
+    Ok(SqlText(text))
+  elif starts_with("B", field) then
+    let bytes = decode_bytes(body)?
+    Ok(SqlBlob(blob(bytes)))
+  else
+    Err(InvalidReply("unknown SQLite value"))
+
+-- A reply may contain tens of thousands of rows. Stop on the first
+-- malformed field and keep the traversal tail recursive.
+fn gather(parse, fields, acc) =
+  match fields of
+    [] => Ok(acc)
+    field :: rest =>
+      let value = parse(field)?
+      gather(parse, rest, value :: acc)
+
+fn decode_fields(parse, fields) =
+  let backwards = gather(parse, fields, [])?
+  Ok(reverse(backwards))
+
+fn decode_row(line) = decode_fields(decode_value, split(ord('\t'), line))
+
+fn decode_error(line) =
+  let [tag, code, message] = split(ord('\t'), line)
+  else
+    Err(InvalidReply("expected SQLite status"))
+  match parse_int(code) of
+    Some(n) if tag == "ERR" && n > 0 =>
+      let text = decode_text(message)?
+      Err(SqliteError(n, text))
+    _ => Err(InvalidReply("invalid result code"))
+
+-- | Decode a complete result, rejecting malformed rows before publication.
+pub fn decode_reply(reply) =
+  match split(ord('\n'), reply) of
+    tag :: rows if tag == "OK" => decode_fields(decode_row, rows)
+    [line] => decode_error(line)
+    _ => Err(InvalidReply("expected SQLite reply"))
+
+-- | Encode the exact UTF-8 request passed to the SQLite adapter.
+pub fn encode_transaction(statements : List(Statement)) : Result(String, SqlError) =
+  if (any(\(stmt) -> let Statement(sql, _) = stmt in sql == "", statements)) then
+    Err(InvalidStatement("empty SQL"))
+  else
+    Ok(str_join("\n", map(encode_statement, statements)))
+
+-- | Digest the protocol operation, statement boundaries and typed parameters.
+pub fn transaction_key(statements : List(Statement)) =
+  let raw = encode_transaction(statements)?
+  Ok(blake3("sqlite.transaction\n{raw}"))

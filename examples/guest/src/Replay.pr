@@ -1,0 +1,7 @@
+import Report (emit, replay)
+
+let usage_error = 2
+
+fn main() =
+  let [file] = args() else exit(usage_error)
+  emit(replay(read_file(file)))

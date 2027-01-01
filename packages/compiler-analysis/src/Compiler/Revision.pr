@@ -1,0 +1,299 @@
+-- | Pure queries over a project generation. The caller pins both meaning
+-- and source layout and supplies the exact objects read from that generation.
+import Path as Paths
+import Data.Graph (graph_reverse, graph_successors, graph_scc, graph_bfs)
+import Data.List (map, filter, foldl, concat_map)
+import Data.Map (map_from_list, map_lookup, map_size, map_empty, map_insert)
+import Data.Foldable (find, elem, length)
+import Data.String (split, starts_with, str_join, str_slice, ends_with)
+import Json (Json, JObj, JStr, JArr)
+
+-- | Source-only edits can change the projection without moving the root.
+pub type Pin = Pin { root: String, projection: String } deriving (Eq, Show)
+
+-- | A normalized Core object and its ordered references live in the same
+-- generation. Scheme and proof packets retain their frontend JSON structure.
+-- lint: allow(L0203)
+pub type Revision = Revision {
+  name: String,
+  address: String,
+  core: String,
+  group: List(String),
+  callers: List(String),
+  impact: List(String),
+  scheme: Json,
+  dictionaries: List(Json),
+  effects: List(Json),
+  file: String,
+  declaration: String,
+  sources: List((String, String)),
+  obligations: List(Json)
+}
+
+effect Invalid
+  never invalid(String) : a
+
+let tab = 9
+
+let newline = 10
+
+fn rows(raw) =
+  map(
+      \(line) -> split(tab, line),
+      filter(\(line) -> line /= "", split(newline, raw)),
+    )
+
+fn edge(row) =
+  let key :: address :: body :: links = row else invalid("invalid graph edge")
+  (key, (address, body, links))
+
+-- BFS discovers a caller only after one of its dependencies. Record the
+-- first predecessor so cycles and equal-length paths have a stable witness.
+fn visit(graph, seen, key : String) =
+  let Some(prefix) = map_lookup(key, seen) else invalid("missing predecessor")
+  let add = \(acc, next) -> match map_lookup(next, acc) of { Some(_) => acc, None => map_insert(next, next :: prefix, acc) }
+  foldl(add, seen, graph_successors(graph, key))
+
+fn path(graph, start : String, target : String) =
+  let paths = foldl(
+      \(seen, k) -> visit(graph, seen, k),
+      map_insert(start, [start], map_empty),
+      graph_bfs(graph, start),
+    )
+  let Some(result) = map_lookup(target, paths)
+  else
+    invalid("no dependency path")
+  result
+
+fn goals(name : String, batch) =
+  match batch of
+    JStr(why) =>
+      if starts_with("{name}:", why) then
+        [batch]
+      else
+        []
+    JArr(items) =>
+      filter(
+          \(item) -> match item of { JArr(JStr(label) :: _) => starts_with("{name} ", label), _ => invalid("malformed obligation") },
+          items,
+        )
+    _ => invalid("malformed proof batch")
+
+fn adjacency(pair) =
+  let (k, (_, _, links)) = pair
+  (k, links)
+
+fn object_text(objects, stamp) =
+  let Some(JStr(raw)) = map_lookup(stamp, objects)
+  else
+    invalid("missing source object")
+  if blake3(raw) /= stamp then
+    invalid("stale source object")
+  raw
+
+fn tile(objects, row) =
+  let [label, stamp] = row else invalid("invalid tile")
+  (label, object_text(objects, stamp))
+
+fn source(objects, row) =
+  let [kind, file, owner, stamp] = row else invalid("invalid module")
+  if kind /= "file" then
+    invalid("unsupported module")
+  let pieces = rows(object_text(objects, stamp))
+  (owner, file, map(\(part) -> tile(objects, part), pieces))
+
+fn sources(files, objects) =
+  let [version] :: entries = rows(files) else invalid("invalid projection")
+  if version /= "prism.source-projection/1" then
+    invalid("unknown projection")
+  let modules = filter(
+      \(parts) -> match parts of { k :: _ => k == "file", _ => false },
+      entries,
+    )
+  let table = map_from_list(objects)
+  if map_size(table) /= length(objects) then
+    invalid("duplicate source object")
+  map(\(row) -> source(table, row), modules)
+
+fn module_text(unit) =
+  let (owner, _, pieces) = unit
+  (owner, str_join("", map(snd, pieces)))
+
+fn declaration(name : String, unit) =
+  let (owner, file, pieces) = unit
+  let prefix =
+    if owner == "" then
+      ""
+    else
+      "{owner}."
+  if not(starts_with(prefix, name)) then
+    []
+  else
+    let local = str_slice(name, byte_len(prefix), byte_len(name))
+    let matches = filter(\(pair) -> fst(pair) == "def {local}", pieces)
+    map(\(pair) -> (file, owner, snd(pair)), matches)
+
+fn locate(name : String, subject, units) =
+  let [(file, owner, text)] =
+    concat_map(\(unit) -> declaration(name, unit), units)
+  else
+    invalid("missing or ambiguous source declaration")
+  let qualified =
+    if owner /= "" then
+      name
+    elif ends_with(".pr", file) then
+      let Ok(file_path) = Paths.path(file) else invalid("invalid entry path")
+      let Some(stem) = Paths.stem(file_path) else invalid("missing entry stem")
+      "{stem}.{name}"
+    else
+      invalid("missing entry stem")
+  if subject /= qualified then
+    invalid("different scheme subject")
+  (file, text)
+
+fn inspect(pin : Pin, name : String, caller : String, packet) =
+  let JArr([_, _, _, JStr(core), _, JStr(subject), scheme, proofs]) = packet
+  else
+    invalid("missing graph inputs")
+  let (edges, units) = inputs(pin, packet)
+  let table = map_from_list(edges)
+  let key = "def {name}"
+  let Some((address, body, _)) = map_lookup(key, table)
+  else
+    invalid("unknown definition")
+  if blake3(core) /= body then
+    invalid("ambiguous or stale Core")
+  let graph = map_from_list(map(adjacency, edges))
+  let users = graph_reverse(graph)
+  let Some(group) = find(\(xs) -> elem(key, xs), graph_scc(graph))
+  else
+    invalid("unknown group")
+  let (dictionaries, effects, batches) = frontend(scheme, proofs)
+  let (file, text) = locate(name, subject, units)
+  Revision {
+    name = name,
+    address = address,
+    core = core,
+    group = group,
+    callers = graph_successors(users, key),
+    impact = path(users, key, "def {caller}"),
+    scheme = scheme,
+    dictionaries = dictionaries,
+    effects = effects,
+    file = file,
+    declaration = text,
+    sources = map(module_text, units),
+    obligations = concat_map(\(batch) -> goals(subject, batch), batches)
+  }
+
+-- | The impact chain runs from the affected caller down to the edited name.
+pub fn definition(pin : Pin, name : String, caller : String, packet : Json) =
+  handle inspect(pin, name, caller, packet) with
+    never invalid(msg) => Err(msg)
+    return value => Ok(value)
+
+fn checked_index(root, index) =
+  let [schema] :: [kind, linked, stamp] :: _ = rows(root)
+  else
+    invalid("bad root")
+  let [version, identity] :: entries = rows(index) else invalid("bad index")
+  if (schema /= "prism.project-root/1"
+      || kind /= "core"
+      || version /= "prism.core-index/1"
+      || linked /= identity
+      || blake3(index) /= stamp) then
+    invalid("different Core index")
+  entries
+
+fn frontend(scheme, proofs) =
+  let JArr([_, _, JObj([(tuple_tag, JArr(ty :: dictionaries))])]) = scheme
+  else
+    invalid("invalid scheme")
+  let JObj([(fun_tag, JArr([_, JArr(effects), _, _]))]) = ty
+  else
+    invalid("expected function")
+  let JArr([JStr(proof_schema), JArr(batches)]) = proofs
+  else
+    invalid("unknown proof format")
+  if (tuple_tag /= "Tuple"
+      || fun_tag /= "Fun"
+      || proof_schema /= "prism.obligations/1") then
+    invalid("unknown frontend packet")
+  (dictionaries, effects, batches)
+
+-- | A single body edit with unchanged references. Check the predicted
+-- invalidation cone against linked addresses in the other generation.
+pub type Change = Change {
+  key: String,
+  file: String,
+  before: String,
+  after: String,
+  descendants: List(String)
+} deriving (Eq, Show)
+
+fn inputs(pin : Pin, packet) =
+  let JArr([JStr(root), JStr(files), JStr(index), _, JObj(objects), _, _, _]) =
+    packet
+  else
+    invalid("missing graph inputs")
+  if blake3(root) /= pin.root || blake3(files) /= pin.projection then
+    invalid("different project or projection")
+  let edges = map(edge, checked_index(root, index))
+  if length(edges) /= map_size(map_from_list(edges)) then
+    invalid("duplicate definition")
+  (edges, sources(files, objects))
+
+fn delta(left, right, target : String) =
+  let (edges, units) = left
+  let (next, updated) = right
+  let table = map_from_list(next)
+  if length(edges) /= length(next) then
+    invalid("different definition set")
+  let changes = map(\(pair) -> difference(table, pair), edges)
+  let [(key, before, after, _)] =
+    filter(\(item) -> match item of { (_, a, b, _) => a /= b }, changes)
+  else
+    invalid("expected one changed body")
+  if not(starts_with("def ", key)) then
+    invalid("expected function edit")
+  let name = str_slice(key, byte_len("def "), byte_len(key))
+  let owners = \(xs) -> concat_map(\(unit) -> declaration(name, unit), xs)
+  let [(file, owner, _)] = owners(units) else invalid("unknown owner")
+  let [(path, module_name, _)] = owners(updated)
+  else
+    invalid("unknown edited owner")
+  if file /= path || owner /= module_name then
+    invalid("different owner")
+  let graph = graph_reverse(map_from_list(map(adjacency, edges)))
+  let affected = graph_bfs(graph, key)
+  if not(elem("def {target}", affected)) then
+    invalid("unaffected query")
+  let cone = map_from_list(map(\(k) -> (k, true), affected))
+  let mismatches = filter(
+      \(item) -> match item of { (k, _, _, changed) => changed /= (map_lookup(k, cone) == Some(true)) },
+      changes,
+    )
+  if length(mismatches) > 0 then
+    invalid("inconsistent invalidation cone")
+  Change {
+    key = key,
+    file = file,
+    before = before,
+    after = after,
+    descendants = filter(\(k) -> k /= key, affected)
+  }
+
+-- | Refuse ambiguous edits or changes outside the queried dependency graph.
+pub fn dependency_change(base, old, branch, fresh, target) =
+  handle delta(inputs(base, old), inputs(branch, fresh), target) with
+    never invalid(msg) => Err(msg)
+    return value => Ok(value)
+
+fn difference(table, pair : (String, (String, String, List(String)))) =
+  let (key, (address, body, refs)) = pair
+  let Some((linked, fresh, links)) = map_lookup(key, table)
+  else
+    invalid("different definition set")
+  if refs /= links then
+    invalid("changed dependencies")
+  (key, body, fresh, address /= linked)

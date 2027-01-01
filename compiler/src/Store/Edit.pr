@@ -1,6 +1,8 @@
 -- | Rewrite declaration tiles against one immutable generation. Resolve every
 -- target before checking the combined program, so mutually dependent edits
 -- do not have to typecheck individually.
+import Data.List.Traversal (list_each)
+import Common.Install (installation)
 import Store.Tree (
   project_index, Review, ledger_of, verified_files, object, external_inputs,
   write_member, write_member_bytes, project_tree, parsed
@@ -9,6 +11,7 @@ import Refactor.Apply (load_bindings, apply_plan)
 import Refactor.Bindings (
   token, subject, key, describe_all, bind_all, deserialize, serialize
 )
+import Store.Publication (publish_head)
 import Store.Index (store_text)
 import Store.Native (core_subjects)
 import Semantic.Graph (Subject)
@@ -289,11 +292,11 @@ fn plan(r : Revision, file, work, expected) =
   let changed = filter_map(\(p) -> changed_unit(r.dir, p), zip(r.rows, files))
   let delta = classify(changed)
   let external = external_inputs(r.dir, ".")
-  let _copied = map(
+  list_each(
       \(name) -> write_member_bytes(work, name, read_file_bytes(name)),
       external,
     )
-  let _written = map(\(m : Member) -> write_member(work, m.file, m.text), files)
+  list_each(\(m : Member) -> write_member(work, m.file, m.text), files)
   let projection = digest(
       concat(
           str_join(
@@ -375,12 +378,12 @@ pub fn transition(dir, candidate) =
 pub fn publish(dir, plan_file, candidate) =
   let (before, after) = attempt(\() -> transition(dir, candidate))?
   let report = stage(dir, plan_file, after.id)?
-  advance(before, after)?
+  publish_head(before.store, before.id, after.id)?
   Ok(report)
 
-fn advance(before : Revision, after : Revision) =
-  utility("{getenv("PRISM_HOME")}/bin/store-host", [
-      "advance",
+fn restore_head(before : Revision, after : Revision) =
+  utility(installation().store_host, [
+      "rollback",
       before.store,
       before.id,
       after.id,
@@ -398,7 +401,7 @@ pub fn rollback(current, previous) =
       let _files = verified_files(previous, ".")
       (now, prior)
   let (now, prior) = pair?
-  advance(now, prior)?
+  restore_head(now, prior)?
   Ok("generation\t{previous}")
 
 -- | Recompute both identities from an independent source tree. Do not

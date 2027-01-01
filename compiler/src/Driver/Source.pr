@@ -1,5 +1,5 @@
 -- | Resolve package inputs before asking the frontend for an artifact.
-import Tool.Host (setting)
+import Common.Install (installation)
 import Tool.Package (on_disk, with_manifests, target)
 import Tool.Check (check_cache, check_cached)
 import Driver.Request (Operation, ReportRequest, CheckOutput)
@@ -12,14 +12,14 @@ import Stage0 (compiler_version)
 type Resolution = FreshRequest(Operation) | UseReceipt
 
 fn resolve_input(source, cache_for) =
-  let home = getenv("PRISM_HOME")
-  let lib = setting("PRISM_LIB", "{home}/lib")
+  let paths = installation()
+  let lib = paths.lib
   if source /= "" && not(file_exists(source)) then
     Err("{source}: file not found")
-  elif home == "" && getenv("PRISM_LIB") == "" then
+  elif not(paths.has_library) then
     Err("missing installation root, set PRISM_HOME or PRISM_LIB")
   else
-    let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+    let worker = paths.worker
     if not(file_exists(worker)) then
       Err("missing frontend {worker}")
     else
@@ -40,8 +40,8 @@ fn resolved(source, resolution) =
 -- | Resolve manifests and package roots on every save. Only the running
 -- compiler owns this session. Never pass it to an override worker.
 pub fn watched_checker(source) =
-  let home = getenv("PRISM_HOME")
-  let cache = check_cache(setting("PRISM_LIB", "{home}/lib"))
+  let paths = installation()
+  let cache = check_cache(paths.lib)
   \(previous) -> check_save(source, previous, cache)
 
 fn check_save(source, previous, cache) =
@@ -72,8 +72,8 @@ pub fn with_target(
   source : String,
   query : (String, String, String, List(String)) -> Result(a, String) ! {Env, FileSystem, IO}
 ) : Result(a, String) ! {Env, FileSystem, IO} =
-  let home = getenv("PRISM_HOME")
-  let lib = setting("PRISM_LIB", "{home}/lib")
-  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let paths = installation()
+  let lib = paths.lib
+  let worker = paths.worker
   let aim = on_disk(worker, lib, \() -> target(source))?
   query(worker, lib, aim.entry, aim.roots)

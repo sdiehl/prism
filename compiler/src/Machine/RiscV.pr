@@ -1,0 +1,272 @@
+-- | RV64GC instruction encoding, uncompressed. Offsets are signed bytes, and
+-- callers must keep every immediate within its field.
+-- lint: allow-file(L0108)
+-- lint: allow(L0106)
+import Machine.Arm64 (field, pow2)
+
+let rd_shift = 7
+
+let funct3_shift = 12
+
+let rs1_shift = 15
+
+let rs2_shift = 20
+
+let funct7_shift = 25
+
+let immediate_bits = 12
+
+let shift_amount_bits = 6
+
+let word_bits = 32
+
+let load = 0x03
+
+let immediate_group = 0x13
+
+let auipc_group = 0x17
+
+let immediate_word_group = 0x1b
+
+let store = 0x23
+
+let register_group = 0x33
+
+let lui_group = 0x37
+
+let float_group = 0x53
+
+let branch_group = 0x63
+
+let jalr_group = 0x67
+
+let jal_group = 0x6f
+
+let alternate = 0x20
+
+let dynamic_rounding = 7
+
+let toward_zero = 1
+
+-- | The hardwired zero register.
+pub let zero = 0
+
+-- | The link register.
+pub let ra = 1
+
+-- | The stack pointer.
+pub let sp = 2
+
+-- | The frame pointer, also called s0.
+pub let fp = 8
+
+fn at(value : Int, shift : Int) : Int = value * pow2(shift)
+
+fn slice(value : Int, low : Int, width : Int) : Int =
+  field(value, word_bits) / pow2(low) % pow2(width)
+
+-- lint: allow(L0103)
+fn three(
+  group : Int,
+  funct3 : Int,
+  funct7 : Int,
+  rd : Int,
+  rs1 : Int,
+  rs2 : Int
+) : Int =
+  group
+    + at(rd, rd_shift)
+    + at(funct3, funct3_shift)
+    + at(rs1, rs1_shift)
+    + at(rs2, rs2_shift)
+    + at(funct7, funct7_shift)
+
+fn immediate(group : Int, funct3 : Int, rd : Int, rs1 : Int, n : Int) : Int =
+  three(group, funct3, 0, rd, rs1, 0) + at(field(n, immediate_bits), rs2_shift)
+
+fn upper(group : Int, rd : Int, page : Int) : Int =
+  let page_bits = 20
+  group + at(rd, rd_shift) + at(field(page, page_bits), funct3_shift)
+
+-- | Whether a value fits a signed 12-bit immediate.
+pub fn fits(n : Int) : Bool =
+  let reach = pow2(immediate_bits - 1)
+  n >= 0 - reach && n < reach
+
+-- | Split an offset into the upper 20 bits and a signed low part.
+pub fn split(n : Int) : (Int, Int) =
+  let page = pow2(immediate_bits)
+  let reach = page / 2
+  let low = (n % page + page + reach) % page - reach
+  ((n - low) / page, low)
+
+-- | Add registers.
+pub fn add(rd : Int, a : Int, b : Int) = three(register_group, 0, 0, rd, a, b)
+
+-- | Subtract the second register.
+pub fn sub(rd : Int, a : Int, b : Int) =
+  three(register_group, 0, alternate, rd, a, b)
+
+-- | Shift left by the low six bits of the right operand.
+pub fn sll(rd : Int, a : Int, b : Int) = three(register_group, 1, 0, rd, a, b)
+
+-- | Signed less than.
+pub fn slt(rd : Int, a : Int, b : Int) = three(register_group, 2, 0, rd, a, b)
+
+-- | Unsigned less than.
+pub fn sltu(rd : Int, a : Int, b : Int) = three(register_group, 3, 0, rd, a, b)
+
+-- | Exclusive or.
+pub fn bit_xor(rd : Int, a : Int, b : Int) = three(register_group, 4, 0, rd, a, b)
+
+-- | Arithmetic right shift by the low six bits of the right operand.
+pub fn sra(rd : Int, a : Int, b : Int) =
+  three(register_group, 5, alternate, rd, a, b)
+
+-- | Inclusive or.
+pub fn bit_or(rd : Int, a : Int, b : Int) = three(register_group, 6, 0, rd, a, b)
+
+-- | Conjunction.
+pub fn bit_and(rd : Int, a : Int, b : Int) = three(register_group, 7, 0, rd, a, b)
+
+-- | Add an immediate.
+pub fn addi(rd : Int, a : Int, n : Int) = immediate(immediate_group, 0, rd, a, n)
+
+-- | Whether a register is below an immediate, signed.
+pub fn slti(rd : Int, a : Int, n : Int) = immediate(immediate_group, 2, rd, a, n)
+
+-- | The sign-extended immediate is compared as an unsigned word.
+pub fn sltiu(rd : Int, a : Int, n : Int) = immediate(immediate_group, 3, rd, a, n)
+
+-- | Exclusive or with an immediate.
+pub fn xori(rd : Int, a : Int, n : Int) = immediate(immediate_group, 4, rd, a, n)
+
+-- | Inclusive or with an immediate.
+pub fn ori(rd : Int, a : Int, n : Int) = immediate(immediate_group, 6, rd, a, n)
+
+-- | Conjunction with an immediate.
+pub fn andi(rd : Int, a : Int, n : Int) = immediate(immediate_group, 7, rd, a, n)
+
+-- | Shift left by a constant.
+pub fn slli(rd : Int, a : Int, n : Int) =
+  immediate(immediate_group, 1, rd, a, field(n, shift_amount_bits))
+
+-- | Shift right by a constant, filling with zeros.
+pub fn srli(rd : Int, a : Int, n : Int) =
+  immediate(immediate_group, 5, rd, a, field(n, shift_amount_bits))
+
+-- | Shift right by a constant, copying the sign.
+pub fn srai(rd : Int, a : Int, n : Int) =
+  let arithmetic = 0x400
+  immediate(immediate_group, 5, rd, a, arithmetic + field(n, shift_amount_bits))
+
+-- | Add in 32 bits and sign extend the result.
+pub fn addiw(rd : Int, a : Int, n : Int) =
+  immediate(immediate_word_group, 0, rd, a, n)
+
+-- | Load a sign-extended 20-bit page number.
+pub fn lui(rd : Int, page : Int) = upper(lui_group, rd, page)
+
+-- | Add a page offset to the address of this instruction.
+pub fn auipc(rd : Int, page : Int) = upper(auipc_group, rd, page)
+
+-- | Load a signed 32-bit word.
+pub fn lw(rd : Int, base : Int, n : Int) = immediate(load, 2, rd, base, n)
+
+-- | Load a word.
+pub fn ld(rd : Int, base : Int, n : Int) = immediate(load, 3, rd, base, n)
+
+-- | Store a word.
+pub fn sd(src : Int, base : Int, n : Int) =
+  three(store, 3, slice(n, 5, 7), slice(n, 0, 5), base, src)
+
+-- | Scatter a branch displacement over the funct7 and rd fields.
+pub fn branch_offset(n : Int) : Int =
+  at(slice(n, 12, 1), 31)
+    + at(slice(n, 5, 6), funct7_shift)
+    + at(slice(n, 1, 4), 8)
+    + at(slice(n, 11, 1), rd_shift)
+
+-- | Scatter a jump displacement over the upper immediate.
+pub fn jump_offset(n : Int) : Int =
+  at(slice(n, 20, 1), 31)
+    + at(slice(n, 1, 10), 21)
+    + at(slice(n, 11, 1), rs2_shift)
+    + at(slice(n, 12, 8), funct3_shift)
+
+-- | Conditional branches carry no displacement until labels are placed.
+pub fn beq(a : Int, b : Int) = three(branch_group, 0, 0, 0, a, b)
+
+-- | Branch when not equal.
+pub fn bne(a : Int, b : Int) = three(branch_group, 1, 0, 0, a, b)
+
+-- | Branch when less, signed.
+pub fn blt(a : Int, b : Int) = three(branch_group, 4, 0, 0, a, b)
+
+-- | Branch when not less, signed.
+pub fn bge(a : Int, b : Int) = three(branch_group, 5, 0, 0, a, b)
+
+-- | Branch when not less, unsigned.
+pub fn bgeu(a : Int, b : Int) = three(branch_group, 7, 0, 0, a, b)
+
+-- | Complementary conditions differ in the lowest funct3 bit.
+pub fn invert(branch : Int) : Int =
+  let bit = pow2(funct3_shift)
+  if branch / bit % 2 == 0 then
+    branch + bit
+  else
+    branch - bit
+
+-- | Jump and link without a displacement.
+pub fn jal(rd : Int) = upper(jal_group, rd, 0)
+
+-- | Jump to a register plus an immediate and link.
+pub fn jalr(rd : Int, base : Int, n : Int) = immediate(jalr_group, 0, rd, base, n)
+
+-- | The assembler's permanently undefined instruction.
+pub let trap = 0xc0001073
+
+fn float(funct7 : Int, mode : Int, rd : Int, a : Int, b : Int) =
+  three(float_group, mode, funct7, rd, a, b)
+
+-- | Add doubles.
+pub fn fadd(rd : Int, a : Int, b : Int) = float(0x01, dynamic_rounding, rd, a, b)
+
+-- | Subtract doubles.
+pub fn fsub(rd : Int, a : Int, b : Int) = float(0x05, dynamic_rounding, rd, a, b)
+
+-- | Multiply doubles.
+pub fn fmul(rd : Int, a : Int, b : Int) = float(0x09, dynamic_rounding, rd, a, b)
+
+-- | Divide doubles.
+pub fn fdiv(rd : Int, a : Int, b : Int) = float(0x0d, dynamic_rounding, rd, a, b)
+
+-- | The square root of a double.
+pub fn fsqrt(rd : Int, a : Int) = float(0x2d, dynamic_rounding, rd, a, 0)
+
+-- | Flip the sign bit, preserving a NaN payload.
+pub fn fneg(rd : Int, a : Int) = float(0x11, 1, rd, a, a)
+
+-- | Clear the sign bit, preserving a NaN payload.
+pub fn fabs(rd : Int, a : Int) = float(0x11, 2, rd, a, a)
+
+-- | Comparisons write zero for an unordered pair.
+pub fn fle(rd : Int, a : Int, b : Int) = float(0x51, 0, rd, a, b)
+
+-- | Whether the first double is less, false when unordered.
+pub fn flt(rd : Int, a : Int, b : Int) = float(0x51, 1, rd, a, b)
+
+-- | Whether two doubles are equal, false when unordered.
+pub fn feq(rd : Int, a : Int, b : Int) = float(0x51, 2, rd, a, b)
+
+-- | Truncate and saturate. NaN converts to the largest word.
+pub fn fcvt_to_word(rd : Int, a : Int) = float(0x61, toward_zero, rd, a, 2)
+
+-- | Round a signed word to the nearest double.
+pub fn fcvt_to_double(rd : Int, a : Int) = float(0x69, dynamic_rounding, rd, a, 2)
+
+-- | Copy the bits of a double into a word register.
+pub fn fmv_to_word(rd : Int, a : Int) = float(0x71, 0, rd, a, 0)
+
+-- | Move a word into a double register.
+pub fn fmv_to_double(rd : Int, a : Int) = float(0x79, 0, rd, a, 0)

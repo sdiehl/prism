@@ -1,12 +1,15 @@
 -- | Follow calls from explicitly selected roots. Layouts and definitions
 -- both have to precede their users in the generated module.
 import Compiler.Lean.Model (
-  Ty, Param, Named, Product, Comparator, Layout, Whole, Split, Unpack, Expr,
-  Ref, Pack, Construct, Invoke, Compare, Binary, Negative, Bind, Choose,
-  Inspect, Definition, Refusal, reject, within
+  Ty, Param, Named, Product, Arrow, Poly, TyApply, Layout, Whole, Split, Unpack,
+  Expr, Ref, Number, WordLiteral, Pack, Construct, Invoke, ApplyPure, Closure,
+  Specialize, Builtin, Binary, Negative, Operation, Perform, Interpret, Recover,
+  Bind, Choose, Inspect, Definition, Refusal, reject, within, attempt
 )
 import Compiler.Lean.Read (Document, read_function)
-import Data.Foldable (elem, find, all, length)
+import Data.Graph (graph_scc)
+import Data.Map (map_from_list)
+import Data.Foldable (elem, find, any, all, length)
 import Data.List (
   append, concat_map, filter, foldl, map, range, reverse, sort_by, zip
 )
@@ -14,20 +17,34 @@ import Data.List (
 -- | Dependency-first declarations for a set of roots.
 pub type Plan = Plan {
   data: List(Layout),
-  functions: List(Definition)
+  functions: List(Definition),
+  type_groups: List(List(Layout)),
+  call_groups: List(List(Definition)),
+  callbacks: List(String),
+  families: List(String),
+  payloads: List(String),
+  requests: List(Operation)
 } deriving (Eq, Show)
 
 fn names(t : Ty) : List(String) =
   match t of
+    TyApply(head, part) => append(names(head), names(part))
+    Poly(_, body) => names(body)
+    Named(key, ts) if key == "Array" || key == "Buf" || key == "FloatBuf" || key == "IntBuf" =>
+      concat_map(names, ts)
     Named(key, ts) => key :: concat_map(names, ts)
-    Comparator(input, result) => append(names(input), names(result))
+    Arrow(input, result) => append(concat_map(names, input), names(result))
     Product(ts) => concat_map(names, ts)
     _ => []
 
 fn children(e : Expr) =
   match e of
     Bind(_, a, b) | Binary(_, a, b) => [a, b]
-    Choose(c, a, b) | Compare(c, a, b) => [c, a, b]
+    Choose(c, a, b) | Recover(c, _, a, b) => [c, a, b]
+    ApplyPure(c, xs) => c :: xs
+    Specialize(body, _) | Closure(_, _, body) => [body]
+    Builtin(_, _, xs) | Perform(_, xs) => xs
+    Interpret(body, ret, arms) => body :: ret :: map(snd, arms)
     Inspect(_, x, arms) => x :: map(snd, arms)
     Pack(xs) | Construct(_, _, _, _, xs) | Invoke(_, _, xs) => xs
     Negative(x) => [x]
@@ -43,12 +60,22 @@ pub fn uses(body : Expr, key : String) : Int =
         0
     _ => foldl(\(n, x) -> n + uses(x, key), 0, children(body))
 
+-- | Alternatives are exclusive; the scrutinee and selected arm both run.
+pub fn resume_uses(body : Expr, key : String) : Int =
+  let count_in = \(x) -> resume_uses(x, key)
+  match body of
+    Choose(c, a, b) => count_in(c) + max(count_in(a), count_in(b))
+    Inspect(_, x, arms) =>
+      count_in(x) + foldl(\(n, arm) -> max(n, count_in(snd(arm))), 0, arms)
+    Bind(_, a, b) => count_in(a) + count_in(b)
+    _ => uses(body, key)
+
 -- Inline only single-use ANF expressions. Keep branches and shared work
 -- explicit so that nested lets cannot blow up the size of the output.
 -- | Identify expressions that can be printed inline.
 pub fn simple(e : Expr) : Bool =
   match e of
-    Inspect(_, _, _) | Choose(_, _, _) => false
+    Closure(_, _, _) | Inspect(_, _, _) | Choose(_, _, _) => false
     Bind(x, a, b) => uses(b, x.key) == 1 && simple(a) && simple(b)
     _ => true
 
@@ -56,8 +83,10 @@ fn types(e : Expr) : List(String) =
   let direct =
     match e of
       Construct(owner, _, _, ts, _) => owner :: concat_map(names, ts)
-      Invoke(_, ts, _) => concat_map(names, ts)
-      Bind(x, _, _) => names(x.ty)
+      Specialize(_, ts) => concat_map(names, ts)
+      Closure(_, xs, _) => concat_map(\(x) -> names(x.ty), xs)
+      Builtin(_, ts, _) | Invoke(_, ts, _) => concat_map(names, ts)
+      Bind(x, _, _) | Recover(_, x, _, _) => names(x.ty)
       _ => []
   append(direct, concat_map(types, children(e)))
 
@@ -77,19 +106,15 @@ fn sorted(keys : List(String)) = sort_by(\(a, b) -> cmp(a, b), keys)
 
 fn visit(
   doc : Document,
-  path : List(String),
   done : List(Definition),
   key : String
 ) : List(Definition) ! {Refusal} =
-  if elem(key, path) then
-    reject("mutually recursive call to {key}")
   if elem(key, map(\(f) -> f.name, done)) then
     done
   else
-    within(key) fn
-      let f = read_function(doc, key)
-      let deps = filter(\(k) -> k /= key, calls(f.body))
-      f :: foldl(\(acc, k) -> visit(doc, key :: path, acc, k), done, sorted(deps))
+    let f = within(key, \() -> read_function(doc, key))
+    let deps = filter(\(k) -> k /= key, calls(f.body))
+    foldl(\(acc, k) -> visit(doc, acc, k), f :: done, sorted(deps))
 
 -- | Look up the declaration that owns a constructor.
 pub fn layout(ds : List(Layout), key : String) : Layout ! {Refusal} =
@@ -99,49 +124,229 @@ pub fn layout(ds : List(Layout), key : String) : Layout ! {Refusal} =
   d
 
 -- Lean inductive parameters must stay uniform in every recursive occurrence.
-fn uniform(d : Layout, t : Ty) : Bool =
+fn uniform(d : Layout, peers : List(String), t : Ty) : Bool =
   match t of
+    TyApply(head, part) => uniform(d, peers, head) && uniform(d, peers, part)
+    Poly(_, body) => uniform(d, peers, body)
     Named(key, ts) =>
-      if key == d.name then
+      if elem(key, peers) then
         ts == map(Param, d.variables)
       else
-        all(\(arg) -> uniform(d, arg), ts)
-    Product(ts) => all(\(arg) -> uniform(d, arg), ts)
-    Comparator(input, result) => uniform(d, input) && uniform(d, result)
+        all(\(part) -> uniform(d, peers, part), ts)
+    Product(ts) => all(\(part) -> uniform(d, peers, part), ts)
+    Arrow(input, result) =>
+      all(\(part) -> uniform(d, peers, part), input)
+        && uniform(d, peers, result)
     _ => true
 
 fn visit_type(
   doc : Document,
-  path : List(String),
   done : List(Layout),
   key : String
 ) : List(Layout) ! {Refusal} =
-  if elem(key, path) then
-    reject("mutually recursive datatype {key}")
   if elem(key, map(\(d) -> d.name, done)) then
     done
   else
     let d = layout(doc.layouts, key)
     let fields = concat_map(snd, d.variants)
-    if not(all(\(t) -> uniform(d, t), fields)) then
-      reject("non-uniform recursive datatype {key}")
     let deps = filter(\(k) -> k /= key, concat_map(names, fields))
-    d :: foldl(\(acc, k) -> visit_type(doc, key :: path, acc, k), done, sorted(deps))
+    foldl(\(acc, k) -> visit_type(doc, acc, k), d :: done, sorted(deps))
+
+fn check_family(group : List(Layout)) =
+  let peers = map(\(d) -> d.name, group)
+  map(\(d : Layout) -> check_member(peers, d), group)
+
+fn check_member(peers, d : Layout) =
+  let fields = concat_map(snd, d.variants)
+  if not(all(\(t) -> uniform(d, peers, t), fields)) then
+    reject("non-uniform recursive datatype {d.name}")
+  d
+
+-- Collapse only actual cycles. Independent definitions keep separate
+-- declarations, even when discovered during a cyclic traversal.
+fn components(rows : List((String, a)), edges : (a) -> List(String)) =
+  let graph = map_from_list(map(\(p) -> (fst(p), edges(snd(p))), rows))
+  let lookup = \(key) -> match assoc_get(rows, key) of { Some(v) => v, None => reject("missing dependency {key}") }
+  map(\(group) -> map(lookup, group), graph_scc(graph))
+
+-- Private cells in polymorphic handlers inherit the handler parameter.
+-- The run_state cell holds s and the run_writer cell holds List(w).
+fn abstract_payload(families : List((String, Ty)), t : Ty) : Ty =
+  let rec = \(part) -> abstract_payload(families, part)
+  match t of
+    Param(k) =>
+      match find(\(p) -> snd(p) == Param(k), families) of
+        Some((key, _)) => Param(key)
+        None => t
+    Named(key, ts) => Named(key, map(rec, ts))
+    Product(ts) => Product(map(rec, ts))
+    _ => t
+
+fn signatures(f : Definition) =
+  let abstract = \(t) -> abstract_payload(f.families, t)
+  let reply =
+    \(opt) -> match opt of { Some(t) => Some(abstract(t)), None => None }
+  map(
+      \(op) -> Operation(op.key, map(abstract, op.inputs), reply(op.reply)),
+      reverse(f.requests),
+    )
+
+-- Keep a stable first-use order. Each request has a single concrete
+-- signature throughout the reachable graph.
+fn add_request(ops : List(Operation), op : Operation) =
+  match find(\(o) -> o.key == op.key, ops) of
+    None => op :: ops
+    Some(other) if op == other => ops
+    _ => reject("conflicting request types for {op.key}")
+
+-- Payloads must precede the request tree. Function fields would refer
+-- back to that tree, so keep those cycles outside the fragment.
+fn data_only(t : Ty) : Bool =
+  match t of
+    Poly(_, _) | Arrow(_, _) => false
+    Product(ts) | Named(_, ts) => all(data_only, ts)
+    TyApply(a, b) => data_only(a) && data_only(b)
+    _ => true
+
+fn request_types(op : Operation) =
+  let inputs =
+    match op.inputs of
+      [Arrow([], result)] => [result]
+      _ => op.inputs
+  match op.reply of
+    None => inputs
+    Some(reply) => reply :: inputs
+
+-- Only a delayed, nullary computation may occur inside a request.
+-- Replies and the result of the thunk must remain first-order.
+fn payload_types(doc, ops : List(Operation)) =
+  let ts = concat_map(request_types, ops)
+  let ds =
+    foldl(\(acc, k) -> visit_type(doc, acc, k), [], concat_map(names, ts))
+  if (not(
+        all(
+            data_only,
+            append(ts, concat_map(\(d) -> concat_map(snd, d.variants), ds)),
+          ),
+      )) then
+    reject("higher-order operation payload")
+  map(\(d) -> d.name, ds)
+
+-- A stored function returns the module's computation type. Thread its
+-- parameters through every datatype reaching that field, SCC by SCC.
+fn callback_group(done : List(String), group : List(Layout)) =
+  let fields = concat_map(\(d) -> concat_map(snd, d.variants), group)
+  if (not(all(data_only, fields))
+      || any(\(key) -> elem(key, done), concat_map(names, fields))) then
+    append(map(\(d) -> d.name, group), done)
+  else
+    done
+
+-- Handled effects may disappear from the caller's row while still
+-- fixing the payload of its shared request tree. Propagate the callee's
+-- actual type arguments through wrappers, including recursive groups.
+fn instances(e : Expr) : List((String, List(Ty))) =
+  let rest = concat_map(instances, children(e))
+  match e of
+    Invoke(key, ts, _) => (key, ts) :: rest
+    _ => rest
+
+fn instantiate(subst : List((String, Ty)), t : Ty) : Ty =
+  let inner = \(x) -> instantiate(subst, x)
+  match t of
+    Param(k) =>
+      match assoc_get(subst, k) of
+        None => t
+        Some(x) => x
+    Named(key, ts) => Named(key, map(inner, ts))
+    Product(ts) => Product(map(inner, ts))
+    TyApply(a, b) => TyApply(inner(a), inner(b))
+    _ => t
+
+fn add_family(known : List((String, Ty)), pair : (String, Ty)) =
+  let (label, payload) = pair
+  match assoc_get(known, label) of
+    None => pair :: known
+    Some(t) if t == payload => known
+    _ => reject("conflicting payloads for {label} across calls")
+
+fn at_call(fs : List(Definition), call : (String, List(Ty))) =
+  let (key, ts) = call
+  let Some(callee) = find(\(f) -> f.name == key, fs)
+  else
+    reject("unknown callee {key}")
+  let subst = zip(callee.variables, ts)
+  map(\(p) -> (fst(p), instantiate(subst, snd(p))), callee.families)
+
+fn extend_one(fs, pair : (Definition, List((String, List(Ty))))) =
+  let (f, sites) = pair
+  let extra = concat_map(\(site) -> at_call(fs, site), sites)
+  { f | families = foldl(add_family, f.families, extra) }
+
+fn propagate(
+  edges : List(List((String, List(Ty)))),
+  fs : List(Definition)
+) : List(Definition) ! {Refusal} =
+  let next = map(\(pair) -> extend_one(fs, pair), zip(fs, edges))
+  if all(\(p) -> fst(p).families == snd(p).families, zip(fs, next)) then
+    next
+  else
+    propagate(edges, next)
 
 -- | Collect reachable definitions and their transitive datatype dependencies.
 pub fn plan(doc : Document, roots : List(String)) : Plan ! {Refusal} =
   if roots == [] then
     reject("select at least one Core definition")
+  let bodies =
+    reverse(foldl(\(acc, k) -> visit(doc, acc, k), [], sorted(roots)))
   let fs =
-    reverse(foldl(\(acc, k) -> visit(doc, [], acc, k), [], sorted(roots)))
+    if any(\(f) -> f.families /= [], bodies) then
+      propagate(map(\(f) -> instances(f.body), bodies), bodies)
+    else
+      bodies
+  let ops = reverse(foldl(add_request, [], concat_map(signatures, fs)))
+  let early = payload_types(doc, ops)
   let ds = reverse(
       foldl(
-          \(acc, k) -> visit_type(doc, [], acc, k),
+          \(acc, k) -> visit_type(doc, acc, k),
           [],
-          sorted(concat_map(references, fs)),
+          sorted(append(early, concat_map(references, fs))),
         ),
     )
-  Plan { data = ds, functions = fs }
+  let types_by_group = map(
+      check_family,
+      components(
+          map(\(d) -> (d.name, d), ds),
+          \(d) -> concat_map(names, concat_map(snd, d.variants)),
+        ),
+    )
+  let calls_by_group =
+    components(map(\(f) -> (f.name, f), fs), \(f) -> calls(f.body))
+  let payloads = concat_map(\(f) -> map(snd, f.families), fs)
+  let callbacks =
+    if payloads == [] then
+      []
+    else
+      foldl(callback_group, [], types_by_group)
+  if (not(all(data_only, payloads))
+      || any(\(key) -> elem(key, callbacks), concat_map(names, payloads))) then
+    reject("higher-order effect parameter")
+  Plan {
+    callbacks = callbacks,
+    data = ds,
+    functions = concat_map(\(group) -> group, calls_by_group),
+    type_groups = types_by_group,
+    call_groups = calls_by_group,
+    families = sorted(
+        foldl(
+            \(acc, k) -> if elem(k, acc) then acc else k :: acc,
+            [],
+            concat_map(\(f) -> map(fst, f.families), fs),
+          ),
+      ),
+    requests = ops,
+    payloads = early
+  }
 
 -- Only destructuring a known argument produces a strict subterm.
 -- An alias preserves its origin. Results of arbitrary calls never do.
@@ -206,3 +411,79 @@ pub fn structural(f : Definition) : Option(Int) ! {Refusal} =
           "recursive calls must all descend through the same structural argument",
         )
     Some(i)
+
+fn has_builtin(ops : List(String), e : Expr) : Bool =
+  match e of
+    Builtin(op, _, _) if elem(op, ops) => true
+    _ => any(\(child) -> has_builtin(ops, child), children(e))
+
+-- | Only emit auxiliary definitions required by this dependency closure.
+pub fn uses_builtin(program : Plan, ops : List(String)) =
+  any(\(f) -> has_builtin(ops, f.body), program.functions)
+
+-- Only a nonzero constant or its lexical alias discharges the check here.
+fn known_nonzero(program : Plan, known : List(String), e : Expr) : Bool =
+  match e of
+    Number(n) => n /= 0
+    WordLiteral(n) => to_u64(n) /= 0u64
+    Ref(key) => elem(key, known)
+    Invoke(key, [], []) =>
+      match find(\(d) -> d.name == key, program.functions) of
+        Some(d) =>
+          match d.body of
+            Number(_) | WordLiteral(_) => known_nonzero(program, [], d.body)
+            _ => false
+        None => false
+    _ => false
+
+-- | Only the quotient and remainder primitives trap on a zero divisor.
+pub fn divisor(e : Expr) =
+  match e of
+    Binary(op, _, b) if op == "Div" || op == "Rem" => Some(b)
+    Builtin(op, _, [_, b]) if elem(op, ["I64Div", "U64Div", "I64Rem", "U64Rem"]) =>
+      Some(b)
+    _ => None
+
+fn needs_guard(program : Plan, known : List(String), e : Expr) : Bool =
+  match e of
+    Bind(x, rhs, body) =>
+      let inner =
+        if known_nonzero(program, known, rhs) then
+          x.key :: known
+        else
+          known
+      needs_guard(program, known, rhs) || needs_guard(program, inner, body)
+    _ =>
+      match divisor(e) of
+        Some(b) => not(known_nonzero(program, known, b))
+        None => any(\(child) -> needs_guard(program, known, child), children(e))
+
+-- | Unknown divisors require an observable stop and a safety proposition.
+pub fn checks_division(program : Plan) =
+  any(\(f) -> needs_guard(program, [], f.body), program.functions)
+
+-- A depth budget is explicit on every call in a partial module. In particular
+-- callbacks and higher-order recursive helpers cannot hide a failed subcall.
+-- | Keep the ordinary total translation whenever it applies.
+pub fn bounded(program : Plan) =
+  program.requests /= []
+    || any(\(f) -> f.fallible, program.functions)
+    || checks_division(program)
+    || uses_builtin(program, [
+        "ArrayNew",
+        "ArrayGet",
+        "ArraySet",
+        "ArrayPop",
+        "BufGet",
+        "IbufNew",
+        "IbufGet",
+        "IbufSet",
+        "TbufNew",
+        "TbufGet",
+        "TbufSet",
+      ])
+    || any(\(group) -> length(group) > 1, program.call_groups)
+    || any(
+        \(f) -> match attempt(\() -> structural(f)) of { Err(_) => true, Ok(_) => false },
+        program.functions,
+      )

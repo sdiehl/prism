@@ -1,0 +1,5 @@
+fn spin(n : Int) : Int = spin(n)
+
+fn main() =
+  println("started")
+  println(spin(0))

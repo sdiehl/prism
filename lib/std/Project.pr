@@ -400,15 +400,15 @@ fn dependency_problems(dep : Dependency) : List(String) =
 
 fn dependency_name(dep : Dependency) : String @ {bounded_stack, noalloc} =
   match dep of
-    Dependency { name = name, source = source } => name
+    Dependency { name = name, source = _ } => name
 
 fn lint_rule(lint : Lint) : String @ {bounded_stack, noalloc} =
   match lint of
-    Lint { rule = rule, level = level } => rule
+    Lint { rule = rule, level = _ } => rule
 
 fn flag_name(entry : Flag) : String @ {bounded_stack, noalloc} =
   match entry of
-    Flag { flag = flag, setting = setting } => flag
+    Flag { flag = flag, setting = _ } => flag
 
 -- | Everything wrong with a project value, in field order. An empty list means
 -- the value is a usable manifest. A driver reports the first problem.

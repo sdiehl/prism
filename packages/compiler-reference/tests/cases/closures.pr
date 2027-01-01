@@ -1,0 +1,16 @@
+let base = 11
+
+fn apply_twice(f, n) = f(f(n))
+
+fn make(n : Int) =
+  let bias = n + base
+  \(x) -> x + bias
+
+-- Keep the literal operands in the surface interpreter fixture.
+-- lint: allow(L0108)
+fn main() =
+  let f = make(1)
+  let bias = 0
+  println(apply_twice(f, bias))
+  let bump = \(x) -> x + 1
+  println(2 |> bump)

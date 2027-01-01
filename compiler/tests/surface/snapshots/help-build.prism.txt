@@ -2,7 +2,7 @@ $ compiler build --help
 status Proc.Exited(0)
 balance clean
 stdout:
-Usage: prism build [--out PATH] [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--save-temps] [--json] [--backend NAME] [--target TRIPLE] [--sysroot DIR] [--reuse-core DIR] [--reuse-objects D] [--reuse-groups D] [--watch] [<FILE>] [--help]
+Usage: prism build [--out PATH] [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--unwind-tables] [--save-temps] [--json] [--backend NAME] [--target TRIPLE] [--sysroot DIR] [--reuse-core DIR] [--reuse-objects D] [--reuse-groups D] [--foreign-object FILE.o] [--link-library NAME] [--watch] [<FILE>] [--help]
 
 Build a native executable
 
@@ -15,14 +15,17 @@ Options:
   -O, --opt LEVEL       Core optimization (0 raw, 1 simplify, 2 full)
       --general         Use the general effect convention
       --backend-opt N   Clang optimization (0/1/2/3/s/z)
+      --unwind-tables   Keep LLVM unwind tables and non-leaf frame pointers for profiling
       --save-temps      Retain LLVM intermediates or the native object
       --json            Emit build diagnostics as JSON
       --backend NAME    Code generator (llvm, native or native-scan for linear scan, native-stack for stack slots, wasm for a 64-bit WebAssembly module, partial)
-      --target TRIPLE   Cross-compile with LLVM (x86_64-linux-gnu, aarch64-linux-gnu or x86_64-apple-macosx13)
+      --target TRIPLE   Cross-compile with LLVM (x86_64-linux-gnu, aarch64-linux-gnu, x86_64-apple-macosx13) or experimental --backend native (riscv64-linux-gnu)
       --sysroot DIR     Target C library and headers (default zig for Linux, the SDK for macOS)
       --reuse-core DIR  Reuse checked imports in DIR (experimental)
       --reuse-objects D Reuse native leaf objects in directory D (experimental)
       --reuse-groups D  Reuse optimized and owned functions in directory D (experimental)
+      --foreign-object FILE.o Link a host object providing prism_foreign_v1 (source file builds only)
+      --link-library NAME Link NAME with --foreign-object
       --watch           Repeat when project sources change
   -h, --help            show this help and exit
 

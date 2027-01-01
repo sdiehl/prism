@@ -1,0 +1,242 @@
+-- Benchmark-only adapter. A proposal cannot enter the installed pipeline.
+import Compiler.Rewrite (Builder, Premise, propose, trial_arm)
+import Compiler.Verify (verify_edit)
+import Compiler.Analysis (trial_facts)
+import Compiler.Explain (SelfHosted, explain, report_json, Report, Site)
+import WhyAlloc (instrument, save)
+import Backend.Pipeline (analyzed_program)
+import Backend.Emit (emit_module)
+import Backend.Mangle (native_symbol)
+import Runtime.ABI (take_symbol, release_name)
+import Lowered (
+  Action, Yield, Product, Bind, Choose, Fields, Inspect, NamedLocal, Recycle,
+  Rebuild, Entry
+)
+import Lowered.AllocationBody (action_body)
+import Tool.Origins (without_origins)
+import Lowered.Verify (verify)
+import Ownership.Pipeline (verify_program)
+import Common.Refusal (attempt, reject, or_reject)
+import LLVM.IR (
+  Assign, CallExpr, Local, Global, signature, Void, i64, Integer, CallVoid,
+  Binary, Add, Define, Block
+)
+import Data.Foldable (find, elem, any)
+import Compiler.Ownership (ownership, at_site, DeadAfter)
+import Data.String (trim, starts_with, str_slice)
+import Data.List (map, concat_map)
+import Json (JObj, JStr, encode, decode, json_children)
+
+let visit_limit = 100000
+
+fn parts(action) =
+  match action of
+    Bind(a, x, b) => Some((a, x, b))
+    _ => None
+
+fn fill(token, action) =
+  match action of
+    Yield(Product(tag, origin, xs)) =>
+      Some(Rebuild(token, Product(tag, origin, xs)))
+    _ => None
+
+fn builder() : Builder(Action) =
+  Builder {
+    split = parts,
+    sequence = \(a, x, b) -> Bind(a, x, b),
+    open_cell = \(token, x, b) -> Recycle(token, NamedLocal(x), b),
+    fill_cell = fill
+  }
+
+-- Select a whole tuple case in tail position. Never walk through an open
+-- reuse token or shorten the lifetime of a parent used by a continuation.
+fn below(p : Premise, path : String) = starts_with("{path}/", p.site)
+
+fn mentions(name, body) =
+  match body of
+    JStr(x) => x == name
+    _ => any(\(child) -> mentions(name, child), json_children(body))
+
+fn release_path(path : String, n) =
+  if n == 0 then
+    "{path}/first"
+  else
+    release_path("{path}/rest", n - 1)
+
+fn replace_case(f : Entry, p : Premise, path, action) =
+  let Inspect(a, [(pat, arm)]) = action else reject("missing tuple match")
+  let suffix = str_slice(p.site, byte_len(path), byte_len(p.site))
+  let local = { p | site = "root{suffix}" }
+  let old = without_origins(action_body(action))
+  let edit = or_reject(propose(local, old))
+  let whole = without_origins(action_body(f.body))
+  if elem(edit.token, f.params) || mentions(edit.token, whole) then
+    reject("token collision")
+  let facts = or_reject(ownership(whole, visit_limit))
+  let DeadAfter =
+    or_reject(at_site(facts, release_path("{path}/arm0", edit.prefix)))
+  else
+    reject("live parent in enclosing function")
+  let inner = or_reject(trial_arm(builder(), edit, arm))
+  let new = Inspect(a, [(pat, inner)])
+  or_reject(verify_edit(local, old, without_origins(action_body(new)), edit))
+  new
+
+fn replace_in(f : Entry, p : Premise, path : String, action : Action) =
+  match action of
+    Bind(a, x, b) if below(p, "{path}/rest") =>
+      Bind(a, x, replace_in(f, p, "{path}/rest", b))
+    Choose(c, y, n) if below(p, "{path}/then") =>
+      Choose(c, replace_in(f, p, "{path}/then", y), n)
+    Choose(c, y, n) if below(p, "{path}/else") =>
+      Choose(c, y, replace_in(f, p, "{path}/else", n))
+    Inspect(_, [(Fields(None, _), _)]) => replace_case(f, p, path, action)
+    Inspect(a, arms) => Inspect(a, replace_branch(f, p, path, 0, arms))
+    _ => reject("no independent tail tuple at requested site")
+
+fn replace_branch(f, p, path : String, i : Int, arms) =
+  match arms of
+    [] => reject("missing requested branch")
+    (pat, b) :: rest =>
+      let branch = "{path}/arm{i}"
+      if below(p, branch) then
+        (pat, replace_in(f, p, branch, b)) :: rest
+      else
+        (pat, b) :: replace_branch(f, p, path, i + 1, rest)
+
+-- | Plan a checked local edit without emitting or installing a program.
+pub fn changed(f : Entry, premise : Premise) =
+  { f | body = replace_in(f, premise, "root", f.body) }
+
+-- Follow the selected allocator's SSA operand back to its own take.
+-- Other takes, even on the same execution path, must remain unchanged.
+fn ordinal(sites : List(Site), site, i : Int) =
+  match sites of
+    [] => reject("missing selected site")
+    s :: rest =>
+      if s.path == site then
+        i
+      else
+        ordinal(rest, site, i + 1)
+
+fn read_probe(index, inst) =
+  match inst of
+    CallVoid(c) if c.callee == Global("prism_observe_cell") =>
+      match c.args of
+        [Integer(_, i), Local(_, token)] if i == index => [token]
+        _ => []
+    _ => []
+
+fn selected(symbol, index, item) =
+  match item of
+    Define(name, _, _, _, _, blocks) if name == symbol =>
+      concat_map(
+          \(b) -> match b of { Block(_, xs, _) => concat_map(\(i) -> read_probe(index, i), xs) },
+          blocks,
+        )
+    _ => []
+
+fn force_miss(token, inst) =
+  match inst of
+    Assign(x, CallExpr(c)) if x == token && c.callee == Global(take_symbol) =>
+      let drop_cell =
+        { c | sig = signature(Void, [i64]), callee = Global(release_name) }
+      let zero = Integer(i64, 0)
+      [CallVoid(drop_cell), Assign(x, Binary(Add, zero, zero))]
+    _ => [inst]
+
+fn forced(symbol, token, item) =
+  match item of
+    Define(name, link, sig, params, attrs, blocks) if name == symbol =>
+      Define(
+          name,
+          link,
+          sig,
+          params,
+          attrs,
+          map(
+              \(b) -> match b of { Block(label, xs, end) => Block(label, concat_map(\(i) -> force_miss(token, i), xs), end) },
+              blocks,
+            ),
+        )
+    _ => item
+
+fn emit(prefix : String, m, r : Report) =
+  save("{prefix}/plain.ll", m)
+  save("{prefix}/observed.ll", instrument(m, r))
+
+fn report(f : Entry, unit) =
+  explain(SelfHosted, f.name, "trial", action_body(f.body), unit)
+
+fn as_json(r) =
+  let Ok(doc) = decode(report_json(r)) else reject("invalid report")
+  doc
+
+fn experiment(name, site, raw, evidence, check_only) =
+  let unit = blake3(trim(raw))
+  let (subject, origin, leaves) =
+    or_reject(trial_facts(evidence, name, unit, site))
+  let (p, (_, loans)) = or_reject(analyzed_program("reuse", raw))
+  let Some(f) = find(\(e : Entry) -> e.name == name, p.entries)
+  else
+    reject("missing entry")
+  let before = report(f, unit)
+  if before.subject /= subject then
+    reject("stale decision")
+  if before.truncated then
+    reject("incomplete ownership report")
+  let premise =
+    Premise { subject = subject, origin = origin, site = site, leaves = leaves }
+  let replacement = changed(f, premise)
+  let entries =
+    map(\(e : Entry) -> if e.name == name then replacement else e, p.entries)
+  let candidate = { p | entries = entries }
+  or_reject(verify(candidate))
+  let checked = verify_program(loans, candidate)
+  let after = report(replacement, unit)
+  if check_only then
+    println(encode(JObj([
+        ("subject", JStr(subject)),
+        ("origin", JStr(origin)),
+        ("base_body", JStr(blake3(encode(action_body(f.body))))),
+        ("edited_body", JStr(blake3(encode(action_body(replacement.body))))),
+      ])))
+  else
+    emit_trial(premise, name, p, checked, (before, after))
+
+fn emit_trial(premise : Premise, name, p, checked, reports : (Report, Report)) =
+  let origin = premise.origin
+  let (before, after) = reports
+  let llvm = or_reject(emit_module(checked))
+  let index = ordinal(before.sites, premise.site, 0)
+  let marked = instrument(llvm, after)
+  let symbol = native_symbol(name)
+  let [token] =
+    concat_map(\(item) -> selected(symbol, index, item), marked.items)
+  else
+    reject("ambiguous reuse token")
+  let fallback =
+    { llvm | items = map(\(item) -> forced(symbol, token, item), llvm.items) }
+  emit("disabled", or_reject(emit_module(p)), before)
+  emit("candidate", llvm, after)
+  emit("fallback", fallback, after)
+  println(encode(JObj([
+      ("origin", JStr(origin)),
+      ("disabled", as_json(before)),
+      ("candidate", as_json(after)),
+    ])))
+
+fn process(argv) =
+  match argv of
+    [name, site, input, evidence] =>
+      experiment(name, site, read_file(input), read_file(evidence), false)
+    [mode, name, site, input, evidence] if mode == "--check" =>
+      experiment(name, site, read_file(input), read_file(evidence), true)
+    _ => reject("expected [--check] FUNCTION SITE LOWERED REPORT")
+
+fn main() =
+  match attempt(\() -> process(args())) of
+    Ok(_) => ()
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)

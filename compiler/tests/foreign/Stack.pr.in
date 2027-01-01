@@ -1,0 +1,2 @@
+fn nope(x : String) : String @ bounded_stack = prim_foreign_call("x", x)
+fn main() = println(nope("y"))

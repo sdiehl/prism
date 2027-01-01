@@ -1,10 +1,10 @@
 -- | A single ordered source inventory for documentation and indexing.
+import Common.Install (installation)
 import Driver.Request (ReferenceOutput)
 import Frontend.Resolve (read_sources, Search, ModuleSource)
 import Frontend.Parser (parse_source_items)
 import Data.Foldable (any)
 import Driver.Worker (artifact_within)
-import Tool.Host (setting)
 import Tool.Sources (source_files)
 import Tool.Execution (scratch)
 import Tool.Package (Target, folder)
@@ -45,9 +45,9 @@ fn unit(base : String, file : String) =
 
 -- | Load the standard library, one project file or its whole source tree.
 pub fn library(standard, target : Target, many) =
-  let home = getenv("PRISM_HOME")
-  let lib = setting("PRISM_LIB", "{home}/lib")
-  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let paths = installation()
+  let lib = paths.lib
+  let worker = paths.worker
   if standard then
     let base = "{lib}/std"
     let files = source_files([base])?
@@ -122,7 +122,7 @@ pub fn project_units(
   roots : List(String)
 ) : Result(List(Source), String) ! {Env, FileSystem} =
   let items = parse_source_items(raw)?
-  let lib = setting("PRISM_LIB", "{getenv("PRISM_HOME")}/lib")
+  let lib = installation().lib
   let graph = read_sources(
       (file, raw),
       Search { library = lib, packages = roots },

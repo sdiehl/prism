@@ -1,11 +1,15 @@
 import Control.State (get, put)
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn twice(x : Int) : Int =
   handle get() with
     get() resume k => k(x) + k(x)
     put(_v) resume k => k(())
     return v => v
 
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn cleanup(x : Int) : Int =
   handle if x < 0 then fail() else x with
     never fail() => 0
@@ -28,4 +32,25 @@ fn unsafe_ratio(x : Int) : Int =
     never fail() => 0
     return v => v
 
-fn main() = ()
+-- The fallback literal is part of the extraction fixture.
+-- lint: allow(L0108)
+fn protect(f : (Int) -> Int ! {Fail}, x : Int) : Int =
+  handle f(x) with
+    never fail() => 42
+    return v => v + 1
+
+fn try_callback(x : Int) : Int = protect(\(v) -> if v < 0 then fail() else v, x)
+
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
+fn mixed(x : Int) : Int ! {Fail, IO} =
+  println(x)
+  fail()
+
+-- Probe the exceptional and successful paths with concrete inputs.
+-- lint: allow(L0108)
+fn main() =
+  println(try_callback(-1))
+  println(try_callback(2))
+  println(recursive(-1))
+  println(unsafe_ratio(-1))

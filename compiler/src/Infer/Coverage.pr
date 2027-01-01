@@ -69,7 +69,7 @@ pub type ReportMode
   | EmitReadable(Level)
   | AllocationSites(Level, Route, Option(SourceSnapshot))
   | EmitNative(Level, Route, NativeDetail)
-  | EmitMachine(Level, Route, Bool)
+  | EmitMachine(Level, Route, Bool, Bool)
   | CoreCoverage
   | ObserveEntry
   | DocCheck

@@ -6,7 +6,7 @@ import Machine.IR (
 import Machine.Object (
   Object, assemble, Pushed, Anchored, Saved, Popped, ResumeFrame
 )
-import Machine.Unwind (frames)
+import Machine.Unwind (frames, arm64, x86_64)
 import Machine.Arm64.Select as Arm
 import Machine.X86.Select as X86
 import Common.Refusal (attempt)
@@ -76,7 +76,7 @@ test fn a_frameless_leaf_still_gets_an_unwind_entry() =
       blocks = [Block { label = "entry", body = [], term = Return(Imm(9)) }]
     }
   let result = attempt(
-      \() -> let o = assemble(Arm.select_functions([leaf, sample()], true), []) in map(snd, frames(o, false, false).refs),
+      \() -> let o = assemble(Arm.select_functions([leaf, sample()], true), []) in map(snd, frames(o, arm64, false).refs),
     )
   expect_equal(result, Ok(["leaf", "choose"]))
 
@@ -93,6 +93,6 @@ test fn x86_unwind_restores_the_noncontiguous_saved_bank() =
   let f = sample()
   let wide = { f | params = range(0, 7), convention = ordinary(7), blocks = [Block { label = "entry", body = [], term = Return(Reg(6)) }] }
   let result = attempt(
-      \() -> let o = assemble(X86.select_functions([wide], true), []) in restores(frames(o, true, false).bytes, 0),
+      \() -> let o = assemble(X86.select_functions([wide], true), []) in restores(frames(o, x86_64, false).bytes, 0),
     )
   expect_equal(result, Ok(true))

@@ -53,7 +53,7 @@ theorem substC_lam_shadow
     (h : xs.contains x) : substC x w (.lam xs b) = .lam xs b :=
   by
     show Comp.lam xs (if xs.contains x then b else substC x w b) = .lam xs b
-    rw [if_pos h]
+    rw [ite_eq_left h]
 
 /-- Explicit error / blocked configurations of the substitution semantics: the
     head redex is present but ill-formed (wrong operand shapes, a missing

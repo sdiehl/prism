@@ -1,0 +1,151 @@
+-- | Check a proposed replacement against a trusted, already verified
+-- ownership tree. Do not invoke the search rule or trust its liveness claim.
+import Compiler.Rewrite (Premise, Edit, FinalValue, BoundValue)
+import Compiler.Ownership (ownership, at_site, DeadAfter)
+import Json (Json, JArr, JStr, JObj, JInt, encode, json_children)
+import Data.Foldable (length, elem, any)
+
+let visit_limit = 100000
+
+let concat_arity = 2
+
+let token_fields = 3
+
+effect Invalid
+  never refuse(String) : a
+
+fn same(x, y) =
+  if encode(x) /= encode(y) then
+    refuse("unrelated change")
+
+fn contains_name(name, value) =
+  match value of
+    JStr(s) => s == name
+    _ => any(\(x) -> contains_name(name, x), json_children(value))
+
+fn binding(value) =
+  let JObj([(tag, JArr([first, JStr(x), rest]))]) = value
+  else
+    refuse("expected bind")
+  if tag /= "Bind" then
+    refuse("expected bind")
+  (first, x, rest)
+
+fn pair(old, new) =
+  let (a, x, b) = binding(old)
+  let (c, y, d) = binding(new)
+  if x /= y then
+    refuse("changed binder")
+  (a, b, c, d)
+
+-- Only value production, local reference increments, concatenation and
+-- calls with checked leaf summaries may occur with a token outstanding.
+fn straight(leaves : List(String), value) =
+  match value of
+    JObj([(tag, JArr([a, JStr(_), b]))]) if tag == "Bind" =>
+      straight(leaves, a)
+      straight(leaves, b)
+    JObj([(tag, JArr([JStr(op), JArr(args_)]))]) if tag == "Builtin" =>
+      if op /= "Concat" || length(args_) /= concat_arity then
+        refuse("unknown builtin")
+    JObj([(tag, JArr([JStr(name), JArr(_)]))]) if tag == "Call" =>
+      if not(elem(name, leaves)) then
+        refuse("unproved call")
+    JObj([(tag, _)]) if tag == "Return" || tag == "Dup" => ()
+    _ => refuse("token crosses control or resumption")
+
+fn spend(edit : Edit, old, new, path : String) =
+  let (compute, result, actual, use) = pair(old, new)
+  same(compute, actual)
+  straight(edit.premise.leaves, compute)
+  let JObj([(ret, payload)]) = result else refuse("expected return")
+  let JObj([(ctor, JArr([JStr(_), JInt(_), JArr(xs)]))]) = payload
+  else
+    refuse("expected product")
+  if (ret /= "Return" || ctor /= "Ctor" || edit.premise.site /= "{path}/rest/0") then
+    refuse("different target")
+  if length(xs) /= edit.words || edit.words > edit.capacity then
+    refuse("invalid capacity")
+  same(use, JObj([("Reuse", JArr([JStr(edit.token), payload]))]))
+
+fn check_body(edit : Edit, old, new, path : String) =
+  match edit.position of
+    FinalValue => spend(edit, old, new, path)
+    BoundValue =>
+      let (a, b, c, d) = pair(old, new)
+      same(b, d)
+      spend(edit, a, c, "{path}/first")
+
+fn field(fields, key) =
+  let Some(v) = assoc_get(fields, key) else refuse("missing token field")
+  v
+
+fn opened(edit : Edit, old, new, path : String) =
+  let (release, binder, rest) = binding(old)
+  let parent = JObj([("Var", JStr(edit.parent))])
+  same(release, JObj([("Drop", parent)]))
+  if binder /= "_" then
+    refuse("named release")
+  let JObj([(kind, JObj(props))]) = new else refuse("missing token scope")
+  if kind /= "WithReuse" || length(props) /= token_fields then
+    refuse("invalid token scope")
+  same(field(props, "freed"), parent)
+  same(field(props, "token"), JStr(edit.token))
+  check_body(edit, rest, field(props, "body"), "{path}/rest")
+
+fn prefix(edit : Edit, old, new, path : String, remaining) =
+  if remaining == 0 then
+    opened(edit, old, new, path)
+  else
+    let (a, b, c, d) = pair(old, new)
+    same(a, c)
+    let JObj([(kind, _)]) = a else refuse("expected retain")
+    if kind /= "Dup" then
+      refuse("expected retain")
+    prefix(edit, b, d, "{path}/rest", remaining - 1)
+
+fn arm(edit : Edit, body) =
+  let JObj([(tag, JArr([v, JArr([JArr([pat, inner])])]))]) = body
+  else
+    refuse("expected one arm")
+  same(v, JObj([("Var", JStr(edit.parent))]))
+  let JObj([(kind, JArr(fields))]) = pat else refuse("expected tuple")
+  if (tag /= "Case" || kind /= "Tuple" || length(fields) /= edit.capacity) then
+    refuse("wrong shell")
+  (pat, inner)
+
+fn release_site(remaining, path : String) =
+  if remaining <= 0 then
+    "{path}/first"
+  else
+    release_site(remaining - 1, "{path}/rest")
+
+fn dead(old, site : String) =
+  let Ok(facts) = ownership(old, visit_limit) else refuse("incomplete liveness")
+  let Ok(DeadAfter) = at_site(facts, site) else refuse("live tuple alias")
+  ()
+
+fn validate(expected : Premise, old, new, edit : Edit) =
+  if (expected.subject == "" || expected.subject /= edit.premise.subject) then
+    refuse("stale subject")
+  if (expected.origin == "" || expected.origin /= edit.premise.origin) then
+    refuse("stale origin")
+  if expected /= edit.premise then
+    refuse("changed site or leaf evidence")
+  if blake3(encode(old)) /= edit.body_hash then
+    refuse("stale body")
+  if (edit.token == "" || edit.token == "_" || contains_name(edit.token, old)) then
+    refuse("token capture")
+  let (pat, start) = arm(edit, old)
+  let (after, candidate) = arm(edit, new)
+  same(pat, after)
+  if edit.prefix < 0 || edit.prefix > byte_len(expected.site) then
+    refuse("invalid prefix")
+  dead(old, release_site(edit.prefix, "root/arm0"))
+  prefix(edit, start, candidate, "root/arm0", edit.prefix)
+
+-- | Require an exact two-node change and a fresh, single-use token.
+pub fn verify_edit(expected : Premise, old : Json, new : Json, edit : Edit) =
+  handle validate(expected, old, new, edit) with
+    never refuse(why) => Err(why)
+    return _ => Ok(())

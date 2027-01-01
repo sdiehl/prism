@@ -6,7 +6,7 @@ import Tree (..)
 let reject = Atom(-1)
 
 fn digits(lo, yes, no) =
-  if lo > 57 then
+  if lo > ord('9') then
     no
   else
     Peek(lo, yes, digits(lo + 1, yes, no))
@@ -18,32 +18,51 @@ fn blanks(cs) =
 
 fn spaces(v) = Call(1, v)
 
-fn value(v) = Call(2, spaces(v))
+let value_rule = 2
 
-fn after(v) = Call(5, spaces(v))
+let array_rule = 3
+
+let integer_rule = 4
+
+let delimiter_rule = 5
+
+let digits_rule = 6
+
+fn value(v) = Call(value_rule, spaces(v))
+
+fn after(v) = Call(delimiter_rule, spaces(v))
 
 -- JSON restricted to signed integers and recursive arrays.
 -- 0 entry, 1 whitespace, 2 value, 3 array start, 4 integer,
 -- 5 array delimiter, 6 remaining digits.
+-- | Recognize signed integers and recursive arrays.
 pub fn arrays() =
   [
       spaces(value(Arg)),
-      blanks([32, 9, 10, 13]),
+      blanks([ord(' '), ord('\t'), ord('\n'), ord('\r')]),
       Peek(
-          91,
-          Call(3, spaces(Second)),
-          Peek(45, Call(4, Second), Call(4, Arg)),
+          ord('['),
+          Call(array_rule, spaces(Second)),
+          Peek(ord('-'), Call(integer_rule, Second), Call(integer_rule, Arg)),
         ),
-      Peek(93, Second, after(value(Arg))),
-      Peek(48, Second, digits(49, Call(6, Second), reject)),
-      Peek(93, Second, Peek(44, after(value(Second)), reject)),
-      digits(48, Call(6, Second), Arg),
+      Peek(ord(']'), Second, after(value(Arg))),
+      Peek(
+          ord('0'),
+          Second,
+          digits(ord('1'), Call(digits_rule, Second), reject),
+        ),
+      Peek(ord(']'), Second, Peek(ord(','), after(value(Second)), reject)),
+      digits(ord('0'), Call(digits_rule, Second), Arg),
     ]
 
--- A second grammar for balanced parentheses, including the empty word.
+-- | Recognize balanced parentheses, including the empty word.
 pub fn balanced() =
-  [Peek(40, Call(1, Call(0, Second)), Arg), Peek(41, Call(0, Second), reject)]
+  [
+      Peek(ord('('), Call(1, Call(0, Second)), Arg),
+      Peek(ord(')'), Call(0, Second), reject),
+    ]
 
+-- | Select an example grammar or a deliberate failure case.
 pub fn rules(name) =
   match name of
     _ if name == "json" => arrays()

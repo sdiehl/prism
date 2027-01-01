@@ -10,7 +10,9 @@ SOURCES = ("compiler/src", "lib/std", "packages/refract/src")
 # A change to a ceiling needs review alongside the code or grammar change.
 CEILINGS = {
     "compiler/src/Core/Evaluate.pr": 1197,
-    "compiler/src/Solve.pr": 1165,
+    # Unboxed layouts and the shared free-meta/rigid-name traversal use
+    # the solver's private types and are checked together by Lean extraction.
+    "compiler/src/Solve.pr": 1187,
     "packages/refract/src/Refract/Parser.pr": 2279,
     "packages/refract/src/Refract/Prism/Parser.pr": 25173,
 }

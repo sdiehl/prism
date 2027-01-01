@@ -1,12 +1,14 @@
 -- | A suspended or completed step is itself a machine instruction.
 -- Save data frames for sequencing and queue suffixes. Only a user
 -- handler needs an arbitrary packet consumer.
-import Data.List (map)
+import Data.List (map, append)
+import Lower.Walk (Walks)
 import Lower.Terms (
   WordValue, WStack, WConstructor, Instruction, Complete, RequestStep,
-  TailTransfer, WithConsumer, WithNext, RunArrow, Packet, SavedFrame,
-  HandlerFrame, NextFrame, SuffixFrame, StopFrame, IgnoreWord, Term, Issue, ref,
-  ret, bound, invoke, closure, call, select, alternative, fields_named, entry
+  TailTransfer, WithConsumer, WithNext, FoldStep, MapStep, FoldFrame, MapFrame,
+  ConsFrame, RunArrow, Packet, SavedFrame, HandlerFrame, NextFrame, SuffixFrame,
+  StopFrame, IgnoreWord, Term, Issue, ref, ret, bound, invoke, closure, call,
+  select, alternative, fields_named, entry
 )
 
 let loop_name = "$lower.drive"
@@ -59,6 +61,30 @@ let stop_tag = 9
 
 let stop = CommandLayout("$lower.stop", stop_tag, 0)
 
+let fold_fields = 4
+
+let walk_fields = 3
+
+let fold_step_tag = 10
+
+let fold_step = CommandLayout("$lower.fold", fold_step_tag, fold_fields)
+
+let map_step_tag = 11
+
+let map_step = CommandLayout("$lower.map", map_step_tag, walk_fields)
+
+let fold_frame_tag = 12
+
+let fold_frame = CommandLayout("$lower.fold_frame", fold_frame_tag, walk_fields)
+
+let map_frame_tag = 13
+
+let map_frame = CommandLayout("$lower.map_frame", map_frame_tag, walk_fields)
+
+let cons_frame_tag = 14
+
+let cons_frame = CommandLayout("$lower.cons_frame", cons_frame_tag, pair_fields)
+
 fn layout(l) =
   let CommandLayout(name, tag, arity) = l
   (name, tag, arity)
@@ -78,6 +104,19 @@ pub fn layouts() =
       stop,
     ])
 
+-- | Do not change the general ABI or reserve layouts for absent walks.
+pub fn walk_layouts(walks : Walks) =
+  let folds =
+    if walks.folding /= None then
+      [fold_step, fold_frame]
+    else
+      []
+  let extra =
+    match walks.mapping of
+      None => folds
+      Some(_) => map_step :: map_frame :: cons_frame :: folds
+  append(layouts(), map(layout, extra))
+
 fn make(l, fields) =
   let CommandLayout(name, tag, _) = l
   WConstructor(name, tag, fields, None)
@@ -91,6 +130,8 @@ pub fn instruction_word(cmd : Instruction) =
     TailTransfer(a) => make(transfer, [closure([], a)])
     WithConsumer(a, consumer) => make(install, [closure([], a), consumer])
     WithNext(a, x, b) => make(sequence, [closure([], a), closure([x], b)])
+    FoldStep(f, z, x, xs) => make(fold_step, [f, z, x, xs])
+    MapStep(f, x, xs) => make(map_step, [f, x, xs])
     RunArrow(f, answer, rest) => make(apply_arrow, [f, answer, rest])
 
 -- | Each stack shape has its own tag, independent of user constructors.
@@ -99,6 +140,9 @@ pub fn frame_word(frame : SavedFrame) =
     HandlerFrame(f, stack) => make(handler_frame, [f, stack])
     NextFrame(f, stack) => make(next_frame, [f, stack])
     SuffixFrame(q, stack) => make(suffix, [q, stack])
+    FoldFrame(f, xs, stack) => make(fold_frame, [f, xs, stack])
+    MapFrame(f, xs, stack) => make(map_frame, [f, xs, stack])
+    ConsFrame(x, stack) => make(cons_frame, [x, stack])
     StopFrame => make(stop, [])
 
 fn arm(l, names, body) =
@@ -146,10 +190,46 @@ pub fn arrow() = Issue(RunArrow(ref("arrow"), ref("answer"), ref("rest")))
 fn again(action, stack) =
   bound(action, "command", call(loop_name, [ref("command"), stack]))
 
-fn pop(sequence_name, append_name) =
+-- A returned value goes straight to the next iteration. Only a suspended
+-- callback needs an ordinary persistent arrow for queue replay.
+fn deliver(sequence_name, fast, resume) =
+  let step = ref("instruction")
+  let slow = call(sequence_name, [step, closure(["value"], resume)])
+  select(step, [
+      arm(returned, ["value"], fast),
+      alternative(IgnoreWord, again(slow, ref("rest"))),
+    ])
+
+fn walk_frames(walks : Walks, sequence_name) =
+  let rest = ref("rest")
+  let value = ref("value")
+  let f = ref("fn")
+  let xs = ref("xs")
+  let fields = ["fn", "xs", "rest"]
+  let folds =
+    match walks.folding of
+      None => []
+      Some(fold_name) =>
+        let recur = call(fold_name, [f, value, xs])
+        [
+            arm(
+                fold_frame,
+                fields,
+                deliver(sequence_name, again(recur, rest), recur),
+              ),
+          ]
+  let Some((map_name, _, origin)) = walks.mapping else folds
+  let cons = \(x, tail) -> done(WConstructor("Cons", 1, [x, tail], origin))
+  let recur = call(map_name, [f, xs])
+  let fast = again(recur, WStack(ConsFrame(value, rest)))
+  let resume = chain(recur, "tail", cons(value, ref("tail")))
+  let result = cons(ref("head"), value)
+  arm(map_frame, fields, deliver(sequence_name, fast, resume)) :: arm(cons_frame, ["head", "rest"], deliver(sequence_name, again(result, rest), result)) :: folds
+
+fn pop(sequence_name, append_name, walks) =
   let step = ref("instruction")
   let rest = ref("rest")
-  select(ref("stack"), [
+  select(ref("stack"), append(walk_frames(walks, sequence_name), [
       arm(
           next_frame,
           ["next", "rest"],
@@ -166,27 +246,51 @@ fn pop(sequence_name, append_name) =
           again(invoke(ref("consumer"), [step]), rest),
         ),
       arm(stop, [], ret(step)),
-    ])
+    ]))
 
--- Materialize the saved frame before applying the action. Its two fields
--- fit the consumed instruction, so reuse need not cross an opaque call.
-fn save_frame(build : (WordValue, WordValue) -> SavedFrame, action) =
-  let saved = WStack(build(ref("frame"), ref("stack")))
+-- Materialize the saved frame before applying the action. A matching
+-- instruction can supply its storage without reuse crossing an opaque call.
+fn schedule(saved, action) =
   bound(ret(saved), "pending", again(action, ref("pending")))
 
+fn save_frame(build : (WordValue, WordValue) -> SavedFrame, action) =
+  schedule(WStack(build(ref("frame"), ref("stack"))), action)
+
+fn walk_commands(walks : Walks) =
+  let f = ref("fn")
+  let x = ref("x")
+  let xs = ref("xs")
+  let stack = ref("stack")
+  let folds =
+    if walks.folding /= None then
+      let saved = WStack(FoldFrame(f, xs, stack))
+      [
+          arm(fold_step, ["fn", "z", "x", "xs"], schedule(saved, invoke(f, [
+              ref("z"),
+              x,
+            ]))),
+        ]
+    else
+      []
+  match walks.mapping of
+    None => folds
+    Some(_) =>
+      let saved = WStack(MapFrame(f, xs, stack))
+      arm(map_step, ["fn", "x", "xs"], schedule(saved, invoke(f, [x]))) :: folds
+
 -- | Each transition returns to the same tail loop, including queue replay.
-pub fn driver_entry(sequence_name, append_name) =
+pub fn driver_entry(sequence_name, append_name, walks) =
   let stack = ref("stack")
   let action = invoke(ref("action"), [])
-  entry(loop_name, ["instruction", "stack"], select(ref("instruction"), [
+  entry(loop_name, ["instruction", "stack"], select(ref("instruction"), append(walk_commands(walks), [
       arm(sequence, ["action", "frame"], save_frame(NextFrame, action)),
       arm(transfer, ["action"], again(action, stack)),
       arm(apply_arrow, ["arrow", "answer", "frame"], save_frame(SuffixFrame, invoke(ref("arrow"), [
           ref("answer"),
         ]))),
       arm(install, ["action", "frame"], save_frame(HandlerFrame, action)),
-      alternative(IgnoreWord, pop(sequence_name, append_name)),
-    ]))
+      alternative(IgnoreWord, pop(sequence_name, append_name, walks)),
+    ])))
 
 -- | Run until no pending consumer remains.
 pub fn drive(action : Term) = again(action, WStack(StopFrame))

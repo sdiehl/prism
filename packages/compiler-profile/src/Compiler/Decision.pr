@@ -1,0 +1,185 @@
+-- | Replay one allocation decision. All inputs are values. Only the
+-- outer CLI reads a file and there is no operation for a live fallback.
+import Compiler.Analysis (Location)
+import Compiler.Revision (Pin, Revision, definition, dependency_change)
+import Compiler.Hotspots (investigate_revision)
+import Data.List (map, append)
+import Json (Json, JObj, JStr, JInt, JArr, JBool, encode, decode)
+
+let schema = "prism.decision/1"
+
+fn strings(xs) = JArr(map(JStr, xs))
+
+fn facts(pin : Pin, rev : Revision) =
+  [
+      ("root", JStr(pin.root)),
+      ("projection", JStr(pin.projection)),
+      ("definition", JStr(rev.name)),
+      ("address", JStr(rev.address)),
+      ("body", JStr(blake3(rev.core))),
+      ("group", strings(rev.group)),
+      ("callers", strings(rev.callers)),
+      ("impact", strings(rev.impact)),
+      ("scheme", rev.scheme),
+      ("effects", JArr(rev.effects)),
+      ("dictionaries", JArr(rev.dictionaries)),
+      ("obligations", JArr(rev.obligations)),
+      ("module_file", JStr(rev.file)),
+      ("declaration", JStr(rev.declaration)),
+    ]
+
+-- | Query a checked function even when it has no measured allocation sites.
+pub fn query(pin, name, caller, packet) =
+  let rev = definition(pin, name, caller, packet)?
+  Ok(encode(JObj(("core", JStr(rev.core)) :: facts(pin, rev))))
+
+fn result(pin, rev, loc : Location, build, decision) =
+  JObj(append(facts(pin, rev), [
+      ("build", build),
+      ("source", JArr([JStr(loc.file), JInt(loc.start), JInt(loc.end)])),
+      ("decision", decision),
+    ]))
+
+fn read_answer(event, operation, key) =
+  let JArr([JStr(op), JStr(subject), answer]) = event
+  else
+    Err("invalid request")
+  if op /= operation || key /= subject then
+    Err("unexpected request for {operation}")
+  else
+    Ok(answer)
+
+fn read_text(event, operation, name) =
+  let value = read_answer(event, operation, name)?
+  let JStr(raw) = value else Err("expected tool output")
+  Ok(raw)
+
+fn evaluate(pin : Pin, name : String, caller : String, events) =
+  let JArr([graph, report, tree, counters]) = events
+  else
+    Err("incomplete or trailing requests")
+  let packet = read_answer(graph, "definition", name)?
+  let rev = definition(pin, name, caller, packet)?
+  measured(pin, rev, report, tree, counters)
+
+fn measured(pin, rev : Revision, report, tree, counters) =
+  let raw = read_text(report, "why-alloc", rev.address)?
+  let body = read_text(tree, "ownership", rev.address)?
+  let profile = read_text(counters, "profile", rev.address)?
+  let (loc, build, ranked) = investigate_revision(rev.name, rev.sources, raw, body, profile)?
+  let Ok(decision) = decode(ranked) else Err("invalid decision")
+  Ok(result(pin, rev, loc, build, decision))
+
+-- | Keep the BLAKE3 pin of this exact string outside the recording.
+pub fn record(
+  pin : Pin,
+  name : String,
+  caller : String,
+  events : Json
+) : Result(String, String) =
+  let answer = evaluate(pin, name, caller, events)?
+  Ok(encode(JArr([
+      JStr(schema),
+      JStr(pin.root),
+      JStr(pin.projection),
+      JStr(name),
+      JStr(caller),
+      events,
+      answer,
+    ])))
+
+-- | Recompute the explanation including the observed counts and live aliases.
+pub fn replay(pin : Pin, expected : String, raw : String) : Result(String, String) =
+  let (_, _, _, result) = checked(pin, expected, raw)?
+  Ok(encode(result))
+
+fn checked(pin : Pin, expected, raw) =
+  if blake3(raw) /= expected then
+    Err("recording digest differs")
+  else
+    let Ok(JArr([JStr(version), JStr(root), JStr(projection), JStr(name), JStr(caller), events, answer])) =
+      decode(raw)
+    else
+      Err("invalid recording")
+    if (version /= schema || root /= pin.root || projection /= pin.projection) then
+      Err("wrong recording version or revision")
+    else
+      let actual = evaluate(pin, name, caller, events)?
+      if encode(actual) /= encode(answer) then
+        Err("decision changed")
+      else
+        Ok((name, caller, events, actual))
+
+let digest_width = 64
+
+fn settings(fields, keys) =
+  match keys of
+    [] => Ok([])
+    key :: rest =>
+      let Some(value) = assoc_get(fields, key) else Err("missing setting {key}")
+      let more = settings(fields, rest)?
+      Ok(encode(value) :: more)
+
+fn observation(events) =
+  let JArr([JArr([_, _, packet]), _, _, JArr([_, _, JStr(profile)])]) = events
+  else
+    Err("missing observation")
+  let Ok(JObj(fields)) = decode(profile) else Err("invalid profile")
+  let Some(JStr(output)) = assoc_get(fields, "output")
+  else
+    Err("missing output digest")
+  if byte_len(output) /= digest_width then
+    Err("invalid output digest")
+  else
+    profile_settings(fields, packet, output)
+
+fn profile_settings(fields, packet, output) =
+  let Some(JObj(build)) = assoc_get(fields, "build")
+  else
+    Err("missing build settings")
+  let tools = settings(fields, [
+      "backend",
+      "target",
+      "clang",
+      "compiler",
+      "observer",
+      "runtime",
+      "opt",
+      "workload",
+    ])?
+  let config = settings(build, ["compiler", "frontend", "flags", "host"])?
+  Ok((packet, output, append(tools, config)))
+
+-- | Compare two independently replayed requests. A different answer to
+-- the definition query need not imply different program output.
+pub fn branch(left, right) : Result(String, String) =
+  let (base, digest, raw) = left
+  let (next, stamp, updated) = right
+  let (name, caller, events, _) = checked(base, digest, raw)?
+  let (target, entry, fresh, _) = checked(next, stamp, updated)?
+  if name /= target || caller /= entry then
+    Err("different decision query")
+  else
+    compare_observations(name, base, events, next, fresh)
+
+fn compare_observations(name, base, events, next, fresh) =
+  let (old, expected, config) = observation(events)?
+  let (new, observed, settings_now) = observation(fresh)?
+  if config /= settings_now then
+    Err("different toolchain or workload")
+  else
+    changed_query(name, (base, old), (next, new), expected == observed)
+
+fn changed_query(name, left, right, same_output) =
+  let (base, old) = left
+  let (next, new) = right
+  let edit = dependency_change(base, old, next, new, name)?
+  Ok(encode(JObj([
+      ("first_request", JArr([JStr("definition"), JStr(name)])),
+      ("dependency", JStr(edit.key)),
+      ("owner", JStr(edit.file)),
+      ("before", JStr(edit.before)),
+      ("after", JStr(edit.after)),
+      ("invalidated", strings(edit.descendants)),
+      ("same_output", JBool(same_output)),
+    ])))

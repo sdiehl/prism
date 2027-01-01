@@ -1,0 +1,59 @@
+-- Observable constants shared with RunnerLaws.lean.
+-- lint: allow-file(L0108)
+import Arena (with_arena)
+import Concurrent (now, sleep, run_clock)
+import Control.Fresh (fresh, run_fresh_from)
+import Control.Solve (eval_solve, sv_fresh, sv_union, sv_assign, sv_solution)
+import Control.Validate (run_validate, dispute, refute)
+import Data.Validation (Valid, Invalid)
+import Data.String.Builder (write, build_string)
+import Data.Grid (grid, cells)
+import Data.Vec (vsingle, vto_list)
+import Filesystem (read_text, write_text, with_fake_fs)
+import Path (relative)
+import Proc (Command, Outcome, Exited, collect, command, with_fake_proc)
+
+fn answer(c : Command) : Outcome =
+  Outcome {
+    status = Exited(0),
+    out = buf_of_string(c.program),
+    err = buf_empty()
+  }
+
+fn files() =
+  let path = relative(["source"])
+  let (result, _) = with_fake_fs(
+      Nil,
+      \() -> let missing = read_text(path) in let saved = write_text(path, "ok") in (missing, saved, read_text(path)),
+    )
+  match result of
+    (Err(_), Ok(_), Ok(text)) => text
+    _ => "wrong"
+
+fn combine() =
+  eval_solve(concat) fn
+    let a = sv_fresh("a")
+    let b = sv_fresh("b")
+    sv_assign(a, "x")
+    sv_union(a, b)
+    sv_solution(b)
+
+fn errors() =
+  let r = run_validate(
+      \() -> let _ = dispute(3) in let _ = refute(7) in let _ = dispute(9) in 0,
+    )
+  match r of
+    Invalid(es) => es
+    Valid(_) => []
+
+fn observe() =
+  let start = run_clock(\() -> let _ = sleep(10) in now())
+  let pair = run_fresh_from(start, \() -> (fresh(), fresh()))
+  let result = with_fake_proc(answer, \() -> collect(command("echo", [])))
+  let text = build_string(
+      \() -> let _ = write(files()) in write(string_of_buf(result.out)),
+    )
+  let n = tbuf_len(cells(grid(2, 3, 0.0)))
+  (pair, combine(), errors(), text, with_arena(\() -> vto_list(vsingle(n))))
+
+fn main() = println(observe())

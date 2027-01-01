@@ -1,0 +1,37 @@
+-- A failed compiler process counts only if it refused the intended
+-- construct. Crashes, timeouts and diagnostics from dependencies fail.
+import Proc (command, Exited, run_proc, text)
+import Test.Observation (observe)
+import Data.String (contains)
+
+let deadline_ms = 90000
+
+let output_limit = 1048576
+
+fn check_phase(driver, flags, source : String, code : String, located : Bool) =
+  let result =
+    run_proc(\() -> observe(command(driver, flags), deadline_ms, output_limit))
+  let expected =
+    if located then
+      "[{code}]"
+    else
+      code
+  match (result.status, text(result.err)) of
+    (Exited(1), Some(msg)) if contains(expected, msg) && (not(located) || contains("{source}:", msg)) =>
+      true
+    (status, reason) =>
+      eprintln(
+          "{show(flags)} expected {expected}, got {show(status)}: {show(reason)}",
+        )
+      false
+
+fn main() =
+  let [driver, source, code, mode] = args() else exit(2)
+  if mode /= "both" && mode /= "check" then
+    exit(2)
+  let checked =
+    check_phase(driver, ["check", source], source, code, mode == "both")
+  let dumped = mode /= "both"
+    || check_phase(driver, ["dump", "core", source], source, code, true)
+  if not(checked && dumped) then
+    exit(1)

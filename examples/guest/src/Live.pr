@@ -1,0 +1,13 @@
+import Report (report, emit, summarize, Summary)
+import Sqlite (transaction, SqlInt)
+
+fn live() : Result(String, String) ! {Foreign} =
+  handle report() with
+    summarize(statements) resume k =>
+      match transaction(statements) of
+        Ok([[SqlInt(n), SqlInt(saved)]]) => k(Ok(Summary(n, saved)))
+        Ok(_) => k(Err("expected one summary row"))
+        Err(problem) => k(Err(show(problem)))
+    return result => result
+
+fn main() = emit(live())

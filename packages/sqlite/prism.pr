@@ -1,0 +1,17 @@
+import Project (..)
+
+-- Package entry point.
+-- lint: allow(L0111)
+fn config() : Project =
+  { project("sqlite", "0.1.0")
+  | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , maintainers = ["stephen.m.diehl@gmail.com"]
+  , license = MIT
+  , description = Some("Typed, parameterized transactions over an in-memory SQLite database.")
+  , homepage = Some("https://github.com/sdiehl/prism")
+  , issues = Some("https://github.com/sdiehl/prism/issues")
+  , repo = Some("git+https://github.com/sdiehl/prism.git")
+  , changes_files = ["../../CHANGELOG.md"]
+  , license_files = ["../../LICENSE"]
+  , entry = "src/Sqlite.pr"
+  }

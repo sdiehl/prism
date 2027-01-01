@@ -148,6 +148,7 @@ pub type Tail = Normal | TailCall | MustTail deriving (Eq, Show)
 -- | Function attributes.
 pub type Attr
   = NoUnwind
+  | UnwindTable
   | NoReturn
   | AlwaysInline
   | NoInline

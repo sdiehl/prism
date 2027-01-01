@@ -388,7 +388,8 @@ export class Members {
 const tail = (written: string): string => written.split(/[.@]/).at(-1) ?? written;
 
 /// What happened to a definition between two revisions.
-export type Status = "added" | "removed" | "moved" | "changed" | "cone" | "cosmetic";
+const statuses = ["added", "removed", "moved", "changed", "cone", "cosmetic"] as const;
+export type Status = (typeof statuses)[number];
 
 export interface DiffEntry {
   status: Status;
@@ -467,6 +468,7 @@ export class Revisions {
       ? { added: wire.edges.added ?? [], removed: wire.edges.removed ?? [] }
       : null;
     for (const e of wire.entries) {
+      if (!statuses.includes(e.status)) throw new Error("unknown revision status");
       if (e.old) adopt(e.old, wire.envelope.old, classes, types);
       if (e.new) adopt(e.new, wire.envelope.new, classes, types);
       this.byId.set(e.id, e);

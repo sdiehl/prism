@@ -7,6 +7,7 @@ import Data.List (..)
 import Data.Name (bound_name)
 import Data.String (to_lower)
 import Syntax.Ast (..)
+import Syntax.Walk (ty_map)
 import Solve (..)
 import Infer.Environment (
   CtorInfo, Global, EnvEntry, BValue, BScope, ClassScope, class_items, scoped,
@@ -264,18 +265,11 @@ fn homed_type(t : Ty, path : String, own : List(String)) : Ty =
   let visit = \(a) -> homed_type(a, path, own)
   match t of
     TyCon(n, args) => TyCon(homed_name(n, path, own), map(visit, args))
-    TyApp(n, args) => TyApp(n, map(visit, args))
-    TyTuple(ts) => TyTuple(map(visit, ts))
-    TyUnboxedTuple(ts) => TyUnboxedTuple(map(visit, ts))
-    TyUnboxedRecord(fs) =>
-      TyUnboxedRecord(map(\(f : CField) -> { f | ty = visit(f.ty) }, fs))
-    TyUsage(body, facts) => TyUsage(visit(body), facts)
     TyFun(ps, r, ret) =>
       TyFun(map(visit, ps), homed_row(r, path, own), visit(ret))
-    TyForall(vs, body) => TyForall(vs, visit(body))
     TyRowLit(r) => TyRowLit(homed_row(r, path, own))
     TyShape(r) => TyShape(homed_row(r, path, own))
-    _ => t
+    _ => ty_map(visit, t)
 
 fn homed_row(
   r : Syntax.Ast.Row,

@@ -35,6 +35,7 @@
 {"file": "tests/fixtures/tier_cross/grid.pr", "stdout": "7\n-1\n-1\n0\n-1\n-1\n-1\n7\n7\n0\n"}
 {"file": "tests/fixtures/tier_cross/hoisted_handler_return.pr", "stdout": "0\n(4, [9, 3])\n"}
 {"file": "tests/fixtures/tier_cross/instance_scope.pr", "stdout": "42\n"}
+{"file": "tests/fixtures/tier_cross/signed_zero.pr", "stdout": "first\nsecond\nfirst\nsecond\n"}
 {"file": "tests/fixtures/tier_cross/masked_ask.pr", "stdout": "1001\n1100\n1101\n3\n"}
 {"file": "tests/fixtures/tier_cross/masked_resume.pr", "stdout": "586\n"}
 {"file": "tests/fixtures/tier_cross/masked_state.pr", "stdout": "21\n"}
@@ -80,3 +81,11 @@
 {"file": "tests/regressions/ShadowFacts.pr", "stdout": "7002\n"}
 {"file": "tests/regressions/WordPatterns.pr", "stdout": "1\n2\n3\n4\n5\n6\n"}
 {"file": "tests/regressions/NullableNames.pr", "stdout": "1\n"}
+{"file": "packages/compiler-reference/tests/cases/closures.pr", "stdout": "24\n3\n"}
+{"file": "packages/compiler-reference/tests/cases/literals.pr", "stdout": "true\n-3\n-1\n3.75\n(\"hello\", true)\nSome(\"a\")\nvalue 2\n"}
+{"file": "packages/compiler-reference/tests/cases/order.pr", "stdout": "1\n2\n1\n11\nfalse\ntrue\ntrue\n"}
+{"file": "packages/compiler-reference/tests/cases/records.pr", "stdout": "3\n9\n7\ntrue\n"}
+{"file": "packages/compiler-reference/tests/cases/trees.pr", "stdout": "30\n6\n4\n"}
+{"file": "packages/compiler-reference/tests/cases/dictionaries.pr", "stdout": "5\n40\n40\n5\n5\n60\n"}
+{"file": "packages/compiler-reference/tests/cases/overloaded.pr", "stdout": "true\ntrue\nbox 3\nBox(4)\ndisplay box 5\n[box 6, box 7]\nfalse\ntrue\n1\n"}
+{"file": "packages/compiler-reference/tests/cases/resumptions.pr", "stdout": "37\n"}

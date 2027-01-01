@@ -1,6 +1,6 @@
 -- | Challenge constructor allocation explanations with an independent
 -- liveness query over exactly the ownership tree that was instrumented.
-import Compiler.Analysis (allocation_evidence)
+import Compiler.Analysis (allocation_evidence, linked_evidence)
 import Compiler.Explain (
   SelfHosted, Site, Report, Attempt, explain, report_json, with_profile
 )
@@ -108,7 +108,18 @@ fn add(live, acc, item) =
 -- | Verify the report against the supplied projection and optional
 -- measurements. Keep unobserved sites separate from measured zeroes.
 pub fn investigate(raw, projection, profile : Option(String)) =
-  let (doc, points, build) = allocation_evidence(raw)?
+  let evidence = allocation_evidence(raw)?
+  reproduce(evidence, projection, profile)
+
+-- | Replay the same measured decision against a frozen source projection.
+pub fn investigate_revision(name, modules, raw, projection, profile) =
+  let (loc, evidence) = linked_evidence(raw, name, modules)?
+  let (_, _, build) = evidence
+  let ranked = reproduce(evidence, projection, Some(profile))?
+  Ok((loc, build, ranked))
+
+fn reproduce(evidence, projection, profile) =
+  let (doc, points, build) = evidence
   let Ok(tree) = decode(projection) else Err("invalid ownership tree")
   let r = checked(doc, tree)?
   let actual = measured(r, profile, build)?

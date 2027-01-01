@@ -1,0 +1,19 @@
+fn same(x : a, y : a) : Bool given Eq(a) = x == y
+
+fn inc(x : Int) : Int
+  ensures |r| r > x
+  = x + 1
+
+fn probe_even(n : Int) : Bool =
+  if n == 0 then
+    true
+  else
+    probe_odd(n - 1)
+
+fn probe_odd(n : Int) : Bool =
+  if n == 0 then
+    false
+  else
+    probe_even(n - 1)
+
+fn main() = println(same(probe_even(inc(1)), true))

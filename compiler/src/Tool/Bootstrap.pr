@@ -1,4 +1,5 @@
 -- | Freeze the inputs once, then build in separate clean working directories.
+import Common.Install (installation, Install)
 import Data.List (append)
 -- A package is frozen whole: its manifest, its sources, its lock, the bundles
 -- its pins name and every package it reaches through local paths, laid out so
@@ -6,7 +7,7 @@ import Data.List (append)
 -- it.
 import Driver.Policy (Policy, level_name)
 import Data.String (str_slice, str_join)
-import Tool.Host (setting, utility, run, fresh, c_compiler, ensure_dir)
+import Tool.Host (utility, run, fresh, c_compiler, ensure_dir)
 import Tool.Package (Kept, kept, on_disk, folder)
 import Proc (command, Clean, SetVar)
 import Path (path)
@@ -87,10 +88,10 @@ fn choice_probe() =
       "",
     ])
 
-fn prepare(home : String, tree : String, packages : List(Kept)) =
+fn prepare(paths : Install, tree : String, packages : List(Kept)) =
   let base = within(tree, seat(packages))
-  let lib = setting("PRISM_LIB", "{home}/lib")
-  let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+  let lib = paths.lib
+  let runtime = paths.runtime
   let _home = ensure_dir("{base}/home")?
   let _tmp = ensure_dir("{base}/tmp")?
   sources(tree, packages)?
@@ -220,8 +221,8 @@ fn units(dir : String, tools, previous : String, settings : Settings) =
 
 -- Freeze the inputs once and lay them down for each rebuilt stage. The answer
 -- is the directory each stage builds in.
-fn stages(home, root : String, packages : List(Kept)) =
-  prepare(home, "{root}/inputs", packages)?
+fn stages(paths, root : String, packages : List(Kept)) =
+  prepare(paths, "{root}/inputs", packages)?
   let second = "{root}/stage2"
   let third = "{root}/stage3"
   let _first = utility("/bin/cp", ["-R", "{root}/inputs", second])?
@@ -231,17 +232,17 @@ fn stages(home, root : String, packages : List(Kept)) =
 
 -- | Compare clean builds of the fixture and both compiler tools.
 pub fn bootstrap(smoke, opts, backend) =
-  let home = getenv("PRISM_HOME")
-  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
-  let compiler = "{home}/bin/compiler"
-  let lib = setting("PRISM_LIB", "{home}/lib")
+  let paths = installation()
+  let worker = paths.worker
+  let compiler = paths.compiler
+  let lib = paths.lib
   let packages = on_disk(worker, lib, \() -> kept("."))?
   let _target = ensure_dir("target")?
   let rel = fresh("target/prism-bootstrap")?
   let cwd = utility("/bin/pwd", ["-P"])?
   let root = "{str_slice(cwd, 0, byte_len(cwd) - 1)}/{rel}"
   eprintln("bootstrap artifacts {root}")
-  let (second, third) = stages(home, root, packages)?
+  let (second, third) = stages(paths, root, packages)?
   restage(
       Settings { smoke = smoke, policy = opts, backend = backend },
       (compiler, worker),

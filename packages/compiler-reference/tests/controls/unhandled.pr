@@ -1,0 +1,6 @@
+effect Ask
+  ask() : Int
+
+fn main() =
+  println("started")
+  println(ask())

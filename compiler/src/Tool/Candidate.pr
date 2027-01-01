@@ -1,17 +1,17 @@
 -- | Elaborate proposed source at the original entry path without replacing it.
+import Common.Install (installation)
 import Driver.Request (SemanticEdit)
 import Filesystem (write_text, explain)
 import Temp (with_temp_dir)
 import Path (path, parent, join, relative, path_str)
-import Tool.Host (setting)
 import Tool.Package (on_disk, target)
 import Driver.Worker (candidate_artifact)
 
 -- Keep the caller’s source and import context unchanged during both judgments.
 fn candidate_bundle(file : String, input : String) =
-  let home = getenv("PRISM_HOME")
-  let lib = setting("PRISM_LIB", "{home}/lib")
-  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let paths = installation()
+  let lib = paths.lib
+  let worker = paths.worker
   let aim = on_disk(worker, lib, \() -> target(file))?
   candidate_artifact(worker, (aim.entry, lib, aim.roots), input, SemanticEdit)
 

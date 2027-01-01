@@ -1,5 +1,6 @@
 -- | The local package index and its append-only history. Publication uses
 -- the same store writer lock as other ref updates. Nothing is uploaded.
+import Data.List.Traversal (list_each)
 import Common.Refusal (attempt, reject, or_reject)
 import Store.Object (scheme, valid_digest)
 import Store.Transaction (
@@ -201,10 +202,10 @@ pub fn audit_registry(allow_unsigned) =
           map(\(p) -> verify_lock(dir, store_path(), p), locked.rows)
         else
           []
-      let _pins = map(\(s) -> println(s), pins)
+      list_each(\(s) -> println(s), pins)
       println("index signature: {verdict}")
       println("log head: {chain(prev)}")
-      let _shown = map(\(s) -> println(s), status)
+      list_each(\(s) -> println(s), status)
       ()
 
 fn save(file, contents) =

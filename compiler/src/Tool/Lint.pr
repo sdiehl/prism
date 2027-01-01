@@ -1,4 +1,5 @@
 -- | Run the same syntax rules as the reference against parsed sources.
+import Common.Install (installation)
 import Driver.Request (DocsOutput)
 import Semantic.Namespace (ambient)
 import Syntax.Parse (parse_source)
@@ -8,7 +9,6 @@ import Stage0 (compiler_version)
 import Syntax.Format.Text (escape_str)
 import Syntax.Source (Span)
 import Tool.Execution (scratch)
-import Tool.Host (setting)
 import Driver.Worker (artifact)
 import Tool.Evidence (packet, field)
 import Json (JStr, JInt, JArr)
@@ -31,9 +31,9 @@ fn quoted(text) = "\"{escape_str(text)}\""
 -- Interpret the same installed rules. Only data crosses the expression
 -- boundary and both modes apply the package policy and renderer below.
 fn interpreted(raw, known, max_lines : Int) =
-  let home = getenv("PRISM_HOME")
-  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
-  let lib = setting("PRISM_LIB", "{home}/lib")
+  let paths = installation()
+  let worker = paths.worker
+  let lib = paths.lib
   let names = str_join(",", map(quoted, known))
   let source = "import Rules (lint_report)\nimport Syntax.Parse (parse_source)\nimport Syntax.Source (SourceFile)\nimport Syntax.Codec (SurfaceDoc,surface_schema)\nimport Findings (fd_render_json)\nimport Data.List (map)\nfn main() =\n  let raw = {quoted(raw)}\n  let Ok(items) = parse_source(raw) else ()\n  let r = lint_report([{names}], {max_lines}, SurfaceDoc \{schema = surface_schema(), compiler = {quoted(compiler_version)}, source = SourceFile \{digest = \"\", text = raw\}, items = items\})\n  let _rows = map(\\(f) -> println(fd_render_json(\"\",raw,f)),r.findings)\n  println(r.suppressed)\n"
   scratch() fn(dir)

@@ -14,10 +14,10 @@ import Data.Bytes (hex_encode, hex_decode)
 import Wire (bytes_buf, bytes_of_buf)
 import Core (
   App, AsChar, AsInt, Bind, BoolVal, Branch, BuiltinCall, ClauseBody, Comp,
-  CompNode, CoreFn, Direct, Effect, FloatPrim, Force, Handle, IfThenElse,
-  IntAdd, IntDiv, IntEq, IntGe, IntGt, IntLe, IntLt, IntMul, IntNe, IntOp,
-  IntPrim, IntRem, IntSub, IntVal, Lam, Local, LongVal, Mask, Negate, Newline,
-  DeferredFault, Operation, Otherwise, Packed, Perform, Port, PrintInt,
+  CompNode, CoreFn, Direct, Effect, builtin_row, FloatPrim, Force, Handle,
+  IfThenElse, IntAdd, IntDiv, IntEq, IntGe, IntGt, IntLe, IntLt, IntMul, IntNe,
+  IntOp, IntPrim, IntRem, IntSub, IntVal, Lam, Local, LongVal, Mask, Negate,
+  Newline, DeferredFault, Operation, Otherwise, Packed, Perform, Port, PrintInt,
   PrintText, Product, Return, Split, Switch, TextVal, Thunk, Trap, UnitVal,
   Unboxed, Unpack, Value, Var, Whole, WordVal
 )
@@ -614,7 +614,7 @@ fn computed(
       exchange(step, Stderr(s))
       MUnit
     BuiltinCall(op, args) =>
-      if op.convention == Effect || op.convention == Port then
+      if not(is_nil(builtin_row(op))) then
         halt(Forbidden("{op.name} performs input or output"))
       else
         primitive(op.name, operands(env, args))

@@ -55,7 +55,7 @@ theorem checksum_correct : checksum.ensures1 := by
   have p := schedule a b c d e f g h i j k (by simp; grind) (by simp [List.nodup_cons]; grind)
   have total := perm_fold (· + ·) Int.add_left_comm p
   simp only [List.foldr_cons, List.foldr_nil, Int.add_zero] at total
-  simp only [PrismExtract.checksum, decide_eq_true_eq]
+  apply decide_eq_true
   exact total
 
 /-- The maximum assigned slot is the last available slot. -/

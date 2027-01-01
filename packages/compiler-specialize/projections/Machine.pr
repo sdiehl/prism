@@ -1,6 +1,8 @@
 import Tree (..)
 import Binding (analyze)
-import Guest (at)
+import Guest (
+  at, guest_split, guest_first, guest_second, guest_call, guest_fork
+)
 
 -- A node is (opcode, (a, b)). Conditionals pack (yes, no) in b.
 -- 0 constant, 1 static input, 2 dynamic input, 3 lift a static value.
@@ -8,22 +10,16 @@ import Guest (at)
 -- 9 unfold with new static and dynamic arguments, 10 recur at the root.
 -- 21 named call, 22 constructor test, 23 and 24 total projections.
 -- The only evaluator. S varies on unfold, reset invokes the original entry.
-fn ev(
-  world : List(V),
-  e : V,
-  root : V,
-  home : V,
-  s : V,
-  d : V,
-  depth : Int
-) : V =
+type Entry = Entry { world: List(V), root: V, home: V }
+
+fn ev(entry : Entry, e : V, s : V, d : V, depth : Int) : V =
   if depth == 0 then
     panic("specialization depth")
   else
     let k = tag(e)
     let a = left(e)
     let b = right(e)
-    let go = \(v) -> ev(world, v, root, home, s, d, depth - 1)
+    let go = \(v) -> ev(entry, v, s, d, depth - 1)
     match k of
       0 => a
       1 => s
@@ -38,49 +34,46 @@ fn ev(
           go(tl(b))
         else
           go(hd(b))
-      9 => ev(world, root, root, home, go(a), go(b), depth - 1)
-      10 => ev(world, root, root, home, home, go(a), depth - 1)
+      9 => ev(entry, entry.root, go(a), go(b), depth - 1)
+      10 => ev(entry, entry.root, entry.home, go(a), depth - 1)
       21 =>
-        ev(
-            world,
-            root,
-            root,
-            at(world, number(go(a))),
-            at(world, number(go(a))),
-            go(b),
-            depth - 1,
-          )
+        let target = at(entry.world, number(go(a)))
+        ev({ entry | home = target }, entry.root, target, go(b), depth - 1)
       22 => is_pair(go(a))
       23 => field(go(a))
       24 => rest_of(go(a))
       _ => panic("bad opcode")
 
-pub fn run(program, s, d) = ev([], program, program, s, s, d, 4096)
+-- | Evaluate a program with its initial static and dynamic arguments.
+pub fn run(program, s, d) =
+  let max_depth = 4096
+  ev(Entry { world = [], root = program, home = s }, program, s, d, max_depth)
 
 -- Offline annotations are ordinary syntax. Unfold descends the fixed tree.
 -- Reset is a recursive call back to the entry with a new dynamic argument.
 let sarg = node(1, zero, zero)
 
-fn fst_s(a) = node(5, a, zero)
+fn fst_s(a) = node(op_static_head, a, zero)
 
-fn snd_s(a) = node(6, a, zero)
+fn snd_s(a) = node(op_static_tail, a, zero)
 
-fn branch(c, a, b) = node(8, c, P(a, b))
+fn branch(c, a, b) = node(op_static_if, c, P(a, b))
 
-fn unfold(a) = node(9, a, dyn)
+fn unfold(a) = node(op_unfold_call, a, dyn)
 
-fn reset_to(a) = node(10, a, zero)
+fn reset_to(a) = node(op_reset_call, a, zero)
 
-fn cons(a, b) = node(4, a, b)
+fn cons(a, b) = node(op_static_pair, a, b)
 
 fn q(n) = lit(N(n))
 
 fn make(k, a, b) = cons(k, cons(a, b))
 
-fn arm(k, yes, no) = node(8, node(7, fst_s(sarg), lit(N(k))), P(yes, no))
+fn arm(k, yes, no) =
+  node(op_static_if, node(op_static_equal, fst_s(sarg), lit(N(k))), P(yes, no))
 
--- Build the partial evaluator as DATA, in the same language it transforms.
 -- Its static input is code. Its dynamic input is (static value, code for x).
+-- | Build the partial evaluator as a program in its own instruction set.
 pub fn mixer() =
   let a = fst_s(snd_s(sarg))
   let b = snd_s(snd_s(sarg))
@@ -93,48 +86,61 @@ pub fn mixer() =
   let unary = make(k, u, q(0))
   let conditional = make(k, u, cons(yes, no))
   let residual = arm(
-      10,
+      op_reset_call,
       unary,
       arm(
-          12,
+          op_dynamic_head,
           unary,
           arm(
-              13,
+              op_dynamic_tail,
               unary,
               arm(
-                  15,
+                  op_dynamic_if,
                   conditional,
-                  arm(22, unary, arm(23, unary, arm(24, unary, binary))),
+                  arm(
+                      op_pair_test,
+                      unary,
+                      arm(
+                          op_first_field,
+                          unary,
+                          arm(op_second_field, unary, binary),
+                        ),
+                    ),
                 ),
             ),
         ),
     )
-  let calls = arm(9, reset_to(cons(u, v)), residual)
-  let choose = arm(8, branch(u, yes, no), calls)
-  let test = arm(7, node(7, u, v), choose)
-  let tail_case = arm(6, node(6, u, zero), test)
-  let head_case = arm(5, node(5, u, zero), tail_case)
-  let cons_case = arm(4, cons(u, v), head_case)
-  let quote_case = arm(3, make(q(0), u, q(0)), cons_case)
-  let dynamic_case = arm(2, node(6, dyn, zero), quote_case)
-  let static_case = arm(1, node(5, dyn, zero), dynamic_case)
+  let calls = arm(op_unfold_call, reset_to(cons(u, v)), residual)
+  let choose = arm(op_static_if, branch(u, yes, no), calls)
+  let test = arm(op_static_equal, node(op_static_equal, u, v), choose)
+  let tail_case = arm(op_static_tail, node(op_static_tail, u, zero), test)
+  let head_case = arm(op_static_head, node(op_static_head, u, zero), tail_case)
+  let cons_case = arm(op_static_pair, cons(u, v), head_case)
+  let quote_case = arm(op_lift_value, make(q(0), u, q(0)), cons_case)
+  let dynamic_case =
+    arm(op_dynamic_input, node(op_static_tail, dyn, zero), quote_case)
+  let static_case = arm(1, node(op_static_head, dyn, zero), dynamic_case)
   arm(0, a, static_case)
 
 -- Dataflow chooses lifts and staging. Calls descend into subtrees.
+-- | Construct the tree interpreter before binding-time analysis.
 pub fn interpreter() =
   let a = fst_s(snd_s(sarg))
   let b = snd_s(snd_s(sarg))
   let u = unfold(a)
   let v = unfold(b)
-  let first = node(23, dyn, zero)
-  let second = node(24, dyn, zero)
-  let peek = branch(node(7, first, a), unfold(fst_s(b)), unfold(snd_s(b)))
-  let invoke = arm(6, node(21, a, v), peek)
-  let fields = arm(4, first, arm(5, second, invoke))
-  let split_case = arm(3, branch(node(22, dyn, zero), v, u), fields)
-  arm(0, dyn, arm(1, a, arm(2, cons(u, v), split_case)))
+  let first = node(op_first_field, dyn, zero)
+  let second = node(op_second_field, dyn, zero)
+  let peek =
+    branch(node(op_static_equal, first, a), unfold(fst_s(b)), unfold(snd_s(b)))
+  let invoke = arm(guest_call, node(op_named_call, a, v), peek)
+  let fields = arm(guest_first, first, arm(guest_second, second, invoke))
+  let split_case =
+    arm(guest_split, branch(node(op_pair_test, dyn, zero), v, u), fields)
+  arm(0, dyn, arm(1, a, arm(guest_fork, cons(u, v), split_case)))
 
+-- | Return the staged mixer, interpreter and generated compiler.
 pub fn prepare() =
-  let mix = analyze(mixer(), 20000)
-  let interp = analyze(interpreter(), 20000)
+  let mix = analyze(mixer(), analysis_budget)
+  let interp = analyze(interpreter(), analysis_budget)
   (mix, interp, run(mix, mix, P(interp, dyn)))

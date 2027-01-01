@@ -1,10 +1,13 @@
 -- | A driver frame may disappear only if its scheduling duty survives.
 import Lower.Terms (
-  Issue, TailTransfer, WithNext, WithConsumer, NamedCall, SequenceTerm, Give,
-  ref, unit, number, call, tuple, closure
+  Definition, BranchOn, FoldStep, MapStep, ApplyTerm, WConstructor, entry,
+  select, fields_named, ret, Issue, TailTransfer, WithNext, WithConsumer,
+  NamedCall, SequenceTerm, Give, ref, unit, number, call, tuple, closure
 )
 import Lower.Drive (done, jump, chain, push, pending)
-import Lower.Reduce (reduce)
+import Lower.Reduce (reduce, scheduled, NamedTurn, CallbackTurn, DriverTurn)
+import Lower.Walk (specialize_walks)
+import Data.List (map)
 import Test (expect_equal)
 
 test fn tail_calls_keep_one_bounce() =
@@ -20,6 +23,22 @@ test fn tail_calls_keep_one_bounce() =
       Issue(WithNext(_, _, _)) => true
       _ => false
   expect_equal(true, distinct)
+
+fn forwarded(turn, action) =
+  match scheduled(turn, jump(action)) of
+    Issue(TailTransfer(_)) => false
+    _ => true
+
+test fn named_tail_requires_an_equal_frame() =
+  let call_one = call("worker", [unit])
+  let indirect = ApplyTerm(ret(ref("f")), [unit])
+  expect_equal(true, forwarded(NamedTurn(1), call_one))
+  expect_equal(false, forwarded(NamedTurn(0), call_one))
+  expect_equal(false, forwarded(NamedTurn(2), call_one))
+  expect_equal(false, forwarded(NamedTurn(1), indirect))
+  expect_equal(true, forwarded(CallbackTurn, call_one))
+  expect_equal(false, forwarded(CallbackTurn, indirect))
+  expect_equal(true, forwarded(DriverTurn, indirect))
 
 test fn handler_schedules_transfer() =
   let action = jump(call("worker", []))
@@ -43,3 +62,43 @@ test fn deliver_known_packets() =
       SequenceTerm(Give(_), n, _) => n == "x"
       _ => false
   expect_equal(true, complete)
+
+fn walk(name, params, base, body) =
+  entry(name, params, select(ref("xs"), [
+      (fields_named("Nil", []), done(base)),
+      (fields_named("Cons", ["x", "tail"]), body),
+    ]))
+
+fn fold_copy(name, acc) =
+  let step = ApplyTerm(ret(ref("f")), [ref("z"), ref("x")])
+  let next = jump(call(name, [ref("f"), ref(acc), ref("tail")]))
+  walk(name, ["f", "z", "xs"], ref("z"), reduce(chain(step, "value", next)))
+
+fn map_copy(name, head) =
+  let step = ApplyTerm(ret(ref("f")), [ref("x")])
+  let next = call(name, [ref("f"), ref("tail")])
+  let result = done(WConstructor("Cons", 1, [ref(head), ref("ys")], None))
+  let body = chain(step, "y", chain(next, "ys", result))
+  walk(name, ["f", "xs"], WConstructor("Nil", 0, [], None), body)
+
+fn command(d) =
+  match d of
+    Definition(_, _, BranchOn(_, [_, (_, Issue(FoldStep(_, _, _, _)))])) =>
+      "fold"
+    Definition(_, _, BranchOn(_, [_, (_, Issue(MapStep(_, _, _)))])) => "map"
+    _ => "ordinary"
+
+test fn specialize_only_exact_list_continuations() =
+  let (walks, entries) = specialize_walks([
+      fold_copy("first", "value"),
+      fold_copy("copy", "value"),
+      fold_copy("ignore_step", "z"),
+      map_copy("transform", "y"),
+      map_copy("ignore_result", "x"),
+    ])
+  expect_equal(Some("first"), walks.folding)
+  expect_equal(Some(("transform", None, None)), walks.mapping)
+  expect_equal(
+      ["fold", "fold", "ordinary", "map", "ordinary"],
+      map(command, entries),
+    )

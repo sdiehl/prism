@@ -1,12 +1,13 @@
 -- | The four query reports share a dependency trace. Inputs are content
 -- identities, not path-based claims about which revision ran.
+import Common.Install (installation)
 import Data.Bytes (bytes_hash, read_bytes)
 import Data.Provenance (Reason, empty_trace, explain_by, explanation)
 import Data.TreeDiff (first_tree_diff)
 import Data.List (map, map_accum, reverse, append)
 import Data.Maybe (unwrap_or)
 import Data.String (trim)
-import Tool.Host (setting, utility)
+import Tool.Host (utility)
 import Json (Json, JArr, JObj, JInt, JStr, JNull, decode, encode, json_children)
 import Common.Content (digest)
 
@@ -45,14 +46,14 @@ fn input(trace, p) =
 -- | Chain a query to its inputs and exact tool binaries. Only run on
 -- explicit requests. A failed derivation cannot look like a complete trace.
 pub fn evidence(doc, source, flags, facts) =
-  let home = getenv("PRISM_HOME")
+  let paths = installation()
   let platform =
     match utility("/usr/bin/uname", ["-sm"]) of
       Ok(s) => JStr(trim(s))
       Err(_) => JNull
   let inputs = [
-      ("compiler", digest_of("{home}/bin/compiler")),
-      ("frontend", digest_of(setting("PRISM_FRONTEND", "{home}/bin/frontend"))),
+      ("compiler", digest_of(paths.compiler)),
+      ("frontend", digest_of(paths.worker)),
       ("host", platform),
       ("source", digest_of(source)),
       ("flags", flags),

@@ -1,0 +1,182 @@
+-- | A local edit over a verified ownership body. Paths follow Bind children
+-- below a single tuple match. No new field expressions or user names.
+import Compiler.Ownership (ownership, at_site, DeadAfter)
+import Json (Json, JObj, JArr, JStr, JInt, encode, json_children)
+import Data.Foldable (any, elem, length)
+
+-- | A measured constructor site pinned to a checked branch and build.
+pub type Premise = Premise {
+  subject: String,
+  origin: String,
+  site: String,
+  leaves: List(String)
+} deriving (Eq, Show)
+
+-- | The product can be the arm result or the initializer of another bind.
+pub type Position = FinalValue | BoundValue deriving (Eq, Show)
+
+-- | Replace one release with a scoped token and one return with its spend.
+pub type Edit = Edit {
+  premise: Premise,
+  body_hash: String,
+  parent: String,
+  token: String,
+  prefix: Int,
+  position: Position,
+  capacity: Int,
+  words: Int
+} deriving (Eq, Show)
+
+let visit_limit = 100000
+
+fn mentions(x, j) =
+  match j of
+    JStr(s) => x == s
+    _ => any(\(child) -> mentions(x, child), json_children(j))
+
+fn fresh(body, i : Int) =
+  let name = "reuse_trial_{i}"
+  if mentions(name, body) then
+    fresh(body, i + 1)
+  else
+    name
+
+-- Only skip field retains, never cross another release or an arbitrary bind.
+fn release(body, parent, path : String, depth) =
+  match body of
+    JObj(
+      [
+        (
+          tag,
+          JArr([JObj([(op, JObj([(var_tag, JStr(x))]))]), JStr(binder), rest])
+        )
+      ]
+    ) if tag == "Bind" && var_tag == "Var" && binder == "_" =>
+      if op == "Dup" && x /= parent then
+        release(rest, parent, "{path}/rest", depth + 1)
+      elif op == "Drop" && x == parent then
+        Ok((rest, path, depth))
+      else
+        Err("different release")
+    _ => Err("no tuple release")
+
+fn local_step(leaves : List(String), j) =
+  match j of
+    JObj([(tag, JArr([a, JStr(_), b]))]) if tag == "Bind" =>
+      local_step(leaves, a) && local_step(leaves, b)
+    JObj([(tag, JArr([JStr(op), JArr(_)]))]) if tag == "Call" =>
+      elem(op, leaves)
+    JObj([(tag, JArr([JStr(op), JArr([_, _])]))]) if tag == "Builtin" =>
+      op == "Concat"
+    JObj([(tag, _)]) => tag == "Return" || tag == "Dup"
+    _ => false
+
+fn product(body, leaves, pos) =
+  let JObj([(tag, JArr([compute, JStr(_), JObj([(ret, JObj([(ctor, JArr([_, JInt(_), JArr(xs)]))]))])]))]) =
+    body
+  else
+    Err("no immediate constructor")
+  if tag /= "Bind" || ret /= "Return" || ctor /= "Ctor" then
+    Err("not a product return")
+  elif not(local_step(leaves, compute)) then
+    Err("suspension barrier")
+  else
+    Ok((pos, length(xs)))
+
+fn target(rest, p : Premise, path : String) =
+  if p.site == "{path}/rest/0" then
+    product(rest, p.leaves, FinalValue)
+  elif p.site == "{path}/first/rest/0" then
+    let JObj([(tag, JArr([first, JStr(_), _]))]) = rest
+    else
+      Err("expected initializer")
+    if tag /= "Bind" then
+      Err("expected initializer")
+    else
+      product(first, p.leaves, BoundValue)
+  else
+    Err("different constructor site")
+
+fn check_dead(body, path : String) =
+  let facts = ownership(body, visit_limit)?
+  let live = at_site(facts, "{path}/first")?
+  if live == DeadAfter then
+    Ok(())
+  else
+    Err("live tuple alias")
+
+-- | Propose one bounded replacement. Refusals identify the first unmet premise.
+pub fn propose(p : Premise, body : Json) =
+  let JObj([(tag, JArr([JObj([(v, JStr(parent))]), JArr([JArr([JObj([(pat, JArr(fields))]), arm])])]))]) =
+    body
+  else
+    Err("expected one tuple arm")
+  if tag /= "Case" || v /= "Var" || pat /= "Tuple" then
+    Err("expected tuple")
+  elif p.origin == "" || p.subject == "" then
+    Err("missing decision identity")
+  else
+    plan(p, body, arm, parent, length(fields))
+
+fn plan(p : Premise, body, arm, parent, capacity) =
+  let (rest, path, depth) = release(arm, parent, "root/arm0", 0)?
+  check_dead(body, path)?
+  let (pos, words) = target(rest, p, "{path}/rest")?
+  if words > capacity then
+    Err("insufficient capacity")
+  else
+    Ok(
+        Edit {
+          premise = p,
+          body_hash = blake3(encode(body)),
+          parent = parent,
+          token = fresh(body, 0),
+          prefix = depth,
+          position = pos,
+          capacity = capacity,
+          words = words
+        },
+      )
+
+-- | The host keeps its action and operand types. The only available edits
+-- are opening a dropped cell and consuming it at an existing product.
+-- lint: allow(L0203)
+pub type Builder(a) = Builder {
+  split: (a) -> Option((a, String, a)),
+  sequence: (a, String, a) -> a,
+  open_cell: (String, String, a) -> a,
+  fill_cell: (String, a) -> Option(a)
+}
+
+fn parts(api : Builder(a), action) =
+  let Some(row) = (api.split)(action) else Err("expected bind")
+  Ok(row)
+
+fn fill(api : Builder(a), edit : Edit, action) =
+  let (first, binder, final_action) = parts(api, action)?
+  let Some(result) = (api.fill_cell)(edit.token, final_action)
+  else
+    Err("expected product")
+  Ok((api.sequence)(first, binder, result))
+
+fn replace_value(api : Builder(a), edit : Edit, action) =
+  match edit.position of
+    FinalValue => fill(api, edit, action)
+    BoundValue =>
+      let (first, binder, rest) = parts(api, action)?
+      let replacement = fill(api, edit, first)?
+      Ok((api.sequence)(replacement, binder, rest))
+
+fn replace_arm(api : Builder(a), edit : Edit, arm, n) =
+  let (first, binder, rest) = parts(api, arm)?
+  if n == 0 then
+    let inner = replace_value(api, edit, rest)?
+    Ok((api.open_cell)(edit.token, edit.parent, inner))
+  else
+    let inner_arm = replace_arm(api, edit, rest, n - 1)?
+    Ok((api.sequence)(first, binder, inner_arm))
+
+-- | Rebuild the selected arm. The result is a candidate requiring independent
+-- verification against the original tree before it can be executed.
+pub fn trial_arm(api : Builder(a), edit : Edit, arm : a) =
+  replace_arm(api, edit, arm, edit.prefix)

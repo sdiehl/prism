@@ -1,0 +1,37 @@
+import Compiler.Rewrite (Premise, propose)
+import Json (JObj, JArr, JStr, JInt)
+import Test (fail_with)
+
+fn variable(x) = JObj([("Var", JStr(x))])
+
+fn step(a, x, b) = JObj([("Bind", JArr([a, JStr(x), b]))])
+
+fn sample(op) =
+  let pair = variable("p")
+  let fields = JObj([("Tuple", JArr([JStr("s"), JStr("reuse_trial_0")]))])
+  let compute =
+    JObj([("Builtin", JArr([JStr(op), JArr([variable("s"), variable("s")])]))])
+  let cell =
+    JObj([("Ctor", JArr([JStr("tag 0"), JInt(0), JArr([variable("v")])]))])
+  let arm = step(JObj([("Drop", pair)]), "_", step(compute, "v", JObj([
+      ("Return", cell),
+    ])))
+  JObj([("Case", JArr([pair, JArr([JArr([fields, arm])])]))])
+
+let premise =
+  Premise {
+    subject = "checked",
+    site = "root/arm0/rest/rest/0",
+    origin = "span",
+    leaves = []
+  }
+
+test fn fresh_token() =
+  match propose(premise, sample("Concat")) of
+    Ok(e) if e.token /= "reuse_trial_0" && e.words == 1 => ()
+    _ => fail_with("token collision")
+
+test fn decline_unknown() =
+  match propose(premise, sample("Unknown")) of
+    Err(_) => ()
+    _ => fail_with("unknown operation accepted")

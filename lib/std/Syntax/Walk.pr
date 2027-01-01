@@ -621,3 +621,70 @@ pub fn expr_any(p, e) =
 -- | Left-fold the accumulator through every node, root first.
 pub fn expr_fold(f, acc, e) =
   foldl(\(a, c) -> expr_fold(f, a, c), f(acc, e), expr_children(e))
+
+fn row_types(r : Row) = concat_map(\(l : EffLabel) -> l.args, r.labels)
+
+-- | Immediate types in source order, including arguments of effect labels.
+pub fn ty_children(t : Ty) : List(Ty) =
+  match t of
+    TyApp(_, ts) | TyCon(_, ts) | TyTuple(ts) | TyUnboxedTuple(ts) => ts
+    TyUnboxedRecord(fs) => map(\(f : CField) -> f.ty, fs)
+    TyUsage(body, _) | TyForall(_, body) => [body]
+    TyFun(args, row, result) => append(args, append(row_types(row), [result]))
+    TyShape(row) | TyRowLit(row) => row_types(row)
+    TyInt | TyI64 | TyU64 | TyBool | TyUnit | TyFloat | TyChar | TyStr | TyVar(
+      _
+    ) | TyState(_) | TyNat(_) =>
+      []
+
+fn map_row_types(visit, r : Row) =
+  { r
+  | labels = map(\(l : EffLabel) -> { l | args = map(visit, l.args) }, r.labels)
+  }
+
+-- | Rewrite one layer. Callers choose how to enter binders such as TyForall.
+pub fn ty_map(visit : (Ty) -> Ty, t : Ty) : Ty =
+  match t of
+    TyCon(n, ts) => TyCon(n, map(visit, ts))
+    TyApp(n, ts) => TyApp(n, map(visit, ts))
+    TyTuple(ts) => TyTuple(map(visit, ts))
+    TyUnboxedTuple(ts) => TyUnboxedTuple(map(visit, ts))
+    TyUnboxedRecord(fs) =>
+      TyUnboxedRecord(map(\(f : CField) -> { f | ty = visit(f.ty) }, fs))
+    TyUsage(body, facts) => TyUsage(visit(body), facts)
+    TyForall(vs, body) => TyForall(vs, visit(body))
+    TyFun(args, row, result) =>
+      TyFun(map(visit, args), map_row_types(visit, row), visit(result))
+    TyShape(row) => TyShape(map_row_types(visit, row))
+    TyRowLit(row) => TyRowLit(map_row_types(visit, row))
+    TyInt | TyI64 | TyU64 | TyBool | TyUnit | TyFloat | TyChar | TyStr | TyVar(
+      _
+    ) | TyState(_) | TyNat(_) =>
+      t
+
+-- | Structural traversal sees every alternative, with original spans.
+pub fn pat_children(p : Sp(Pat)) : List(Sp(Pat)) =
+  match p.node of
+    PCtor(_, ps) | PTuple(ps) | POr(ps) => ps
+    PRecord(_, fs, _) => map(\(f : PatField) -> f.pat, fs)
+    PWild | PVar(_) | PInt(_, _) | PFloat(_) | PChar(_) | PBool(_) => []
+
+-- | Alternatives introduce one shared scope. Resolve checks that every
+-- branch binds the same names before using the first branch's locations.
+pub fn pat_bindings(p : Sp(Pat)) : List((String, Span)) =
+  match p.node of
+    PVar(n) => [(n, p.span)]
+    POr(first :: _) => pat_bindings(first)
+    _ => concat_map(pat_bindings, pat_children(p))
+
+-- | Free type names in occurrence order, including higher-kinded heads.
+pub fn ty_free_names(t : Ty, bound : List(String)) : List(String) =
+  match t of
+    TyForall(vs, body) => ty_free_names(body, append(vs, bound))
+    _ =>
+      let rest =
+        concat_map(\(child) -> ty_free_names(child, bound), ty_children(t))
+      match t of
+        TyVar(name) | TyApp(name, _) if not(any(\(v) -> v == name, bound)) =>
+          name :: rest
+        _ => rest

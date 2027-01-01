@@ -6,8 +6,8 @@ import Lower.Analysis (
 import Driver.Policy (Route, Stepwise, Bounded)
 import Lower.Mobility (Mobility, analyze_mobility, slots)
 import Data.Set (set_member)
-import Lower.Verify (verify, Checked)
-import Lower.Reduce (reduce)
+import Lower.Verify (verify_walks, Checked)
+import Lower.Reduce (reduce, scheduled, CallbackTurn, NamedTurn)
 import Lower.Cleanup (Cleanup, analyze_cleanup, needs_guard)
 import Lower.Resume (strict, invokes, usage, strategy, DirectResume)
 import Lower.Terms (
@@ -22,9 +22,10 @@ import Lower.Convention (
   ResultForm, WordResult, StepResult, Named, Indirect, TailOf, Scheduled,
   ProgramEntry, result_form, adapt
 )
-import Lower.Drive (done, chain, layouts)
+import Lower.Drive (done, chain, walk_layouts)
+import Lower.Walk (specialize_walks, none)
 import Lower.Steps (
-  perform, ensure, helpers, install, forward, matching, caught, accept,
+  perform, ensure, walk_helpers, install, forward, matching, caught, accept,
   resume_now, queue_layout, finish
 )
 import Common.Refusal (Refusal, reject)
@@ -81,6 +82,13 @@ fn lower_pattern(p : Branch) =
         _ => reject("invalid nullable pattern")
     Unpack(v, _, xs) => MatchWords(v.symbol, map(slot, xs))
 
+fn callback(ctx : Context, body) =
+  let t = lower(ctx, body)
+  if ctx.optimized then
+    scheduled(CallbackTurn, t)
+  else
+    t
+
 fn atom(ctx : Context, v : Value) : WordValue ! {Refusal} =
   match v of
     UnitVal => unit
@@ -103,8 +111,9 @@ fn atom(ctx : Context, v : Value) : WordValue ! {Refusal} =
       -- A saved body starts from the driver, so it has the stack to itself.
       let near = { ctx | facts = deepen(ctx.facts, []) }
       match c.node of
-        Lam(_, params, body) => closure(map(binder, params), lower(near, body))
-        _ => closure([], lower(near, c))
+        Lam(_, params, body) =>
+          closure(map(binder, params), callback(near, body))
+        _ => closure([], callback(near, c))
 
 fn atoms(ctx : Context, vs : List(Value)) = map(\(v) -> atom(ctx, v), vs)
 
@@ -269,7 +278,7 @@ fn emit_body(ctx : Context, c : Comp, form : ResultForm) : Term ! {Refusal} =
           ctx,
           install(lower(ctx, body), done(ref("value")), masked(ctx, names)),
         )
-    Lam(_, xs, body) => ret(closure(map(binder, xs), lower(ctx, body)))
+    Lam(_, xs, body) => ret(closure(map(binder, xs), callback(ctx, body)))
     Force(v) =>
       match c.result of
         TFunction(_, _, _, _) => ret(atom(ctx, v))
@@ -294,11 +303,14 @@ fn application(ctx : Context, g : Comp, vs, dest) =
 
 fn definition(ctx : Context, f : CoreFn) : Definition ! {Refusal} =
   let inner = { ctx | owner = f.name, kinds = slots(ctx.mobility, f) }
-  entry(
-      target(f.name),
-      map(binder, f.params),
-      emit_body(inner, f.body, result_form(ctx.facts, Named(f.name))),
-    )
+  let form = result_form(ctx.facts, Named(f.name))
+  let t = emit_body(inner, f.body, form)
+  let body =
+    if ctx.optimized && form == StepResult then
+      scheduled(NamedTurn(length(f.params)), t)
+    else
+      t
+  entry(target(f.name), map(binder, f.params), body)
 
 -- The stepped twin keeps its recursion on the driver. The word entry beside
 -- it runs one driver to completion.
@@ -351,18 +363,24 @@ pub fn lower_module(
   let below = { ctx | facts = deepen(facts, deep) }
   let paired = filter(\(f) -> deepened(below.facts, f.name), fs)
   let near = map(\(f) -> definition(ctx, f), fs)
+  let (walks, entries) =
+    if optimized then
+      specialize_walks(near)
+    else
+      (none, near)
   let bodies = append(
-      start :: helpers(cleanup),
-      append(near, concat_map(\(f) -> twins(below, f), paired)),
+      start :: walk_helpers(cleanup, walks),
+      append(entries, concat_map(\(f) -> twins(below, f), paired)),
     )
   let cs = concat_map(
       \(d) -> map(layout, filter(\(v) -> not(nullable(v)), d.variants)),
       data,
     )
-  let module_body = ModuleBody(queue_layout :: append(layouts(), cs), bodies)
+  let module_body =
+    ModuleBody(queue_layout :: append(walk_layouts(walks), cs), bodies)
   let words =
     filter(\(f) -> result_form(facts, Named(f.name)) == WordResult, fs)
   let far = map(\(name) -> far_name(target(name)), deep)
   let direct_names = append(map(\(f) -> target(f.name), words), far)
-  let checked = verify(module_body, direct_names)
+  let checked = verify_walks(module_body, direct_names, walks)
   (checked, facts)

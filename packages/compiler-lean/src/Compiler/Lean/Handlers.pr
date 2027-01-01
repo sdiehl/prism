@@ -2,11 +2,12 @@
 -- The only functions here are local unary continuations and the state
 -- thread introduced by a private cell. Neither can escape into data.
 import Compiler.Lean.Model (
-  Expr, Ty, Local, Ref, Bind, Choose, Binary, Negative, Pack, Construct, Number,
-  Truth, UnitLit, Refusal, reject
+  Expr, Ty, Local, Ref, Bind, Choose, Inspect, Pattern, Wild, Whole, Split,
+  Unpack, Literal, FloatLiteral, Binary, Negative, Pack, Construct, Number,
+  WordLiteral, Truth, UnitLit, Refusal, reject
 )
 import Control.State (State, get, put, eval_state)
-import Data.List (append, map, take_while, drop, zip)
+import Data.List (append, map, filter_map, take_while, drop, zip)
 import Data.Foldable (elem, length, find, any)
 
 -- | A handler arm stores the operation, arguments, resume binder and body.
@@ -15,6 +16,7 @@ pub type Action
   = Value(Expr)
   | Sequence(Action, String, Option(Ty), Action)
   | Branch(Expr, Action, Action)
+  | Cases(Ty, Expr, List((Pattern, Action)))
   | Request(String, List(Expr))
   | Install(Action, String, Action, List((String, List(String), String, Action)))
   | Lambda(String, Action)
@@ -60,7 +62,10 @@ fn rename(env : List((String, Item)), e : Expr) : Expr ! {Refusal} =
       else
         reject("escaping handler continuation")
       v
-    Number(_) | Truth(_) | UnitLit => e
+    Number(
+      _
+    ) | WordLiteral(_) | Literal(_) | FloatLiteral(_) | Truth(_) | UnitLit =>
+      e
     Binary(op, x, y) => Binary(op, rec(x), rec(y))
     Negative(x) => Negative(rec(x))
     Pack(xs) => Pack(map(rec, xs))
@@ -88,15 +93,17 @@ fn deliver(v : Item, stack : List(Item)) : Expr ! {State(Budget), Refusal} =
     Handler(k, ret, _, env) :: rest => run(ret, (k, v) :: env, rest)
     _ => reject("invalid handler frame")
 
-fn pending(frame) =
+fn outside(op, frame) =
   match frame of
     Pending(_, _, _, _) | Caller(_) => true
+    Handler(_, _, arms, _) =>
+      not(any(\(arm) -> let (k, _, _, _) = arm in k == op, arms))
     _ => false
 
 -- A deep resumption reinstalls its delimiter. Its clause runs outside it.
 fn dispatch(op : String, args, stack) : Expr ! {State(Budget), Refusal} =
   let id = step()
-  let prefix = take_while(pending, stack)
+  let prefix = take_while(\(f) -> outside(op, f), stack)
   let Handler(x, ret, arms, env) :: rest = drop(length(prefix), stack)
   else
     reject("unhandled operation {op}")
@@ -133,6 +140,36 @@ fn apply_local(f, arg, stack) : Expr ! {State(Budget), Refusal} =
       deliver(Data(arg), append(saved, stack))
     _ => reject("expected a local resumption")
 
+-- Each arm may resume the same continuation once. Share the expansion
+-- budget across arms, but reset path-local uses before the next arm.
+fn alternatives(before : Budget) : Unit ! {State(Budget)} =
+  let after = get()
+  put({ after | resumed = before.resumed })
+
+fn case_arm(
+  env,
+  stack,
+  pair : (Pattern, Action)
+) : (Pattern, Expr) ! {State(Budget), Refusal} =
+  let before = get()
+  let (p, body) = pair
+  let slot = step()
+  let fresh = \(x : Local) -> Local("case{slot}.{x.key}", x.ty)
+  let field = \(opt) -> match opt of { Some(x) => Some(fresh(x)), None => None }
+  let (pat, fields) =
+    match p of
+      Wild => (Wild, [])
+      Whole(x) => (Whole(fresh(x)), [Some(x)])
+      Split(xs) => (Split(map(field, xs)), xs)
+      Unpack(name, xs) => (Unpack(name, map(field, xs)), xs)
+  let bindings = filter_map(
+      \(opt) -> match opt of { Some(x) => Some((x.key, Data(Ref(fresh(x).key)))), None => None },
+      fields,
+    )
+  let next = run(body, append(bindings, env), stack)
+  alternatives(before)
+  (pat, next)
+
 fn run(
   a : Action,
   env : List((String, Item)),
@@ -148,9 +185,10 @@ fn run(
     Branch(test, yes, no) =>
       let before = get()
       let left = run(yes, env, stack)
-      let after = get()
-      put({ after | resumed = before.resumed })
+      alternatives(before)
       Choose(sub(test), left, run(no, env, stack))
+    Cases(t, x, arms) =>
+      Inspect(t, sub(x), map(\(pair) -> case_arm(env, stack, pair), arms))
     Request(op, xs) => dispatch(op, map(sub, xs), stack)
     Call(name, xs) => invoke(name, map(sub, xs), stack)
     Install(body, k, ret, arms) =>

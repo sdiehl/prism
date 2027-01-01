@@ -1,0 +1,36 @@
+import Compiler.Revision (Pin)
+import Compiler.Decision (record, replay, query, branch)
+import Json (decode)
+
+fn command(arguments) =
+  match arguments of
+    [mode, root, projection, name, caller, file] if mode == "query" =>
+      let Ok(packet) = decode(read_file(file)) else Err("invalid graph packet")
+      query(Pin { root = root, projection = projection }, name, caller, packet)
+    [mode, root, projection, name, caller, file] if mode == "record" =>
+      let Ok(events) = decode(read_file(file)) else Err("invalid events")
+      let raw = record(Pin { root = root, projection = projection }, name, caller, events)?
+      Ok("{blake3(raw)}\n{raw}")
+    [mode, root, projection, digest, file] if mode == "replay" =>
+      replay(
+          Pin { root = root, projection = projection },
+          digest,
+          read_file(file),
+        )
+    [mode, root, projection, digest, file, other, layout, stamp, fresh] if mode == "branch" =>
+      branch((Pin { root = root, projection = projection }, digest, read_file(file)), (
+          Pin { root = other, projection = layout },
+          stamp,
+          read_file(fresh),
+        ))
+    _ =>
+      Err(
+          "expected query|record ROOT PROJECTION FUNCTION CALLER INPUT or replay ROOT PROJECTION DIGEST TRACE or branch with two sets of replay inputs",
+        )
+
+fn main() =
+  match command(args()) of
+    Ok(output) => println(output)
+    Err(why) =>
+      eprintln(why)
+      exit(1)

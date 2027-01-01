@@ -3,6 +3,7 @@
 -- | `let` may use the value and pass it to helpers it can see. It may not
 -- | return it, wrap it in data or a closure, or leave it reachable from a
 -- | saved resumption.
+import Data.List.Traversal (indexed, list_each)
 import Solve (
   TcFail, fail_at, VUsage, VThunk, CFun, CRet, TailClosed, TailVar, v_has_name
 )
@@ -17,7 +18,7 @@ import Data.Map (
 import Data.Foldable (length, any, all, elem)
 import Frontend.Desugar (bound, lower_helpers)
 import Data.List (
-  map, concat_map, append, drop, filter, zip, foldl, foldr, is_nil, nth, range
+  map, concat_map, append, drop, filter, zip, foldl, foldr, is_nil, nth
 )
 import Data.String (contains)
 import Syntax.Ast (..)
@@ -219,7 +220,7 @@ fn audit_params(
   ret : Option(Ty)
 ) : Unit ! {Writer(Problem)} =
   let check = \(p : Param) -> match own_param(p) of { None => (), Some((ty, fact)) => let scope = root_frame(bind_params(locals, params)) in audit_own(world, "`{fact}` {param_text(p)}", Subject { root = bind_param(world, scope, p, ReachAlias), ty = ty, body = body, ret = ret }) }
-  let _checked = map(check, params)
+  list_each(check, params)
   ()
 
 fn audit_let(
@@ -285,7 +286,7 @@ fn audit_arg(
     CalleeKnown(name, offset) =>
       match nth(offset + i, params_of(world, name)) of
         Some(p) =>
-          let _checked = map(
+          list_each(
               \(domain) -> audit_callback(world, locals, arg, actual, domain),
               scoped_types(p),
             )
@@ -300,10 +301,7 @@ fn audit_apply(
   args : List(Sp(Expr))
 ) : Callee ! {Writer(Problem)} =
   let callee = audit_value(world, locals, head)
-  let _args = map(
-      \(pair) -> audit_arg(world, locals, callee, pair),
-      zip(range(0, length(args)), args),
-    )
+  list_each(\(pair) -> audit_arg(world, locals, callee, pair), indexed(args))
   match callee of
     CalleeKnown(name, offset) =>
       if offset + length(args) < length(params_of(world, name)) then
@@ -361,14 +359,14 @@ fn audit_value(
     EPipe(arg, head) => audit_apply(world, locals, head, [arg])
     EMatch(scrutinee, arms) =>
       let _scrutinee = audit(world, locals, scrutinee)
-      let _arms = map(\(arm) -> audit_arm(world, locals, arm), arms)
+      list_each(\(arm) -> audit_arm(world, locals, arm), arms)
       CalleeLocal(no_lend)
     EHandle(body, arms, _) =>
       let _body = audit(world, locals, body)
-      let _arms = map(\(arm) -> audit_clause(world, locals, arm), arms)
+      list_each(\(arm) -> audit_clause(world, locals, arm), arms)
       CalleeLocal(no_lend)
     _ =>
-      let _parts = map(\(c) -> audit(world, locals, c), expr_children(e))
+      list_each(\(c) -> audit(world, locals, c), expr_children(e))
       CalleeLocal(no_lend)
 
 -- A function that still owes a scoped callback may be aliased or applied.
@@ -423,10 +421,7 @@ fn item_synonyms(i : Item) : List(String) =
 fn field_slots(c : Ctor) : List((String, Ty)) =
   match c.shape of
     CPositional(tys) =>
-      map(
-          \(pair) -> ("{c.name}/{fst(pair)}", snd(pair)),
-          zip(range(0, length(tys)), tys),
-        )
+      map(\(pair) -> ("{c.name}/{fst(pair)}", snd(pair)), indexed(tys))
     CRecord(fields) =>
       append(
           field_slots({ c | shape = CPositional(map(\(f) -> f.ty, fields)) }),

@@ -1,0 +1,18 @@
+-- Equal first columns must leave both rows available to the second test.
+fn floats(x : Float, y : Int) =
+  match (x, y) of
+    (0.0, 1) => "first"
+    (-0.0, 0) => "second"
+    _ => "miss"
+
+fn integers(x : Int, y : Int) =
+  match (x, y) of
+    (-0, 1) => "first"
+    (0, 0) => "second"
+    _ => "miss"
+
+fn main() =
+  println(floats(-0.0, 1))
+  println(floats(0.0, 0))
+  println(integers(0, 1))
+  println(integers(-0, 0))

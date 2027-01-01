@@ -1,0 +1,29 @@
+-- Exercise callbacks kept in row-indexed records by the test libraries.
+import Test.Reduce (Strategy)
+import Test.Mutation (mutate)
+import Test.Differential (Agree, Different)
+import Test.Performance (reduce_regression, Budget, Costs)
+
+let limit = 5
+
+let attempts = 12
+
+fn propose(n : Int, i : Int) =
+  if i == 0 then
+    Some(n - 1)
+  else
+    None
+
+fn measure(n : Int) : Result(Costs, String) =
+  Ok(Costs { baseline = [0, 0, 0], candidate = [n, n, n] })
+
+fn observe() =
+  let trial = \(n) -> if n < limit then Different("smaller") else Agree
+  let r = mutate(limit, attempts, show_int, propose, trial)
+  let rule = Budget { metric = "cells", minimum = 1, percent = 0 }
+  let strategy = Strategy { key = show_int, size = \(n) -> n, child = propose }
+  match ((r.witness, reduce_regression(limit, rule, attempts, strategy, measure))) of
+    (Some((_, n, _)), Ok(best)) => (n, best.value)
+    _ => (-1, -1)
+
+fn main() = println(observe())

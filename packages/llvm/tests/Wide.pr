@@ -86,8 +86,13 @@ fn globals(section) =
 fn program(section) =
   globals(section)
   let vec = Vector(2, i64)
-  let pack =
-    function("wide", Internal, signature(vec, [i64, i64]), [NoUnwind], wide)
+  let pack = function(
+      "wide",
+      Internal,
+      signature(vec, [i64, i64]),
+      [NoUnwind, UnwindTable],
+      wide,
+    )
   let split = function(
       "fields",
       Internal,

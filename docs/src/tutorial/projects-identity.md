@@ -262,7 +262,11 @@ prism patch publish "$before" edits.jsonl "$candidate"
 prism patch git-commit "$before" "$candidate" --branch try-band -m "Adjust the blue boundary"
 ```
 
-The first publication records the transition in the store's `HEAD`. Later edits must start from the current generation. Publication checks the edits again and refuses a different result. Git export checks the committed base and refuses conflicting changes to tracked project files. It leaves your current branch, working files and staging area alone. Nothing gets pushed.
+The first publication records the transition in the store's `HEAD`. Later edits must start from the current generation. Prism checks the whole batch again and compares your working files with the reviewed versions. Even a new comment in an untouched module can stop publication. Keep your edits, take a fresh snapshot and review the diff again.
+
+You can keep editing the graph while your checkout stays put. Prism remembers the checkout it saw when you published. If two writers race, only one can advance the same head. If a writer stops halfway through, read `HEAD` before retrying. The second ID tells you which generation won. On the first publication, a missing `HEAD` means nothing landed.
+
+Git export checks the committed base and refuses conflicting changes to tracked project files. It leaves your current branch, working files and staging area alone. Nothing gets pushed.
 
 Look at `git log -1 try-band`. The commit message ends with the two generation IDs, the new semantic root and the source projection digest. Before creating the branch, Prism reads the blobs from the parent and the new commit, checks both programs again and compares both pairs of roots.
 

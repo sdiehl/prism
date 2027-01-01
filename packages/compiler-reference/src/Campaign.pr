@@ -1,0 +1,176 @@
+-- | Compare independent surface semantics with Core in batches. Only the
+-- reduced Prism source goes to stdout so a failure can be replayed directly.
+import Campaign.Programs (Sample, samples, program, proposal, strategy)
+import Reference (run_reference)
+import Syntax.Parse (parse_source)
+import Data.List (map)
+import Data.Foldable (find)
+import Json (decode, JArr, JObj, JStr)
+import Test.Replay (Receipt, replay_reduction)
+import Data.String (str_join)
+import Filesystem (run_filesystem, write_text, explain)
+import Path (path, relative, join, path_str)
+import Temp (with_temp_dir)
+import Proc (command, text, Exited)
+import Test.Observation (observe)
+import Test.Differential (Agree, Different, Inconclusive)
+import Test.Reduce (reduce_case_by)
+
+let batch_size = 64
+
+let reduction_budget = 64
+
+let timeout_ms = 90000
+
+let max_output = 1048576
+
+let fuel = 100000
+
+let blocked = 2
+
+fn expected(source) =
+  let Ok(items) = parse_source(source) else Err("generated syntax rejected")
+  let obs = run_reference(items, fuel)
+  match obs.result of
+    Ok(_) => Ok(obs.output)
+    Err(reason) => Err("reference stopped: {reason}")
+
+-- Only a diagnostic from a separate check can establish a one-sided
+-- rejection. A crashed compiler or a timeout cannot confirm a reduction.
+fn refusal(driver, input, failure, verbose) =
+  let checked =
+    observe(command(driver, ["check", "--json", input]), timeout_ms, max_output)
+  let Some(report) = text(checked.out) else Inconclusive(failure)
+  let Ok(JArr(JObj(fields) :: _)) = decode(report) else Inconclusive(failure)
+  let Some((_, JStr(code))) = find(\(pair) -> fst(pair) == "code", fields)
+  else
+    Inconclusive(failure)
+  if checked.status == Exited(1) then
+    if verbose then
+      eprintln(report)
+    Different("rejected {code}")
+  else
+    Inconclusive(failure)
+
+fn compare(driver, dir, source, verbose) =
+  let wanted =
+    match expected(source) of
+      Ok(s) => s
+      Err(reason) => return Inconclusive(reason)
+  let file = join(dir, relative(["Input.pr"]))
+  match write_text(file, source) of
+    Err(e) => Inconclusive(explain(e))
+    Ok(_) =>
+      let input = path_str(file)
+      let result = observe(
+          command(driver, ["exec", "interpret", "--live", input]),
+          timeout_ms,
+          max_output,
+        )
+      let Some(actual) = text(result.out)
+      else
+        Inconclusive("invalid output encoding")
+      if result.status /= Exited(0) then
+        let Some(detail) = text(result.err)
+        else
+          Inconclusive("invalid diagnostic")
+        let failure = "Core stopped {result.status}: {detail}"
+        if result.status == Exited(1) then
+          refusal(driver, input, failure, verbose)
+        else
+          Inconclusive(failure)
+      elif actual == wanted then
+        Agree
+      else
+        if verbose then
+          eprintln("reference {show(wanted)}")
+          eprintln("Core      {show(actual)}")
+        Different("stdout")
+
+fn test_source(driver, source, verbose) =
+  let Ok(parent) = path("/tmp") else Inconclusive("temporary root")
+  let outcome = run_filesystem(
+      \() -> with_temp_dir(parent, "reference", \(dir) -> compare(driver, dir, source, verbose)),
+    )
+  match outcome of
+    Ok(v) => v
+    Err(e) => Inconclusive(explain(e))
+
+fn reduced(driver, batch, reason) =
+  let r = reduce_case_by(
+      batch,
+      reason,
+      reduction_budget,
+      strategy(),
+      \(xs) -> test_source(driver, program(xs), false),
+    )
+  let source = program(r.value)
+  print(source)
+  let ids = map(\(s : Sample) -> show(s.seed), r.value)
+  eprintln(
+      "seeds {str_join(",", ids)}, path {r.path}, probes {r.probes}, inconclusive {r.unknown}",
+    )
+  let receipt = Receipt {
+    original = program(batch),
+    reduced = source,
+    reason = reason,
+    path = r.path
+  }
+  match (replay_reduction(
+        receipt,
+        batch,
+        program,
+        proposal,
+        \(xs) -> test_source(driver, program(xs), true),
+      )) of
+    Ok(_) => 1
+    Err(message) =>
+      eprintln(message)
+      blocked
+
+fn campaign(driver, seed : Int, remaining : Int) : Int ! {IO} =
+  if remaining <= 0 then
+    0
+  else
+    let width =
+      if remaining < batch_size then
+        remaining
+      else
+        batch_size
+    let batch = samples(seed, width)
+    let source = program(batch)
+    match test_source(driver, source, false) of
+      Agree =>
+        eprintln("seeds {seed}..{seed + width - 1} agreed")
+        campaign(driver, seed + width, remaining - width)
+      Different(reason) =>
+        eprintln("disagreement {reason}, first seed {seed}, batch {width}")
+        reduced(driver, batch, reason)
+      Inconclusive(reason) =>
+        print(source)
+        eprintln("blocked at seed {seed}: {reason}")
+        blocked
+
+fn usage() =
+  eprintln("usage: campaign DRIVER SEED COUNT | campaign DRIVER replay FILE")
+  blocked
+
+fn main() =
+  let code =
+    match args() of
+      [driver, mode, file] if mode == "replay" =>
+        match test_source(driver, read_file(file), true) of
+          Agree => 0
+          Different(reason) =>
+            eprintln(reason)
+            1
+          Inconclusive(reason) =>
+            eprintln(reason)
+            blocked
+      [driver, start, total] =>
+        match (parse_int(start), parse_int(total)) of
+          (Some(seed), Some(n)) if seed >= 0 && n > 0 =>
+            campaign(driver, seed, n)
+          _ => usage()
+      _ => usage()
+  exit(code)

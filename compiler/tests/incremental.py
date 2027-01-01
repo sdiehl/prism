@@ -17,30 +17,40 @@ def exercise(image, directory):
         return subprocess.run([exe, *args, "Main.pr"], cwd=directory, env=env,
                               capture_output=True, timeout=120)
 
-    def check(reason=None, *, fails=False):
-        warm = run("check", "--stats")
-        cold = run("check", "--no-cache")
-        assert (warm.returncode, warm.stdout) == (cold.returncode, cold.stdout), (warm, cold)
-        assert bool(cold.returncode) == fails, cold
-        if fails:
-            assert warm.stderr == cold.stderr, (warm, cold)
-        else:
-            assert reason.encode() in warm.stderr, warm.stderr
+    def snapshot():
+        return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in cache.glob("*")}
 
-    def why(decision, path, stop=None):
-        before = {p.name: p.read_bytes() for p in cache.glob("*")}
-        result = run("why-rebuild", "--json")
-        assert result.returncode == 0, result
-        data = json.loads(result.stdout)
-        assert data["schema"] == "prism.why-rebuild/1"
-        assert data["evidence"]["schema"] == "prism.evidence/1"
-        assert data["decision"] == decision and data["path"] == path, data
-        assert data["stopped_at"] == stop, data
-        assert (data["previous"] == data["current"]) == (decision == "hit")
-        assert before == {p.name: p.read_bytes() for p in cache.glob("*")}
-        deps = data["dependencies"]
-        assert deps["schema"] == "prism.dependencies/1"
-        return deps["units"]
+    def check(*, reason=None, path=None, stop=None, checked=None, fails=False):
+        before = snapshot()
+        if not fails:
+            result = run("why-rebuild", "--json")
+            assert result.returncode == 0, result
+            data = json.loads(result.stdout)
+            assert data["schema"] == "prism.why-rebuild/1"
+            assert data["evidence"]["schema"] == "prism.evidence/1"
+            assert data["dependencies"]["schema"] == "prism.dependencies/1"
+            assert snapshot() == before
+            units = data["dependencies"]["units"]
+            assert units and all(u["action"] in ("check", "reuse-check") for u in units.values())
+            selected = {name for name, u in units.items() if u["action"] == "check"}
+            assert (data["previous"] == data["current"]) == (not selected), data
+            assert data["stopped_at"] == stop, data
+            if path is not None:
+                assert data["path"] == path, data
+            if reason is not None:
+                assert selected == set(units), units
+                assert {u["reason"] for u in units.values()} == {reason}, units
+            else:
+                assert selected == set(checked or ()), units
+        warm = run("check")
+        cold = run("check", "--no-cache")
+        assert (warm.returncode, warm.stdout, warm.stderr) == (cold.returncode, cold.stdout, cold.stderr), (warm, cold)
+        assert bool(cold.returncode) == fails, cold
+        if fails or not selected:
+            assert snapshot() == before
+        else:
+            assert snapshot() != before
+        return None if fails else units
 
     def core():
         result = run("dump", "core", "--json")
@@ -54,80 +64,75 @@ def exercise(image, directory):
     middle.write_text("import Leaf (answer)\npub fn value() = answer()\n")
     original = "fn private_value() = 42\npub fn answer() = private_value()\n"
     leaf.write_text(original)
-    check("full cold")
-    original_units = why("hit", [])
+    check(reason="cold")
+    original_units = check(path=[])
     assert all(u["action"] == "reuse-check" for u in original_units.values())
     first = core()
-    check("hit")
     edited = original.replace("42", "43")
     leaf.write_text(edited)
-    units = why("unchanged interfaces Leaf", ["Leaf", "Middle", "Main"], "Leaf")
+    units = check(checked={"Leaf"}, path=["Leaf", "Middle", "Main"], stop="Leaf")
     assert units["Leaf"]["action"] == "check"
     assert units["Middle"]["action"] == units["Main"]["action"] == "reuse-check"
     before, = original_units["Middle"]["imports"]
     after, = units["Middle"]["imports"]
     assert before["interface"] and before["interface"] == after["interface"]
     assert before["body"] != after["body"] == units["Leaf"]["source"]
-    check("unchanged interfaces Leaf")
     block = edited.replace("= 43", "=\n  let x = 43\n  x")
     leaf.write_text(block)
-    check("unchanged interfaces Leaf")
+    check(checked={"Leaf"}, stop="Leaf")
     leaf.write_text(edited)
-    check("unchanged interfaces Leaf")
+    check(checked={"Leaf"}, stop="Leaf")
     second = core()
     assert first != second
-    check("hit")
+    check(path=[])
     for bad in ["true + 1", "true", "undefined_name"]:
         leaf.write_text(original.replace("42", bad))
         check(fails=True)
     leaf.unlink()
     check(fails=True)
     leaf.write_text(edited)
-    check("hit")
+    check(path=[])
     assert core() == second
     leaf.write_text(original.replace("answer()", "answer() : Int"))
-    why("full environment changed", ["Leaf", "Middle", "Main"])
-    check("environment changed")
+    check(reason="environment changed", path=["Leaf", "Middle", "Main"])
     leaf.write_text(original)
-    check("environment changed")
+    check(reason="environment changed")
     assert core() == first
     main.write_text("import Middle (value)\nfn main() = value()\n")
-    check("unchanged interfaces Main")
+    check(checked={"Leaf", "Middle", "Main"}, stop="Main")
     leaf.write_text(original.replace("42", "true"))
-    units = why("full interface changed Leaf", ["Leaf", "Middle", "Main"])
+    units = check(reason="interface changed Leaf", path=["Leaf", "Middle", "Main"])
     assert all(u["action"] == "check" for u in units.values())
     assert units["Leaf"]["interface"] != original_units["Leaf"]["interface"]
-    check("full interface changed Leaf")
-    check("hit")
+    check(path=[])
     # The consumer still returns Int after Leaf changes type. The entry
     # is outside the second slice and can reuse its successful decision.
     middle.write_text("import Leaf (answer)\npub fn value() = let x = answer() in 7\n")
-    check("full interface changed Middle")
+    check(reason="interface changed Middle")
     leaf.write_text(original)
-    units = why("interface changed Leaf, stopped at Middle", ["Leaf", "Middle", "Main"], "Middle")
+    units = check(checked={"Leaf", "Middle"}, path=["Leaf", "Middle", "Main"], stop="Middle")
     assert units["Leaf"]["action"] == units["Middle"]["action"] == "check"
     assert units["Main"]["action"] == "reuse-check"
-    check("interface changed Leaf, stopped at Middle")
-    check("hit")
+    check(path=[])
     leaf.write_text(edited)
-    check("unchanged interfaces Leaf")
+    check(checked={"Leaf"}, stop="Leaf")
     leaf.write_text(original.replace("42", "false"))
-    check("interface changed Leaf, stopped at Middle")
-    check("hit")
+    check(checked={"Leaf", "Middle"}, stop="Middle")
+    check(path=[])
     receipt, = cache.iterdir()
     receipt.write_bytes(b"\xff")
-    check("full cold")
+    check(reason="cold")
     receipt.write_text("damaged")
-    check("full cold")
+    check(reason="cold")
     main.write_text("import Data.Graph (graph_from_edges)\nfn main() = graph_from_edges([(1, 2)])\n")
-    check("environment changed")
-    check("hit")
+    check(reason="environment changed")
+    check(path=[])
     (directory / "Data").mkdir()
     shadow = directory / "Data/Graph.pr"
     shadow.write_text("pub fn graph_from_edges() = false\n")
     check(fails=True)
     shadow.unlink()
-    check("hit")
+    check(path=[])
     main.write_text("fn main() = let map = 3 in map\n")
     cold = run("check", "--no-cache")
     assert cold.returncode == 0 and b"`map` shadows global" in cold.stderr, cold

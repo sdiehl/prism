@@ -1,3 +1,4 @@
+import Data.List.Traversal (each_some)
 import Data.List (filter, map)
 import Data.Maybe (is_some)
 import Data.String (..)
@@ -19,8 +20,8 @@ import Syntax.Format.Text (
 import Syntax.Format.Type (fmt_ty)
 import Syntax.Source (..)
 import Syntax.Format.Expr.Shape (
-  need, each_some, fitting, commas, start_of, end_of, suffix_word, wants_break,
-  Shape, SPath, SRecv, SDot, SInst, SPlain, is_with_call, state_assign_parts,
+  need, fitting, commas, start_of, end_of, suffix_word, wants_break, Shape,
+  SPath, SRecv, SDot, SInst, SPlain, is_with_call, state_assign_parts,
   is_marker, call_shape, dot_recv_parens, callee_parens, as_compound, is_index,
   as_compound_assign, as_path_assign, stmt_op_surface, path_op_surface,
   child_mode

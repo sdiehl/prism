@@ -48,18 +48,6 @@ fn skip_sep(c : Cursor) : Cursor =
   else
     c
 
-fn at_close(c : Cursor, close : String) : Bool =
-  if close == "v\}" then
-    at_kind(c, TVClose)
-  else
-    at_fixed(c, close)
-
-fn take_close(c : Cursor, close : String) : Parsed(Token) =
-  if close == "v\}" then
-    take_kind(c, TVClose)
-  else
-    take_fixed(c, close)
-
 fn name_token(c : Cursor) : Parsed(String) =
   match cursor_kind(c) of
     Some(TIdent) => take_word(c, TIdent)

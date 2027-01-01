@@ -1,6 +1,7 @@
 -- | Reuse selected code after whole-module machine verification. Selection
 -- reads only the functions, ISA and allocator. Local branches are resolved
 -- within a function. All cross-function references remain relocations.
+import Common.Install (installation)
 import Machine.IR (Function, Module)
 import Machine.Object (Object, Rule, Reloc, assemble, join_text)
 import Machine.ObjectCache (Entry, store, restore)
@@ -73,7 +74,7 @@ fn combine(parts, constants) =
 -- | The cache is optional. Failure falls through to ordinary assembly.
 pub fn fragments(dir : String, settings : (String, Bool), m : Module, select_code) =
   let (target, report) = settings
-  let compiler = "{getenv("PRISM_HOME")}/bin/compiler"
+  let compiler = installation().compiler
   if not(file_exists(compiler)) then
     Err("missing compiler identity")
   else

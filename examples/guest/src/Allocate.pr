@@ -1,0 +1,134 @@
+-- | Compile a straight-line expression to a register machine. A lexical
+-- slot aliases the value of its initializer, even under shadowing.
+import Compiler.Specialize (
+  Expr, Num, Input, Slot, Binary, Bind, IfLess, Op, Plus, Minus, Times, Divide,
+  Remainder
+)
+import Compiler.Liveness (Block, Live, analyze)
+import Data.List (reverse, map)
+import Data.Map (map_empty, map_lookup, map_insert)
+
+type OpCode = Load(Int) | Argument | Apply(Op, Int, Int) deriving (Eq, Show)
+
+type Code = Code { next: Int, rev: List((Int, OpCode)) } deriving (Eq, Show)
+
+fn emit(code : Code, op) =
+  (code.next, Code(code.next + 1, (code.next, op) :: code.rev))
+
+fn lower(
+  e : Expr,
+  env : Map(Int, Int),
+  code : Code
+) : Result((Int, Code), String) =
+  match e of
+    Input => Ok(emit(code, Argument))
+    Num(n) => Ok(emit(code, Load(n)))
+    Slot(k) =>
+      let Some(id) = map_lookup(k, env) else Err("unbound slot")
+      Ok((id, code))
+    Bind(k, value, body) =>
+      let (id, rest) = lower(value, env, code)?
+      lower(body, map_insert(k, id, env), rest)
+    Binary(op, lhs, rhs) =>
+      let (a, first) = lower(lhs, env, code)?
+      let (b, second) = lower(rhs, env, first)?
+      Ok(emit(second, Apply(op, a, b)))
+    IfLess(_, _, _, _) => Err("specialize the branch before allocation")
+
+fn reads(op) =
+  match op of
+    Apply(_, a, b) => [a, b]
+    _ => []
+
+fn block((id, op)) = Block(id, [id + 1], reads(op), [id])
+
+fn home(slots : Map(Int, Int), id : Int) =
+  let Some(r) = map_lookup(id, slots) else Err("undefined register")
+  Ok(r)
+
+fn locate(op, slots) =
+  match op of
+    Apply(f, a, b) =>
+      let x = home(slots, a)?
+      let y = home(slots, b)?
+      Ok(Apply(f, x, y))
+    _ => Ok(op)
+
+-- | Slot counts describe guest storage, independent of the host allocator.
+pub type Program = Program {
+  values: Int,
+  slots: Int,
+  code: List((Int, OpCode)),
+  result: Int
+} deriving (Eq, Show)
+
+fn destination(last, homes, count) =
+  match last of
+    [] => Ok((count, count + 1))
+    dying :: _ =>
+      let r = home(homes, dying)?
+      Ok((r, count))
+
+-- Read both operands before overwriting one that dies here. There is no
+-- heap aliasing in this language. Every lexical alias uses the same ID.
+fn assign(
+  rows : Map(Int, Live),
+  ops,
+  homes,
+  output : Program
+) : Result(Program, String) =
+  match ops of
+    [] =>
+      let r = home(homes, output.result)?
+      Ok({ output | result = r })
+    (id, op) :: rest =>
+      let Some(row) = map_lookup(id, rows) else Err("missing liveness")
+      let actual = locate(op, homes)?
+      let (dest, count) = destination(row.last, homes, output.slots)?
+      let next =
+        { output | slots = count, code = (dest, actual) :: output.code }
+      assign(rows, rest, map_insert(id, dest, homes), next)
+
+-- | The explicit return read keeps an earlier answer alive across dead bindings.
+pub fn allocate(e : Expr, budget : Int) =
+  let (result, code) = lower(e, map_empty, Code(0, []))?
+  let exit_block = Block(code.next, [], [result], [])
+  let rows = analyze(exit_block :: map(block, code.rev), budget)?
+  let p = assign(rows, reverse(code.rev), map_empty, Program(code.next, 0, [], result))?
+  Ok({ p | code = reverse(p.code) })
+
+fn arithmetic(op, x : Int, y : Int) =
+  match op of
+    Plus => Ok(x + y)
+    Minus => Ok(x - y)
+    Times => Ok(x * y)
+    Divide =>
+      if y == 0 then
+        Err("division by zero")
+      else
+        Ok(x / y)
+    Remainder =>
+      if y == 0 then
+        Err("division by zero")
+      else
+        Ok(x % y)
+
+fn evaluate(op, input, registers) =
+  match op of
+    Argument => Ok(input)
+    Load(n) => Ok(n)
+    Apply(f, a, b) =>
+      let x = home(registers, a)?
+      let y = home(registers, b)?
+      arithmetic(f, x, y)
+
+fn execute(ops, input, registers, result) : Result(Int, String) =
+  match ops of
+    [] => home(registers, result)
+    (dest, op) :: rest =>
+      let value = evaluate(op, input, registers)?
+      execute(rest, input, map_insert(dest, value, registers), result)
+
+-- | Execute the allocated code with one dynamic input.
+pub fn run_guest(p : Program, input : Int) =
+  execute(p.code, input, map_empty, p.result)

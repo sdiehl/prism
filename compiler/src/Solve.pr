@@ -49,7 +49,10 @@ import Syntax.Format.Inferred (fmt_inferred, fmt_mismatch)
 import Data.Char (is_lower)
 import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
 import Data.Foldable (length)
-import Data.List (is_nil, map, reverse, foldl, append, filter, split_at)
+import Core.Unboxed (ProductLayout, TupleLayout, RecordLayout)
+import Data.List (
+  zip_with, is_nil, map, reverse, foldl, append, filter, split_at
+)
 import Data.Map (map_empty, map_delete, map_lookup, map_insert, map_to_list)
 import Data.Set (set_insert, set_member)
 
@@ -87,6 +90,7 @@ pub type VTy
   | VRowForall(Binder(RowVarSpace), VTy)
   | VVar(Name(TyVarSpace))
   | VMeta(Int)
+  | VUnboxed(ProductLayout, List(VTy))
   deriving (Eq, Show, Traverse)
 
 -- | A computation type: a value returned against an effect row, or a
@@ -127,6 +131,7 @@ pub type TcError
   | OccursV(Int, String)
   | OccursRow(Int, String)
   | DuplicateLabel(String)
+  | EscapingType
   deriving (Eq, Show)
 
 -- | The aborting refusal effect: `tc_fail` abandons the current check with a
@@ -250,6 +255,7 @@ pub fn zonk_v(ty : VTy) : VTy ! {Solve(Sol)} =
     -- Avoid building a callback for leaves with no recursive children.
     VCon(_, []) => ty
     VCon(name, args) => VCon(name, zonk_each(args))
+    VUnboxed(layout, items) => VUnboxed(layout, zonk_each(items))
     VTuple(items) => VTuple(zonk_each(items))
     VRow(r) => VRow(zonk_row(r))
     VThunk(c) => VThunk(zonk_c(c))
@@ -410,6 +416,10 @@ fn elem_int(xs : List(Int), x : Int) : Bool =
 -- generalization and a third index for the legacy combined-order API.
 type FreeMetas = FreeMetas { all: Seen, tys: Seen, rows: Seen }
 
+-- The read-only fold either collects ordered meta classes or looks for a
+-- rigid identity. A successful search stops before visiting the next sibling.
+type Reading = Collect(FreeMetas) | Seek(Int) | Found
+
 fn free_empty() : FreeMetas =
   FreeMetas { all = seen_empty(), tys = seen_empty(), rows = seen_empty() }
 
@@ -448,37 +458,68 @@ pub fn free_row_metas_row(r : Row) : List(Int) =
   seen_ids(fm_row(r, free_empty()).rows)
 
 fn fm_v(ty : VTy, acc : FreeMetas) : FreeMetas =
-  match ty of
-    VMeta(a) => add_ty_meta(acc, a)
-    VApp(h, args) => fm_each(Cons(h, args), acc)
-    VCon(_name, args) => fm_each(args, acc)
-    VUsage(body, _) => fm_v(body, acc)
-    VForall(_, body) | VRowForall(_, body) => fm_v(body, acc)
-    VTuple(items) => fm_each(items, acc)
-    VRow(r) => fm_row(r, acc)
-    VThunk(c) => fm_c(c, acc)
-    _ => acc
-
-fn fm_each(tys : List(VTy), acc : FreeMetas) : FreeMetas =
-  match tys of
-    [] => acc
-    t :: rest => fm_each(rest, fm_v(t, acc))
-
-fn fm_c(c : CTy, acc : FreeMetas) : FreeMetas =
-  match c of
-    CRet(v, r) => fm_row(r, fm_v(v, acc))
-    CFun(params, body) => fm_c(body, fm_each(params, acc))
+  let Collect(out) = read_v(ty, Collect(acc)) else acc
+  out
 
 fn fm_row(r : Row, acc : FreeMetas) : FreeMetas =
-  let with_labels = fm_labels(r.labels, acc)
-  match r.tail of
-    TailMeta(a) => add_row_meta(with_labels, a)
-    _ => with_labels
+  let Collect(out) = read_row(r, Collect(acc)) else acc
+  out
 
-fn fm_labels(ls : List(Label), acc : FreeMetas) : FreeMetas =
-  match ls of
-    [] => acc
-    l :: rest => fm_labels(rest, fm_each(l.args, acc))
+fn read_v(ty : VTy, acc : Reading) : Reading =
+  match ty of
+    VMeta(a) =>
+      match acc of
+        Collect(free) => Collect(add_ty_meta(free, a))
+        _ => acc
+    VVar(n) =>
+      match acc of
+        Seek(id) if name_id(n) == id => Found
+        _ => acc
+    VApp(h, args) => read_each(Cons(h, args), acc)
+    VCon(_, args) | VTuple(args) | VUnboxed(_, args) => read_each(args, acc)
+    VUsage(body, _) => read_v(body, acc)
+    VForall(b, body) =>
+      match acc of
+        Seek(id) if name_id(bound_name(b)) == id => acc
+        _ => read_v(body, acc)
+    VRowForall(b, body) =>
+      match acc of
+        Seek(id) if name_id(bound_name(b)) == id => acc
+        _ => read_v(body, acc)
+    VRow(r) => read_row(r, acc)
+    VThunk(c) => read_c(c, acc)
+    VInt | VFloat | VBool | VString | VUnit | VNat(_) => acc
+
+fn read_each(tys : List(VTy), acc : Reading) : Reading =
+  match acc of
+    Found => Found
+    _ =>
+      match tys of
+        [] => acc
+        t :: rest => read_each(rest, read_v(t, acc))
+
+fn read_c(c : CTy, acc : Reading) : Reading =
+  match acc of
+    Found => Found
+    _ =>
+      match c of
+        CRet(v, r) => read_row(r, read_v(v, acc))
+        CFun(params, body) => read_c(body, read_each(params, acc))
+
+fn read_row(r : Row, acc : Reading) : Reading =
+  let state = read_labels(r.labels, acc)
+  match (r.tail, state) of
+    (TailMeta(a), Collect(free)) => Collect(add_row_meta(free, a))
+    (TailVar(n), Seek(id)) if name_id(n) == id => Found
+    _ => state
+
+fn read_labels(ls : List(Label), acc : Reading) : Reading =
+  match acc of
+    Found => Found
+    _ =>
+      match ls of
+        [] => acc
+        l :: rest => read_labels(rest, read_each(l.args, acc))
 
 -- Row normalization: sort the labels by name, refuse duplicates. Two
 -- normalized rows are equal exactly when the rows are equivalent, which is
@@ -532,7 +573,7 @@ fn occurs_v(a : Int, ty : VTy) : Bool @ noalloc =
     VCon(_name, args) => occurs_each(a, args)
     VUsage(body, _) => occurs_v(a, body)
     VForall(_, body) | VRowForall(_, body) => occurs_v(a, body)
-    VTuple(items) => occurs_each(a, items)
+    VTuple(items) | VUnboxed(_, items) => occurs_each(a, items)
     VRow(r) => occurs_labels(a, r.labels)
     VThunk(c) => occurs_c(a, c)
     _ => false
@@ -557,44 +598,17 @@ fn occurs_labels(a : Int, ls : List(Label)) : Bool @ noalloc =
 fn row_occurs(a : Int, r : Row) : Bool ! {Solve(Sol)} =
   elem_int(free_row_metas_row(zonk_row(r)), sv_root(a))
 
--- | Check whether a solved type mentions a given binder.
+-- | Check whether a solved type mentions a free rigid name.
 pub fn v_has_name(ty : VTy, wanted : Int) : Bool =
-  match ty of
-    VApp(h, args) => any_v_has_name(Cons(h, args), wanted)
-    VCon(_name, args) => any_v_has_name(args, wanted)
-    VUsage(body, _) => v_has_name(body, wanted)
-    VTuple(items) => any_v_has_name(items, wanted)
-    VRowForall(b, body) =>
-      name_id(bound_name(b)) /= wanted && v_has_name(body, wanted)
-    VForall(b, body) =>
-      name_id(bound_name(b)) /= wanted && v_has_name(body, wanted)
-    VRow(r) => row_has_name(r, wanted)
-    VThunk(c) => c_has_name(c, wanted)
-    VVar(name) => name_id(name) == wanted
+  match read_v(ty, Seek(wanted)) of
+    Found => true
     _ => false
 
-fn any_v_has_name(tys : List(VTy), wanted : Int) : Bool =
-  match tys of
-    [] => false
-    ty :: rest => v_has_name(ty, wanted) || any_v_has_name(rest, wanted)
-
-fn c_has_name(ty : CTy, wanted : Int) : Bool =
-  match ty of
-    CRet(value, row) => v_has_name(value, wanted) || row_has_name(row, wanted)
-    CFun(params, body) =>
-      any_v_has_name(params, wanted) || c_has_name(body, wanted)
-
--- | Check the arguments of effect labels for a given binder.
+-- | Check rigid names in the arguments and tail of a row.
 pub fn row_has_name(row : Row, wanted : Int) : Bool =
-  match row.tail of
-    TailVar(n) if name_id(n) == wanted => true
-    _ => any_label_has_name(row.labels, wanted)
-
-fn any_label_has_name(labels : List(Label), wanted : Int) : Bool =
-  match labels of
-    [] => false
-    label :: rest =>
-      any_v_has_name(label.args, wanted) || any_label_has_name(rest, wanted)
+  match read_row(row, Seek(wanted)) of
+    Found => true
+    _ => false
 
 -- | Reject solutions that take a local rigid name outside its scope.
 pub fn check_escape(
@@ -605,7 +619,7 @@ pub fn check_escape(
   match (tys, rows) of
     (x :: rest, _) =>
       if v_has_name(zonk_v(VMeta(x)), scope) then
-        tc_fail(Mismatch("scoped variable", "escaping type"))
+        tc_fail(EscapingType)
       else
         check_escape(rest, rows, scope)
     ([], r :: rest) =>
@@ -693,6 +707,7 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
         unify_v(x, y)
       else
         mismatch(a, b)
+    (VUnboxed(l, xs), VUnboxed(r, ys)) if l == r => unify_each(a, b, xs, ys)
     (VTuple(items1), VTuple(items2)) => unify_each(a, b, items1, items2)
     (VRow(r), VRow(s)) => unify_row(r, s)
     (VThunk(c1), VThunk(c2)) => unify_c(c1, c2)
@@ -933,6 +948,8 @@ fn close_tails_except_v(keep : List(Int), ty : VTy) : VTy =
     VUsage(body, facts) => VUsage(close_tails_except_v(keep, body), facts)
     VRowForall(b, body) => VRowForall(b, close_tails_except_v(keep, body))
     VForall(b, body) => VForall(b, close_tails_except_v(keep, body))
+    VUnboxed(layout, items) =>
+      VUnboxed(layout, map(\(item) -> close_tails_except_v(keep, item), items))
     VTuple(items) =>
       VTuple(map(\(item) -> close_tails_except_v(keep, item), items))
     VRow(r) => VRow(close_tails_except_row(keep, r))
@@ -1132,6 +1149,11 @@ fn surface_type(ty : VTy) : A.Ty =
       A.TyForall(["r{name_id(bound_name(b))}"], surface_type(body))
     VForall(b, body) =>
       A.TyForall(["a{name_id(bound_name(b))}"], surface_type(body))
+    VUnboxed(TupleLayout, items) => A.TyUnboxedTuple(map(surface_type, items))
+    VUnboxed(RecordLayout(names), items) =>
+      A.TyUnboxedRecord(
+          zip_with(\(n, t) -> A.CField(n, surface_type(t)), names, items),
+        )
     VTuple(items) => A.TyTuple(map(surface_type, items))
     VRow(r) =>
       match r.labels of

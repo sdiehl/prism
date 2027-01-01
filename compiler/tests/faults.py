@@ -1,63 +1,36 @@
 """Check frontend refusals and observable results in a relocated image."""
+import argparse
+from functools import partial
 import os
 import platform
 from pathlib import Path
 import subprocess
-import sys
 import time
 from tempfile import TemporaryDirectory
 
-CASES = Path(__file__).with_name("faults")
-REJECTIONS = {"Duplicate": "E5008", "Incomplete": "E5011", "Escape": "E6061", "EscapeInit": "E6061", "Missing": "E3012"}
-# Both the cheap checker and the elaborating path must refuse at the source.
-CHECKER = {
-    "PartialOnce": "E6028",
-    "RepeatField": "E1010",
-    "EscapePattern": "E6061",
-    "ScopeReturn": "E6061",
-    "ScopeHelper": "E6061",
-    "ScopeStored": "E6061",
-    "ScopeThrown": "E6061",
-    "ScopeWhere": "E6061",
-    "ScopePattern": "E6061",
-    "ScopeScalar": "E6061",
-    "ScopeFacts": "E6061",
-    "ScopePosition": "E6052",
-    "UnhandledMain": "E5004",
-    "FakeClock": "E5004",
-    "NamedTwice": "E6055",
-    "NullableInferred": "E1019",
-    "NullableNested": "E1019",
-    "NullableOpen": "E1019",
-    "NullableField": "E1019",
-    "OnceCapture": "E6059",
-    "OnceUnrestricted": "E6059",
-    "OnceTwice": "E6059",
-    "ResidualRow": "E1998",
-    "PathConflict": "E1010",
-    "GroupDefault": "E1022",
-    "GroupReverse": "E1022",
-    "GrowingPlate": "E6070",
-    "ImportedStack": "E6084",
-    "PipeStack": "E6080",
-    "PreludeStack": "E6084",
-    "IndirectStack": "E6084",
-    "AliasedCallback": "E6086",
-    "ImportedCallback": "E6086",
-    "QualifiedCallback": "E6086",
-    "MethodStack": "E6084",
-    "OperatorStack": "E6084",
-    "PromotedLiteral": "E6076",
-    "ShadowSeed": "E6076",
-    "AllocatingEq": "E6076",
-    "InstanceMatch": "E4001",
-    "NakedBreak": "E5004",
-    "NakedContinue": "E5004",
-    "FieldTypo": "E4004",
-    "OmittedField": "E4009",
-    "RepeatedField": "E6000",
-    "LambdaType": "E1001",
-}
+from harness import (CAMPAIGN, CHECK, REBUILD, RUN, add_selection, clean_env,
+                     replace_once, run as invoke, scenarios)
+
+CASES = Path(__file__).resolve().with_name("faults")
+
+
+def refusals():
+    rows = {}
+    for line in (CASES / "refusals.tsv").read_text().splitlines():
+        name, code, mode = line.split("\t")
+        if name in rows or mode not in ("both", "check") or not (CASES / f"{name}.pr.in").is_file():
+            raise ValueError(f"invalid refusal fixture: {line}")
+        rows[name] = (code, mode)
+    helpers = {"Safe", "Demand", "Slow", "SafeCallback", "CheckerControl", "Ordinary", "OperationPrelude"}
+    missing = {p.name.removesuffix(".pr.in") for p in CASES.glob("*.pr.in")} - helpers - rows.keys()
+    if missing:
+        raise ValueError(f"unclassified refusal fixtures: {sorted(missing)}")
+    return rows
+
+
+REFUSALS = refusals()
+# Historical comparisons consume the same expected codes.
+CHECKER = {name: code for name, (code, mode) in REFUSALS.items() if mode == "both"}
 ANSWERS = {
     "Scopes": b"42\n6\n7\n9\n5\n12\n[1, 2]\n11\n",
     "Hygiene": b"2\n[1, 2, 3]\n",
@@ -101,37 +74,39 @@ ANSWERS = {
 }
 
 
-def checker_probes(run, driver, root):
-    for name in ("Slow", "Demand", "Safe"):
-        (root / f"{name}.pr").write_bytes((CASES / f"{name}.pr.in").read_bytes())
-    for name, code in CHECKER.items():
-        source = root / f"{name}.pr"
-        source.write_bytes((CASES / f"{name}.pr.in").read_bytes())
-        for args in (("check",), ("dump", "core")):
-            result = run(driver, *args, source)
-            if (result.returncode != 1 or f"[{code}]".encode() not in result.stderr
-                    or f"{source.name}:".encode() not in result.stderr):
-                raise RuntimeError((source.name, code, args, result.returncode, result.stderr[:500]))
-        # Only the resource promise is invalid. Keep the recursive instance
-        # well typed without it, without executing the deep recursion.
-        if name in ("MethodStack", "OperatorStack"):
-            source.write_text(source.read_text().replace(" @ bounded_stack", ""))
-            for args in (("check",), ("build", "-o", root / "ordinary")):
-                accepted = run(driver, *args, source)
-                if accepted.returncode:
-                    raise RuntimeError((source.name, "ordinary dispatch", accepted.stderr[:500]))
+def fixture(root, name):
+    source = root / f"{name}.pr"
+    source.write_bytes((CASES / f"{name}.pr.in").read_bytes())
+    return source
 
+
+def refusal(run, driver, root, probe, name):
+    for dependency in ("Slow", "Demand", "Safe"):
+        fixture(root, dependency)
+    code, mode = REFUSALS[name]
+    source = fixture(root, name)
+    run(probe, driver, source.name, code, mode, timeout=CAMPAIGN)
+    if name in ("MethodStack", "OperatorStack"):
+        # Remove only the promise. Never execute the deep recursion.
+        source.write_text(replace_once(source.read_text(), " @ bounded_stack", ""))
+        run(driver, "check", source)
+        run(driver, "build", "-o", root / "ordinary", source)
+
+
+def loop_location(run, driver, root):
     loop = root / "BadLoop.pr"
     loop.write_text("fn main() =\n  for x in [1, 2] do\n    println(x)\n")
-    result = run(driver, "check", loop)
+    result = run(driver, "check", loop, expect=1)
     if result.returncode != 1 or b"BadLoop.pr:2:12" not in result.stderr or b"E1017" not in result.stderr:
         raise RuntimeError(("generated loop call", result))
 
+
+def logic_location(run, driver, root):
     logic = root / "LogicSort.pr"
     logic.write_text("logic fn bad(x : U64) : U64 = x\n"
                      "fn good(x : Int) : Int ensures |r| r == x = x\n"
                      "fn main() = println(good(1))\n")
-    result = run(driver, "verify", logic)
+    result = run(driver, "verify", logic, expect=1)
     if (result.returncode != 1 or b"LogicSort.pr:1:" not in result.stderr
             or b"LogicSort.bad" not in result.stderr or b"E8000" not in result.stderr):
         raise RuntimeError(("unlocated logic refusal", result))
@@ -140,6 +115,8 @@ def checker_probes(run, driver, root):
         if result.returncode or b"def " not in result.stdout or (option and b"ensures1" not in result.stdout):
             raise RuntimeError(("unrelated extraction", option, result))
 
+
+def world_selection(run, driver, root):
     world = root / "World.pr"
     for program, wrapped in [
         ("fn f(args : Int) = args\nfn main() = println(f(42))", False),
@@ -151,8 +128,11 @@ def checker_probes(run, driver, root):
         if result.returncode or (b"run_io(" in result.stdout) != wrapped:
             raise RuntimeError(("world selection", program, result))
 
-    valid = root / "SafeCallback.pr"
-    valid.write_bytes((CASES / "SafeCallback.pr.in").read_bytes())
+
+def checker_controls(run, driver, root):
+    fixture(root, "Safe")
+    fixture(root, "Demand")
+    valid = fixture(root, "SafeCallback")
     for args in (("check",), ("build", "-o", root / "alias")):
         result = run(driver, *args, valid)
         if result.returncode:
@@ -160,13 +140,14 @@ def checker_probes(run, driver, root):
 
     # Imported certificates, disjoint paths, partial patterns and loop-local
     # control effects remain valid when used together.
-    control = root / "CheckerControl.pr"
-    control.write_bytes((CASES / "CheckerControl.pr.in").read_bytes())
+    control = fixture(root, "CheckerControl")
     checked = run(driver, "check", control)
     result = run(driver, "run", control)
     if checked.returncode or result.returncode or result.stdout != b"3\n":
         raise RuntimeError(("valid checker control", checked, result))
 
+
+def deep_plate(run, driver, root):
     # A finite carrier chain must retain the child beyond the old 64-shape limit.
     depth = 67
     wrappers = [f"type W{i} = W{i}(W{i+1})" for i in range(depth - 1)]
@@ -201,7 +182,7 @@ def certificate_campaign(run, driver, root):
     build = run(driver, "build", source, "--backend", "native", "-o", suite)
     if build.returncode:
         raise RuntimeError(("certificate generator", build.stderr))
-    result = run(suite, driver, timeout=600)
+    result = run(suite, driver, timeout=REBUILD)
     if result.returncode:
         raise RuntimeError(("certificate campaign", result.stderr))
     print(result.stdout.decode().strip())
@@ -228,7 +209,7 @@ def check_answer(run, driver, file, expected, oracle=False, *, status=0, native=
             built = run(driver, "build", *flags, file, level, "--backend-opt", "0", "-o", binary)
             if built.returncode:
                 raise RuntimeError((file.name, level, flags, built))
-            result = run(binary)
+            result = run(binary, expect=status) if status else run(binary)
             if result.returncode != status or result.stderr or result.stdout != expected:
                 raise RuntimeError((file.name, level, flags, result))
 
@@ -252,7 +233,7 @@ def closure_campaign(run, driver, root, seed=42):
     built = run(driver, "build", source, "--backend", "native", "-o", suite)
     if built.returncode:
         raise RuntimeError(("closure generator", built.stderr))
-    result = run(suite, driver, str(seed), timeout=300)
+    result = run(suite, driver, str(seed), timeout=CAMPAIGN)
     if result.returncode:
         raise RuntimeError(("closure campaign", seed, result.stderr))
     # The generator checks every pair on each draw and leaves the last draw for execution.
@@ -306,7 +287,19 @@ def host_io(run, driver, tmp):
     built = run(driver, "build", source, "-o", exe)
     if built.returncode:
         raise RuntimeError(built)
-    result = run(exe, stdin=b"deadline", timeout=10)
+    watch = tmp / "watch"
+    os.mkfifo(watch)
+    with os.fdopen(os.open(watch, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as pipe:
+        result = run(exe, stdin=b"deadline", timeout=RUN)
+        if pipe.read(6) != b"ready\n":
+            raise AssertionError("grandchild did not start before the deadline")
+        # EOF requires all inherited writers to close. No data yet (None)
+        # means a descendant still holds the descriptor.
+        deadline = time.monotonic() + RUN
+        while pipe.read(1) is None:
+            if time.monotonic() >= deadline or (tmp / "late").exists():
+                raise AssertionError("grandchild survived its deadline")
+            time.sleep(0.02)
     if result.returncode or result.stdout != b"deadline\n":
         raise RuntimeError(result)
     # No reader exists when the program starts, even for a buffered write.
@@ -314,10 +307,9 @@ def host_io(run, driver, tmp):
     os.close(reader)
     with os.fdopen(writer, "wb") as output:
         failed = subprocess.run([exe], cwd=tmp, input=b"pipe", stdout=output,
-                                stderr=subprocess.PIPE, timeout=10)
+                                stderr=subprocess.PIPE, timeout=RUN)
         if not failed.returncode:
             raise RuntimeError("lost stdout reported success")
-    time.sleep(1.2)
     if (tmp / "late").exists():
         raise RuntimeError("deadline left a grandchild running")
 
@@ -352,57 +344,69 @@ def nested_checks(run, driver, tmp):
             raise RuntimeError((name, result.stderr, len(result.stdout)))
 
 
-def exercise(image):
+def recursive_main(run, driver, root):
+    nested = root / "Nested.pr"
+    nested.write_text("fn main() = if true then () else main()\n")
+    problem = run(*worker(driver, root, "core", nested), expect=1)
+    if b"Nested.pr:1:34" not in problem.stderr:
+        raise RuntimeError(problem)
+
+
+def answer(run, driver, root, name):
+    expected = ANSWERS[name]
+    file = root / f"{name}.pr"
+    input_path = CASES / file.name
+    if not input_path.exists():
+        input_path = CASES / "replay" / (file.name + ".in")
+    file.write_bytes(input_path.read_bytes())
+    if name == "TopClosure":
+        result = run(driver, "run", file)
+        if result.returncode or result.stdout != expected:
+            raise RuntimeError((name, result))
+    oracle = name in (
+        "Scopes", "Hygiene", "TotalOnce", "ConstructorNames", "NullTag",
+        "ByteBounds", "TupleClosure", "ManualTraverse", "StoredResidual",
+        "LocalCallback", "ShadowOperation", "LoopClosure", "Mask", "Promoted",
+        "Finally", "ResumeCleanup", "StoredCleanup", "ConditionalRow",
+    )
+    check_answer(run, driver, file, expected, oracle, native=name in (
+        "Hygiene", "TotalOnce", "ConstructorNames", "NullTag", "TornTrace", "WideTail", "WireWidth",
+        "TopClosure", "BoundedEquality", "StoredCleanup", "ConditionalRow", "GuardedFs", "SharedWalk",
+    ))
+
+
+def isolated(driver, case, root):
+    env = clean_env(HOME=str(root), TMPDIR=str(root), PWD=str(root))
+
+    def run(*command, stdin=None, stats=False, timeout=CHECK, expect=0):
+        child = dict(env, PRISM_ALLOC_STATS="1", PRISM_CHECK_LEAKS="1") if stats else env
+        return invoke(command, cwd=root, env=child, timeout=timeout, input=stdin, expect=expect)
+
+    case(run, driver, root)
+
+
+def exercise(image, selected=(), *, list_only=False):
     driver = image.resolve() / "bin/prism"
     with TemporaryDirectory() as tmp:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("PRISM_")}
-        env.update(HOME=tmp, TMPDIR=tmp, PWD=tmp)
-
-        def run(*command, stdin=None, stats=False, timeout=90):
-            child = dict(env, PRISM_ALLOC_STATS="1", PRISM_CHECK_LEAKS="1") if stats else env
-            return subprocess.run(command, cwd=tmp, capture_output=True, timeout=timeout,
-                                  env=child, input=stdin)
-
-        host_io(run, driver, Path(tmp))
-        nested_checks(run, driver, Path(tmp))
-        certificate_campaign(run, driver, Path(tmp))
-        closure_campaign(run, driver, Path(tmp))
-        checker_probes(run, driver, Path(tmp))
-        operation_shadowing(run, driver, Path(tmp))
-        integer_abi(run, driver, Path(tmp))
-        for name, code in REJECTIONS.items():
-            file = Path(tmp) / f"{name}.pr"
-            file.write_bytes((CASES / f"{name}.pr.in").read_bytes())
-            result = run(driver, "check", file)
-            if result.returncode != 1 or code.encode() not in result.stderr:
-                raise RuntimeError((file.name, code, result))
-        nested = Path(tmp) / "Nested.pr"
-        nested.write_text("fn main() = if true then () else main()\n")
-        problem = run(*worker(driver, Path(tmp), "core", nested))
-        if problem.returncode != 1 or b"Nested.pr:1:34" not in problem.stderr:
-            raise RuntimeError(problem)
-        for name, expected in ANSWERS.items():
-            file = Path(tmp) / f"{name}.pr"
-            input_path = CASES / file.name
-            if not input_path.exists():
-                input_path = CASES / "replay" / (file.name + ".in")
-            file.write_bytes(input_path.read_bytes())
-            if name == "TopClosure":
-                result = run(driver, "run", file)
-                if result.returncode or result.stdout != expected:
-                    raise RuntimeError((name, result))
-            oracle = name in (
-                "Scopes", "Hygiene", "TotalOnce", "ConstructorNames", "NullTag",
-                "ByteBounds", "TupleClosure", "ManualTraverse", "StoredResidual",
-                "LocalCallback", "ShadowOperation", "LoopClosure", "Mask", "Promoted",
-                "Finally", "ResumeCleanup", "StoredCleanup", "ConditionalRow",
-            )
-            check_answer(run, driver, file, expected, oracle, native=name in (
-                "Hygiene", "TotalOnce", "ConstructorNames", "NullTag", "TornTrace", "WideTail", "WireWidth",
-                "TopClosure", "BoundedEquality", "StoredCleanup", "ConditionalRow", "GuardedFs", "SharedWalk",
-            ))
-    print("Frontend refusals and both native routes passed")
+        probe = Path(tmp) / "refusal"
+        checks = (host_io, nested_checks, certificate_campaign, closure_campaign,
+                  loop_location, logic_location, world_selection, checker_controls,
+                  deep_plate, operation_shadowing, integer_abi, recursive_main)
+        cases = {fn.__name__: fn for fn in checks}
+        cases.update({name: partial(refusal, probe=probe, name=name) for name in REFUSALS})
+        cases.update({name: partial(answer, name=name) for name in ANSWERS})
+        if not list_only and (not selected or REFUSALS.keys() & set(selected)):
+            invoke([driver, "build", CASES / "Refusal.pr", "--backend-opt", "0", "-o", probe],
+                   cwd=tmp, env=clean_env(HOME=tmp, TMPDIR=tmp))
+        scenarios({name: partial(isolated, driver, fn) for name, fn in cases.items()},
+                  selected, list_only=list_only)
+    if not list_only and not selected:
+        print("Frontend refusals and both native routes passed")
 
 
 if __name__ == "__main__":
-    exercise(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    add_selection(parser)
+    args = parser.parse_args()
+    exercise(args.image, args.cases, list_only=args.list)

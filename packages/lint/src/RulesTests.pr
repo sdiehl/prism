@@ -104,7 +104,7 @@ fn lt_unit_body() : Sp(Expr) = lt_e(EUnit)
 
 -- The registry.
 
-test fn registry_has_every_rule() = guard(length(fd_rules()) == 14)
+test fn registry_has_every_rule() = guard(length(fd_rules()) == 17)
 
 test fn registry_titles_resolve() =
   guard(fd_known(fd_l0101) && not(fd_title(fd_l0204) == ""))
@@ -415,3 +415,133 @@ test fn module_length_counts_lines_not_newlines() =
 test fn allow_file_exempts_a_long_module() =
   let report = lt_sized(1, "-- lint: allow-file(L0110)\na\n")
   guard(report.suppressed == 1 && not(lt_fires(fd_l0110, report.findings)))
+
+-- Lexical usage. The same occurrence may be free in an initializer and
+-- bound in the continuation. A shadowing binder must never count as a read.
+fn lt_usage(items) = lint_doc([], lt_doc("", items))
+
+test fn private_recursion_does_not_count_as_a_client() =
+  let f = lt_fn(lt_decl("go", [], lt_call("go", [])))
+  let client = lt_fn(lt_decl("main", [], lt_call("go", [])))
+  guard(lt_fires(fd_l0111, lt_usage([f])))
+  guard(not(lt_fires(fd_l0111, lt_usage([f, client]))))
+
+test fn private_constant_and_shadowing() =
+  let k = IDecl {
+    decl = lt_decl("k", [], lt_int("1")),
+    declkind = "const",
+    vis = None,
+    dep = None
+  }
+  let shadow = lt_e(ELet("k", lt_int("2"), lt_e(EVar("k"))))
+  let client = lt_fn(lt_decl("main", [], shadow))
+  guard(lt_fires(fd_l0111, lt_usage([k, client])))
+  guard(not(lt_fires(fd_l0111, lt_usage([
+      k,
+      lt_fn(lt_decl("main", [], lt_e(EVar("k")))),
+    ]))))
+
+test fn fixed_signatures_and_entry_points_are_exempt() =
+  let d = lt_decl("work", [lt_param("x")], lt_unit_body())
+  let items = [
+      lt_pub_fn(d),
+      lt_fn({ d | name = "main" }),
+      lt_fn({ d | name = "probe", is_test = true }),
+    ]
+  let fs = lt_usage(items)
+  guard(not(lt_fires(fd_l0111, fs) || lt_fires(fd_l0113, fs)))
+  let callback =
+    lt_fn(lt_decl("main", [], lt_call("map", [lt_e(EVar("work"))])))
+  guard(not(lt_fires(fd_l0113, lt_usage([lt_fn(d), callback]))))
+
+test fn parameter_shadow_and_initializer_scopes() =
+  let v = lt_e(EVar("x"))
+  let subject =
+    \(rhs) -> lt_fn(lt_decl("f", [lt_param("x")], lt_e(ELet("x", rhs, v))))
+  guard(lt_fires(fd_l0113, lt_usage([subject(lt_int("1"))])))
+  guard(not(lt_fires(fd_l0113, lt_usage([subject(v)]))))
+
+test fn local_captured_by_lambda_or_shadowed() =
+  let x = lt_e(EVar("x"))
+  let subject = \(ps) -> lt_fn(lt_decl("f", [], lt_e(ELet("x", lt_int("1"), lt_e(ELam(ps, x))))))
+  guard(lt_fires(fd_l0112, lt_usage([subject([lt_param("x")])])))
+  guard(not(lt_fires(fd_l0112, lt_usage([subject([])]))))
+
+fn lt_pat(node : Pat) : Sp(Pat) =
+  Sp { node = node, span = lt_span(), synth = false }
+
+test fn record_and_or_pattern_bind_once_in_guard_and_body() =
+  let p = lt_pat(
+      PRecord("R", [PatField { name = "x", pat = lt_pat(PVar("x")) }], false),
+    )
+  let pat = lt_pat(POr([p, p]))
+  let a = Arm {
+    pat = pat,
+    guard = Some(lt_call("pred", [lt_e(EVar("x"))])),
+    body = lt_int("0")
+  }
+  let f = lt_fn(lt_decl("pred", [], lt_unit_body()))
+  let make = \(arm) -> lt_fn(lt_decl("main_loop", [], lt_e(EMatch(lt_unit_body(), [arm]))))
+  let fs =
+    lt_usage([f, make(a), lt_fn(lt_decl("main", [], lt_call("main_loop", [])))])
+  guard(not(lt_fires(fd_l0111, fs) || lt_fires(fd_l0112, fs)))
+  let no_guard = make({ a | guard = None })
+  expect_equal([fd_l0111, fd_l0112], map(lt_code, lt_usage([no_guard])))
+
+test fn handler_binders_shadow_without_parameter_findings() =
+  let body = lt_e(
+      EHandle(lt_unit_body(), [HOp("ask", ["x"], "k", lt_e(EVar("x")))], false),
+    )
+  let f = lt_fn(lt_decl("go", [lt_param("x")], body))
+  expect_equal([fd_l0111, fd_l0113], map(lt_code, lt_usage([f])))
+
+test fn unused_opt_out_and_pragmas() =
+  let d = lt_decl(
+      "_skip",
+      [lt_param("_x")],
+      lt_e(ELet("_tmp", lt_int("1"), lt_unit_body())),
+    )
+  guard(lt_usage([lt_fn(d)]) == [])
+  let text = "-- lint: allow(L0111, L0113)\nfn f(x) =\n  -- lint: allow(L0112)\n  let y = 1\n  ()\n"
+  let at = index_of("fn f", text)
+  let pos = index_of("let y", text)
+  let value = lt_e(ELet("y", lt_int("1"), lt_unit_body()))
+  let b = { value | span = Span { lo = pos, hi = pos } }
+  let base = lt_decl("f", [lt_param("x")], b)
+  let subject = { base | span = Span { lo = at, hi = at } }
+  let result =
+    lint_report([], lm_max_module_lines, lt_doc(text, [lt_fn(subject)]))
+  guard(result.suppressed == 3 && result.findings == [])
+
+test fn assignment_and_conditional_are_uses() =
+  let setter = lt_e(EAssign("x", lt_int("1")))
+  let body = lt_e(EVarDecl("x", lt_int("0"), setter))
+  let decide = lt_e(EIf(lt_call("ready", []), body, lt_unit_body()))
+  let ready = lt_fn(lt_decl("ready", [], lt_e(EBool(true))))
+  let run = lt_fn(lt_decl("run", [], decide))
+  let entry = lt_fn(lt_decl("main", [], lt_call("run", [])))
+  guard(lt_usage([ready, run, entry]) == [])
+
+test fn a_quote_targets_the_module_under_a_local() =
+  let f = lt_fn(lt_decl("target", [], lt_unit_body()))
+  let quoted = lt_e(EReflect("fn", "target"))
+  let body = lt_e(ELet("target", lt_int("1"), quoted))
+  let g = lt_fn(lt_decl("g", [], body))
+  expect_equal([fd_l0111, fd_l0112], map(lt_code, lt_usage([f, g])))
+
+test fn pattern_parameter_and_callback_exemption() =
+  let pair = lt_pat(PTuple([lt_pat(PVar("x")), lt_pat(PVar("y"))]))
+  let p = lt_param("pair")
+  let arg = { p | pat = Some(pair) }
+  let f = lt_fn(lt_decl("work", [arg], lt_e(EVar("x"))))
+  let client = lt_fn(lt_decl("main", [], lt_call("work", [lt_unit_body()])))
+  expect_equal([fd_l0113], map(lt_code, lt_usage([f, client])))
+  let callback = lt_fn(lt_decl("main", [], lt_e(EVar("work"))))
+  guard(lt_usage([f, callback]) == [])
+
+test fn file_allow_applies_to_all_usage_codes() =
+  let source = "-- lint: allow-file(L0111, L0112, L0113)\nfn f(x) = ()"
+  let body = lt_e(ELet("y", lt_int("1"), lt_unit_body()))
+  let f = lt_fn(lt_decl("f", [lt_param("x")], body))
+  let r = lint_report([], lm_max_module_lines, lt_doc(source, [f]))
+  guard(r.suppressed == 3 && r.findings == [])

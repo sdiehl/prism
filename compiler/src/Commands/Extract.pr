@@ -61,13 +61,17 @@ fn report(core, body, definitions, goals) =
       ("compiler", JStr(compiler_version)),
       ("coreBlake3", JStr(blake3(core))),
       ("bodyBlake3", JStr(blake3(body))),
-      ("target", JStr("Lean 4.31.0 / Init")),
+      ("target", JStr("Lean 4.37.0 / Init")),
       (
           "trusted",
           JArr([
               JStr("Prism typed Core at opt 0"),
-              JStr("compiler-lean translation and pure comparison parameters"),
-              JStr("mathematical Int, Bool, Unit, products, List and Option"),
+              JStr(
+                  "compiler-lean translation with rows specialized to pure callbacks",
+                ),
+              JStr(
+                  "mathematical Int, Unicode strings, byte buffers, arrays and inductive data",
+                ),
             ]),
         ),
       ("axiomReplacements", JArr([])),

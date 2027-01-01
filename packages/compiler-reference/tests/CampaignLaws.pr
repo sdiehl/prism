@@ -1,0 +1,113 @@
+import Campaign.Dispatch (
+  ResumeBoth, Delimiter, Evidence, NestedEvidence, render_dispatch, handlers,
+  effects, dictionaries
+)
+import Campaign.Structures (
+  Fields, Ordered, Escaping, declarations, render_structure
+)
+import Campaign.Programs (Sample, samples, program, strategy, proposal)
+import Data.Foldable (any)
+import Data.List (append, is_nil)
+import Test (expect_equal, fail_with)
+import Test.Reduce (reduce_case_by)
+import Test.Differential (Different)
+import Test.Replay (Receipt, replay_reduction)
+import Syntax.Parse (parse_source)
+import Reference (run_reference)
+
+let witness = 30
+
+let width = 64
+
+let budget = 64
+
+let fuel = 1000
+
+test fn batch_boundaries_do_not_change_cases() =
+  let left = samples(0, witness)
+  let right = samples(witness, width - witness)
+  expect_equal(program(samples(0, width)), program(append(left, right)))
+
+-- This seed exposed a dropped signed-zero arm before the numeric fix.
+test fn signed_zero_is_reached_by_generation() =
+  let Ok(items) = parse_source(program(samples(witness, 1)))
+  else
+    fail_with("generated syntax")
+  let obs = run_reference(items, fuel)
+  let Ok(_) = obs.result else fail_with("reference refused generated case")
+  expect_equal(obs.output, "5\n")
+
+fn injected(batch : List(Sample)) =
+  if (any(\(s : Sample) -> s.seed == witness && not(is_nil(s.steps)), batch)) then
+    Different("stdout")
+  else
+    Different("other")
+
+test fn reduction_preserves_the_failure_and_replays() =
+  let batch = samples(0, width)
+  let r = reduce_case_by(batch, "stdout", budget, strategy(), injected)
+  let [s] = r.value else fail_with("expected one remaining case")
+  expect_equal(s.seed, witness)
+  expect_equal(s.initial, 0)
+  let record = Receipt {
+    original = program(batch),
+    reduced = program(r.value),
+    path = r.path,
+    reason = "stdout"
+  }
+  let Ok(restored) =
+    replay_reduction(record, batch, program, proposal, injected)
+  else
+    fail_with("replay failed")
+  expect_equal(program(restored), record.reduced)
+
+fn expect_structure(step, wanted : Int) =
+  let expr = render_structure(step)
+  let source = "{declarations}fn main() =\n  let x = 3\n  println({expr})\n"
+  let Ok(items) = parse_source(source) else fail_with("generated syntax")
+  let obs = run_reference(items, fuel)
+  let Ok(_) = obs.result else fail_with("reference refused structure")
+  expect_equal(obs.output, "{wanted}\n")
+
+test fn field_order_and_guard_rollback() =
+  expect_structure(Fields(true, 1, 0), -2)
+  expect_structure(Fields(true, 7, 0), 6)
+  expect_structure(Fields(false, 7, 4), 1)
+
+test fn ordered_guards_rebind_the_same_names() =
+  expect_structure(Ordered(true, 8, 0), 5)
+  expect_structure(Ordered(false, 0, 8), -5)
+  expect_structure(Ordered(true, 3, 0), 3)
+
+test fn returned_closure_keeps_its_original_argument() =
+  expect_structure(Escaping(true, 8, 1), 10)
+  expect_structure(Escaping(false, 8, 1), 3)
+
+-- Pin independent answers in addition to differential agreement.
+fn expect_dispatch(d, wanted : Int) =
+  let preamble =
+    if handlers(d) then
+      effects
+    else
+      dictionaries
+  let source = "{preamble}fn main() =\n  let x = 3\n  let result = {render_dispatch(d)}\n  println(result)\n"
+  let Ok(items) = parse_source(source)
+  else
+    fail_with("generated dispatch syntax")
+  let obs = run_reference(items, fuel)
+  let Ok(_) = obs.result else fail_with("reference refused dispatch")
+  expect_equal(obs.output, "{wanted}\n")
+
+test fn a_resumed_guard_runs_the_return_clause_per_branch() =
+  expect_dispatch(ResumeBoth(true, 2, 1), 21)
+  expect_dispatch(ResumeBoth(false, 2, 1), 15)
+
+test fn masking_skips_exactly_one_delimiter() =
+  expect_dispatch(Delimiter(true, 2, 1), 4)
+  expect_dispatch(Delimiter(false, 2, 1), 5)
+
+test fn a_dictionary_survives_capture_and_recursive_resolution() =
+  expect_dispatch(Evidence(true, 2, 1), 2)
+  expect_dispatch(Evidence(false, 2, 1), 4)
+  expect_dispatch(NestedEvidence(true, 2, 1), 4)
+  expect_dispatch(NestedEvidence(false, 2, 1), 4)

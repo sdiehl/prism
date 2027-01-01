@@ -122,13 +122,22 @@ fn generate(functions, defs, d : Decl) =
   let ensures_rows = group(ensure_goals(d, scope))
   Ok(append(edges, ensures_rows))
 
-fn one(functions, defs, d : Decl) =
+fn clauses(functions, defs, d : Decl) =
   if active(functions, d) then
     match generate(functions, defs, d) of
       Ok(qs) => qs
       Err(why) => [Err("{d.name}: pending ({why})")]
   else
     []
+
+-- A bare claim has no ranking obligations. Keep it separate so the caller
+-- still sees any refuted contract or precondition in the same function.
+fn one(functions, defs, d : Decl) =
+  let checks = clauses(functions, defs, d)
+  if d.totality == Some("prove") && not(has_measure(d)) then
+    Err("{d.name}: pending (termination without a decreases clause is not established)") :: checks
+  else
+    checks
 
 -- | Preconditions belong to callers, including uncontracted entry points
 -- and instance methods. Requires-only functions have no standalone goal.

@@ -9,9 +9,9 @@ import Data.Foldable (length, elem)
 import Data.List (..)
 import Data.Name (Binder, fresh_binder, bound_name, name_id)
 import Syntax.Ast (..)
-import Syntax.Walk (expr_children)
+import Syntax.Walk (ty_map, expr_children)
 import Solve (..)
-import Core.Unboxed (unboxed_tuple, unboxed_record)
+import Core.Unboxed (TupleLayout, RecordLayout)
 import Infer.Annotation.Variables (tyvars_free, rowvars_free)
 import Infer.Environment (
   want_annotation_row, CtorInfo, EnvEntry, mono, env_put, env_put_operation,
@@ -122,9 +122,6 @@ fn kinded_type(t : Ty, data : AnnotationScope) : Ty =
         [(_, kinds)] if length(actual) == length(kinds) =>
           TyCon(n, zip_with(kinded_arg, actual, kinds))
         _ => expand_synonym(n, actual, data)
-    TyApp(n, args) => TyApp(n, map(visit, args))
-    TyTuple(ts) => TyTuple(map(visit, ts))
-    TyUsage(body, facts) => TyUsage(visit(body), facts)
     TyFun(ps, r, ret) => TyFun(map(visit, ps), kinded_row(r, data), visit(ret))
     TyForall(vs, body) =>
       TyForall(
@@ -134,12 +131,8 @@ fn kinded_type(t : Ty, data : AnnotationScope) : Ty =
               { data | substitutions = filter(\(pair) -> not(string_member(fst(pair), vs)), data.substitutions) },
             ),
         )
-    TyShape(r) =>
-      TyShape(
-          { r | labels = map(\(axis) -> { axis | args = map(visit, axis.args) }, r.labels) },
-        )
     TyRowLit(r) => TyRowLit(kinded_row(r, data))
-    _ => t
+    _ => ty_map(visit, t)
 
 -- The single lower-case label spelling is the shorthand for an open tail.
 fn explicit_tail(r : Syntax.Ast.Row) : Syntax.Ast.Row =
@@ -273,10 +266,10 @@ pub fn ty_of(ty : Ty, names : List((String, VTy))) : VTy ! {Fresh} =
     TyShape(row) => VRow(row_of(row, names))
     TyRowLit(row) => VRow(row_of(row, names))
     TyUnboxedTuple(items) =>
-      VCon(unboxed_tuple, map(\(t) -> ty_of(t, names), items))
+      VUnboxed(TupleLayout, map(\(t) -> ty_of(t, names), items))
     TyUnboxedRecord(fields) =>
-      VCon(
-          unboxed_record(map(\(field) -> field.name, fields)),
+      VUnboxed(
+          RecordLayout(map(\(field) -> field.name, fields)),
           map(\(field) -> ty_of(field.ty, names), fields),
         )
 
@@ -349,10 +342,10 @@ pub fn annot_ty_of(
     TyShape(row) => VRow(annot_row_of(row, names, rows))
     TyRowLit(row) => VRow(annot_row_of(row, names, rows))
     TyUnboxedTuple(items) =>
-      VCon(unboxed_tuple, map(\(t) -> annot_ty_of(t, names, rows), items))
+      VUnboxed(TupleLayout, map(\(t) -> annot_ty_of(t, names, rows), items))
     TyUnboxedRecord(fields) =>
-      VCon(
-          unboxed_record(map(\(field) -> field.name, fields)),
+      VUnboxed(
+          RecordLayout(map(\(field) -> field.name, fields)),
           map(\(field) -> annot_ty_of(field.ty, names, rows), fields),
         )
 
@@ -437,13 +430,9 @@ fn saturate_field(t : Ty, scope : FieldScope) : Ty =
                   field_suffix(name, length(args), scope.declarations),
                 ),
             )
-    TyApp(name, args) => TyApp(name, map(visit, args))
-    TyTuple(items) => TyTuple(map(visit, items))
     TyFun(params, row, ret) =>
-      TyFun(map(visit, params), explicit_tail(row), visit(ret))
-    TyForall(vars, body) => TyForall(vars, visit(body))
-    TyUsage(body, facts) => TyUsage(visit(body), facts)
-    _ => t
+      ty_map(visit, TyFun(params, explicit_tail(row), ret))
+    _ => ty_map(visit, t)
 
 -- | Collect field and result types for each constructor.
 pub fn ctor_infos(

@@ -3,58 +3,25 @@
 
 import Data.List (append, concat_map)
 import Syntax.Ast (..)
+import Syntax.Walk (ty_free_names, ty_children)
 import Infer.Environment (string_member)
 
 -- | Collect free type names under the given binders.
 pub fn tyvars_free(ty : Ty, bound : List(String)) : List(String) =
-  match ty of
-    TyVar(name) =>
-      if string_member(name, bound) then
-        []
-      else
-        [name]
-    TyApp(name, args) =>
-      append(
-          if string_member(name, bound) then [] else [name],
-          concat_map(\(t) -> tyvars_free(t, bound), args),
-        )
-    TyCon(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
-      concat_map(\(t) -> tyvars_free(t, bound), args)
-    TyForall(vars, body) => tyvars_free(body, append(vars, bound))
-    TyShape(row) | TyRowLit(row) => label_tyvars(row, bound)
-    TyFun(params, row, ret) =>
-      append(
-          concat_map(\(t) -> tyvars_free(t, bound), params),
-          append(label_tyvars(row, bound), tyvars_free(ret, bound)),
-        )
-    TyUsage(body, _) => tyvars_free(body, bound)
-    TyUnboxedRecord(fields) =>
-      concat_map(\(field) -> tyvars_free(field.ty, bound), fields)
-    _ => []
-
-fn label_tyvars(row : Syntax.Ast.Row, bound : List(String)) : List(String) =
-  concat_map(
-      \(l) -> concat_map(\(t) -> tyvars_free(t, bound), l.args),
-      row.labels,
-    )
+  ty_free_names(ty, bound)
 
 -- | Collect free effect tails under the given binders.
 pub fn rowvars_free(ty : Ty, bound : List(String)) : List(String) =
   match ty of
-    TyApp(_, args) | TyCon(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
-      concat_map(\(t) -> rowvars_free(t, bound), args)
     TyForall(vars, body) => rowvars_free(body, append(vars, bound))
     TyFun(params, row, ret) =>
       append(
           concat_map(\(t) -> rowvars_free(t, bound), params),
           append(rowvars_free_row(row, bound), rowvars_free(ret, bound)),
         )
-    TyUsage(body, _) => rowvars_free(body, bound)
-    TyUnboxedRecord(fields) =>
-      concat_map(\(field) -> rowvars_free(field.ty, bound), fields)
     TyShape(row) => rowvars_free_row(row, bound)
     TyRowLit(row) => rowvars_free_row(row, bound)
-    _ => []
+    _ => concat_map(\(t) -> rowvars_free(t, bound), ty_children(ty))
 
 fn rowvars_free_row(row : Syntax.Ast.Row, bound : List(String)) : List(String) =
   let tail =

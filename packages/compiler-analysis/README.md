@@ -46,3 +46,9 @@ prism test . --fail-if-no-tests
 ```
 
 [rehearse.py](rehearse.py) applies a two-file edit in a private store, checks rollback and compares a recorded run with its replay. See `--help`.
+
+## Query a pinned revision
+
+`Compiler.Revision.definition(pin, name, caller, packet)` checks the project root, Core index, normalized body and source tiles. Supply both hashes in `Pin { root = root, projection = projection }`. The result includes the declaration, recursive group, direct users and a shortest dependency path from caller to name. The scheme retains quantified variables, the effect row and required dictionaries. Verification queries and pending reasons are obligations, not proof results.
+
+The [capture client](../../compiler/benches/check_decision.py) reads the versioned store records and takes scheme and obligation packets from a fresh checkout. These frontend answers rely on the recording producer. Keep a trusted digest of the whole recording separately. The store root alone does not authenticate them.

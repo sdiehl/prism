@@ -1,9 +1,7 @@
 """Review an optimizer replacement using only a private compiler store."""
 import argparse
 import json
-import os
 from pathlib import Path
-import select
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -11,6 +9,7 @@ from tempfile import TemporaryDirectory
 from compiler_graph_edit import MATCH, NAME, RULE
 from compiler_incremental import exercise, reuse_stats
 from compiler_refactor import MODULE, restore
+from project_publication import interrupted, publication_command
 from project_offline import compare, digest, files, load, object_path
 from project_pack import restore as restore_pack, unpack
 from project_refactor import generation
@@ -97,26 +96,6 @@ def review(run, project, base, candidate, work, label):
     print(f"{label}: independent Git reimport matched {candidate.name}", flush=True)
 
 
-def interrupted(host, instrumented, base, candidate, rival, point):
-    store = base.parent
-    head = store / "HEAD"
-    original = head.read_bytes()
-    with subprocess.Popen([instrumented, "advance", store, base.name, candidate.name],
-                          env=dict(os.environ, INTERRUPT_AT=point), stdout=subprocess.PIPE) as writer:
-        try:
-            assert select.select([writer.stdout], [], [], 10)[0], "writer failed to reach rename"
-            assert writer.stdout.readline().decode().strip() == point
-            other = subprocess.run([host, "advance", store, base.name, rival.name],
-                                   capture_output=True, timeout=10)
-            assert other.returncode > 0 and b"store writer lock" in other.stderr, other
-        finally:
-            writer.kill()
-            writer.wait()
-    expected = original if point == "before" else f"{base.name} {candidate.name}\n".encode()
-    assert head.read_bytes() == expected
-    print(f"Interrupted {point} rename: complete head, competing writer refused", flush=True)
-
-
 def publication(run, image, project, base, candidate, rival, work):
     store = base.parent
     head = store / "HEAD"
@@ -142,7 +121,7 @@ def publication(run, image, project, base, candidate, rival, work):
     # Stop immediately on either side of the actual atomic ref rename.
     for point in ("before", "after"):
         interrupted(host, instrumented, base, candidate, rival, point)
-    stale = subprocess.run([host, "advance", store, base.name, rival.name], capture_output=True)
+    stale = subprocess.run(publication_command(host, base, rival), cwd=store, capture_output=True)
     assert stale.returncode > 0 and b"stale project head" in stale.stderr
     assert head.read_text() == accepted
     assert generation(patch("rollback", candidate, base)) == base

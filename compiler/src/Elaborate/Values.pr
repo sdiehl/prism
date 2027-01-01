@@ -1,3 +1,4 @@
+import Runtime.Foreign (foreign_effect)
 import Control.Fresh (Fresh)
 import Core (..)
 import Core.Substitute (field_types)
@@ -19,7 +20,7 @@ import Common.Refusal (Refusal, invariant, unsupported_at)
 import Reports.Problem (Site)
 import Solve (..)
 import Syntax.Ast (..)
-import Core.Unboxed (unboxed_fields)
+import Core.Unboxed (RecordLayout)
 import Elaborate.Headers (Context, local_in, known)
 
 -- | Resolve an integer operator at its source site.
@@ -67,7 +68,8 @@ pub fn packed(
 
 -- | An operation of these effects that reaches the entry point unhandled
 -- stops the program with the runtime's fault.
-pub fn root_effect(name : String) = name == "IO" || name == "Fail" || name == "Exn"
+pub fn root_effect(name : String) =
+  name == "IO" || name == "Fail" || name == "Exn" || name == foreign_effect
 
 -- | Recognize the length-indexed vector type.
 pub fn vector_type(ty : CoreType) =
@@ -292,10 +294,7 @@ pub fn unboxed_projection(
   label : String,
   ty : CoreType
 ) : Comp ! {Fresh, Refusal} =
-  let TData(name, ts) = first.result
-  else
-    unsupported_at(site, "expected an unboxed record")
-  let Some(labels) = unboxed_fields(name)
+  let TUnboxed(RecordLayout(labels), ts) = first.result
   else
     unsupported_at(site, "expected an unboxed record")
   let x = local("record", first.result)

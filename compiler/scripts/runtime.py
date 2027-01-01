@@ -17,6 +17,7 @@ CC = os.environ.get("PRISM_CC", "clang")
 CROSS = {
     "x86_64-linux-gnu": (("zig", "cc", "-target", "x86_64-linux-gnu.2.39"), "linux"),
     "aarch64-linux-gnu": (("zig", "cc", "-target", "aarch64-linux-gnu.2.39"), "linux"),
+    "riscv64-linux-gnu": (("zig", "cc", "-target", "riscv64-linux-gnu.2.39"), "linux"),
     "x86_64-apple-macosx13": ((CC, "--target=x86_64-apple-macosx13"), "darwin"),
 }
 
@@ -59,7 +60,7 @@ def libraries(dest=RUNTIME, *, source=None, cc=(CC,), system=sys.platform):
         stage_units(root)
         editor = seed.editor_sources()
         units = [*root.glob("prism_*.c"), ROOT / "src/Runtime/prism_terminal.c",
-                 editor / "linenoise.c"]
+                 ROOT / "src/Runtime/prism_foreign.c", editor / "linenoise.c"]
         objects = archive("libprism_rt.a", units, ["-I", root, "-I", editor])
         # A separate link surface keeps unsupported capabilities unresolved.
         # New host units require an explicit review before joining this list.

@@ -316,3 +316,77 @@ fn allocation_rows(q : Query) =
   let keys = ["compiler", "frontend", "host", "flags", "source", "lowered"]
   let build = JObj(map(\(k) -> (k, field(q.inputs, k)), keys))
   (q.doc, points, build)
+
+-- | Match every linked module with the source projection, including
+-- imported modules that did not contribute a constructor site.
+pub fn linked_evidence(raw, name, modules) =
+  handle validated_link(query(raw), name, modules) with
+    never invalid(msg) => Err(msg)
+    return value => Ok(value)
+
+fn validated_link(q : Query, name, modules) =
+  (origin(q, name, modules), allocation_rows(q))
+
+fn origin(q : Query, name : String, modules : List((String, String))) =
+  let a = field(q.inputs, "analysis")
+  if (text(a, "definition") /= name || text(q.doc, "function") /= name) then
+    invalid("wrong analysis subject")
+  let snap = field(a, "snapshot")
+  let entry = text(snap, "entry")
+  let table = map_from_list(modules)
+  let sources = object_fields(snap, "sources")
+  if (length(sources) /= map_size(table) || length(modules) /= map_size(table)) then
+    invalid("different source sets")
+  let verified =
+    map_from_list(map(\(pair) -> checked_module(table, entry, pair), sources))
+  let owner = text(field(field(snap, "declarations"), name), "module")
+  let facts = field(field(a, "linked"), name)
+  let JArr([JInt(lo), JInt(hi)]) = field(facts, "span")
+  else
+    invalid("missing span")
+  location(lookup(verified, owner), lo, hi)
+
+fn checked_module(table, entry, pair) =
+  let (key, source) = pair
+  let raw = lookup(table, if key == entry then "" else key)
+  if blake3(raw) /= text(source, "source") then
+    invalid("stale module {key}")
+  (key, (text(source, "file"), raw))
+
+fn pure_leaf(pair) =
+  let (_, f) = pair
+  match ((
+        field(f, "local"),
+        field(f, "cleanup"),
+        field(f, "effects"),
+        field(f, "calls"),
+      )) of
+    (JBool(true), JBool(false), JArr([]), JArr([])) => true
+    _ => false
+
+fn premises_for(q : Query, name, unit, site) =
+  let (doc, points, build) = allocation_rows(q)
+  let analysis = field(q.inputs, "analysis")
+  let row = site_row(doc, site)
+  let point = site_row(JObj([("sites", JArr(points))]), site)
+  if (name /= text(doc, "function") || name /= text(analysis, "definition")) then
+    invalid("different function")
+  if unit /= text(build, "lowered") then
+    invalid("different lowered input")
+  if (text(row, "outcome") /= "missing_evidence"
+      || text(point, "outcome") /= text(row, "outcome")) then
+    invalid("expected a static refusal")
+  let JArr([JStr(owner), JInt(lo), JInt(hi)]) = field(point, "origin")
+  else
+    invalid("no source origin")
+  if owner /= name || lo < 0 || hi <= lo then
+    invalid("invalid source origin")
+  let leaves = filter(pure_leaf, object_fields(analysis, "linked"))
+  (text(doc, "subject"), text(point, "origin_id"), map(fst, leaves))
+
+-- | Only a known local leaf without effects or cleanup qualifies for a
+-- straight-line trial. Missing summaries cannot establish that property.
+pub fn trial_facts(raw, name, unit, site) =
+  handle premises_for(query(raw), name, unit, site) with
+    never invalid(msg) => Err(msg)
+    return value => Ok(value)

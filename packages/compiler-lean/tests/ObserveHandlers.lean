@@ -13,4 +13,4 @@ def main (args : List String) : IO Unit := do
       let result := recover a b
       let (seen, restored) := scoped_write a b
       let (atRead, events) := resume_trace a b
-      IO.println s!"{x} {y} {s} {t} {u} {v} {next} {result} {seen} {restored} {atRead} {events}"
+      IO.println s!"{x} {y} {s} {t} {u} {v} {next} {result} {seen} {restored} {atRead} {events} {matched a b} {forwarded a}"

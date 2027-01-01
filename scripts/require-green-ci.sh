@@ -4,7 +4,7 @@
 set -euo pipefail
 sha="${1:?usage: require-green-ci.sh <sha>}"
 repo="${GITHUB_REPOSITORY:?}"
-concl="$(gh api "repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=1" \
+concl="$(gh api "repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${sha}&branch=main&event=push&per_page=1" \
            -q '.workflow_runs[0] | "\(.status)/\(.conclusion)"' 2>/dev/null || true)"
 echo "CI for ${sha}: ${concl:-<none>}"
 case "$concl" in

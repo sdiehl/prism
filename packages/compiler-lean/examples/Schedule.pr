@@ -85,6 +85,8 @@ logic fn schedule(
     && j /= k
 
 -- lint: allow(L0103)
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn checksum(
   a : Int,
   b : Int,
@@ -103,6 +105,8 @@ fn checksum(
   = a + (b + (c + (d + (e + (f + (g + (h + (i + (j + k)))))))))
 
 -- lint: allow(L0103)
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn occupied(
   q : Int,
   a : Int,
@@ -130,6 +134,8 @@ fn occupied(
                 || (q == g || (q == h || (q == i || (q == j || q == k)))))))))
 
 -- lint: allow(L0103)
+-- Selected by name for Lean extraction.
+-- lint: allow(L0111)
 fn latest(
   a : Int,
   b : Int,

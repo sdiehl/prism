@@ -1,0 +1,7 @@
+-- Link the production frame reducer without depending on a particular program.
+import Lower.Reduce (reduce)
+import Lower.Terms (Give, unit)
+
+fn main() =
+  let _term = reduce(Give(unit))
+  ()

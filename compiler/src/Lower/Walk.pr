@@ -1,0 +1,127 @@
+-- | Recognize list loops after type erasure. Monomorphic copies and the
+-- generic entry can share one recursive edge when their bodies agree.
+import Lower.Terms (
+  Definition, Term, BranchOn, Issue, WithNext, Complete, NamedCall, ApplyTerm,
+  Give, WLocal, WConstructor, FoldStep, MapStep, MatchWords, ref
+)
+import Data.List (map_accum)
+
+-- | Recursive entries selected for the driver. Preserve allocation sites
+-- even when two otherwise identical walks came from different sources.
+pub type Walks = Walks {
+  folding: Option(String),
+  mapping: Option((String, Option((String, Int, Int)), Option((String, Int, Int))))
+}
+
+-- | The ordinary driver needs no list entries.
+pub let none = Walks { folding = None, mapping = None }
+
+type Loop = Loop {
+  name: String,
+  params: List(String),
+  input: String,
+  head: String,
+  tail: String,
+  base: Term,
+  body: Term
+}
+
+fn fold_step(w : Loop) =
+  let [f, z, xs] = w.params else None
+  let Issue(Complete(WLocal(seed))) = w.base else None
+  let Issue(WithNext(ApplyTerm(Give(WLocal(g)), [WLocal(a), WLocal(x)]), y, next)) =
+    w.body
+  else
+    None
+  let NamedCall(name, [WLocal(h), WLocal(value), WLocal(rest)]) = next else None
+  if (name == w.name
+      && xs == w.input
+      && seed == z
+      && a == z
+      && g == f
+      && h == f
+      && x == w.head
+      && rest == w.tail
+      && value == y
+      && rest /= y
+      && f /= y) then
+    Some(Issue(FoldStep(ref(f), ref(z), ref(x), ref(rest))))
+  else
+    None
+
+fn map_step(w : Loop) =
+  let [f, xs] = w.params else None
+  let Issue(Complete(WConstructor(nil, 0, [], empty))) = w.base else None
+  let Issue(WithNext(ApplyTerm(Give(WLocal(g)), [WLocal(x)]), y, next)) = w.body
+  else
+    None
+  let Issue(WithNext(NamedCall(name, [WLocal(callback), WLocal(rest)]), ys, done)) =
+    next
+  else
+    None
+  let Issue(Complete(WConstructor(tag, 1, [WLocal(h), WLocal(t)], origin))) =
+    done
+  else
+    None
+  if (name == w.name
+      && xs == w.input
+      && g == f
+      && callback == f
+      && x == w.head
+      && rest == w.tail
+      && rest /= y
+      && f /= y
+      && nil == "Nil"
+      && tag == "Cons"
+      && h == y
+      && t == ys
+      && y /= ys) then
+    Some((Issue(MapStep(ref(f), ref(x), ref(rest))), empty, origin))
+  else
+    None
+
+fn choose(walks : Walks, w : Loop, replace, unchanged) =
+  let name = w.name
+  match fold_step(w) of
+    Some(step) =>
+      let selected =
+        if walks.folding == None then
+          Some(name)
+        else
+          walks.folding
+      ({ walks | folding = selected }, replace(step))
+    None =>
+      let Some((step, empty, origin)) = map_step(w) else unchanged
+      match walks.mapping of
+        None =>
+          ({ walks | mapping = Some((name, empty, origin)) }, replace(step))
+        Some((_, a, b)) if a == empty && b == origin => (walks, replace(step))
+        _ => unchanged
+
+fn specialize(walks : Walks, d : Definition) =
+  let unchanged = (walks, d)
+  let Definition(name, params, BranchOn(WLocal(input), [(nil, base), (cons, body)])) =
+    d
+  else
+    unchanged
+  let MatchWords(z, []) = nil else unchanged
+  let MatchWords(c, [Some(head), Some(tail)]) = cons else unchanged
+  if z /= "Nil" || c /= "Cons" then
+    unchanged
+  else
+    let w =
+      Loop {
+        name = name,
+        params = params,
+        input = input,
+        head = head,
+        tail = tail,
+        base = base,
+        body = body
+      }
+    let replace = \(step) -> Definition(name, params, BranchOn(ref(input), [(nil, base), (cons, step)]))
+    choose(walks, w, replace, unchanged)
+
+-- | Keep the original patterns and empty arm. The driver emits only the
+-- frames needed by the selected entries.
+pub fn specialize_walks(ds : List(Definition)) = map_accum(specialize, none, ds)

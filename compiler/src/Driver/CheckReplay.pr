@@ -1,0 +1,144 @@
+-- | Replay a resolved frontend check. Only recording has a filesystem.
+-- The fixed prefix covers the prelude, imports and negative lookup probes.
+-- The remaining request reads one candidate from the supplied suffix.
+import Driver.CheckSession (Session, prepare_imports)
+import Frontend.Resolve (Search, import_key)
+import Frontend.Parser (parse_file_items)
+import Common.Content (framed)
+import Data.List (reverse, map, concat_map)
+import Data.String (str_join)
+import Data.Foldable (length)
+
+-- | One ordered filesystem request paired with its observed answer.
+pub type Frame = Probe(String, Bool) | Source(String, String) deriving (Eq)
+
+-- | Resolved entry, ordered search roots, compiler rules and wired declarations.
+pub type Config = Config {
+  file: String,
+  search: Search,
+  rules: String,
+  wired: String
+}
+
+-- | Direct imports and the exact reads needed to prepare their environment.
+pub type Prefix = Prefix { imports: List(String), frames: List(Frame) }
+
+fn frame_key(frame) =
+  match frame of
+    Probe(path, present) => "p{framed(path)}{show(present)}"
+    Source(path, text) => "s{framed(path)}{framed(text)}"
+
+fn sequence(xs) = framed(str_join("", map(framed, xs)))
+
+-- | Store the pin separately. Changes in search order matter even when
+-- the selected files happen to be identical.
+pub fn fingerprint(c : Config, p : Prefix) =
+  let roots = sequence(c.search.packages)
+  let config = sequence([c.file, c.search.library, roots, c.rules, c.wired])
+  let tape = str_join("", map(frame_key, p.frames))
+  blake3("prism.check-replay/1{config}{sequence(p.imports)}{tape}")
+
+fn prepare(c : Config, items) =
+  prepare_imports(c.file, c.search, c.rules, c.wired, items)
+
+-- | Capture resolution once. A read of the changing entry itself cannot
+-- safely be moved into the fixed part of the check.
+pub fn record_prefix(c : Config, sample : String) =
+  let items = parse_file_items(c.file, sample, false)?
+  var seen := []
+  let captured =
+    handle prepare(c, items) with
+      fs_file_exists(p) resume k =>
+        let exists = file_exists(p)
+        seen := Probe(p, exists) :: seen
+        k(exists)
+      fs_read_file(p) resume k =>
+        if p == c.file then
+          Err("entry read in fixed prefix")
+        else
+          let text = read_file(p)
+          seen := Source(p, text) :: seen
+          k(text)
+      fs_read_bytes(_) resume _ => Err("unsupported byte request")
+      return answer => answer
+  let _finish = captured?
+  Ok(Prefix { imports = concat_map(import_key, items), frames = reverse(seen) })
+
+-- Consume exactly one matching observation before resuming the checker.
+fn restore(c : Config, p : Prefix, items) : Result(Session, String) =
+  var pending := p.frames
+  handle prepare(c, items) with
+    fs_file_exists(path) resume k =>
+      match pending of
+        Probe(name, value) :: rest if name == path =>
+          pending := rest
+          k(value)
+        [] => Err("exhausted prefix at probe {path}")
+        _ => Err("prefix mismatch at probe {path}")
+    fs_read_file(path) resume k =>
+      match pending of
+        Source(name, text) :: rest if name == path && name /= c.file =>
+          pending := rest
+          k(text)
+        [] => Err("exhausted prefix at read {path}")
+        _ => Err("prefix mismatch at read {path}")
+    fs_read_bytes(_) resume _ => Err("unsupported byte request")
+    return answer =>
+      match pending of
+        [] =>
+          let finish = answer?
+          Ok(finish())
+        _ => Err("trailing prefix requests")
+
+-- | Keep request order and failure observable, including absent files.
+pub fn candidate(file, text) = [Probe(file, true), Source(file, text)]
+
+fn entry(file, suffix) =
+  match suffix of
+    [] => Err("exhausted candidate probe")
+    [Probe(name, false)] if name == file => Err("{file}: file not found")
+    Probe(name, true) :: rest if name == file =>
+      match rest of
+        [] => Err("exhausted candidate read")
+        [Source(path, text)] if path == file => Ok(text)
+        Source(path, _) :: _ if path == file =>
+          Err("trailing candidate requests")
+        _ => Err("candidate read mismatch")
+    _ => Err("candidate probe mismatch")
+
+-- | A closed checker. Each use needs the current pin and a new entry trace.
+pub type Residual = Residual {
+  pin: String,
+  consumed: Int,
+  run: (String, List(Frame)) -> Result(String, String)
+}
+
+fn resume_check(s : Session, suffix) =
+  let file = fst(s.deps.origin)
+  let text = entry(file, suffix)?
+  let items = parse_file_items(file, text, false)?
+  if concat_map(import_key, items) /= s.imports then
+    Err("imports changed")
+  else
+    let check = s.check
+    let report = check(items, text)?
+    Ok(report.text)
+
+-- | Validate all fixed requests before returning a process-local checker.
+-- The caller supplies the current external pin for every use.
+pub fn specialize_check(
+  c : Config,
+  sample,
+  p : Prefix,
+  pin : String
+) : Result(Residual, String) =
+  if fingerprint(c, p) /= pin then
+    Err("stale check prefix")
+  else
+    let items = parse_file_items(c.file, sample, false)?
+    if concat_map(import_key, items) /= p.imports then
+      Err("imports changed")
+    else
+      let s = restore(c, p, items)?
+      let run = \(current, suffix) -> if current == pin then resume_check(s, suffix) else Err("stale check prefix")
+      Ok(Residual { pin = pin, consumed = length(p.frames), run = run })

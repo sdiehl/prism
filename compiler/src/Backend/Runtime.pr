@@ -40,13 +40,13 @@ fn guard_body(c, name) =
 
 let rc_signature = signature(Void, [i64])
 
-fn word_guard(c, name) =
+fn word_guard(c : Context, name) =
   or_reject(
       define_with(
           guarded(name),
           Internal,
           rc_signature,
-          [AlwaysInline],
+          AlwaysInline :: c.attributes,
           \() -> guard_body(c, name),
         ),
     )
@@ -56,13 +56,13 @@ pub fn runtime_guards(c) =
   [word_guard(c, retain_name), word_guard(c, release_name), int_guard(c)]
 
 -- Keep immediate indexes as a shift. Only promoted integers need a call.
-fn int_guard(c) =
+fn int_guard(c : Context) =
   or_reject(
       define_with(
           guarded(int_word_symbol),
           Internal,
           words(1),
-          [AlwaysInline],
+          AlwaysInline :: c.attributes,
           \() -> int_body(c),
         ),
     )

@@ -1,0 +1,44 @@
+-- | Paths and override policy for one compiler invocation.
+pub type Install = Install {
+  home: String,
+  compiler: String,
+  worker: String,
+  lib: String,
+  runtime: String,
+  store_host: String,
+  repl: String,
+  lock: String,
+  external_worker: Bool,
+  has_library: Bool
+} deriving (Eq, Show)
+
+-- | Overrides select inputs, never the compiler's own lock or companion tools.
+-- Caches tied to the shipped worker must decline an explicit override, even
+-- if it names the same executable.
+pub fn resolve_install(
+  home : String,
+  worker : String,
+  lib : String,
+  runtime : String
+) =
+  Install {
+    home = home,
+    compiler = "{home}/bin/compiler",
+    worker = if worker == "" then "{home}/bin/frontend" else worker,
+    lib = if lib == "" then "{home}/lib" else lib,
+    runtime = if runtime == "" then "{home}/runtime" else runtime,
+    store_host = "{home}/bin/store-host",
+    repl = "{home}/bin/repl",
+    lock = "{home}/lib/compiler.lock",
+    external_worker = worker /= "",
+    has_library = home /= "" || lib /= ""
+  }
+
+-- | Read all installation settings together.
+pub fn installation() =
+  resolve_install(
+      getenv("PRISM_HOME"),
+      getenv("PRISM_FRONTEND"),
+      getenv("PRISM_LIB"),
+      getenv("PRISM_RUNTIME"),
+    )

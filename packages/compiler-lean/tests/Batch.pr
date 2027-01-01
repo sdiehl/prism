@@ -1,0 +1,44 @@
+-- Try every name as its own root against one decoded Core document.
+import Compiler.Lean.Model (attempt)
+import Compiler.Lean.Read (Document, document)
+import Compiler.Lean.Plan (plan, bounded)
+import Compiler.Lean.Emit (module_text)
+import Data.List (map)
+import Data.String (split, str_join)
+
+let usage_error = 2
+
+fn flat(s : String) : String =
+  str_join(" ", split(ord('\n'), str_join(" ", split(ord('\t'), s))))
+
+fn one(doc : Document, out : String, name : String) =
+  let result = attempt(
+      \() -> let program = plan(doc, [name]) in (module_text(program), bounded(program), map(\(f) -> f.name, program.functions)),
+    )
+  match result of
+    Ok((body, limited, used)) =>
+      write_file("{out}/{name}.lean", "{body}\n")
+      let mode =
+        if limited then
+          "bounded"
+        else
+          "total"
+      println("{name}\t{mode}\t{str_join(",", used)}")
+    Err(reason) => println("{name}\trefused\t{flat(reason)}")
+
+fn each_name(doc, out, names : List(String)) =
+  match names of
+    [] => ()
+    x :: rest =>
+      one(doc, out, x)
+      each_name(doc, out, rest)
+
+fn main() =
+  match args() of
+    file :: out :: names =>
+      match attempt(\() -> document(read_file(file))) of
+        Err(reason) =>
+          eprintln(reason)
+          exit(1)
+        Ok(doc) => each_name(doc, out, names)
+    _ => exit(usage_error)

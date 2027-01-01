@@ -1,0 +1,80 @@
+-- | One database request per report. The two handlers consume the same
+-- typed statements. Replay needs neither a database nor a native adapter.
+import Guest (Sample, samples)
+import Sqlite.Protocol (Statement, SqlInt, transaction_key)
+import Data.List (map, append, foldl)
+import Json (FromJson, ToJson, to_json_string, decode)
+
+-- | Aggregate checked against an independent fold of the guest samples.
+pub type Summary = Summary {
+  programs: Int,
+  saved: Int
+} deriving (Eq, Show, ToJson, FromJson)
+
+type Receipt = Receipt {
+  request: String,
+  row: Option(Summary),
+  failure: Option(String)
+} deriving (Eq, Show, ToJson, FromJson)
+
+-- | An application operation, separate from the raw Foreign capability.
+pub effect Database
+  summarize(List(Statement)) : Result(Summary, String)
+
+fn insert_sample(s : Sample) =
+  Statement("INSERT INTO stats VALUES (?, ?)", [
+      SqlInt(s.values),
+      SqlInt(s.slots),
+    ])
+
+fn query(rows) =
+  let create = Statement("CREATE TABLE stats (regs INTEGER, slots INTEGER)", [])
+  let select = Statement("SELECT count(*), sum(regs-slots) FROM stats", [])
+  create :: append(map(insert_sample, rows), [select])
+
+fn add_sample(acc : Summary, s : Sample) =
+  Summary(acc.programs + 1, acc.saved + s.values - s.slots)
+
+-- | Bind the receipt to the operation, SQL and every bound value.
+pub fn report() : Result(String, String) ! {Database} =
+  let rows = samples()?
+  let statements = query(rows)
+  let Ok(key) = transaction_key(statements) else Err("invalid statements")
+  match summarize(statements) of
+    Err(message) => Ok(to_json_string(Receipt(key, None, Some(message))))
+    Ok(row) =>
+      if row /= foldl(add_sample, Summary(0, 0), rows) then
+        Err("summary disagrees with guest analysis")
+      else
+        Ok(to_json_string(Receipt(key, Some(row), None)))
+
+fn replayed(receipt : Receipt, statements) =
+  let Ok(key) = transaction_key(statements) else Err("invalid statements")
+  if receipt.request /= key then
+    Err("query changed")
+  else
+    match (receipt.row, receipt.failure) of
+      (Some(row), None) => Ok(Ok(row))
+      (None, Some(reason)) => Ok(Err(reason))
+      _ => Err("invalid receipt")
+
+-- | Refuse a mismatched request before resuming the computation.
+pub fn replay(text : String) : Result(String, String) =
+  let Ok(tree) = decode(text) else Err("invalid recording")
+  let Some(receipt) = optional(\() -> from_json(tree))
+  else
+    Err("invalid receipt")
+  handle report() with
+    summarize(statements) resume k =>
+      match replayed(receipt, statements) of
+        Ok(outcome) => k(outcome)
+        Err(reason) => Err(reason)
+    return result => result
+
+-- | One line for recording and byte-for-byte replay.
+pub fn emit(result : Result(String, String)) =
+  match result of
+    Ok(receipt) => println(receipt)
+    Err(reason) =>
+      eprintln(reason)
+      exit(1)

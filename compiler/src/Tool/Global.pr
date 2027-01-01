@@ -102,7 +102,7 @@ fn finish_args(g : Globals, rest) =
 fn scan(g : Globals, words : List(String)) : Result(Globals, String) =
   match words of
     [] => finish_args(g, [])
-    word :: rest if word == "--" => finish_args(g, words)
+    word :: _ if word == "--" => finish_args(g, words)
     word :: rest if elem(word, switches) =>
       scan({ g | flags = word :: g.flags }, rest)
     word :: rest if elem(word, values) =>
@@ -193,7 +193,7 @@ fn chosen(g : Globals) =
 fn attach(words : List(String), flags : List(String)) =
   match words of
     [] => flags
-    s :: rest if s == "--" => append(flags, words)
+    s :: _ if s == "--" => append(flags, words)
     s :: rest => s :: attach(rest, flags)
 
 -- The v39 root form writes the input stem in the current directory.

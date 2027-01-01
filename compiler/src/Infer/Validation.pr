@@ -1,10 +1,10 @@
 -- | Reuse the typed match matrix during checking, before an entry point or
 -- code generation is required. Only materialize layouts for inspected types.
+import Data.List.Traversal (list_each)
 import Elaborate.Coverage (match_gap)
 import Elaborate.Types (coverage_layouts, coverage_roots, core_type)
 import Infer.HIR (checked_body, Term)
 import Syntax.Ast (..)
-import Data.List (map)
 import Data.Foldable (any)
 import Reports.Problem (located)
 import Common.Refusal (Refusal, refuse)
@@ -40,7 +40,7 @@ fn inspect(term : Term, data, owner) : Unit ! {Refusal} =
             )
         _ => ()
     _ => ()
-  let _checked = map(\(t) -> inspect(t, data, owner), term.children)
+  list_each(\(t) -> inspect(t, data, owner), term.children)
   ()
 
 fn relevant(expr : Sp(Expr)) =

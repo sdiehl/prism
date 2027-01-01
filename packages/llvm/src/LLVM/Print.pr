@@ -195,6 +195,7 @@ fn marker(mode : Tail) : String =
 fn attribute(a : Attr) : String =
   match a of
     NoUnwind => " nounwind"
+    UnwindTable => " uwtable"
     NoReturn => " noreturn"
     AlwaysInline => " alwaysinline"
     NoInline => " noinline"

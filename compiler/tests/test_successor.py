@@ -97,11 +97,11 @@ class Successor(unittest.TestCase):
             self.assertFalse((root / "unused").exists())
 
     def test_predecessor_after_version_bump(self):
-        current = "0.43.0"
-        for version in ("0.38.0", "0.39.0", "0.40.0", "0.41.0", "0.42.0", current):
+        current = "0.44.0"
+        for version in ("0.38.0", "0.39.0", "0.40.0", "0.41.0", "0.42.0", "0.43.0", current):
             stamp = f"prism {version}\n".encode()
             self.assertEqual(successor.predecessor_version(stamp, current), version)
-        for stamp in (b"prism 0.37.0\n", b"prism 0.44.0\n", b"prism 0.41.0-rc1\n",
+        for stamp in (b"prism 0.37.0\n", b"prism 0.45.0\n", b"prism 0.41.0-rc1\n",
                       b"prism 0.41.0", b"prism 0.41.0\nextra\n"):
             with self.assertRaisesRegex(ValueError, "unsupported predecessor"):
                 successor.predecessor_version(stamp, current)

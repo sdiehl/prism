@@ -1,18 +1,21 @@
 -- | Check the effect machine while closures and commands are still visible.
 -- Local shape information propagates through strict binds. Opaque arguments
 -- remain unknown. Verification rejects contradictions without guessing types.
+import Data.List.Traversal (list_each)
 import Data.Maybe (option_to_list)
 import Lower.Terms (
   WordValue, WUnit, WLocal, WStack, WInt, WBool, WText, WLong, WUnsigned,
   WTuple, WConstructor, WNullable, WMobile, WLambda, Instruction, Complete,
-  RequestStep, TailTransfer, WithConsumer, WithNext, RunArrow, SavedFrame,
-  HandlerFrame, NextFrame, SuffixFrame, StopFrame, IgnoreWord, BindWord,
-  SplitWords, MatchWords, MatchNull, MatchPresent, Term, Give, Issue,
-  SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide, BranchOn, Arithmetic,
-  NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp, MakeCell, ReadCell,
-  WriteCell, FailWith, Definition, ModuleBody
+  RequestStep, TailTransfer, WithConsumer, WithNext, FoldStep, MapStep,
+  FoldFrame, MapFrame, ConsFrame, RunArrow, SavedFrame, HandlerFrame, NextFrame,
+  SuffixFrame, StopFrame, IgnoreWord, BindWord, SplitWords, MatchWords,
+  MatchNull, MatchPresent, Term, Give, Issue, SequenceTerm, NamedCall,
+  ForceWord, ApplyTerm, Decide, BranchOn, Arithmetic, NegInt, NegLong, NegReal,
+  MathOp, PortOp, RuntimeOp, MakeCell, ReadCell, WriteCell, FailWith,
+  Definition, ModuleBody
 )
-import Lower.Drive (layouts, is_driver)
+import Lower.Drive (walk_layouts, is_driver)
+import Lower.Walk (Walks, none)
 import Lower.Steps (
   helper, Sequence, ResumeQueue, AppendQueue, Ensure, Guard, builds_queue
 )
@@ -38,6 +41,7 @@ type Shape
   deriving (Eq)
 
 type Env = Env {
+  walks: Walks,
   scope: Map(String, Shape),
   calls: Map(String, (String, Int, Shape)),
   blocks: Map(String, (String, Int, Int)),
@@ -118,7 +122,7 @@ fn word(env : Env, w : WordValue) : Shape ! {Refusal} =
       check_frame(env, frame)
       Stack
     WTuple(xs) =>
-      let _fields = map(\(v) -> expect_answer(word(env, v)), xs)
+      list_each(\(v) -> expect_answer(word(env, v)), xs)
       match xs of
         WUnit :: _ => Payload
         _ => Scalar
@@ -138,17 +142,37 @@ fn word(env : Env, w : WordValue) : Shape ! {Refusal} =
         reject("machine constructor used as data")
       if not(layout(env, name, length(xs)) == tag) then
         reject("incorrect tag for {name}")
-      let _fields = map(\(v) -> expect_answer(word(env, v)), xs)
+      list_each(\(v) -> expect_answer(word(env, v)), xs)
       Scalar
     WUnit => Empty
     WInt(n) if n >= 0 => Count
     WInt(_) | WBool(_) | WText(_) | WLong(_) | WUnsigned(_) => Scalar
+
+let fold_arity = 2
+
+fn require_walk(active) =
+  if not(active) then
+    reject("inactive list walk")
 
 fn check_frame(env : Env, frame : SavedFrame) : Unit ! {Refusal} =
   match frame of
     StopFrame => ()
     HandlerFrame(f, rest) | NextFrame(f, rest) =>
       callable(word(env, f), 1)
+      check_stack(word(env, rest))
+    FoldFrame(f, xs, rest) =>
+      require_walk(env.walks.folding /= None)
+      callable(word(env, f), fold_arity)
+      expect_answer(word(env, xs))
+      check_stack(word(env, rest))
+    MapFrame(f, xs, rest) =>
+      require_walk(env.walks.mapping /= None)
+      callable(word(env, f), 1)
+      expect_answer(word(env, xs))
+      check_stack(word(env, rest))
+    ConsFrame(x, rest) =>
+      require_walk(env.walks.mapping /= None)
+      expect_answer(word(env, x))
       check_stack(word(env, rest))
     SuffixFrame(q, rest) =>
       check_queue(word(env, q))
@@ -194,7 +218,7 @@ fn arguments(name, args) =
         expect_answer(armed)
         callable(finish, 0)
       (None, _) =>
-        let _checks = map(expect_answer, args)
+        list_each(expect_answer, args)
         ()
       _ => reject("invalid helper arguments")
 
@@ -219,6 +243,17 @@ fn instruction(env : Env, cmd : Instruction) : Unit ! {Refusal} =
     WithNext(a, x, b) =>
       expect_step(check(env, a))
       expect_step(check(bind_local(env, x, Answer), b))
+    FoldStep(f, z, x, xs) =>
+      require_walk(env.walks.folding /= None)
+      callable(word(env, f), fold_arity)
+      expect_answer(word(env, z))
+      expect_answer(word(env, x))
+      expect_answer(word(env, xs))
+    MapStep(f, x, xs) =>
+      require_walk(env.walks.mapping /= None)
+      callable(word(env, f), 1)
+      expect_answer(word(env, x))
+      expect_answer(word(env, xs))
     RunArrow(f, answer, rest) =>
       callable(word(env, f), 1)
       expect_answer(word(env, answer))
@@ -254,7 +289,7 @@ fn check(env : Env, t : Term) : Shape ! {Refusal} =
         _ => reject("invalid machine call to {name}")
     ApplyTerm(f, xs) =>
       callable(check(env, f), length(xs))
-      let _args = map(\(v) -> word(env, v), xs)
+      list_each(\(v) -> word(env, v), xs)
       Command
     Decide(v, y, n) =>
       expect_answer(word(env, v))
@@ -283,13 +318,13 @@ fn check(env : Env, t : Term) : Shape ! {Refusal} =
       expect_answer(word(env, v))
       Scalar
     RuntimeOp(op, xs) =>
-      let _args = map(\(v) -> expect_answer(word(env, v)), xs)
+      list_each(\(v) -> expect_answer(word(env, v)), xs)
       if builds_queue(op) then
         Queue
       else
         Scalar
     PortOp(_, xs) =>
-      let _args = map(\(v) -> expect_answer(word(env, v)), xs)
+      list_each(\(v) -> expect_answer(word(env, v)), xs)
       Scalar
     FailWith(v) =>
       expect_answer(word(env, v))
@@ -327,6 +362,14 @@ pub fn verify(
   body : ModuleBody,
   direct_names : List(String)
 ) : Checked ! {Refusal} =
+  verify_walks(body, direct_names, none)
+
+-- | Check walk commands and saved frames against the selected driver.
+pub fn verify_walks(
+  body : ModuleBody,
+  direct_names : List(String),
+  walks : Walks
+) : Checked ! {Refusal} =
   let ModuleBody(cs, ds) = body
   let words = set_from_list("main" :: direct_names)
   let rows = map(\(d) -> signature(words, d), ds)
@@ -335,12 +378,18 @@ pub fn verify(
   else
     reject("duplicate machine entry")
   let Ok(blocks) = index_by(key, cs) else reject("duplicate constructor")
-  let reserved = layouts()
+  let reserved = walk_layouts(walks)
   let Ok(machine) = index_by(key, reserved)
   else
     reject("duplicate machine layout")
-  let _layouts = map(\(r) -> require_layout(blocks, r), reserved)
+  list_each(\(r) -> require_layout(blocks, r), reserved)
   let env =
-    Env { scope = map_empty, calls = calls, blocks = blocks, machine = machine }
-  let _checks = map(\(d) -> check_definition(env, d), ds)
+    Env {
+      walks = walks,
+      scope = map_empty,
+      calls = calls,
+      blocks = blocks,
+      machine = machine
+    }
+  list_each(\(d) -> check_definition(env, d), ds)
   Checked(body)

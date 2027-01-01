@@ -1,8 +1,8 @@
 -- | Require engagement and check the machine on both sides of each rewrite.
 import Lower.Terms (
-  Issue, WithNext, WithConsumer, SequenceTerm, Give, WLocal, WInt, Decide,
-  ModuleBody, entry, ref, number, unit, ret, bound, cond, closure, invoke,
-  select, alternative, IgnoreWord, BindWord, tuple, flag
+  Issue, ApplyTerm, TailTransfer, WithNext, WithConsumer, SequenceTerm, Give,
+  WLocal, WInt, Decide, ModuleBody, entry, ref, number, unit, ret, bound, cond,
+  closure, invoke, select, alternative, IgnoreWord, BindWord, tuple, flag
 )
 import Lower.Drive (layouts, done, chain, pending, push, jump)
 import Lower.Reduce (reduce)
@@ -92,4 +92,28 @@ fn keep(a) =
     _ => expect_equal(true, false)
   match both(push(t, closure(["s"], ret(ref("s"))))) of
     Issue(WithConsumer(_, _)) => ()
+    _ => expect_equal(true, false)
+
+-- A saved callback may call once on the driver's turn. An identity
+-- continuation that disappears must leave its original bounce in place.
+test fn transfer_only_at_scheduled_tails() =
+  let action = invoke(ref("f"), [])
+  let branch = cond(ref("test"), jump(action), done(unit))
+  let suffix = bound(ret(ref("x")), "local", branch)
+  match both(chain(branch, "x", suffix)) of
+    Issue(
+      WithNext(
+        Decide(_, ApplyTerm(_, []), _),
+        _,
+        SequenceTerm(_, _, Decide(_, ApplyTerm(_, []), _))
+      )
+    ) =>
+      ()
+    _ => expect_equal(true, false)
+  match both(chain(action, "x", done(ref("x")))) of
+    Issue(TailTransfer(ApplyTerm(_, []))) => ()
+    _ => expect_equal(true, false)
+  let nested = chain(action, "y", jump(action))
+  match both(chain(action, "x", nested)) of
+    Issue(WithNext(_, _, Issue(WithNext(_, _, Issue(TailTransfer(_)))))) => ()
     _ => expect_equal(true, false)

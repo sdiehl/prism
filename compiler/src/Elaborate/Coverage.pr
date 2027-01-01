@@ -3,6 +3,7 @@
 -- always judged beside the other constructors of its own type.
 import Syntax.Source (Span)
 import Core (..)
+import Elaborate.Literal (LiteralHead, literal_head)
 import Core.Substitute (field_types)
 import Elaborate.Types (layouts_named)
 import Data.List (map, filter, append, concat_map, replicate, foldl, is_nil)
@@ -15,7 +16,7 @@ type Head
   = OfVariant(String, Int, Int)
   | OfTuple(Int)
   | OfBool(Bool)
-  | OfLiteral(String)
+  | OfLiteral(LiteralHead)
   deriving (Eq)
 
 type Shape = Anything | Headed(Head, List(Shape))
@@ -158,9 +159,9 @@ fn built(
 fn shaped(data : List(DataDef), ty : CoreType, p : Pat) : Option(Shape) =
   match p of
     PWild | PVar(_) => Some(Anything)
-    PInt(text, _) => Some(Headed(OfLiteral("i{text}"), []))
-    PFloat(text) => Some(Headed(OfLiteral("f{text}"), []))
-    PChar(text) => Some(Headed(OfLiteral("c{text}"), []))
+    PInt(_, _) | PFloat(_) | PChar(_) =>
+      let Some(h) = literal_head(p, ty == TFloat) else None
+      Some(Headed(OfLiteral(h), []))
     PBool(b) => Some(Headed(OfBool(b), []))
     PTuple(ps) =>
       match ty of

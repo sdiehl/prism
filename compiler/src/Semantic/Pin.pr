@@ -8,4 +8,4 @@ pub let library_pin =
 
 -- | Root of the full checked source and signature inventory.
 pub let library_root =
-  "b7ddec8c0526f83362ddfd504366ef3b2b8bb6c7b6119143bfeeb8fe5afcb64d"
+  "f109bb7044af4f635d6ea015f1f59dfc237c4313ed1230d81b0c0df707d6f51c"

@@ -1,0 +1,21 @@
+fn filled(n : Int, x) = array_new(n, x)
+
+fn replace(xs, i : Int, x) = array_set(xs, i, x)
+
+fn shorten(xs) = array_pop(xs)
+
+fn observe(n : Int, i : Int) =
+  let xs = filled(n, "old")
+  let ys = replace(xs, i, "new")
+  let zs = shorten(array_push(ys, "last"))
+  (array_get(xs, i), array_get(zs, i), array_len(zs))
+
+fn main() =
+  match args() of
+    [mode] if mode == "length" => println(array_len(filled(-1, "x")))
+    [mode] if mode == "negative" => println(observe(1, -1))
+    [mode] if mode == "past" => println(observe(1, 1))
+    [mode] if mode == "empty" => println(array_len(shorten(filled(0, "x"))))
+    _ =>
+      println(observe(1, 0))
+      println(observe(1 + 1, 1))

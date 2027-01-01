@@ -4,6 +4,9 @@ import Machine.IR (..)
 import Machine.Verify (verify)
 import Data.List (map, append)
 import Data.String (contains)
+import Data.Dataflow (backward_growing_sets)
+import Data.Map (map_from_list, map_lookup_default, map_keys)
+import Data.Set (set_empty, set_insert, set_to_list)
 
 fn block(label : String, body : List(Inst), term : Term) : Block =
   Block { label = label, body = body, term = term }
@@ -292,3 +295,17 @@ test fn liveness_revisits_predecessors_across_a_loop() =
   let complaint = "walk: %9 may be read before it is assigned"
   expect_equal(verify(cycle_fixture([])), [complaint])
   expect_equal(verify(cycle_fixture([Copy(9, Reg(1))])), [])
+
+-- The first visit grows the self-loop. One more must establish stability,
+-- even with repeated targets. A missing target is diagnosed separately.
+fn observe_loop(budget : Int) =
+  let graph = map_from_list([(0, [0, 0, 1])])
+  let Some(facts) =
+    backward_growing_sets(budget, graph, \(k, out) -> set_insert(k, out))
+  else
+    None
+  Some((map_keys(facts), set_to_list(map_lookup_default(0, set_empty, facts))))
+
+test fn growing_sets_charge_one_visit_per_pop() =
+  expect_equal(None, observe_loop(1))
+  expect_equal(Some(([0], [0])), observe_loop(2))

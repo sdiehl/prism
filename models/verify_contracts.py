@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from proof_report import canonical, digest, kernel_dependencies, publish
@@ -17,9 +18,15 @@ LIMIT_MS = 10_000
 
 
 def run(*args, cwd):
-    return subprocess.check_output(
-        args, cwd=cwd, text=True, timeout=120, env=dict(os.environ, LEAN_PATH=str(cwd))
-    )
+    try:
+        return subprocess.check_output(
+            args, cwd=cwd, text=True, timeout=120, env=dict(os.environ, LEAN_PATH=str(cwd))
+        )
+    except subprocess.CalledProcessError as error:
+        # Lean writes proof diagnostics to stdout, which check_output captures.
+        if error.stdout:
+            print(error.stdout, end="", file=sys.stderr)
+        raise
 
 
 def extract(prism, work, source, names):

@@ -1,0 +1,61 @@
+fn arithmetic(x : Float, y : Float) = (x + y, x - y, x * y, x / y, x % y, -x)
+
+fn relations(x : Float, y : Float) =
+  (x == y, x /= y, x < y, x <= y, x > y, x >= y, eq(x, y), cmp(x, y))
+
+fn dynamic(text : String) = parse_float(text)
+
+fn decimal(x : Float) = show_float(x)
+
+fn samples() =
+  [
+      0.0,
+      -0.0,
+      1.0,
+      -1.0,
+      2.0,
+      -3.0,
+      0.1,
+      0.2,
+      1.0000000000000002,
+      1.1102230246251565e-16,
+      5e-324,
+      -5e-324,
+      2.2250738585072014e-308,
+      1.7976931348623157e308,
+      1.0 / 0.0,
+      -1.0 / 0.0,
+      0.0 / 0.0,
+    ]
+
+fn emit(x : Float, y : Float) =
+  let (a, b, c, d, r, n) = arithmetic(x, y)
+  println(
+      "{decimal(a)} {decimal(b)} {decimal(c)} {decimal(d)} {decimal(r)} {decimal(n)}",
+    )
+  println(relations(x, y))
+
+fn columns(x : Float, ys : List(Float)) : Unit ! {IO} =
+  match ys of
+    [] => ()
+    y :: rest =>
+      emit(x, y)
+      columns(x, rest)
+
+fn rows(xs : List(Float), ys : List(Float)) : Unit ! {IO} =
+  match xs of
+    [] => ()
+    x :: rest =>
+      columns(x, ys)
+      rows(rest, ys)
+
+fn parse_each(inputs : List(String)) : Unit ! {IO} =
+  match inputs of
+    [] => ()
+    text :: rest =>
+      println(decimal(dynamic(text)))
+      parse_each(rest)
+
+fn main() =
+  rows(samples(), samples())
+  parse_each(args())

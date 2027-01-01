@@ -5,6 +5,7 @@ fn data(v : V) : String =
     N(n) => "N({n})"
     P(a, b) => "P({data(a)}, {data(b)})"
 
+-- | Emit executable Prism for a residual compiler expression.
 pub fn render(e : V, fuel : Int) : String =
   if fuel == 0 then
     panic("compiler too deep")
@@ -23,6 +24,7 @@ pub fn render(e : V, fuel : Int) : String =
       15 => "(if number({rec(a)}) == 0 then {rec(tl(b))} else {rec(hd(b))})"
       _ => panic("not residual compiler code")
 
+-- | Render a value as a Lean term for independent checking.
 pub fn receipt(v : V) : String =
   match v of
     N(n) => "(V.n {n})"

@@ -1,0 +1,67 @@
+-- | Vary which delimiter answers a request and which dictionary reaches
+-- a closure. Each operation returns Int, even after deleting its neighbours.
+import Quickcheck (gen_at, gen_bool, gen_one_of, gen_triple)
+import Data.List (range)
+
+-- | Keep the generator independent of the reference interpreter.
+pub type Dispatch
+  = ResumeBoth(Bool, Int, Int)
+  | Delimiter(Bool, Int, Int)
+  | Evidence(Bool, Int, Int)
+  | NestedEvidence(Bool, Int, Int)
+  deriving (Eq, Show)
+
+let families = 4
+
+-- | A round-robin guarantees the four cases occur in every short batch.
+pub fn dispatch_at(index, bound, depth) =
+  let small = gen_one_of(0, range(-bound, bound + 1))
+  let (flag, a, b) =
+    gen_at(gen_triple(gen_bool, small, small), to_u64(index), depth)
+  match index % families of
+    0 => ResumeBoth(flag, a, b)
+    1 => Delimiter(flag, a, b)
+    2 => Evidence(flag, a, b)
+    _ => NestedEvidence(flag, a, b)
+
+-- | Shrinking a batch should also remove unused top-level declarations.
+pub fn handlers(d) =
+  match d of
+    ResumeBoth(_, _, _) | Delimiter(_, _, _) => true
+    _ => false
+
+-- | The guard captures the argument on both paths through the continuation.
+pub let effects =
+  "effect SelectPath\n  take_path() : Bool\n\neffect Offset\n  offset_value() : Int\n\n"
+
+-- | Distinct implementations make an accidental canonical fallback visible.
+pub let dictionaries =
+  "class Score(a)\n  score : (a) -> Int\n\ninstance defaultScore : Score(Int)\n  fn score(n) = n + 1\n\ninstance otherScore : Score(Int)\n  fn score(n) = n - 1\n\ncanonical Score(Int) = defaultScore\n\ninstance listScore : Score(List(a)) given Score(a)\n  fn score(xs) = match xs of \{ [] => 0, h :: _ => score(h) \}\n\nfn remember(n : a) : () -> Int given Score(a) = \\() -> score(n)\n\n"
+
+-- | Weight the first answer differently to expose swapped branches.
+pub fn render_dispatch(d) =
+  match d of
+    ResumeBoth(flag, a, b) =>
+      let body = "match Some(x) of \{ Some(y) if take_path() => y + ({a}), _ => x - ({b}) \}"
+      "handle ({body}) with \{ take_path() resume k => k({flag}) * 3 + k({not(flag)}), return n => n + 1 \}"
+    Delimiter(masked, a, b) =>
+      let call =
+        if masked then
+          "mask<Offset>(offset_value())"
+        else
+          "offset_value()"
+      "handle (handle (x + {call}) with \{ once offset_value() => {a}, return y => y \}) with \{ once offset_value() => {b}, return z => z \}"
+    Evidence(alt, a, b) =>
+      let evidence =
+        if alt then
+          ", using otherScore"
+        else
+          ""
+      "let later = remember(x + ({a}){evidence}) in let x = {b} in later() - score(x)"
+    NestedEvidence(deep, a, b) =>
+      let xs =
+        if deep then
+          "[[x, {a}]]"
+        else
+          "[x, {a}]"
+      "score({xs}) + score({b}, using otherScore)"
