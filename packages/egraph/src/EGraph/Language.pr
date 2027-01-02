@@ -1,0 +1,71 @@
+-- | S-expressions shared by concrete terms and rewrite patterns.
+import Data.Char (is_space)
+import Data.String (chars, str_of_char, str_join)
+import Data.List (reverse, map)
+
+-- | A leaf is a term with no arguments.
+pub type Expr = Term(String, List(Expr)) deriving (Eq, Show)
+
+-- | A malformed list or unconsumed input.
+pub type ParseError
+  = UnexpectedEnd
+  | UnexpectedClose
+  | MissingOperator
+  | Trailing(String)
+  deriving (Eq, Show)
+
+-- | Print with one space between S-expression tokens.
+pub fn render(e : Expr) : String =
+  match e of
+    Term(op, []) => op
+    Term(op, xs) =>
+      let body = str_join(" ", map(render, xs))
+      "({op} {body})"
+
+fn flush_word(word, out) =
+  match word of
+    [] => out
+    _ => str_join("", reverse(word)) :: out
+
+-- Scan parenthesis tokens and text in the same tail-recursive pass.
+-- lint: allow(L0105)
+fn scan(cs, word, out) =
+  match cs of
+    [] => reverse(flush_word(word, out))
+    c :: rest =>
+      let s = str_of_char(c)
+      if s == "(" || s == ")" then
+        scan(rest, [], s :: flush_word(word, out))
+      elif is_space(ord(c)) then
+        scan(rest, [], flush_word(word, out))
+      else
+        scan(rest, s :: word, out)
+
+fn term(tokens : List(String)) : Result((Expr, List(String)), ParseError) =
+  match tokens of
+    [] => Err(UnexpectedEnd)
+    x :: _ if x == ")" => Err(UnexpectedClose)
+    x :: tail if x == "(" =>
+      let op :: rest = tail else Err(UnexpectedEnd)
+      if op == "(" || op == ")" then
+        Err(MissingOperator)
+      else
+        arguments(op, rest, [])
+    op :: rest => Ok((Term(op, []), rest))
+
+-- Stop at the closing delimiter and return the unconsumed suffix.
+-- lint: allow(L0105)
+fn arguments(op, tokens, out) : Result((Expr, List(String)), ParseError) =
+  match tokens of
+    t :: rest if t == ")" => Ok((Term(op, reverse(out)), rest))
+    _ =>
+      match term(tokens) of
+        Err(e) => Err(e)
+        Ok((x, rest)) => arguments(op, rest, x :: out)
+
+-- | Read one complete expression, rejecting trailing input.
+pub fn parse(text : String) =
+  match term(scan(chars(text), [], [])) of
+    Err(e) => Err(e)
+    Ok((x, [])) => Ok(x)
+    Ok((_, rest)) => Err(Trailing(str_join(" ", rest)))

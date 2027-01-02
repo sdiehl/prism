@@ -38,6 +38,16 @@ pub fn lint_report(
   max_lines : Int,
   d : SurfaceDoc
 ) : LintReport =
+  lint_file("", known, max_lines, d)
+
+-- | The package loader calls config() only in a prism.pr manifest.
+pub fn lint_file(
+  path : String,
+  known : List(String),
+  max_lines : Int,
+  d : SurfaceDoc
+) : LintReport =
+  let manifest = path == "prism.pr" || ends_with("/prism.pr", path)
   let text = d.source.text
   let file_allows = pg_file_allows(text)
   let used = rl_used_names(d.items)
@@ -54,7 +64,7 @@ pub fn lint_report(
   let tagged = append(
       whole,
       concat_map(
-          \(row) -> rl_item(known, text, file_allows, used, prefix, (row.item, rl_unused(row, mentioned, callbacks))),
+          \(row) -> rl_item(known, text, file_allows, used, prefix, (row.item, rl_unused(row, mentioned, callbacks, manifest))),
           rows,
         ),
     )
@@ -124,11 +134,15 @@ fn rl_scope(it : Item) =
         params = []
       }
 
-fn rl_unused(row : ScopeRow, mentioned, callbacks) =
+fn rl_unused(row : ScopeRow, mentioned, callbacks, manifest) =
   match row.item of
     IDecl { decl = d, declkind = kind, vis = None, .. } if (kind == "fn" || kind == "const") && not(d.is_test) && d.name /= "main" =>
+      let entry =
+        manifest && kind == "fn" && d.name == "config" && length(d.params) == 0
       let dead =
-        if (lint_candidate(d.name) && not(set_member(d.name, mentioned))) then
+        if (not(entry)
+            && lint_candidate(d.name)
+            && not(set_member(d.name, mentioned))) then
           [
               Finding {
                 code = fd_l0111,
@@ -159,7 +173,13 @@ fn rl_item(
   pair : (Item, List(Finding))
 ) : List((Finding, Bool)) =
   let (it, extra) = pair
-  let allows = append(file_allows, pg_allows(text, rl_item_span(it).lo))
+  let requested = append(file_allows, pg_allows(text, rl_item_span(it).lo))
+  -- L0114 refines L0101, so a general nesting exemption still covers matches.
+  let allows =
+    if elem(fd_l0101, requested) then
+      Cons(fd_l0114, requested)
+    else
+      requested
   map(
       \(f) -> (f, not(elem(f.code, allows) || f.code == fd_l0112 && elem(f.code, pg_allows(text, f.span.lo)))),
       append(rl_item_raw(known, text, used, prefix, it), extra),
@@ -266,25 +286,38 @@ pub fn rl_decl_rules(decl : Decl) : List(Finding) =
     ])
 
 fn rl_nesting(decl : Decl) : List(Finding) =
-  let depth = rl_ctrl_depth(decl.body)
-  if depth > lm_max_nesting then
-    [
-        Finding {
-          code = fd_l0101,
-          span = decl.span,
-          message = "`{decl.name}` nests control {depth} deep (limit {lm_max_nesting}); split a rule or refuse early"
-        },
-      ]
-  else
+  let depth = rl_ctrl_depth(decl.body, false)
+  if depth <= lm_max_nesting then
     []
+  else
+    let cases = rl_ctrl_depth(decl.body, true)
+    if cases > lm_max_nesting then
+      [
+          Finding {
+            code = fd_l0114,
+            span = decl.span,
+            message = "`{decl.name}` nests matches {cases} deep (limit {lm_max_nesting}); extract a case into a helper"
+          },
+        ]
+    else
+      [
+          Finding {
+            code = fd_l0101,
+            span = decl.span,
+            message = "`{decl.name}` nests control {depth} deep (limit {lm_max_nesting}); split a rule or refuse early"
+          },
+        ]
 
-fn rl_ctrl_depth(e : Sp(Expr)) : Int =
+fn rl_ctrl_depth(e : Sp(Expr), matches_only : Bool) : Int =
   let here =
     match node_of(e) of
-      EIf(_, _, _) => 1
+      EIf(_, _, _) if not(matches_only) => 1
       EMatch(_, _) => 1
       _ => 0
-  here + rl_max_over(map(rl_ctrl_depth, expr_children(e)))
+  here
+    + rl_max_over(
+        map(\(child) -> rl_ctrl_depth(child, matches_only), expr_children(e)),
+      )
 
 fn rl_max_over(xs : List(Int)) : Int =
   match xs of

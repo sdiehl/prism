@@ -1,0 +1,34 @@
+import EGraph (..)
+import EGraph.Language (parse)
+import EGraph.Rewrite (rewrite, search, parse_pattern)
+import EGraph.Runner (saturate, defaults, Saturated)
+import EGraph.Extract (extract, ast_size, ast_depth)
+
+fn drive(ts, rules, p) =
+  match ts of
+    [] => ()
+    t :: rest =>
+      let Ok(e) = parse(t) else exit(1)
+      let (g, k) = add_expr(empty_graph, e)
+      let r = saturate(g, rules, defaults)
+      let Saturated = r.reason else exit(1)
+      match check_invariants(r.graph) of
+        Ok(_) => ()
+        Err(problem) =>
+          println("{t} {show(problem)}")
+          exit(1)
+      let Some(s) = extract(r.graph, k, ast_size) else exit(1)
+      let Some(d) = extract(r.graph, k, ast_depth) else exit(1)
+      println(
+          "{s.cost} {d.cost} {class_count(r.graph)} {length(search(r.graph, p))}",
+        )
+      drive(rest, rules, p)
+
+fn main() =
+  let Ok(a) = rewrite("add", "(+ ?x 0)", "?x") else exit(1)
+  let Ok(b) = rewrite("mul", "(* ?x 1)", "?x") else exit(1)
+  let Ok(c) = rewrite("zero", "(* ?x 0)", "0") else exit(1)
+  let Ok(d) = rewrite("swap", "(+ ?x ?y)", "(+ ?y ?x)") else exit(1)
+  let Ok(f) = rewrite("flip", "(* ?x ?y)", "(* ?y ?x)") else exit(1)
+  let Ok(p) = parse_pattern("(+ ?x ?x)") else exit(1)
+  drive(args(), [a, b, c, d, f], p)

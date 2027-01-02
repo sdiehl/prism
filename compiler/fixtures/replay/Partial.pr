@@ -1,0 +1,18 @@
+-- | Deliberately faulty. The last page must never publish a partial report.
+fn fetch(paths : List(String), text : String) =
+  match paths of
+    [] =>
+      let _saved = append_file("report", text)
+      println(text)
+    path :: rest =>
+      let page = read_file(path)
+      if page == "timeout" then
+        if rest == [] then
+          let _partial = append_file("report", text)
+          println("partial")
+        else
+          println("failed")
+      else
+        fetch(rest, concat(text, page))
+
+fn main() = fetch(["a", "b", "c", "d", "b"], "")

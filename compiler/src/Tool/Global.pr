@@ -38,6 +38,8 @@ let switches =
       "--direct-object",
       "--verify-opt",
       "--opt-stats",
+      "-Wmissed-optimization",
+      "--optimization-remarks=json",
       "--compiler-stats",
       "--explain-cache",
       "--time-compile",
@@ -250,7 +252,9 @@ pub fn global_args(words) =
     forward(g, cmd, verb, core)
 
 fn forward(g : Globals, cmd : String, verb : String, core : String) =
-  let accepts = elem(cmd, ["build", "dump", "test", "run", "why-alloc"])
+  let allocation = cmd == "why-alloc" || cmd == "why" && verb == "alloc"
+  let accepts = allocation
+    || elem(cmd, ["build", "dump", "test", "run"])
     || cmd == "bootstrap" && verb /= "check"
     || cmd == "exec" && elem(verb, ["debug", "replay"])
   let level =
@@ -259,7 +263,7 @@ fn forward(g : Globals, cmd : String, verb : String, core : String) =
     else
       []
   let backend =
-    if (accepts && g.backend /= "" && cmd /= "dump" && cmd /= "why-alloc") then
+    if (accepts && g.backend /= "" && cmd /= "dump" && not(allocation)) then
       ["--backend-opt", g.backend]
     else
       []
@@ -288,7 +292,7 @@ pub fn inherited_help(text) =
   let inherited =
     append(switches, append(filter(\(s) -> s /= "-O", values), warnings))
   let visible = filter(\(s) -> not(contains(" {s} ", text)), inherited)
-  let describe = \(s) -> match s of { _ if s == "--verify-opt" => "      {s}     Compare bounded Core observations after each pass", _ if s == "--direct-object" => "      {s}  Direct host object compilation (already the default, no ThinLTO)", _ if s == "--no-erase-newtypes" => "      {s}  Keep wrappers (no separate erasure pass)", _ if s == "--core-lint" => "      {s}      Recheck Core after every pass (always enabled)", _ if s == "--query-threads" => "      {s} N  Upper bound on query workers (currently serial)", _ if s == "--passes" => "      {s} SPEC  Select simplify,specialize,inline,cse,callbacks,fusion", _ if s == "--scheduler" => "      {s} POLICY  Cooperative scheduling only", _ if elem(s, values) => "      {s} VALUE", _ if elem(s, warnings) => "      {s}[=warn|strict|off]", _ => "      {s}" }
+  let describe = \(s) -> match s of { _ if s == "-Wmissed-optimization" => "      {s}  Explain missed optimizations", _ if s == "--optimization-remarks=json" => "      {s}  Write missed optimizations as JSON", _ if s == "--verify-opt" => "      {s}     Compare bounded Core observations after each pass", _ if s == "--direct-object" => "      {s}  Direct host object compilation (already the default, no ThinLTO)", _ if s == "--no-erase-newtypes" => "      {s}  Keep wrappers (no separate erasure pass)", _ if s == "--core-lint" => "      {s}      Recheck Core after every pass (always enabled)", _ if s == "--query-threads" => "      {s} N  Upper bound on query workers (currently serial)", _ if s == "--passes" => "      {s} SPEC  Select simplify,specialize,inline,cse,callbacks,fusion", _ if s == "--scheduler" => "      {s} POLICY  Cooperative scheduling only", _ if elem(s, values) => "      {s} VALUE", _ if elem(s, warnings) => "      {s}[=warn|strict|off]", _ => "      {s}" }
   if is_nil(visible) then
     text
   else

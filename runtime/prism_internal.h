@@ -104,8 +104,8 @@ extern void *mi_calloc(size_t, size_t);
 /* Forwarding marker set on an arena cell during one promotion walk: this cell
  * has already been copied, and the copy's address is in its tag word. It appears
  * only on cells that also carry PRISM_ARENA_OWNED, only between the start and
- * the end of prism_promote, and only on cells the region is about to destroy, so
- * nothing outside that walk ever observes it and no mark needs clearing. The tag
+ * the end of prism_promote. Nested walks restore the tag before returning
+ * because a cell may belong to an enclosing activation. The tag
  * word is free to hold the pointer because prism_promote_shell copies the tag
  * into the new cell before the mark is set, and the arena teardown that follows
  * reads only arity and fields. Without this the walk revisits a shared arena

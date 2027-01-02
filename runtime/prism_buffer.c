@@ -3,7 +3,7 @@
    a contiguous raw-u8 region rounded up to whole words. The distinct tag makes
    prism_rc_dec and prism_reuse_token treat the payload as opaque (no child cells
    to recurse into), so reference counting and the leak balance apply unchanged.
-   Every op BORROWS its cell args (the call site drops them afterward); an op that
+   The original ops borrow its cell args (the call site drops them afterward); an op that
    keeps or returns a buffer inc's its refcount so it survives that drop. The
    rc==1 in-place / shared-copy discipline mirrors prism_array_set exactly, so a
    uniquely-owned buffer is mutated in place and a shared one is copied, keeping
@@ -12,6 +12,8 @@
 #include "prism_buffer.h"
 #include "prism_array.h"
 #include "prism_mem.h"
+#include "prism_io.h"
+#include "prism_int.h"
 #include "prism_string.h"
 
 /* The length word sits first in the payload; the bytes follow it. */
@@ -20,7 +22,7 @@
 
 _Noreturn void prism_buf_oob(void) {
     fprintf(stderr, "fatal: " PRISM_BUFFER_INDEX_ERROR "\n");
-    exit(1);
+    prism_runtime_trap();
 }
 
 static long buf_len(long *p) {
@@ -82,31 +84,40 @@ long prism_buf_load_u32_le(long b, long i) {
                   (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24);
 }
 
-long prism_buf_set(long b, long i, long x) {
+static long buf_set_update(long b, long i, long x, int take) {
     long *p = (long *)b;
     long len = buf_len(p);
     if (i < 0 || i >= len) prism_buf_oob();
     unsigned char v = (unsigned char)(x & 0xFF);
     if (p[PRISM_RC_W] == 1) { /* uniquely owned: write in place (FBIP) */
         buf_data(p)[i] = v;
-        prism_rc_inc(b); /* survive the caller's drop of the borrowed arg */
+        if (!take) prism_rc_inc(b);
         return b;
     }
     long *q = buf_alloc(len); /* shared: copy then set */
     memcpy(buf_data(q), buf_data(p), (size_t)len);
     buf_setlen(q, len);
     buf_data(q)[i] = v;
+    if (take) prism_rc_dec(b);
     return (long)q;
 }
 
-long prism_buf_push(long b, long x) {
+long prism_buf_set(long b, long i, long x) {
+    return buf_set_update(b, i, x, 0);
+}
+
+long prism_buf_set_owned(long b, long i, long x) {
+    return buf_set_update(b, prism_take_index(i), prism_take_byte(x), 1);
+}
+
+static long buf_push_update(long b, long x, int take) {
     long *p = (long *)b;
     long len = buf_len(p), cap = buf_cap(p);
     unsigned char v = (unsigned char)(x & 0xFF);
     if (p[PRISM_RC_W] == 1 && len < cap) { /* room and unique: append in place */
         buf_data(p)[len] = v;
         buf_setlen(p, len + 1);
-        prism_rc_inc(b);
+        if (!take) prism_rc_inc(b);
         return b;
     }
     /* Full (grow by doubling) or merely shared (copy at the current capacity): only
@@ -117,7 +128,16 @@ long prism_buf_push(long b, long x) {
     memcpy(buf_data(q), buf_data(p), (size_t)len);
     buf_data(q)[len] = v;
     buf_setlen(q, len + 1);
+    if (take) prism_rc_dec(b);
     return (long)q;
+}
+
+long prism_buf_push(long b, long x) {
+    return buf_push_update(b, x, 0);
+}
+
+long prism_buf_push_owned(long b, long x) {
+    return buf_push_update(b, prism_take_byte(x), 1);
 }
 
 /* Append a whole string's bytes in one copy, the builder's bulk step. Same
@@ -127,7 +147,7 @@ long prism_buf_push(long b, long x) {
    fits, which keeps a sequence of appends amortized constant per byte the way a
    sequence of pushes is. The string is only read, so a window onto another
    string's bytes appends exactly like a materialized one. */
-long prism_buf_append_str(long b, long s) {
+static long buf_append_str_update(long b, long s, int take) {
     long *p = (long *)b;
     long len = buf_len(p), cap = buf_cap(p);
     long n = prism_str_len_bytes(s);
@@ -136,7 +156,7 @@ long prism_buf_append_str(long b, long s) {
     if (p[PRISM_RC_W] == 1 && total <= cap) {
         memcpy(buf_data(p) + len, src, (size_t)n);
         buf_setlen(p, total);
-        prism_rc_inc(b);
+        if (!take) prism_rc_inc(b);
         return b;
     }
     long ncap = total <= cap ? cap : prism_ckd_grow(cap, 8);
@@ -145,7 +165,18 @@ long prism_buf_append_str(long b, long s) {
     memcpy(buf_data(q), buf_data(p), (size_t)len);
     memcpy(buf_data(q) + len, src, (size_t)n);
     buf_setlen(q, total);
+    if (take) prism_rc_dec(b);
     return (long)q;
+}
+
+long prism_buf_append_str(long b, long s) {
+    return buf_append_str_update(b, s, 0);
+}
+
+long prism_buf_append_str_owned(long b, long s) {
+    long result = buf_append_str_update(b, s, 1);
+    prism_rc_dec(s);
+    return result;
 }
 
 /* A fresh buffer holding the bytes [start, start+len) clamped to the source, so a

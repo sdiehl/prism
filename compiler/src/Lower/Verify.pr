@@ -9,11 +9,13 @@ import Lower.Terms (
   RequestStep, TailTransfer, WithConsumer, WithNext, FoldStep, MapStep,
   FoldFrame, MapFrame, ConsFrame, RunArrow, SavedFrame, HandlerFrame, NextFrame,
   SuffixFrame, StopFrame, IgnoreWord, BindWord, SplitWords, MatchWords,
-  MatchNull, MatchPresent, Term, Give, Issue, SequenceTerm, NamedCall,
+  MatchNull, MatchPresent, Term, Scoped, Give, Issue, SequenceTerm, NamedCall,
   ForceWord, ApplyTerm, Decide, BranchOn, Arithmetic, NegInt, NegLong, NegReal,
-  MathOp, PortOp, RuntimeOp, MakeCell, ReadCell, WriteCell, FailWith,
-  Definition, ModuleBody
+  MathOp, PortOp, RuntimeOp, InitializeWord, MakeCell, ReadCell, WriteCell,
+  FailWith, Definition, ModuleBody
 )
+import Lower.Provenance (boundary_parts, Policy, CleanupOnly, CopyResult)
+import Lower.Region (expand_boundary, region_token)
 import Lower.Drive (walk_layouts, is_driver)
 import Lower.Walk (Walks, none)
 import Lower.Steps (
@@ -270,8 +272,57 @@ fn branch_env(env : Env, s, pat) =
       let _tag = layout(env, name, length(xs))
       parameters(env, concat_map(option_to_list, xs))
 
+-- A region token has one use, in the finalizer of its own activation.
+-- The result of that finalizer is the only value delivered to the caller.
+fn check_leave(token, answer, op, term : Term) =
+  match term of
+    SequenceTerm(
+      RuntimeOp(name, [WLocal(region_id), v]),
+      x,
+      Issue(Complete(WLocal(y)))
+    ) if region_id == token && name == op && x == y =>
+      match (answer, v) of
+        (None, WUnit) => true
+        (Some(a), WLocal(b)) => a == b && a /= token
+        _ => false
+    _ => false
+
+-- | Validate the actual expansion independently of the bracket builder.
+-- The caller checks the returned action without extending its environment
+-- with the private token. Nested actions must discharge their own scopes.
+pub fn checked_body(policy : Policy, t : Term) : Term ! {Refusal} =
+  match t of
+    SequenceTerm(RuntimeOp(op, []), token, Issue(cmd)) if op == "ArenaEnter" =>
+      match cmd of
+        WithNext(action, x, leave) if policy /= CleanupOnly =>
+          let close =
+            if policy == CopyResult then
+              "ArenaExit"
+            else
+              "ArenaExitClean"
+          if not(check_leave(token, Some(x), close, leave)) then
+            reject("invalid arena result or exit token")
+          action
+        WithConsumer(
+          action,
+          WLambda([x], NamedCall(f, [WLocal(y), WLambda([], leave)]))
+        ) if policy == CleanupOnly && x == y && x /= token =>
+          match helper(f) of
+            Some(Ensure) if check_leave(token, None, "ArenaExit", leave) =>
+              action
+            _ => reject("invalid arena cleanup")
+        _ => reject("missing arena continuation")
+    _ => reject("missing arena entry")
+
 fn check(env : Env, t : Term) : Shape ! {Refusal} =
   match t of
+    Scoped(scope) =>
+      if map_member(region_token, env.scope) then
+        reject("shadowed arena token")
+      let body =
+        checked_body(fst(boundary_parts(scope)), expand_boundary(scope))
+      expect_step(check(env, body))
+      Command
     Issue(cmd) =>
       instruction(env, cmd)
       Command
@@ -317,7 +368,14 @@ fn check(env : Env, t : Term) : Shape ! {Refusal} =
     ) | NegReal(v) | NegLong(v) | MathOp(_, v) | ReadCell(v) | MakeCell(v) =>
       expect_answer(word(env, v))
       Scalar
+    InitializeWord(cell, value) =>
+      expect_answer(word(env, cell))
+      match value of
+        WConstructor(_, _, _, _) | WTuple(_) => word(env, value)
+        _ => reject("expected a boxed product for arena initialization")
     RuntimeOp(op, xs) =>
+      if (op == "ArenaEnter" || op == "ArenaExit" || op == "ArenaExitClean") then
+        reject("unstructured arena operation {op}")
       list_each(\(v) -> expect_answer(word(env, v)), xs)
       if builds_queue(op) then
         Queue

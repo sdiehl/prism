@@ -1,0 +1,31 @@
+import Concurrent (Async, await, fork)
+import Durable (run_timed, wait_until, retry)
+
+let backoff_ms = 30
+
+fn attempt(i : Int) : Result(Int, String) ! {IO} =
+  append_file("order", show(i))
+  if i == 0 then
+    Err("busy")
+  else
+    Ok(1)
+
+fn worker() : Int ! {Async(Int), IO, Fail} =
+  match retry(1, backoff_ms, attempt) of
+    Ok(x) => x
+    Err(_) => 0
+
+fn timed(deadline : Int, name : String) : Int ! {Async(Int), IO, Fail} =
+  wait_until(deadline)
+  append_file("order", name)
+  1
+
+fn scene() : Int ! {Async(Int), IO, Fail} =
+  let start = prim_wall_now()
+  let late = fork(\() -> timed(start, "b"))
+  let tied = fork(\() -> timed(start, "c"))
+  let early = fork(\() -> timed(start - 1, "a"))
+  let job = fork(worker)
+  await(late) + await(tied) + await(early) + await(job)
+
+fn main() = println(run_timed(scene))

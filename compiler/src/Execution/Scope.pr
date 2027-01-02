@@ -1,0 +1,138 @@
+-- | Render source-visible bindings from an immutable evaluator stop. Never
+-- force thunks or apply closures to recover a value for the debugger.
+import Core (..)
+import Core.State (
+  Datum, MUnit, MInt, MFloat, MBool, MText, MTuple, MData, MClosure, MThunk,
+  MResume, Handler, Masked, Caller, Snapshot
+)
+import Core.Locals (local_value)
+import Data.Name (bound_name, name_id)
+import Data.List (map, filter_map, reverse)
+import Data.Foldable (elem, all)
+import Data.String (str_join, split)
+import Syntax.Rename (rn_is_ident)
+import Execution.Policy (EventSite)
+import Json (JStr, JArr, JBool, JNull, JInt)
+
+fn type_text(t : CoreType) : String =
+  match t of
+    TInt => "Int"
+    TString => "String"
+    TBool => "Bool"
+    TFloat => "Float"
+    TUnit => "Unit"
+    TData(name, []) => name
+    TData(name, args) => "{name}({str_join(", ", map(type_text, args))})"
+    TTuple(ts) => "({str_join(", ", map(type_text, ts))})"
+    TThunk(inner) => type_text(inner)
+    TFunction(_, args, result, row) =>
+      let suffix =
+        if row == [] then
+          ""
+        else
+          " ! {show(row)}"
+      "({str_join(", ", map(type_text, args))}) -> {type_text(result)}{suffix}"
+    _ => show(t)
+
+fn preview(d : Datum, depth : Int) : String =
+  if depth == 0 then
+    "…"
+  else
+    match d of
+      MInt(x) => show(x)
+      MBool(x) => show(x)
+      MFloat(x) => show(x)
+      MText(x) => show(x)
+      MUnit => "()"
+      MData(_, name, []) => name
+      MData(_, name, xs) => "{name}{values(xs, depth)}"
+      MTuple(xs) => values(xs, depth)
+      MClosure(_, _, _) => "<closure>"
+      MThunk(_, _) => "<suspended>"
+      MResume(_, _) => "<resumption>"
+      _ => "<opaque>"
+
+fn values(xs, depth) =
+  let items = map(\(x) -> preview(x, depth - 1), xs)
+  "({str_join(", ", items)})"
+
+let display_depth = 4
+
+-- A clipped or opaque preview cannot establish that two values are equal.
+fn comparable(d : Datum, depth : Int) : Bool =
+  if depth == 0 then
+    false
+  else
+    match d of
+      MInt(_) | MBool(_) | MText(_) | MFloat(_) | MUnit => true
+      MData(_, _, xs) | MTuple(xs) => all(\(x) -> comparable(x, depth - 1), xs)
+      _ => false
+
+fn observation(d) =
+  let text = preview(d, display_depth)
+  (text, if comparable(d, display_depth) then JStr(text) else JNull)
+
+fn bindings(names : List((String, Local)), env, seen, acc) =
+  match names of
+    [] => acc
+    (hint, x) :: rest =>
+      -- Only shorten the display text. Identity comes from the Core binder.
+      let name =
+        match split(ord('%'), hint) of
+          h :: _ => h
+          _ => hint
+      if name == "_" || elem(name, seen) || not(rn_is_ident(name)) then
+        bindings(rest, env, seen, acc)
+      else
+        let (value, observed) =
+          match local_value(name_id(bound_name(x.binder)), env) of
+            None => ("<unavailable>", JNull)
+            Some(d) => observation(d)
+        let text = "{name} : {type_text(x.ty)} = {value}"
+        let item =
+          JArr([JStr(name), JInt(name_id(bound_name(x.binder))), observed])
+        bindings(rest, env, name :: seen, (JStr(text), item) :: acc)
+
+fn active_handler(frame) =
+  match frame of
+    Handler(_, _, _, _, arms, _) =>
+      let ops = map(
+          \(a : ClauseBody) -> "{a.request.op.owner}.{a.request.op.local_name}",
+          arms,
+        )
+      Some(JStr(str_join(", ", ops)))
+    Masked(names) => Some(JStr("mask {str_join(", ", names)}"))
+    _ => None
+
+-- | Use lexical source ownership even inside a resumption.
+pub fn stop_site(snapshot) =
+  let Snapshot(step, SourcePoint(span, _, _, _), _, _, _) = snapshot
+  let (name, _, _) = span
+  EventSite { step = step, owner = name, origin = Some((span, step)) }
+
+-- | A call marker lives on the captured continuation, so repeated resumes
+-- see the same caller chain without consulting the previous stop.
+pub fn stop_fields(snapshot) =
+  let Snapshot(_, SourcePoint((owner, _, _), locals, called, change), env, frames, op) =
+    snapshot
+  let visible = reverse(bindings(locals, env, [], []))
+  let callers = filter_map(
+      \(f) -> match f of { Caller(name) => Some(JStr(name)), _ => None },
+      frames,
+    )
+  [
+      ("change", assignment(change, env)),
+      ("call", JBool(called)),
+      ("effect", JStr(op)),
+      ("locals", JArr(map(fst, visible))),
+      ("bindings", JArr(map(snd, visible))),
+      ("calls", JArr(JStr(owner) :: callers)),
+      ("handlers", JArr(filter_map(active_handler, frames))),
+    ]
+
+fn assignment(change : Option((String, Local, Local)), env) =
+  let Some((hint, old, next)) = change else JNull
+  let name :: _ = split(ord('%'), hint) else JNull
+  let Some(x) = local_value(name_id(bound_name(old.binder)), env) else JNull
+  let Some(y) = local_value(name_id(bound_name(next.binder)), env) else JNull
+  JArr([JStr(name), snd(observation(x)), snd(observation(y))])

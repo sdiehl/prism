@@ -1,0 +1,66 @@
+-- | Named execution stops and the playground's private random stream.
+import Core (CompNode, PrintInt, PrintText, Newline, BuiltinCall)
+import Execution.Trace (host_label)
+
+-- | Space source checkpoints identically for navigation and exploration.
+pub let source_stride = 16
+
+-- | Named cuts count dynamic entries, including repeated resumptions.
+pub type Cut
+  = UntilEnd
+  | Playground
+  | Controlled
+  | Interpreting
+  | Inspecting
+  | InspectSource
+  | BeforeCall(String, Int)
+  | BeforeOp(String, Int)
+
+-- | Label a Core operation for a named stop.
+pub fn operation_label(node : CompNode) =
+  match node of
+    PrintInt(_) | PrintText(_) => "Console.print"
+    Newline => "Console.newline"
+    BuiltinCall(op, _) if op.name == "ReadLine" => "Console.read_line"
+    BuiltinCall(op, _) if op.name == "ReadInt" => "Console.read_int"
+    BuiltinCall(op, _) if op.name == "Eprint" => "Console.eprint"
+    BuiltinCall(op, _) => host_label(op.name)
+    _ => ""
+
+-- | A nonzero request cannot wrap to success in the process status byte.
+pub fn exit_status(code : Int) =
+  let base = 256
+  let byte = (code % base + base) % base
+  if code /= 0 && byte == 0 then
+    1
+  else
+    byte
+
+-- | Initial state of the playground stream.
+pub let splitmix_gamma : U64 = 11400714819323198485u64
+
+-- | Advance once per random request.
+pub fn advance_seed(seed : U64) : U64 = seed + splitmix_gamma
+
+-- | SplitMix64 finalizer. Keep the high 62 bits for a nonnegative Prism Int.
+pub fn random_sample(seed : U64) =
+  let first_shift = 30u64
+  let first_factor = 13787848793156543929u64
+  let second_shift = 27u64
+  let second_factor = 10723151780598845931u64
+  let final_shift = 31u64
+  let tag_bits = 2u64
+  let x = u64_xor(seed, u64_shr(seed, first_shift)) * first_factor
+  let y = u64_xor(x, u64_shr(x, second_shift)) * second_factor
+  let z = u64_xor(y, u64_shr(y, final_shift))
+  int_of_u64(u64_shr(z, tag_bits))
+
+-- | Dynamic step and the optional lexical call site, independent of the stack.
+pub type EventSite = EventSite {
+  step: Int,
+  owner: String,
+  origin: Option(((String, Int, Int), Int))
+} deriving (Eq, Show)
+
+-- | As in prism_precision_word, bound the string before formatting.
+pub let precision_limit = 1000000

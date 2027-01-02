@@ -18,7 +18,8 @@ fn entry(body : Comp) : CoreFn =
     body = body
   }
 
-fn int_result(n : CompNode) : Comp = Comp { result = TInt, node = n }
+fn int_result(n : CompNode) : Comp =
+  Comp { origin = None, result = TInt, node = n }
 
 fn literal(x : Int) : Comp = int_result(Return(IntVal(x)))
 
@@ -32,7 +33,8 @@ fn shadow_case() : CoreFn ! {Fresh} =
           literal(0),
         ),
     )
-  let flag = Comp { result = TBool, node = Return(BoolVal(true)) }
+  let flag =
+    Comp { origin = None, result = TBool, node = Return(BoolVal(true)) }
   let body = int_result(Bind(flag, inner, select))
   entry(int_result(Bind(literal(1), outer, body)))
 
@@ -66,7 +68,11 @@ test fn check_suspended_body_before_force() =
   expect_equal(Err(WrongType(TInt, TBool)), verify_function(entry(body)))
 
 test fn a_thunk_is_not_a_nullary_function() =
-  let delayed = Comp { result = TThunk(TInt), node = Return(Thunk(literal(1))) }
+  let delayed = Comp {
+    origin = None,
+    result = TThunk(TInt),
+    node = Return(Thunk(literal(1)))
+  }
   expect_equal(
       Err(ExpectedFunction(TThunk(TInt))),
       verify_function(entry(int_result(App(delayed, [])))),
@@ -75,7 +81,11 @@ test fn a_thunk_is_not_a_nullary_function() =
 fn double_fn() : Comp ! {Fresh} =
   let x = local("x", TInt)
   let add = int_result(IntPrim(IntAdd, use_local(x), use_local(x)))
-  Comp { result = TFunction([], [TInt], TInt, []), node = Lam([], [x], add) }
+  Comp {
+    origin = None,
+    result = TFunction([], [TInt], TInt, []),
+    node = Lam([], [x], add)
+  }
 
 test fn closure_checks_argument_types_and_arity() =
   let f = run_fresh(double_fn)
@@ -89,8 +99,11 @@ test fn closure_checks_argument_types_and_arity() =
 
 test fn wrong_local_witness_is_rejected() =
   let x = run_fresh(\() -> local("x", TInt))
-  let read =
-    Comp { result = TBool, node = Return(Var(bound_name(x.binder), TBool, [])) }
+  let read = Comp {
+    origin = None,
+    result = TBool,
+    node = Return(Var(bound_name(x.binder), TBool, []))
+  }
   let f =
     CoreFn {
       rows = [],
@@ -102,8 +115,44 @@ test fn wrong_local_witness_is_rejected() =
     }
   expect_equal(Err(WrongType(TInt, TBool)), verify_function(f))
 
+fn verify_return(actual : CoreType, claimed : CoreType) =
+  let x = run_fresh(\() -> local("x", actual))
+  let f =
+    entry(Comp { origin = None, result = claimed, node = Return(use_local(x)) })
+  verify_function({ f | params = [x] })
+
+test fn data_annotations_require_matching_names_arity_and_elements() =
+  let pair = TTuple([TInt, TParam(0)])
+  let box = TData("Box", [pair])
+  let other = TData("Other", [pair])
+  let extra = TData("Box", [pair, TInt])
+  let changed = TData("Box", [TTuple([TInt, TParam(1)])])
+  expect_equal(Ok(box), verify_return(box, box))
+  expect_equal(Err(WrongType(other, box)), verify_return(box, other))
+  expect_equal(Err(WrongType(extra, box)), verify_return(box, extra))
+  expect_equal(Err(WrongType(changed, box)), verify_return(box, changed))
+
+test fn nested_callback_annotations_preserve_bound_and_free_variables() =
+  let original = TData("Box", [
+      TThunk(TFunction([0], [TParam(0)], TParam(1), [OpenTail(0)])),
+    ])
+  let renamed = TData("Box", [
+      TThunk(TFunction([2], [TParam(2)], TParam(1), [OpenTail(2)])),
+    ])
+  let changed = TData("Box", [
+      TThunk(TFunction([2], [TParam(2)], TParam(2), [OpenTail(2)])),
+    ])
+  expect_equal(Ok(renamed), verify_return(original, renamed))
+  expect_equal(
+      Err(WrongType(changed, original)),
+      verify_return(original, changed),
+    )
+  let row = [OpenTail(7)]
+  let invalid = TData("Box", [TTuple([TRow(row)])])
+  expect_equal(Err(InvalidRow(row)), verify_return(invalid, invalid))
+
 test fn both_branches_must_agree() =
-  let no = Comp { result = TUnit, node = Return(UnitVal) }
+  let no = Comp { origin = None, result = TUnit, node = Return(UnitVal) }
   let body = int_result(IfThenElse(BoolVal(true), literal(1), no))
   expect_equal(Err(WrongType(TInt, TUnit)), verify_function(entry(body)))
 

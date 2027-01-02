@@ -1,0 +1,24 @@
+import Arena (with_arena)
+
+fn build(n : Int, acc : List(Int)) : List(Int) =
+  if n == 0 then
+    acc
+  else
+    build(n - 1, n :: acc)
+
+fn scratch(n : Int, acc : List(Int)) : List(Int) =
+  if n == 0 then
+    acc
+  else
+    scratch(n - 1, n :: acc)
+
+fn main() =
+  let fallback_size = 2
+  let scratch_size = 10
+  let input_size = 1000
+  let xs = build(input_size, [])
+  let fallback = build(fallback_size, [])
+  let ys = with_arena(
+      \() -> let tmp = scratch(scratch_size, []) in match tmp of { [] => fallback, _ :: _ => xs },
+    )
+  println(length(ys))

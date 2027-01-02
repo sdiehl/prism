@@ -31,9 +31,8 @@ import Infer.Coverage (
   CheckOnly, Interfaces
 )
 import Solve (show_signature, VThunk, VVar, VMeta)
-import Core.Evaluate (
-  Datum, MText, MTuple, Exited, run_session, stuck_message, function_table
-)
+import Core.State (Datum, MText, MTuple)
+import Core.Evaluate (Exited, run_session, stuck_message, function_table)
 import Core (CoreFn, core_signature)
 import Execution.Trace (
   HostRequest, NextLine, NextInteger, Stdout, Stderr, BreakLine, LineInput,

@@ -1,0 +1,10 @@
+import Filesystem (..)
+import Path (relative)
+
+fn main() =
+  run_filesystem() fn
+    let Ok(None) = inspect_checked(relative(["absent"])) else fail()
+    let Err(Refused(_, _)) = inspect_checked(relative(["cycle", "child"]))
+    else
+      fail()
+    println("refused")

@@ -252,7 +252,7 @@ fn read_comp(s : Supply, j : Json) : Comp ! {Refusal} =
       [v, JArr(arms)] if k == "case" =>
         Switch(read_value(s, v), map(\(a) -> read_arm(s, a), arms))
       _ => reject("invalid template node")
-  Comp { result = read_type(t), node = node }
+  Comp { origin = None, result = read_type(t), node = node }
 
 -- | Encode a closed pure body with binder offsets relative to its first fresh name.
 pub fn save(f : CoreFn, first, draws) =

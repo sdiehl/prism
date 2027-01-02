@@ -7,13 +7,12 @@ import Data.Map (map_member, map_lookup)
 import Elaborate.Traverse (visit_call)
 import Data.Name (bound_name)
 import Data.List (..)
-import Data.Foldable (length, any)
+import Data.Foldable (length, any, elem)
 import Infer.Environment (loop_break_op, loop_continue_op)
 import Elaborate.Effects (
   perform_call, install, matches_op, lookup_op, catch_exit, Exhaustive,
   Forwarding
 )
-import Infer.Expression.Loops (uses_control)
 import Elaborate.Dictionary (
   Render, Need, EvidenceScope, named_method, invoke, invoke_from, invoke_at,
   is_generic, dictionaries, receiver_of, method_call, comparison
@@ -150,7 +149,7 @@ fn function_value(
       _ if any(\(op) -> matches_op(op, key), ctx.ops) =>
         let inputs =
           map(\(x : Local) -> comp(x.ty, Return(use_local(x))), params)
-        perform_call(operation_named(ctx, key), inputs, ret, ty)
+        perform_call(operation_named(ctx, key), inputs, ret, ty, ctx.origin)
       _ => global_call(ctx, key, ty, values)
   suspend([], params, body)
 
@@ -189,7 +188,8 @@ fn global_call(
           ))
       else
         invoke(ctx.evidence, Need(method, t), values)
-    (None, Some(op)) => comp(ret, BuiltinCall(op, values))
+    (None, Some(op)) =>
+      Comp { origin = ctx.origin, result = ret, node = BuiltinCall(op, values) }
     (None, None) =>
       let h = function_in(ctx, key)
       let (types, rows) =
@@ -214,12 +214,14 @@ fn lambda(
   ps : List(Param),
   body : Term
 ) : Comp ! {Fresh, Refusal} =
-  let TThunk(TFunction([], args, _, _)) = ty
+  let TThunk(TFunction([], args, result, _)) = ty
   else
     invariant(ctx.site, "missing lambda signature")
   let params = zip_with(\(p, t) -> (p.name, local(p.name, t)), ps, args)
   let inner = { ctx | locals = append(params, ctx.locals) }
-  suspend(ids, map(snd, params), lower(inner, body))
+  -- A returned lambda can perform fewer effects than its checked result
+  -- type, which also fixes the calling convention at a polymorphic use.
+  suspend(ids, map(snd, params), widen_closure(result, lower(inner, body)))
 
 -- A call through a closure evaluates its operands first, left to right,
 -- and the callee after them, once.
@@ -319,7 +321,12 @@ fn named_call(
     None if map_member(key, ctx.slots) => computed(ctx, head, inputs)
     None =>
       match variant_named(ctx.data, ty, key) of
-        Some(v) => packed(ctx.site, { v | origin = ctx.origin }, ty, inputs)
+        Some(v) =>
+          let origin =
+            match ctx.origin of
+              Some(SourcePoint(span, _, _, _)) => Some(span)
+              None => None
+          packed(ctx.site, { v | origin = origin }, ty, inputs)
         None =>
           let target = function_in(ctx, key)
           if target.constant then
@@ -348,16 +355,17 @@ fn named_call(
                 target.params,
               )
             operands(zip_with(widen_closure, params, inputs)) fn(vs)
-              comp(
-                  result_ty,
-                  Direct(
-                      target.name,
-                      types,
-                      rows,
-                      append(ds, vs),
-                      substitute_row(type_args, row_args, target.row),
-                    ),
-                )
+              Comp {
+                origin = ctx.origin,
+                result = result_ty,
+                node = Direct(
+                    target.name,
+                    types,
+                    rows,
+                    append(ds, vs),
+                    substitute_row(type_args, row_args, target.row),
+                  )
+              }
 
 -- A call that names its instances gives each constraint of the callee the
 -- instance written for it, in the order the callee declares them.
@@ -443,7 +451,13 @@ fn applied(
 ) : Comp ! {Fresh, Refusal} =
   match (head.expr.node, inputs) of
     (EVar(key), _) if any(\(op) -> matches_op(op, key), ctx.ops) =>
-      perform_call(operation_named(ctx, key), inputs, ty, core_type(head.ty))
+      perform_call(
+          operation_named(ctx, key),
+          inputs,
+          ty,
+          core_type(head.ty),
+          ctx.origin,
+        )
     (EVar(key), [node, visitor]) if key == "traverse_children" && derived_traversal(ctx.visitors, node.result) =>
       visit_call(ctx.visitors, node, visitor)
     (EMarker(marker), [first]) if marker == "interp" =>
@@ -480,7 +494,13 @@ fn applied(
         bind_operands(inputs, xs, body)
     (EVar(key), _) =>
       match (builtin_op(ctx, key, map(\(arg) -> arg.result, inputs), ty)) of
-        Some(op) => operands(inputs, \(vs) -> comp(ty, BuiltinCall(op, vs)))
+        Some(op) =>
+          operands(inputs) fn(vs)
+            Comp {
+              origin = ctx.origin,
+              result = ty,
+              node = BuiltinCall(op, vs)
+            }
         None => named_call(ctx, head, key, inputs, ty)
     _ => computed(ctx, head, inputs)
 
@@ -632,18 +652,18 @@ fn lower_cell(
 -- is caught where it applies.
 fn loop_call(
   ctx : Context,
-  source : Sp(Expr),
   test : Comp,
   body : Term
 ) : Comp ! {Fresh, Refusal} =
   let run = lower(ctx, body)
+  let row = effects_of(run)
   let step =
-    if uses_control(source, false) then
+    if elem(NamedEffect("Continue", []), row) then
       catch_exit(lookup_op(ctx.ops, loop_continue_op), run)
     else
       run
   let driver = while_call(test, step)
-  if uses_control(source, true) then
+  if elem(NamedEffect("Break", []), row) then
     catch_exit(lookup_op(ctx.ops, loop_break_op), driver)
   else
     driver
@@ -718,6 +738,18 @@ fn lower_product(
 pub fn lower(parent : Context, e : Term) : Comp ! {Fresh, Refusal} =
   let ctx =
     { parent | site = Site { owner = parent.site.owner, range = e.expr.span } }
+  let node = lower_node(ctx, e)
+  match (ctx.owner, node.origin) of
+    (Some(name), None) if e.expr.span.hi > e.expr.span.lo =>
+      let span = (name, e.expr.span.lo, e.expr.span.hi)
+      let called =
+        match (e.expr.node, node.node) of
+          (ECall(_, _), App(_, _)) => true
+          _ => false
+      { node | origin = Some(SourcePoint(span, ctx.locals, called, None)) }
+    _ => node
+
+fn lower_node(ctx : Context, e : Term) : Comp ! {Fresh, Refusal} =
   let ty = core_type(e.ty)
   match (e.expr.node, e.children) of
     (EChar(text), []) => comp(ty, Return(AsChar(IntVal(char_at(text, 0)))))
@@ -787,10 +819,17 @@ pub fn lower(parent : Context, e : Term) : Comp ! {Fresh, Refusal} =
         )
     (ECall(_, _), head :: args) =>
       match ctx.owner of
-        None => call(ctx, head, args, ty)
-        Some(name) =>
-          let origin = Some((name, e.expr.span.lo, e.expr.span.hi))
+        Some(name) if e.expr.span.hi > e.expr.span.lo =>
+          let origin = Some(
+              SourcePoint(
+                  (name, e.expr.span.lo, e.expr.span.hi),
+                  ctx.locals,
+                  true,
+                  None,
+                ),
+            )
           call({ ctx | origin = origin }, head, args, ty)
+        _ => call(ctx, head, args, ty)
     _ => lower_control(ctx, e, ty)
 
 -- Loops, branches, handlers and matches.
@@ -800,15 +839,14 @@ fn lower_control(
   ty : CoreType
 ) : Comp ! {Fresh, Refusal} =
   match (e.expr.node, e.children) of
-    (EWhile(_, source), [test, body]) =>
-      loop_call(ctx, source, lower(ctx, test), body)
-    (ELoop(source), [body]) =>
+    (EWhile(_, _), [test, body]) => loop_call(ctx, lower(ctx, test), body)
+    (ELoop(_), [body]) =>
       match ty of
-        TUnit => loop_call(ctx, source, pure_bool(true), body)
+        TUnit => loop_call(ctx, pure_bool(true), body)
         _ =>
           let done = local("done", TUnit)
           bind_result(
-              loop_call(ctx, source, pure_bool(true), body),
+              loop_call(ctx, pure_bool(true), body),
               done,
               never_call(ty),
             )

@@ -9,7 +9,10 @@ defaultTargets = [
   "FoldProof",
   "Dynamics",
   "Meta",
+  "Safety",
+  "Regions",
   "Replay",
+  "TraceReplay",
   "Certificates",
   "Specialize",
   "Spine",
@@ -51,7 +54,16 @@ name = "Dynamics"
 name = "Meta"
 
 [[lean_lib]]
+name = "Safety"
+
+[[lean_lib]]
+name = "Regions"
+
+[[lean_lib]]
 name = "Replay"
+
+[[lean_lib]]
+name = "TraceReplay"
 
 # Kernel-checked examples of model reductions. Live comparisons run separately.
 [[lean_lib]]

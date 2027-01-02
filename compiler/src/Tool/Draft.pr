@@ -1,0 +1,278 @@
+-- | A draft holds the verified graph and a private, replayable sequence of
+-- definition edits. Only the final accepted transaction may touch the checkout.
+import Common.Content (digest)
+import Common.Refusal (attempt, reject, or_reject)
+import Data.Foldable (length, elem)
+import Data.List (map, filter, filter_map, flatten, reverse, append, is_nil)
+import Data.List.Traversal (list_each)
+import Data.Map (map_from_list, map_lookup_default)
+import Data.String (split, trim)
+import Json (Json, JObj, JStr, JBool, JArr, JInt, decode, encode)
+import Refactor.Apply (load_bindings)
+import Refactor.Bindings (Binding)
+import Semantic.Project (Member)
+import Store.Edit (Revision, revision, members, module_of)
+import Store.Index (store_text)
+import Tool.GraphEdit (describe_binding, render_draft)
+import Tool.GraphGit (graph_draft_diff)
+import Tool.Host (remove_tree)
+import Tool.Draft.Feedback (feedback, requested)
+import Tool.Draft.Workspace (
+  Workspace, workspace, host, tool, fresh_workspace, roots, durable,
+  read_record, save_record, stamp, string_field
+)
+import Tool.Draft.Transaction (install_draft, recover)
+import Tool.Evidence (field)
+
+type Base = Base {
+  paths: Workspace,
+  entry: String,
+  root: Revision,
+  units: List(Member),
+  bindings: List(Binding),
+  originals: Map(String, String),
+  initial: String
+}
+
+type Draft = Draft {
+  batches: List(List(Json)),
+  changes: List((String, String))
+}
+
+let space = 32
+
+fn plan(batches) = encode(JArr(flatten(reverse(batches))))
+
+fn save(b : Base, batches) =
+  let dir = b.paths.dir
+  save_record("{dir}/draft.json", JObj([
+      ("format", JStr("prism.draft/1")),
+      ("base", JStr(b.paths.base)),
+      ("stamp", JStr(b.initial)),
+      ("log", JArr(map(JArr, batches))),
+    ]))
+
+fn batch(value) =
+  let JArr(items) = value else reject("invalid edit batch")
+  items
+
+fn load_log(w : Workspace, initial) =
+  let file = "{w.dir}/draft.json"
+  if file_exists(file) then
+    let doc = read_record(file)
+    if string_field(doc, "format") /= "prism.draft/1" then
+      reject("draft closed")
+    if (string_field(doc, "base") /= w.base
+        || string_field(doc, "stamp") /= initial) then
+      reject("stale draft: update the base")
+    let JArr(items) = field(doc, "log") else reject("invalid draft log")
+    map(batch, items)
+  else
+    let found = trim(tool("ls", ["-A", w.dir]))
+    if found /= "lock" then
+      reject("expected an empty session directory")
+    []
+
+fn snapshot(w : Workspace, file) =
+  let actual = store_text("{w.work}/{file}")
+  if actual /= store_text(file) then
+    reject("checkout changed while copying {file}")
+  actual
+
+fn show_changes(b : Base, old : Draft, next) =
+  let prior = map_from_list(old.changes)
+  let current = map_from_list(next)
+  let names = map(fst, next)
+  let removed = filter(\(n) -> not(elem(n, names)), map(fst, old.changes))
+  filter_map(
+      \(file) -> update_file(b, prior, current, file),
+      append(names, removed),
+    )
+
+fn require_regular(w : Workspace, file : String) =
+  match attempt(\() -> host(["witness", w.work, file])) of
+    Ok(_) => ()
+    Err(_) => reject("expected a regular draft file: {file}")
+
+fn update_file(b : Base, prior, current, file) =
+  let w = b.paths
+  let original = map_lookup_default(file, "", b.originals)
+  let before = map_lookup_default(file, original, prior)
+  let after = map_lookup_default(file, original, current)
+  if before == after then
+    None
+  else
+    require_regular(w, file)
+    durable("{w.work}/{file}", after)
+    Some(file)
+
+-- Preserve link boundaries for the writer witness. A relative link can point
+-- outside the copied roots, so give each link its own private target.
+fn copy_link(w : Workspace, name) =
+  if name /= "" then
+    let target = "{w.dir}/links/{digest(name)}"
+    let _copy = tool("cp", ["-RL", name, target])
+    let link = "{w.work}/{name}"
+    let _unlink = tool("unlink", [link])
+    let _link = tool("ln", ["-s", target, link])
+    ()
+
+fn copy_workspace(w : Workspace) =
+  fresh_workspace(w.work)
+  fresh_workspace("{w.dir}/links")
+  let names = roots()
+  let _copied = tool("cp", append(["-RP"], append(names, [w.work])))
+  let links = tool("find", append(names, ["-type", "l", "-print0"]))
+  list_each(\(name) -> copy_link(w, name), split(0, links))
+
+fn begin(w : Workspace) =
+  if getenv("PRISM_LOCKED_INDEX") == "" then
+    reject("expected a locked session")
+  recover(w)
+  let initial = stamp(w, [])
+  let history = load_log(w, initial)
+  if file_exists("{w.store}/HEAD") then
+    let [_, latest] = split(space, trim(store_text("{w.store}/HEAD")))
+    else
+      reject("malformed project head")
+    if latest /= w.id then
+      reject("stale draft: update the base")
+  let r = revision(w.base)
+  if r.id /= w.id then
+    reject("expected a content-addressed base")
+  let files = members(r)
+  let [entry] = filter(\(m) -> m.entry, files) else reject("expected one entry")
+  let units = filter_map(module_of, files)
+  let bindings = load_bindings(units, r.ledger, r.id)
+  let b =
+    Base {
+      paths = w,
+      entry = entry.file,
+      root = r,
+      units = units,
+      bindings = bindings,
+      originals = map_from_list(map(\(m) -> (m.file, m.text), files)),
+      initial = initial
+    }
+  if is_nil(history) then
+    save(b, history)
+  copy_workspace(w)
+  list_each(
+      \(m) -> if snapshot(w, m.file) /= m.text then reject("workspace diverged: {m.file}") else (),
+      files,
+    )
+  let changes =
+    if is_nil(history) then
+      []
+    else
+      render_draft(r, units, plan(history))
+  let _touched = show_changes(b, Draft { batches = [], changes = [] }, changes)
+  (b, Draft { batches = history, changes = changes })
+
+fn failure(message) = JObj([("ok", JBool(false)), ("error", JStr(message))])
+
+fn change(b : Base, d : Draft, batches) =
+  let changes =
+    if is_nil(batches) then
+      []
+    else
+      render_draft(b.root, b.units, plan(batches))
+  -- Reject linked destinations before recording a batch we cannot replay.
+  list_each(\((file, _)) -> require_regular(b.paths, file), changes)
+  save(b, batches)
+  let next = Draft { batches = batches, changes = changes }
+  let response = attempt(
+      \() -> let touched = show_changes(b, d, changes) in feedback(b.paths, b.entry, map(fst, changes), touched),
+    )
+  match response of
+    Ok(reply) => (next, reply, false)
+    Err(reason) => (next, failure(reason), false)
+
+fn apply_request(b : Base, d : Draft, row) =
+  let w = b.paths
+  match row of
+    JArr(edits) =>
+      if is_nil(edits) then
+        reject("empty batch")
+      change(b, d, Cons(edits, d.batches))
+    _ =>
+      let action = string_field(row, "op")
+      if action == "inspect" then
+        let target = string_field(row, "target")
+        let raw = describe_binding(b.root, b.units, b.bindings, target)
+        let Ok(JObj(items)) = decode(raw) else reject("invalid binding")
+        (d, JObj(Cons(("ok", JBool(true)), items)), false)
+      elif action == "diff" then
+        let patch = or_reject(graph_draft_diff(b.originals, d.changes))
+        (d, JObj([("ok", JBool(true)), ("diff", JStr(patch))]), false)
+      elif action == "undo" then
+        let _ :: rest = d.batches else reject("no edits")
+        change(b, d, rest)
+      elif action == "check" then
+        let names = map(fst, d.changes)
+        (d, feedback(w, b.entry, names, names), false)
+      elif elem(action, ["test", "build", "lint"]) then
+        (d, requested(w, action, row), false)
+      else
+        finish(b, d, action)
+
+fn finish(b : Base, d : Draft, action) =
+  let w = b.paths
+  if action == "commit" then
+    if (encode(JArr(map(JArr, load_log(w, b.initial))))
+        /= encode(JArr(map(JArr, d.batches)))) then
+      reject("draft log changed")
+    let candidate = install_draft(w, b.initial, plan(d.batches), d.changes)
+    (
+        d,
+        JObj([
+            ("ok", JBool(true)),
+            ("published", JBool(true)),
+            ("candidate", JStr(candidate)),
+            ("validations", JInt(1)),
+          ]),
+        true,
+      )
+  elif action == "abort" then
+    save_record("{w.dir}/draft.json", JObj([("format", JStr("aborted"))]))
+    or_reject(remove_tree(w.work))
+    or_reject(remove_tree("{w.dir}/links"))
+    if file_exists(w.stage) then
+      or_reject(remove_tree(w.stage))
+    (d, JObj([("ok", JBool(true)), ("aborted", JBool(true))]), true)
+  else
+    reject("unknown draft operation")
+
+fn loop_draft(b : Base, d : Draft) =
+  let line = read_line()
+  if line /= "" then
+    let answer =
+      attempt() fn
+        let Ok(row) = decode(line) else reject("expected JSON")
+        match field(row, "op") of
+          JStr(name) if name == "close" => None
+          _ => Some(apply_request(b, d, row))
+    match answer of
+      Ok(None) => ()
+      Ok(Some((next, reply, done))) =>
+        println(encode(reply))
+        if not(done) then
+          loop_draft(b, next)
+      Err(reason) =>
+        println(encode(failure(reason)))
+        if not(file_exists("{b.paths.store}/pending.json")) then
+          loop_draft(b, d)
+
+-- | Open or resume one JSON-lines session. EOF retains the log.
+pub fn run_draft(directory, generation) =
+  match attempt(\() -> begin(workspace(directory, generation))) of
+    Err(reason) => println(encode(failure(reason)))
+    Ok((b, d)) =>
+      println(encode(JObj([
+          ("ok", JBool(true)),
+          ("entry", JStr(b.entry)),
+          ("work", JStr(b.paths.work)),
+          ("restored", JInt(length(d.batches))),
+        ])))
+      loop_draft(b, d)
+  Ok(())

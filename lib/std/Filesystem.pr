@@ -93,7 +93,8 @@ pub type FsError
 
 -- | The filesystem capability.
 --
--- - `inspect(p)` is what is at `p`, or `None` when nothing is.
+-- - `inspect_checked(p)` distinguishes a missing path from an inspection error.
+-- - `inspect(p)` returns `None` for either absence or an error.
 -- - `list_dir(p)` is the entries of the directory `p`, sorted by name.
 -- - `read_at(p)` is the bytes of the file `p`.
 -- - `write_at(p, bytes)` creates or overwrites the file `p` in place. A reader
@@ -108,6 +109,7 @@ pub type FsError
 --   whose name starts with `prefix`, and answers its path.
 pub effect Fs
   inspect(Path) : Option(Info)
+  inspect_checked(Path) : Result(Option(Info), FsError)
   list_dir(Path) : Result(List(Entry), FsError)
   read_at(Path) : Result(Buf, FsError)
   write_at(Path, Buf) : Result(Unit, FsError)
@@ -174,6 +176,7 @@ let fs_fake_serial_width : Int = 8
 pub fn run_fs(action : () -> a ! {Fs, Proc, IO | e}) : a =
   handle action() with
     inspect(p) resume k => k(fs_host_inspect(p))
+    inspect_checked(p) resume k => k(fs_host_inspect_checked(p))
     list_dir(p) resume k => k(fs_host_list(p))
     read_at(p) resume k => k(fs_host_read(p))
     write_at(p, bytes) resume k => k(fs_host_write(p, bytes))
@@ -216,6 +219,7 @@ pub fn with_fake_fs(
   let r =
     handle action() with
       inspect(p) resume k => k(fs_fake_inspect(disk, p))
+      inspect_checked(p) resume k => k(Ok(fs_fake_inspect(disk, p)))
       list_dir(p) resume k => k(fs_fake_list(disk, p))
       read_at(p) resume k => k(fs_fake_read(disk, p))
       write_at(p, bytes) resume k =>
@@ -488,9 +492,14 @@ fn fs_host_unit(p : Path, op : Int) : Result(Unit, FsError) ! {IO} =
     (code, _, why) => Err(fs_host_error(p, code, why))
 
 fn fs_host_inspect(p : Path) : Option(Info) ! {IO} =
+  match fs_host_inspect_checked(p) of
+    Ok(info) => info
+    Err(_) => None
+
+fn fs_host_inspect_checked(p : Path) : Result(Option(Info), FsError) ! {IO} =
   match fs_host(fs_op_inspect, [p]) of
-    (0, out, _) => fs_parse_info(out)
-    _ => None
+    (0, out, _) => Ok(fs_parse_info(out))
+    (code, _, why) => Err(fs_host_error(p, code, why))
 
 fn fs_parse_info(out : Buf) : Option(Info) =
   if buf_len(out) == 0 then
@@ -570,9 +579,10 @@ fn fs_host_write(p : Path, bytes : Buf) : Result(Unit, FsError) ! {IO} =
 fn fs_host_write_error(p : Path, why : String) : FsError ! {IO} =
   match parent(p) of
     Some(dir) =>
-      match fs_host_inspect(dir) of
-        None => Missing(dir)
-        Some(i) =>
+      match fs_host_inspect_checked(dir) of
+        Err(e) => e
+        Ok(None) => Missing(dir)
+        Ok(Some(i)) =>
           if i.kind == Directory || i.kind == Link then
             fs_host_write_target(p, why)
           else

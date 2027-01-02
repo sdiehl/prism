@@ -1,3 +1,4 @@
+import Data.String (trim)
 import Tool.BuildReport (explain_build)
 import Cli (Command, Tree, arg_str, arg_str_default, opt_str, switch, build2)
 import Tool.Global (Globals)
@@ -6,10 +7,12 @@ import Json (JArr, decode)
 import Data.Foldable (all, elem)
 import Commands.Watch (repeat_command)
 import Driver.Source (frontend)
-import Driver.Request (At, PlanOutput, DiagnosticsRequest)
+import Driver.Request (At, PlanOutput, RemarksOutput, DiagnosticsRequest)
 import Driver.Policy (Policy, policy, Standard, uncached_build)
-import Commands.Arguments (settings)
+import Commands.Arguments (settings, leaf)
+import Tool.Draft (run_draft)
 import Commands.Context (warning_diagnostic, bundle)
+import Commands.Explore (SearchRun, explore_command, execute_explore)
 import Commands.Extract (extract_command)
 import Commands.Build (
   BuildRequest, Build, Dump, Extract, build_command, clean_command,
@@ -49,11 +52,13 @@ type Request
   | BuildAction(BuildRequest)
   | StoreAction(StoreRequest)
   | PatchAction(PatchRequest)
+  | DraftAction(String, String)
   | PackagesAction(PackagesRequest)
   | CheckAction(CheckRequest)
   | TestsAction(TestsRequest)
   | BootstrapAction(BootstrapRequest)
   | RunAction(RunRequest)
+  | ExploreAction(SearchRun)
   | ToolsAction(ToolsRequest)
   | IndexAction(IndexRequest)
   | LineageAction(LineageRequest)
@@ -90,7 +95,13 @@ pub fn options(extra) =
         config_commands(PackagesAction, json),
         package_commands(PackagesAction),
         lineage_commands(LineageAction, json),
-        output_command(LineageAction, json),
+        why_commands([
+            output_command(LineageAction, json),
+            effect_command(TraceAction, function, file, json),
+            alloc_command(TraceAction, function, file, selection, json),
+            slower_command(TraceAction, json),
+            rebuild_command(TraceAction, file),
+          ]),
         explain_command(ToolsAction),
         format_command(ToolsAction, extra),
         lint_command(ToolsAction, extra, json),
@@ -100,6 +111,7 @@ pub fn options(extra) =
         clean_command(BuildAction),
         run_command(RunAction, file, settings(level, general, "0"), extra),
         exec_command(RunAction, file, settings(level, general, "0")),
+        explore_command(ExploreAction),
         verify_command(CheckAction),
         test_command(watching(TestsAction), extra, level, general),
         bootstrap_command(BootstrapAction, level, general, json, extra),
@@ -107,11 +119,17 @@ pub fn options(extra) =
         diff_command(IndexAction, json),
         build_command(watching(BuildAction), file, level, general),
         store_commands(StoreAction),
-        effect_command(TraceAction, function, file, json),
-        alloc_command(TraceAction, function, file, selection, json),
-        slower_command(TraceAction, function, json),
         patch_commands(PatchAction),
-        rebuild_command(TraceAction, file),
+        leaf(
+            \(request) -> request,
+            "draft",
+            "Edit a graph in a resumable JSON session",
+            build2(
+                \(dir) -> \(base) -> DraftAction(dir, base),
+                arg_str("SESSION_DIR", "Private session directory"),
+                arg_str("BASE", "Base generation directory"),
+              ),
+          ),
         search_command(CheckAction, json),
         synthesis_command(CheckAction, file, json),
         check_command(watching(CheckAction), file),
@@ -125,11 +143,13 @@ fn execute(request) =
     BuildAction(cmd) => execute_build(cmd)
     StoreAction(cmd) => execute_store(cmd)
     PatchAction(cmd) => execute_patch(cmd)
+    DraftAction(dir, base) => run_draft(dir, base)
     PackagesAction(cmd) => execute_packages(cmd)
     CheckAction(cmd) => execute_check(cmd)
     TestsAction(cmd) => execute_tests(cmd)
     BootstrapAction(cmd) => execute_bootstrap(cmd)
     RunAction(cmd) => execute_run(cmd)
+    ExploreAction(cmd) => execute_explore(cmd)
     ToolsAction(cmd) => execute_tools(cmd)
     IndexAction(cmd) => execute_index(cmd)
     LineageAction(cmd) => execute_lineage(cmd)
@@ -209,7 +229,23 @@ fn prepared(request, g : Globals) =
   names?
   report_passes(source, opts, g)
 
+fn missed_report(source, opts : Policy, flags : List(String)) =
+  let json = elem("--optimization-remarks=json", flags)
+  if json || elem("-Wmissed-optimization", flags) then
+    let mode = RemarksOutput(opts.general, json)
+    let report = frontend(source, At(mode, opts.level, false))?
+    let text = trim(report)
+    if text /= "" then
+      eprintln(text)
+    if text /= "" && text /= "[]" && elem("--deny-warnings", flags) then
+      Err("warnings denied")
+    else
+      Ok(())
+  else
+    Ok(())
+
 fn report_passes(source, opts : Policy, g : Globals) =
+  missed_report(source, opts, g.flags)?
   let compare = elem("--verify-opt", g.flags)
   if compare || g.sink /= "" || elem("--opt-stats", g.flags) then
     let history = frontend(source, At(PlanOutput(compare), opts.level, false))?
@@ -265,3 +301,10 @@ pub fn measured(parsed, g : Globals) =
   if time then
     eprintln("command elapsed {prim_mono_now() - before} ns")
   result
+
+fn why_commands(children) =
+  Command {
+    name = "why",
+    about = "Explain an output, effect, allocation, slowdown or rebuild",
+    body = Tree(children)
+  }

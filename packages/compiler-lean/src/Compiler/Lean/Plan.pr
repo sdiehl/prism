@@ -3,8 +3,8 @@
 import Compiler.Lean.Model (
   Ty, Param, Named, Product, Arrow, Poly, TyApply, Layout, Whole, Split, Unpack,
   Expr, Ref, Number, WordLiteral, Pack, Construct, Invoke, ApplyPure, Closure,
-  Specialize, Builtin, Binary, Negative, Operation, Perform, Interpret, Recover,
-  Bind, Choose, Inspect, Definition, Refusal, reject, within, attempt
+  Specialize, Builtin, Binary, Negative, Operation, Perform, Interpret, Fault,
+  Recover, Bind, Choose, Inspect, Definition, Refusal, reject, within, attempt
 )
 import Compiler.Lean.Read (Document, read_function)
 import Data.Graph (graph_scc)
@@ -412,6 +412,15 @@ pub fn structural(f : Definition) : Option(Int) ! {Refusal} =
         )
     Some(i)
 
+fn has_fault(e : Expr) : Bool =
+  match e of
+    Fault(_) => true
+    _ => any(has_fault, children(e))
+
+-- | A deferred fault stops execution even under a Fail handler.
+pub fn checks_fault(program : Plan) =
+  any(\(f) -> has_fault(f.body), program.functions)
+
 fn has_builtin(ops : List(String), e : Expr) : Bool =
   match e of
     Builtin(op, _, _) if elem(op, ops) => true
@@ -468,6 +477,7 @@ pub fn checks_division(program : Plan) =
 pub fn bounded(program : Plan) =
   program.requests /= []
     || any(\(f) -> f.fallible, program.functions)
+    || checks_fault(program)
     || checks_division(program)
     || uses_builtin(program, [
         "ArrayNew",

@@ -97,6 +97,7 @@ pub fn fd_rules() : List((String, String)) =
       (fd_l0111, "unused private definition"),
       (fd_l0112, "unused local binding"),
       (fd_l0113, "unused function parameter"),
+      (fd_l0114, "deep pattern matches"),
       (fd_l0201, "prelude or stdlib name capture"),
       (fd_l0202, "missing doc comment"),
       (fd_l0203, "underived basics"),
@@ -161,3 +162,6 @@ fn fd_escape_go(s : String, i : Int, n : Int, buf : Buf) : Buf =
       else
         buf_push(buf, b)
     fd_escape_go(s, i + 1, n, out)
+
+-- | The nested pattern match rule code.
+pub let fd_l0114 : String = "L0114"

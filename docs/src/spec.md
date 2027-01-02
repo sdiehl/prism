@@ -120,6 +120,8 @@ The operator set is fixed; the language has no user-defined operators. Arithmeti
 
 An `integer` uses decimal digits, binary digits after `0b`, or hexadecimal digits after `0x`. Expressions and patterns accept all three bases. An underscore may separate digits of the same base, as in `1_000_000`, `0b1010_0110` and `0xDEAD_BEEF`. Hexadecimal digits accept either case. A value that fits in a machine word is an immediate; a larger literal is an arbitrary-precision integer (bignum). The suffix `i64` or `u64` selects a fixed-width 64-bit lane that wraps on overflow. A `float` is an IEEE-754 double, written with a fractional part (`1.5`), an exponent (`1e25`, `1.5e3`), or both; the exponent may be signed (`1e-25`, `1E25`) and separators are admitted in its mantissa and exponent on the same rule. Only decimal literals take an exponent. In `0x1e3`, the `e` is a digit. A separator is valid only between two digits, so a leading, trailing, doubled, or `.`/`e`-adjacent underscore is a lexical error. A `char` is a single Unicode scalar in single quotes. A `string` is double-quoted UTF-8.
 
+The function `chr(n)` accepts Unicode scalar values from `0` through `0x10FFFF`, excluding the surrogate range `0xD800` through `0xDFFF`. It traps on any other integer. For every valid scalar, `ord(chr(n)) == n`.
+
 There are no negative literals at the lexical level: a leading minus is the unary-minus operator ([operator precedence](#operator-precedence)), so `-5`, `-5i64`, and `-1.5` are `-` applied to the literal. `-5u64` is rejected because negation is undefined on the unsigned lane, and the exponent sign lives inside the `float` token, so it never collides with that operator.[^i64-min-literal] The formatter preserves a writer's separator grouping verbatim.
 
 [^i64-min-literal]: The signed fixed-width minimum is the one special range-checking edge: after parsing the separate unary minus and literal, the type checker folds the sign into the magnitude, so `-9223372036854775808i64` is `I64` min while the bare positive magnitude is out of range.
@@ -516,6 +518,8 @@ At a function arrow the value's effect row is made _equal_ to the expected one b
 | Comparison | `i64_cmp`                                 |
 
 `and`, `or`, and `xor` share a single bit pattern across both lanes; `i64_shr` is an arithmetic (sign-extending) shift while `u64_shr` is logical; a shift count is taken modulo 64. `to_i64`/`to_u64` and `int_of_i64`/`int_of_u64` convert between `Int` and the fixed-width lanes.
+
+At a runtime boundary, `to_i64`, `to_u64` and `srand` use the low 64 bits. Byte fills and writes use the low eight bits. An out-of-range index never wraps to an element in bounds. A deadline must fit a signed 64-bit count of nanoseconds. `show_float_prec` treats negative precision as zero and traps above 1,000,000 digits. `error(n)` reports the full integer. `exit(n)` uses the low byte, with status 1 if a nonzero argument would otherwise signal success.
 
 ### 6.7 Integer Arithmetic and Division {#integer-arithmetic}
 
@@ -1471,6 +1475,32 @@ The two pieces fit together in a few lines: `roll` is `replayable` because it re
 ```prism
 {{#include ../examples/durable_intro.pr}}
 ```
+
+#### Portable recordings {#portable-recordings}
+
+A `.prt` file describes one run. A reader plays back observations in order without executing guest code or following paths in the file. Checksums catch corruption. Anyone can make a new recording, so they say nothing about who made it.
+
+Version 1 uses little-endian 64-bit words. A string of bytes has a length word followed by exactly that many bytes. A digest is 64 hexadecimal ASCII characters encoding BLAKE3. Read these fields in order.
+
+| Field   | Encoding                                                                                       |
+| ------- | ---------------------------------------------------------------------------------------------- |
+| Header  | Literal `prism.recording/1` followed by LF                                                     |
+| Program | Fixed digest of `prism.trace.program/1\n`, the raw Core digest, LF and the library lock digest |
+| Parent  | Byte string containing the digest of the entire parent file, empty for a root                  |
+| Fork    | One-based word naming the first changed input reply, zero for a root                           |
+| Source  | UTF-8 entry file as a byte string, empty exactly when redacted                                 |
+| Trace   | Byte string containing the complete sealed native trace                                        |
+| Seal    | Digest of all preceding bytes                                                                  |
+
+The native trace starts with `prism.native.trace/1`, LF and the same fixed program digest. Each event has a one-byte tag, key and body byte strings, a status byte and an answer byte string. A final digest seals the native header and events. Unused strings are empty. Status is zero except for a failed write, which has status one and a UTF-8 error answer.
+
+Tags 1 through 6 read argument count, argument, environment, existence, text and bytes. Tags 7 through 10 write text, append text, write bytes and remove a file. Tags 11 through 16 read a line, read an integer, print text, print float bits, print a newline and print to stderr. Tags 19 through 23 observe wall time, monotonic time, entropy and randomness, then set the random seed. The key holds the argument index, name, path, printed value, seed or exit code. Writes carry their data in the body. Reads carry their result in the answer. Numeric fields occupy one word. Booleans use zero or one. Text is UTF-8.
+
+Tag 25 records a timer wake. The key is the absolute deadline in Unix nanoseconds. The UTF-8 body identifies the pending queue. The answer is the wake time in Unix nanoseconds or minus one if the wait failed.
+
+Exactly one exit (17), return (18) or redaction (24) ends the events. Redaction means the rest of the run is unavailable. Readers check both seals, framing, payload types and program pins before displaying anything. A supplied parent must match its digest, program and event prefix through the request at the fork.
+
+Version 1 allows 512 KiB and 4,096 events including termination. Text is quoted on display. Readers reject unknown versions and trailing bytes. Incompatible changes need a new header. Future readers must still open the v0.45.0 parent and child fixtures.
 
 ### 8.14 Lineage {#lineage}
 

@@ -53,7 +53,9 @@ pub fn subject(b : Binding) =
 fn declared(owner, item : Item) =
   let declare_binding = \(kind, name, parent, span, visible) -> Binding { id = DefId(""), owner = owner, kind = kind, name = name, parent = parent, span = span, exported = visible }
   match item of
-    IDecl { decl = d, vis = v, .. } if not(d.is_test) =>
+    IDecl { decl = d, .. } if d.is_test =>
+      [declare_binding("test", d.name, "", d.span, false)]
+    IDecl { decl = d, vis = v, .. } =>
       [declare_binding("def", d.name, "", d.span, v /= None)]
     IData { name = n, span = s, ctors = cs, vis = v, .. } =>
       Cons(
@@ -75,13 +77,21 @@ fn declared(owner, item : Item) =
 pub fn declarations(u : Member) =
   concat_map(\(item) -> declared(u.name, item), u.items)
 
-fn birth(seed : String, known, pair) =
+-- Tests have no Core subject. Keep their addition to the namespace
+-- from renumbering existing definition identities.
+fn birth(seed : String, known, pair : (Int, Binding)) =
   let (index, b) = pair
+  let next =
+    if b.kind == "test" then
+      index
+    else
+      index + 1
   let uid =
     match map_lookup(key(b), known) of
+      None if b.kind == "test" => digest("prism.test/1\n{seed}\n{key(b)}")
       Some(existing) => existing
       None => digest("prism.binding/1\n{seed}\n{index}")
-  (index + 1, { b | id = DefId(uid) })
+  (next, { b | id = DefId(uid) })
 
 -- | Carry existing identities by namespace, allocating only new entries.
 pub fn bind_all(units, known, seed) =

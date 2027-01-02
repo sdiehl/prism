@@ -1,0 +1,80 @@
+import EGraph (..)
+import EGraph.Language (parse, render)
+import EGraph.Rewrite (rewrite)
+import EGraph.Runner (defaults, saturate, run_adaptive)
+import EGraph.Arithmetic (size_bound)
+import EGraph.Extract (extract, ast_size)
+import EGraph.Analysis (fold_constants)
+import Fixtures (..)
+import Data.List (map)
+import Data.Foldable (length)
+
+fn read_rule(spec) =
+  let (label, left, right) = spec
+  match rewrite(label, left, right) of
+    Ok(r) => r
+    Err(e) =>
+      println(show(e))
+      exit(1)
+
+fn demo(name, specs, limits, inputs) =
+  let rules = map(read_rule, specs)
+  run_cases(name, rules, limits, inputs)
+
+fn minimize_arithmetic(g, k, tree, rules, limits) =
+  let bound = size_bound(tree)
+  run_adaptive(g, rules, limits) fn(snapshot)
+    let Some(best) = extract(snapshot, k, ast_size) else false
+    best.cost == bound
+
+fn run_cases(name, rules, limits, inputs) =
+  match inputs of
+    [] => ()
+    text :: rest =>
+      let Ok(tree) = parse(text) else exit(1)
+      let (g, k) = add_expr(empty_graph, tree)
+      let result =
+        if name == "arith" then
+          minimize_arithmetic(g, k, tree, rules, limits)
+        else
+          saturate(g, rules, limits)
+      let graph =
+        if name == "constfold" then
+          let Ok(folded) = fold_constants(result.graph) else exit(1)
+          folded
+        else
+          result.graph
+      let Some(best) = extract(graph, k, ast_size) else exit(1)
+      println(
+          "{name}  {text} => {render(best.expr)}  cost={best.cost}  rounds={length(result.history)}  {show(result.reason)}",
+        )
+      run_cases(name, rules, limits, rest)
+
+let arithmetic_rounds = 20
+
+let arithmetic_nodes = 2000
+
+let array_rounds = 15
+
+let boolean_nodes = 5000
+
+fn main() =
+  demo(
+      "arith",
+      arith_rules,
+      { defaults | iterations = arithmetic_rounds, nodes = arithmetic_nodes },
+      arith_cases,
+    )
+  demo(
+      "array",
+      array_rules,
+      { defaults | iterations = array_rounds },
+      array_cases,
+    )
+  demo(
+      "boolean",
+      boolean_rules,
+      { defaults | nodes = boolean_nodes },
+      boolean_cases,
+    )
+  demo("constfold", [], defaults, constfold_cases)

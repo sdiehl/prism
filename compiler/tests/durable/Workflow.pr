@@ -1,0 +1,11 @@
+fn main() =
+  let first = rand()
+  let input = read_file("input")
+  append_file("out", input)
+  append_file("out", input)
+  write_file("result", "{first} {rand()}")
+  prim_write_bytes("copy", read_file_bytes("input"))
+  remove_file("input")
+  println("done")
+  println(0.125)
+  eprintln("complete")

@@ -1,0 +1,37 @@
+let bad_input = 2
+
+let unexpected_ticket = 3
+
+fn ticket(n) =
+  match prim_terminal_finish(n) of
+    Err(code) => println(code)
+    Ok(_) => exit(unexpected_ticket)
+
+fn main() =
+  let mode = read_line()
+  let Some(n) = parse_int(read_line()) else exit(bad_input)
+  if mode == "array" then
+    println(array_get(array_new(1, 1), n))
+  elif mode == "precision" then
+    println(show_float_prec(1.0, n))
+  elif mode == "error" then
+    println(show_int(error(n)))
+  elif mode == "exit" then
+    exit(n)
+  else
+    host_or_words(mode, n)
+
+fn host_or_words(mode, n) =
+  if mode == "deadline" then
+    println(prim_wait_until(n, "boundary") > 0)
+  elif mode == "ticket" then
+    ticket(n)
+  else
+    srand(n)
+    println(rand())
+    println(buf_get(buf_new(1, n), 0))
+    println(buf_get(buf_set(buf_new(1, 0), 0, n), 0))
+    println(buf_get(buf_push(buf_empty(), n), 0))
+    println(byte_at("A", n))
+    println(to_i64(n))
+    println(to_u64(n))

@@ -1,0 +1,52 @@
+import Time (
+  Duration, Wall, hours, dur_nanos, nanos, dur_add, parse_rfc3339, wall_add
+)
+import Data.List (foldl)
+
+let hours_per_day = 24
+
+let days_per_week = 7
+
+-- | A signed duration. Each day is exactly 24 hours, even across a clock change.
+pub fn days(n : Int) : Duration = hours(hours_per_day * n)
+
+-- | Seven days per week.
+pub fn weeks(n : Int) : Duration = days(days_per_week * n)
+
+-- | Sum signed durations without rounding. An empty list gives zero.
+pub fn timedelta(parts : List(Duration)) : Duration =
+  foldl(dur_add, nanos(0), parts)
+
+-- | Whole days and a nonnegative remainder strictly shorter than a day.
+pub fn split_days(span : Duration) : (Int, Duration) =
+  let n = dur_nanos(span)
+  let unit = dur_nanos(days(1))
+  let q = n / unit
+  let r = n % unit
+  if r < 0 then
+    (q - 1, nanos(r + unit))
+  else
+    (q, nanos(r))
+
+-- Meeus, Jones and Butcher's Gregorian computus. Count from March 22.
+-- The final correction moves two exceptional full moons back one week.
+-- lint: allow(L0108)
+fn easter_offset(year : Int) : Int =
+  let cycle = year % 19
+  let century = year / 100
+  let within = year % 100
+  let lunar = (century - (century + 8) / 25 + 1) / 3
+  let moon = (19 * cycle + century - century / 4 - lunar + 15) % 30
+  let sunday =
+    (32 + 2 * (century % 4) + 2 * (within / 4) - moon - within % 4) % 7
+  let correction = (cycle + 11 * moon + 22 * sunday) / 451
+  moon + sunday - 7 * correction
+
+-- | Western Easter Sunday at midnight UTC for Gregorian years 1583 to 9999.
+-- lint: allow(L0108)
+pub fn easter(year : Int) : Option(Wall) =
+  if year < 1583 || year > 9999 then
+    None
+  else
+    let Some(first) = parse_rfc3339("{year}-03-22T00:00:00Z") else None
+    Some(wall_add(first, days(easter_offset(year))))

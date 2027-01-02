@@ -1,0 +1,38 @@
+-- | Bounds for binary addition and multiplication over natural numbers.
+import EGraph.Language (Expr, Term)
+import Data.Set (set_empty, set_insert, set_union, set_size)
+
+type Support = Zero | Positive(Map(String, Unit))
+
+fn combine(op, a, b) =
+  match (a, b) of
+    (Positive(xs), Positive(ys)) => Positive(set_union(xs, ys))
+    (Zero, other) | (other, Zero) =>
+      if op == "*" then
+        Zero
+      else
+        other
+
+-- Positive coefficients cannot cancel. Multiplying by zero drops both supports.
+fn support(e : Expr) : Option(Support) =
+  match e of
+    Term(s, []) =>
+      match parse_int(s) of
+        Some(n) if n < 0 => None
+        Some(0) => Some(Zero)
+        Some(_) => Some(Positive(set_empty))
+        None => Some(Positive(set_insert(s, set_empty)))
+    Term(op, [a, b]) if op == "+" || op == "*" =>
+      let Some(x) = support(a) else None
+      let Some(y) = support(b) else None
+      Some(combine(op, x, y))
+    _ => None
+
+let binary_arity = 2
+
+-- | Each essential variable needs a leaf. A binary tree with n leaves
+-- has 2n - 1 nodes. This bound requires every rewrite to stay in this language.
+pub fn size_bound(e) =
+  match support(e) of
+    Some(Positive(xs)) if set_size(xs) > 0 => binary_arity * set_size(xs) - 1
+    _ => 1

@@ -1,0 +1,47 @@
+import Concurrent (
+  Async, bounded, send, recv, run_async, await, fork, await_ready, Expired,
+  run_waiting
+)
+import Data.Graph (graph_bfs, graph_from_edges)
+
+let count = 1000
+
+fn fifo() : Int ! {Async(Int)} =
+  let c = bounded(count)
+  for i in srange(0, count) do
+    send(c, i)
+  var mismatches := 0
+  for i in srange(0, count) do
+    if recv(c) /= i then
+      mismatches += 1
+  mismatches
+
+-- An expired poll wakes all fibers in registration order, even when
+-- several are waiting for the same key.
+fn parked(label : String, ticket : Int) : String ! {Async(String), IO} =
+  if await_ready(ticket) then
+    println("unexpected readiness")
+  println(label)
+  label
+
+fn timeout() : String ! {Async(String), IO} =
+  let _first = fork(\() -> parked("first", 1))
+  let _second = fork(\() -> parked("second", 0))
+  let last = fork(\() -> parked("last", 1))
+  await(last)
+
+fn main() =
+  let g = graph_from_edges([
+      ("a", "c"),
+      ("a", "b"),
+      ("b", "d"),
+      ("c", "d"),
+      ("d", "a"),
+    ])
+  println(graph_bfs(g, "a") == ["a", "b", "c", "d"])
+  println(run_async(fifo))
+  let result = run_waiting(
+      timeout,
+      \(pending) -> if pending == [1, 0, 1] then Expired else fail(),
+    )
+  println("joined {result}")

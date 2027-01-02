@@ -1,0 +1,131 @@
+-- | A virtual register has one interpretation across every path. Copies
+-- connect registers even if the use precedes the definition in block order.
+import Machine.IR (
+  Function, Block, Reg, Imm, Symbol, Word, Double, Add, Sub, BitAnd, BitOr,
+  BitXor, ShiftLeft, ShiftRight, FloatAdd, FloatSub, FloatMul, FloatDiv, Equal,
+  NotEqual, Less, LessEqual, Greater, GreaterEqual, FloatEqual, FloatNotEqual,
+  FloatLess, FloatLessEqual, FloatGreater, FloatGreaterEqual, IntToFloat,
+  FloatToInt, Copy, Binary, Unary, Compare, Load, Store, Call, Guard, Return,
+  Jump, Branch, Switch, TailCall, Recur, Unreachable, External
+)
+import Data.UnionFind (UnionFind, uf_empty, uf_union, uf_equiv)
+import Data.List (foldl, zip)
+import Runtime.ABI (
+  box_symbol, unbox_symbol, load_bits_symbol, store_bits_symbol,
+  parse_bits_symbol
+)
+import Data.Foldable (any)
+
+type Lane
+  = Integral
+  | Floating
+  | Answer
+  | Virtual(Int)
+  deriving (Eq, Ord)
+
+fn binary_lane(op) =
+  match op of
+    FloatAdd | FloatSub | FloatMul | FloatDiv => Floating
+    Add | Sub | BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight => Integral
+
+fn test_lane(op) =
+  match op of
+    FloatEqual | FloatNotEqual | FloatLess | FloatLessEqual | FloatGreater | FloatGreaterEqual =>
+      Floating
+    Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => Integral
+
+fn reads_bits(name) = name == load_bits_symbol || name == parse_bits_symbol
+
+fn uses_float(i) =
+  match i of
+    Unary(_, _, _) => true
+    Binary(_, op, _, _) => binary_lane(op) == Floating
+    Compare(_, op, _, _) => test_lane(op) == Floating
+    Call(_, External(name), _, _) if reads_bits(name) || name == store_bits_symbol =>
+      true
+    Call(_, _, xs, result) =>
+      result == Double || any(\(arg) -> fst(arg) == Double, xs)
+    Copy(_, _) | Load(_, _, _) | Store(_, _, _) | Guard(_, _) => false
+
+fn operand(s : UnionFind(Lane), k, v) =
+  match v of
+    Reg(r) => uf_union(s, k, Virtual(r))
+    Symbol(_) | Imm(_) => uf_union(s, k, Integral)
+
+fn word(s, v) = operand(s, Integral, v)
+
+fn lane(k) =
+  if k == Double then
+    Floating
+  else
+    Integral
+
+fn argument(s, arg) = operand(s, lane(fst(arg)), snd(arg))
+
+fn constrain(s, i) =
+  match i of
+    Copy(d, v) => operand(s, Virtual(d), v)
+    Binary(d, op, x, y) =>
+      let k = binary_lane(op)
+      uf_union(operand(operand(s, k, x), k, y), Virtual(d), k)
+    Unary(d, op, x) =>
+      let input =
+        if op == IntToFloat then
+          Integral
+        else
+          Floating
+      let output =
+        if op == FloatToInt then
+          Integral
+        else
+          Floating
+      uf_union(operand(s, input, x), Virtual(d), output)
+    Compare(d, op, x, y) =>
+      let k = test_lane(op)
+      uf_union(operand(operand(s, k, x), k, y), Virtual(d), Integral)
+    Load(d, p, _) => uf_union(word(s, p), Virtual(d), Integral)
+    Store(v, p, _) => word(word(s, p), v)
+    Guard(_, v) => word(s, v)
+    -- The box adapters transport both integer and floating bit patterns.
+    -- The buffer adapters transport binary64 through the integral C ABI.
+    Call(dst, target, args, result) =>
+      let inputs =
+        match (target, args) of
+          (External(name), [(Word, _)]) if name == box_symbol => s
+          (External(name), [(Word, buf), (Word, index), (Word, bits)]) if name == store_bits_symbol =>
+            operand(word(word(s, buf), index), Floating, bits)
+          _ => foldl(argument, s, args)
+      match (target, dst) of
+        (_, None) => inputs
+        (External(name), Some(_)) if name == unbox_symbol => inputs
+        (External(name), Some(d)) if reads_bits(name) =>
+          uf_union(inputs, Virtual(d), Floating)
+        (_, Some(d)) => uf_union(inputs, Virtual(d), lane(result))
+
+fn block(params, s, b : Block) =
+  let after = foldl(constrain, s, b.body)
+  match b.term of
+    Return(v) => operand(after, Answer, v)
+    Jump(_) | Unreachable => after
+    Switch(v, _, _) | Branch(v, _, _) => word(after, v)
+    Recur(xs) =>
+      foldl(
+          \(acc, pair) -> operand(acc, Virtual(fst(pair)), snd(pair)),
+          after,
+          zip(params, xs),
+        )
+    TailCall(_, _, xs) => foldl(word, uf_union(after, Answer, Integral), xs)
+
+-- | Parameters and returns transport raw bits in the word ABI (including
+-- hand-built Wasm exports). Arithmetic and call operands select the lane.
+pub fn consistent(f : Function) =
+  if any(\(b : Block) -> any(uses_float, b.body), f.blocks) then
+    not(
+        uf_equiv(
+            foldl(\(s, b) -> block(f.params, s, b), uf_empty, f.blocks),
+            Integral,
+            Floating,
+          ),
+      )
+  else
+    true

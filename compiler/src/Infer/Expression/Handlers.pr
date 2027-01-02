@@ -110,6 +110,18 @@ fn open_input_tail(
         unify_row(row_open([], row.tail), row_open(labels, fresh_row_meta()))
     _ => ()
 
+-- | As for a written handler, an open callback tail can supply the
+-- stream effect. Keep the item type shared with the iteration binder.
+pub fn discharge_stream(stream, item, inputs : Inputs) =
+  let frame = [("Emit", [item])]
+  open_input_tail(zonk_row(stream), ["Emit"], frame, inputs)
+  let used = zonk_row(stream)
+  match find(\(label) -> label.name == "Emit", used.labels) of
+    Some(Label { args = [ty], .. }) => unify_v(item, ty)
+    Some(_) => tc_fail(Mismatch("Emit", "stream element"))
+    None => ()
+  discharge_layer(used, ["Emit"])
+
 -- A forwarding clause may return a closure that performs the operation.
 -- Such latent calls do not belong in the immediate operation-use summary.
 fn clause_refs(arm : HandlerArm) : List(String) =

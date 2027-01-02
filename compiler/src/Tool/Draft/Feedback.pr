@@ -1,0 +1,92 @@
+-- | Provisional feedback never stages or publishes a graph generation.
+import Tool.Draft.Workspace (Workspace, relative_text, safe_name)
+import Tool.Evidence (field, packet)
+import Common.Install (installation)
+import Common.Refusal (reject, or_reject)
+import Data.List (append, map, is_nil)
+import Data.Foldable (elem)
+import Data.String (ends_with, contains)
+import Json (JStr, JInt, JBool, JObj, JArr, encode)
+import Proc (command, run_proc, collect, text, Exited, SetVar)
+import Path (path)
+
+fn child(w : Workspace, operation, argv) =
+  let Ok(dir) = path(w.work) else reject("invalid work directory")
+  let bin = installation().home
+  let cmd = command("{bin}/bin/prism", Cons(operation, argv))
+  let opts = [SetVar("PRISM_CHECK_CACHE", "{w.dir}/check-cache")]
+  let result =
+    run_proc(\() -> collect({ cmd | directory = Some(dir), env_edits = opts }))
+  let Exited(status) = result.status
+  else
+    reject("draft command was interrupted")
+  let Some(out) = text(result.out) else reject("invalid output")
+  let Some(err) = text(result.err) else reject("invalid diagnostic")
+  (status, relative_text("{w.work}/", "{err}{out}"))
+
+fn output(result) =
+  let (status, message) = result
+  [
+      ("ok", JBool(status == 0)),
+      ("output", JStr(message)),
+      ("status", JInt(status)),
+    ]
+
+-- | Lint is file local for fixed ambient names, flags, and project policy.
+pub fn lint_feedback(w, names) =
+  if is_nil(names) then
+    []
+  else
+    let (code, message) =
+      child(w, "lint", append(["--json", "--advisory"], names))
+    if code /= 0 then
+      reject(message)
+    let doc = or_reject(packet(message))
+    let JArr(findings) = field(doc, "findings")
+    else
+      reject("invalid lint result")
+    findings
+
+-- | Commit enforces a clean result across all edited modules.
+pub fn require_clean(w, names) =
+  let results = lint_feedback(w, names)
+  if not(is_nil(results)) then
+    reject("lint failed: {encode(JArr(results))}")
+
+-- | Check even an inconsistent intermediate program and keep its draft.
+pub fn feedback(w, entry, changed, touched) =
+  let report = output(child(w, "check", ["--stats", entry]))
+  let findings = lint_feedback(w, touched)
+  let lint =
+    JObj([("ok", JBool(is_nil(findings))), ("findings", JArr(findings))])
+  JObj(append(report, [
+      ("provisional", JBool(true)),
+      ("changed", JArr(map(JStr, changed))),
+      ("lint", lint),
+    ]))
+
+fn argument(value) =
+  let JStr(word) = value else reject("expected a string argument")
+  word
+
+fn allowed(w : Workspace, op, args_left) =
+  match args_left of
+    [] => ()
+    flag :: name :: rest if flag == "-o" && op == "build" && safe_name(name) && not(contains("/", name)) && not(file_exists("{w.work}/{name}")) =>
+      allowed(w, op, rest)
+    flag :: value :: rest if elem(flag, ["--opt", "--backend-opt"]) && elem(value, ["0", "1", "2"]) =>
+      allowed(w, op, rest)
+    flag :: value :: rest if flag == "--backend" && elem(value, ["native", "llvm", "native-scan"]) =>
+      allowed(w, op, rest)
+    item :: rest if elem(item, ["--general", "--fail-if-no-tests", "--json"]) || safe_name(item) && ends_with(".pr", item) =>
+      allowed(w, op, rest)
+    _ => reject("expected draft source paths and supported options")
+
+-- | Only explicitly requested commands run tests or produce binaries.
+pub fn requested(w, op, row) =
+  let JArr(items) = field(row, "args") else reject("expected arguments")
+  let argv = map(argument, items)
+  if is_nil(argv) then
+    reject("specify a draft input")
+  allowed(w, op, argv)
+  JObj(output(child(w, op, argv)))

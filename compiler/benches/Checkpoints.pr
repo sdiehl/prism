@@ -1,0 +1,47 @@
+-- | Measure rebuilding a uniformly selected source stop, including validation.
+import Data.List.Traversal (list_each)
+import Execution.Session (source_history, build_index)
+import Frontend.Resolve (Search)
+import Data.Foldable (length)
+import Json (Json)
+
+let usage_error = 2
+
+let smallest_sparse_stride = 4
+
+let largest_stride = 64
+
+let growth = 2
+
+fn sparse(n : Int) : List(Int) =
+  if n > largest_stride then
+    []
+  else
+    n :: sparse(n * growth)
+
+let strides = 1 :: sparse(smallest_sparse_stride)
+
+fn check_stop(recover : (Json) -> Result(Json, String), row) =
+  match recover(row) of
+    Ok(_) => ()
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)
+
+fn measure(history, spacing) =
+  let (functions, inputs, sites, _) = history
+  let start = prim_mono_now()
+  let (count, recover) = build_index(functions, inputs, spacing)
+  let ready = prim_mono_now()
+  list_each(\(row) -> check_stop(recover, row), sites)
+  let done = prim_mono_now()
+  let n = length(sites)
+  println("{spacing} {count} {n} {ready - start} {done - ready}")
+
+fn main() =
+  let [file, lib] = args() else exit(usage_error)
+  match source_history(file, Search(lib, []), []) of
+    Ok(history) => list_each(\(k) -> measure(history, k), strides)
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)

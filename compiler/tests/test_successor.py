@@ -69,6 +69,33 @@ class Successor(unittest.TestCase):
             with self.assertRaises(ValueError):
                 semantic_prelude.require_library(image / "lib")
 
+    def test_release_refresh_matches_bootstrap_and_rejects_drift(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vendor = root / "vendor/release"
+            shutil.copytree(ROOT / "vendor/release", vendor)
+            out = root / "generated"
+            shutil.copytree(vendor, out)
+            module = root / "src/Semantic/Pin.pr"
+            module.parent.mkdir(parents=True)
+            original = (ROOT / "src/Semantic/Pin.pr").read_text()
+            module.write_text(original)
+            closure = original.split("pub let library_pin =")[1].split('"')[1]
+            (out / "pin").write_text(closure)
+            (root / "scripts").mkdir()
+            seed.sources("lib", root / "lib", release=True)
+            with patch.object(seed, "ROOT", root):
+                inputs.refresh_release(root, out)
+                inputs.verify_release(out)
+                metadata = root / "scripts/release_pins.py"
+                self.assertEqual(metadata.read_bytes(), (ROOT / "scripts/release_pins.py").read_bytes())
+                self.assertEqual(module.read_text(), original)
+                (root / "lib/prelude.pr").write_text("changed")
+                with self.assertRaisesRegex(ValueError, "library changed"):
+                    inputs.refresh_release(root, out)
+                with self.assertRaisesRegex(ValueError, "changed library"):
+                    semantic_prelude.require_library(root / "lib", release=True)
+
     def test_library_identity_rejects_a_body_change(self):
         with TemporaryDirectory() as folder:
             lib = Path(folder) / "lib"
@@ -97,11 +124,11 @@ class Successor(unittest.TestCase):
             self.assertFalse((root / "unused").exists())
 
     def test_predecessor_after_version_bump(self):
-        current = "0.44.0"
-        for version in ("0.38.0", "0.39.0", "0.40.0", "0.41.0", "0.42.0", "0.43.0", current):
+        current = "0.45.0"
+        for version in ("0.38.0", "0.39.0", "0.40.0", "0.41.0", "0.42.0", "0.43.0", "0.44.0", current):
             stamp = f"prism {version}\n".encode()
             self.assertEqual(successor.predecessor_version(stamp, current), version)
-        for stamp in (b"prism 0.37.0\n", b"prism 0.45.0\n", b"prism 0.41.0-rc1\n",
+        for stamp in (b"prism 0.37.0\n", b"prism 0.46.0\n", b"prism 0.41.0-rc1\n",
                       b"prism 0.41.0", b"prism 0.41.0\nextra\n"):
             with self.assertRaisesRegex(ValueError, "unsupported predecessor"):
                 successor.predecessor_version(stamp, current)

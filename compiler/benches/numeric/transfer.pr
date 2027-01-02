@@ -1,0 +1,13 @@
+fn update(initial : FloatBuf, n : Int) =
+  var out := initial
+  var i := 0
+  while i < n do
+    out := tbuf_set(out, i, tbuf_get(out, i) + 1.0)
+    i += 1
+  tbuf_sum(out)
+
+fn main() =
+  let n = read_int()
+  let old = tbuf_new(n, 1.0)
+  println(update(old, n))
+  println(tbuf_sum(old))

@@ -1,0 +1,79 @@
+-- Check every state, including batches with retired children and snapshots
+-- held across repairs. Keep old handles available for use after a union.
+import EGraph (..)
+import Quickcheck (gen_list, gen_one_of)
+import Test (expect, expect_equal)
+import Test.Generator (campaign, Complete, Stopped)
+import Test.Differential (Verdict, Agree, Different)
+import Test.Reduce (Strategy, delete_chunk, reduce_case_by)
+import Data.Foldable (length)
+
+type Op
+  = Leaf
+  | Wrap
+  | Pair
+  | Join
+  | Swap
+  | Repair
+  deriving (Eq, Show)
+
+fn step(g : Graph, a : ClassId, b : ClassId, op) =
+  match op of
+    Join => (merge(g, a, b), a, b)
+    Swap => (g, b, a)
+    Repair => (rebuild_graph(g), a, b)
+    _ =>
+      let node =
+        match op of
+          Leaf => Node(show(node_count(g)), [])
+          Wrap => Node("f", [a])
+          _ => Node("p", [a, b])
+      let (next, k) = add(g, node)
+      (next, k, a)
+
+fn inspect(g : Graph, a : ClassId, b : ClassId, ops : List(Op)) : Verdict =
+  match check_invariants(g) of
+    Err(problem) => Different(show(problem))
+    Ok(_) =>
+      match ops of
+        [] =>
+          match check_invariants(rebuild_graph(g)) of
+            Ok(_) => Agree
+            Err(problem) => Different(show(problem))
+        op :: rest =>
+          let (next, x, y) = step(g, a, b, op)
+          inspect(next, x, y, rest)
+
+fn trial(ops) =
+  let (g, a) = add(empty_graph, Node("a", []))
+  let (h, b) = add(g, Node("b", []))
+  inspect(h, a, b, ops)
+
+let seed0 = 45u64
+
+let max_ops = 32
+
+let trials = 512
+
+let budget = 128
+
+fn exercise(size, runs) =
+  let ops = gen_list(gen_one_of(Leaf, [Wrap, Pair, Join, Swap, Repair]))
+  match campaign(ops, seed0, size, runs, trial) of
+    Complete(n) => expect_equal(runs, n)
+    Stopped(seed, _, input, Different(reason)) =>
+      let shrink = Strategy {
+        key = show,
+        size = length,
+        child = \(xs, i) -> delete_chunk(xs, length(xs), i)
+      }
+      let r = reduce_case_by(input, reason, budget, shrink, trial)
+      expect(false, "seed {seed} size {size} {reason} {show(r.value)}")
+    Stopped(_, _, _, _) => expect(false, "inconclusive trial")
+
+test fn operations() = exercise(8, 8)
+
+fn main() =
+  handle exercise(max_ops, trials) with
+    never fail() => exit(1)
+    return _ => println("{trials} operation sequences passed")

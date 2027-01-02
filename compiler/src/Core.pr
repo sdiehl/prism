@@ -75,8 +75,22 @@ pub type Value
   | Packed(Variant, List(CoreType), List(Value))
   deriving (Plate)
 
+-- | Lexical owner, byte range, visible binders and call boundary.
+-- This metadata is only for inspection. It is never written to the wire.
+pub type SourcePoint = SourcePoint(
+  (String, Int, Int),
+  List((String, Local)),
+  Bool,
+  Option((String, Local, Local))
+)
+
 -- | A computation paired with its result type.
-pub type Comp = Comp { result: CoreType, node: CompNode } deriving (Plate)
+-- Origin is populated for inspection only and is absent from Core wire identity.
+pub type Comp = Comp {
+  origin: Option(SourcePoint),
+  result: CoreType,
+  node: CompNode
+} deriving (Plate)
 
 -- | Arithmetic and comparisons. The node that carries one selects the
 -- Int or the Float lane.
@@ -133,6 +147,7 @@ pub type Operation = Operation {
   inputs: List(CoreType),
   answer: CoreType,
   private_cell: Bool,
+  written_cell: Option(String),
   grade: Option(String)
 }
 

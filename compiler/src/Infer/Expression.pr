@@ -478,16 +478,30 @@ fn infer_control(
       tell(Applied("Var"))
       fresh_ty_meta()
     EFor(name, seq, quals, body) =>
-      match counted_bounds(seq, quals, body, scope.env) of
+      match counted_bounds(seq, quals, scope.env) of
         Some((lo, hi)) =>
           synth_expr(counted_loop(name, lo, hi, body), ambient, scope)
-        None => infer_for(checking(), name, seq, quals, body, ambient, scope)
+        None =>
+          match seq.node of
+            EVar(_) =>
+              infer_for(checking(), name, seq, quals, body, ambient, scope)
+            _ =>
+              -- Construct the iterator before installing the loop handlers.
+              let stream = gensym("@")
+              -- The generated call still diagnoses the source iterator.
+              let iterator = { generated(EVar(stream)) | span = seq.span }
+              let driver = generated(EFor(name, iterator, quals, body))
+              synth_expr(generated(ELet(stream, seq, driver)), ambient, scope)
     EVarDecl(name, init, body) =>
       infer_cell(checking(), name, init, body, (ambient, scope))
     EAssign(name, value) =>
       match cell_ops(name, scope.env) of
         Some((_, put)) =>
-          synth_expr(generated_call(put, [value]), ambient, scope)
+          synth_expr(
+              { generated_call(put, [value]) | span = sp.span },
+              ambient,
+              scope,
+            )
         None => tc_fail(Mismatch("mutable local", name))
     EBin(op, left, right) =>
       tell(Applied("Bin"))

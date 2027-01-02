@@ -30,7 +30,7 @@ test: build
 [group('check')]
 dupes: stage0
     python3 tests/differential/test_dupes.py "{{compiler}}"
-    python3 tests/differential/dupes.py "{{compiler}}"
+    python3 scripts/legacy.py "{{compiler}}" duplicates
 
 # Rank exact, alpha-equivalent and near matches for manual review.
 [group('check')]

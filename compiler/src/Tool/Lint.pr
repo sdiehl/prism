@@ -13,7 +13,7 @@ import Driver.Worker (artifact)
 import Tool.Evidence (packet, field)
 import Json (JStr, JInt, JArr)
 import Findings (Finding, LintReport, fd_render, fd_render_json)
-import Rules (lint_report)
+import Rules (lint_file)
 import Data.List (reverse, map, filter, concat_map, append)
 import Data.Foldable (length, find)
 import Data.String (split, str_join, starts_with, contains, str_slice)
@@ -30,12 +30,12 @@ fn quoted(text) = "\"{escape_str(text)}\""
 
 -- Interpret the same installed rules. Only data crosses the expression
 -- boundary and both modes apply the package policy and renderer below.
-fn interpreted(raw, known, max_lines : Int) =
+fn interpreted(path, raw, known, max_lines : Int) =
   let paths = installation()
   let worker = paths.worker
   let lib = paths.lib
   let names = str_join(",", map(quoted, known))
-  let source = "import Rules (lint_report)\nimport Syntax.Parse (parse_source)\nimport Syntax.Source (SourceFile)\nimport Syntax.Codec (SurfaceDoc,surface_schema)\nimport Findings (fd_render_json)\nimport Data.List (map)\nfn main() =\n  let raw = {quoted(raw)}\n  let Ok(items) = parse_source(raw) else ()\n  let r = lint_report([{names}], {max_lines}, SurfaceDoc \{schema = surface_schema(), compiler = {quoted(compiler_version)}, source = SourceFile \{digest = \"\", text = raw\}, items = items\})\n  let _rows = map(\\(f) -> println(fd_render_json(\"\",raw,f)),r.findings)\n  println(r.suppressed)\n"
+  let source = "import Rules (lint_file)\nimport Syntax.Parse (parse_source)\nimport Syntax.Source (SourceFile)\nimport Syntax.Codec (SurfaceDoc,surface_schema)\nimport Findings (fd_render_json)\nimport Data.List (map)\nfn main() =\n  let raw = {quoted(raw)}\n  let Ok(items) = parse_source(raw) else ()\n  let r = lint_file({quoted(path)}, [{names}], {max_lines}, SurfaceDoc \{schema = surface_schema(), compiler = {quoted(compiler_version)}, source = SourceFile \{digest = \"\", text = raw\}, items = items\})\n  let _rows = map(\\(f) -> println(fd_render_json(\"\",raw,f)),r.findings)\n  println(r.suppressed)\n"
   scratch() fn(dir)
     let file = "{dir}/RulesCheck.pr"
     write_file(file, source)?
@@ -81,9 +81,9 @@ fn scan(name, known, policy : Project, options) =
     }
   let result =
     if interpret then
-      interpreted(raw, known, policy.max_module_lines)
+      interpreted(name, raw, known, policy.max_module_lines)
     else
-      Ok(lint_report(known, policy.max_module_lines, doc))
+      Ok(lint_file(name, known, policy.max_module_lines, doc))
   let report = result?
   let kept = filter(\(f) -> level_of(policy.lints, f) /= Allow, report.findings)
   let denied = filter(\(f) -> level_of(policy.lints, f) /= Warn, kept)

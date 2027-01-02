@@ -155,23 +155,26 @@ fn dfs_go(
 -- | Breadth-first order from `start`, successors taken in ascending order. Each
 -- node appears once.
 pub fn graph_bfs(g : Map(k, List(k)), start : k) : List(k) given Ord(k) =
-  reverse(bfs_go(g, Cons(start, Nil), set_insert(start, set_empty), Nil))
+  reverse(bfs_go(g, [start], [], set_insert(start, set_empty), []))
 
--- The frontier walk. Visited nodes are pushed newest-first and flipped once by
--- `graph_bfs`, so appending to the queue stays the only list append per level.
+-- Collect each next frontier in reverse discovery order. Reverse it
+-- once per level instead of copying the whole queue at every vertex.
 -- lint: allow(L0105)
 fn bfs_go(
   g : Map(k, List(k)),
-  queue : List(k),
+  level : List(k),
+  pending : List(k),
   seen : Map(k, Unit),
   acc : List(k)
 ) : List(k) given Ord(k) =
-  match queue of
-    [] => acc
+  match level of
+    [] =>
+      match pending of
+        [] => acc
+        _ => bfs_go(g, reverse(pending), [], seen, acc)
     u :: rest =>
-      match push_unseen(graph_successors(g, u), seen, Nil) of
-        (fresh, seen2) =>
-          bfs_go(g, append(rest, reverse(fresh)), seen2, Cons(u, acc))
+      let (next, visited) = push_unseen(graph_successors(g, u), seen, pending)
+      bfs_go(g, rest, next, visited, u :: acc)
 
 -- Mark and collect the not-yet-seen successors (reversed; caller re-reverses).
 fn push_unseen(

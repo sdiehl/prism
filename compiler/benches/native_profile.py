@@ -10,7 +10,7 @@ import os
 import sys
 import json
 import argparse
-from compiler_scoreboard import snapshot, environment, command, digest, counters
+from compiler_scoreboard import TIME, snapshot, environment, command, digest, counters
 
 # Each marker starts a phase. Re-entering a phase accumulates across functions.
 MARKS = {
@@ -145,7 +145,7 @@ esac
         env['PRISM_RC_STATS'] = '1'
     print('Profiling', name, flush=True)
     with (work / 'log').open('wb') as log:
-        subprocess.run(['/usr/bin/time', '-lp', '-o', work / 'time',
+        subprocess.run([*TIME, '-o', work / 'time',
                         *command(root / exe, 'native-scan', 'compiler')],
                        cwd=work / 'project', env=env, stderr=log, check=True)
     work.rename(root / name)

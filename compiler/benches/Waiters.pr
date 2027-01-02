@@ -1,0 +1,21 @@
+-- | Park n fibers on one target. It yields once so all waiters register
+-- before it finishes. Only the last waiter has an awaiter of its own.
+import Concurrent (Async, Fiber, fork, await, yield, run_async)
+
+fn target() : Int ! {Async(Int)} =
+  yield()
+  0
+
+fn fill(f : Fiber, i : Int, n : Int) : Int ! {Async(Int)} =
+  let child = fork(\() -> await(f) + i)
+  if i == n then
+    await(child)
+  else
+    fill(f, i + 1, n)
+
+fn main() =
+  let [size] = args() else exit(1)
+  let Some(n) = parse_int(size) else exit(1)
+  if n < 1 then
+    exit(1)
+  println(run_async(\() -> fill(fork(target), 1, n)))

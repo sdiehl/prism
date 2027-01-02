@@ -1,0 +1,24 @@
+effect Research
+  fetch(String) : String
+  save(String) : String
+  ask(String) : String
+
+fn investigate() =
+  let first = fetch("forecast")
+  let second = fetch("tide")
+  let notes = save("{first}, {second}")
+  let answer = ask("publish")
+  if answer == "yes" then
+    let _written = append_file("forecast-report", notes)
+    println(notes)
+  else
+    println("withheld")
+
+fn main() =
+  handle investigate() with
+    fetch(page) resume k => k(read_file(page))
+    save(text) resume k =>
+      println(text)
+      k(read_line())
+    ask(question) resume k => k(read_file(question))
+    return r => r

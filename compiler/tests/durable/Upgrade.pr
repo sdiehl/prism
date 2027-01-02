@@ -1,0 +1,5 @@
+fn write_once() = append_file("out", read_file("input"))
+
+fn main() =
+  write_once()
+  println("first")

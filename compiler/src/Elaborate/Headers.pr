@@ -42,7 +42,7 @@ pub type Context = Context {
   slots: Map(String, CoreSignature),
   site: Site,
   owner: Option(String),
-  origin: Option((String, Int, Int)),
+  origin: Option(SourcePoint),
   methods: Map(String, DictMethod),
   scope: List(EnvEntry),
   visitors: List(Traversal),

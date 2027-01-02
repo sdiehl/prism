@@ -20,11 +20,13 @@ let left = variant("A", 0)
 
 let right = variant("B", 1)
 
-fn valid(body : Comp) =
+fn valid(body : Comp) = valid_with(left, body)
+
+fn valid_with(declared : Variant, body : Comp) =
   let d = DataDef {
     name = "Choice",
-    variants = [left, right],
-    params = [],
+    variants = [declared, right],
+    params = declared.params,
     rows = []
   }
   let f =
@@ -46,10 +48,13 @@ fn valid(body : Comp) =
     Err(_) => false
 
 fn choose(v, arms) =
-  Comp { result = TInt, node = Switch(Packed(v, [], []), arms) }
+  Comp { origin = None, result = TInt, node = Switch(Packed(v, [], []), arms) }
 
 fn arm(v) =
-  (Unpack(v, [], []), Comp { result = TInt, node = Return(IntVal(0)) })
+  (
+      Unpack(v, [], []),
+      Comp { origin = None, result = TInt, node = Return(IntVal(0)) },
+    )
 
 test fn constructors_and_coverage() =
   let both = [arm(left), arm(right)]
@@ -62,14 +67,39 @@ test fn constructors_and_coverage() =
       arm({ right | symbol = "A" }),
     ])))
 
+test fn constructor_metadata_must_match_even_when_the_payload_checks() =
+  let actual = { left | params = [0], fields = [TParam(0)], labels = ["item"] }
+  let body = Comp {
+    origin = None,
+    result = TData("Choice", [TInt]),
+    node = Return(Packed(actual, [TInt], [IntVal(1)]))
+  }
+  expect_equal(true, valid_with(actual, body))
+  expect_equal(false, valid_with({ actual | fields = [TInt] }, body))
+  expect_equal(false, valid_with({ actual | params = [1] }, body))
+  expect_equal(false, valid_with({ actual | labels = ["other"] }, body))
+  expect_equal(false, valid_with({ actual | labels = [] }, body))
+
 test fn primitive_contracts() =
   let real = parse_float()
   let forged = { real | result = TInt }
   expect_equal(
       true,
-      valid(Comp { result = TFloat, node = BuiltinCall(real, [TextVal("1")]) }),
+      valid(
+          Comp {
+            origin = None,
+            result = TFloat,
+            node = BuiltinCall(real, [TextVal("1")])
+          },
+        ),
     )
   expect_equal(
       false,
-      valid(Comp { result = TInt, node = BuiltinCall(forged, [TextVal("1")]) }),
+      valid(
+          Comp {
+            origin = None,
+            result = TInt,
+            node = BuiltinCall(forged, [TextVal("1")])
+          },
+        ),
     )

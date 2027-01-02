@@ -57,7 +57,8 @@ def reviewed_core(document):
 def check_core(source, command):
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
-        shutil.copytree(source / "Lower", work / "Lower")
+        # A scoped term carries provenance checked against typed Core.
+        shutil.copytree(source, work, dirs_exist_ok=True)
         shutil.copyfile(HERE / "ScheduledProbe.pr", work / "ScheduledProbe.pr")
         doc = subprocess.check_output([*command, "ScheduledProbe.pr"], cwd=work)
     hashes = reviewed_core(json.loads(doc))

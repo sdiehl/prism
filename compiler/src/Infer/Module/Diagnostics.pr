@@ -13,12 +13,14 @@ pub fn diagnostic(err : TcError) : String =
       "type mismatch: expected {b}, got {a}"
     FaultAt(_, _, _, detail) => detail
     MissingOperator(_, _, cls, ty) => "no instance for {cls}({ty})"
+    GoalAt(code, _, cls) if code == "E3008" => diagnostic(InstanceDepth(cls))
     GoalAt(_, _, cls) => "no instance for {cls}"
     DimensionMismatch(a, b) => "dimensions {a} and {b} do not match"
     RowMismatch(a, b) | RowMismatchAt(_, _, a, b) =>
       "incompatible rows {a} and {b}"
     OccursV(_, ty) => "infinite type involving {ty}"
     OccursRow(_, row) => "infinite row involving {row}"
+    InstanceDepth(cls) => "instance resolution too deep for {cls}"
     EscapingType => "escaping type"
     DuplicateLabel(label) => "duplicate label `{label}`"
 

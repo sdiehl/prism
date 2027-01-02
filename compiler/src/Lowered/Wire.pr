@@ -1,5 +1,6 @@
 -- | Read trusted, versioned captures from the reference compiler.
 import Lowered (..)
+import Lowered.Verify (verify_conventions)
 import Lowered.Collect (
   Collect, lift_body, lift_mobile, literal, application, runtime_call,
   collect_program
@@ -192,16 +193,23 @@ fn prototype(pair) =
   let (name, j) = pair
   (name, string(field(j, "result")), map(string, array(field(j, "params"))))
 
+let modes =
+  [
+      ("word", PassWord),
+      ("immediate", KnownImmediate),
+      ("index", IndexWord),
+      ("byte-modulo", WrappingByte),
+      ("word-modulo", WrappingWord),
+      ("deadline", CheckedDeadline),
+      ("precision", CheckedPrecision),
+      ("float", Unbox),
+    ]
+
 fn input_mode(j) =
   let name = string(j)
-  if name == "word" then
-    PassWord
-  elif name == "immediate" then
-    Untag
-  elif name == "float" then
-    Unbox
-  else
-    reject("unknown builtin input mode {name}")
+  match assoc_get(modes, name) of
+    Some(mode) => mode
+    None => reject("unknown builtin input mode {name}")
 
 fn flag(j) =
   match j of
@@ -238,6 +246,7 @@ fn program(j, version) =
   if not(string(field(j, "format")) == version) then
     reject("unsupported lowered format")
   let abi = layout(field(j, "abi"), field(j, "builtins"), field(j, "math"))
+  verify_conventions(abi)
   lift_program(abi, j)
 
 -- | Closure conversion with an explicit runtime layout.

@@ -294,8 +294,13 @@ def ordering_engagement():
         if path:
             if ("Call" in fs["insert"]) == general or "Data.Map.rebuild_insert" not in calls(fs[worker]):
                 raise RuntimeError("insert lost its tail-recursive path worker")
-        elif "Return" not in fs["insert"]:
-            raise RuntimeError("non-tail insert lost its calling convention")
+        # The historical worker recurses below map_balance, but insert
+        # itself tail-calls that worker. Only general lowering transfers.
+        elif general:
+            if fs["insert"].get("Return", {}).get("Ctor", [None])[0] != "$lower.transfer":
+                raise RuntimeError("general insert did not transfer to its worker")
+        elif fs["insert"].get("Call", [None])[0] != worker:
+            raise RuntimeError("insert did not directly call its worker")
         integer, = calls(fs["integers"])
         if integer in (lookup, "Data.Map.map_lookup") or integer not in calls(fs[integer]):
             raise RuntimeError("inlined integer comparison stayed indirect")
@@ -580,13 +585,13 @@ def reference_output(path, work, route):
     return backend.observe(exe)
 
 
-def variants(source, work, general, matrix):
+def variants(source, work, general, replay):
     # The installed worker lowers directly. Keep the capture reader as
     # an independent check of numbering, binding order and layouts.
     route = "machine-general" if general else "machine"
     direct = subprocess.run([FRONT, route, "--lib", RUST / "lib", source],
                             capture_output=True, timeout=300, check=True).stdout
-    if not matrix:
+    if replay is None:
         if direct != dump("llvm", source, general):
             raise RuntimeError("typed lowering differs from capture replay")
         yield "default", direct
@@ -595,7 +600,7 @@ def variants(source, work, general, matrix):
     capture = work / "input.lowered"
     capture.write_bytes(dump("lowered", source, general))
     for mode in ("conservative", "borrow", "reuse"):
-        p = subprocess.run([DRIVER, "--ownership", mode, "emit", capture],
+        p = subprocess.run([replay, "--ownership", mode, "emit", capture],
                            capture_output=True, timeout=300,
                            env={**os.environ, "PRISM_CHECK_LEAKS": "1"})
         if p.returncode or p.stderr != backend.LEAKS:
@@ -619,7 +624,7 @@ def rc_counts(work, path, ir, expected):
     return counts
 
 
-def rc_engagement(work):
+def rc_engagement(work, replay):
     # Check before Clang can remove operations. The same arithmetic ABI
     # must carry both immediate integers and promoted, shared heap values.
     for name in ("accum", "int_boundary"):
@@ -632,7 +637,7 @@ def rc_engagement(work):
 
     path = TESTS / "lowering/cases/LookupLoans.pr"
     expected = reference_output(path, work, "auto")
-    for mode, ir in variants(path, work, False, True):
+    for mode, ir in variants(path, work, False, replay):
         rc_counts(work, path, ir, expected)
         for symbol in (b"find_key", b"same_word"):
             body = ir.split(b"define i64 @prismfn_" + symbol + b"(", 1)[1].split(b"\n}", 1)[0]
@@ -645,20 +650,20 @@ def rc_engagement(work):
     path = TESTS / "lowering/cases/ArithmeticLoans.pr"
     expected = reference_output(path, work, "auto")
     cells = {mode: rc_counts(work, path, ir, expected)["cells"]
-             for mode, ir in variants(path, work, False, True)}
+             for mode, ir in variants(path, work, False, replay)}
     if not all(0 < cells[mode] < cells["conservative"] for mode in ("borrow", "reuse")):
         raise RuntimeError(f"expected fewer heap operations on aliased arithmetic: {cells}")
 
 
-def ownership_engagement(work):
+def ownership_engagement(work, replay):
     # The handler fixture has no pure spine reader. Require an actual RC
     # reduction in a shared-input program, independent of the driver layout.
     cases = TESTS / "lowering/cases"
-    reads = dict(variants(cases / "ReadTwice.pr", work, False, True))
+    reads = dict(variants(cases / "ReadTwice.pr", work, False, replay))
     retain = b"call void @prism_rc_inc.word("
     if reads["borrow"].count(retain) >= reads["conservative"].count(retain):
         raise RuntimeError("borrowing did not remove retains on the shared input")
-    ir = dict(variants(cases / "BoxedChoice.pr", work, False, True))
+    ir = dict(variants(cases / "BoxedChoice.pr", work, False, replay))
     recycle = b"call i64 @prism_reuse_token("
     driver = ir["reuse"].split(b"define i64 @prismfn_ZslowerZddrive(", 1)[1].split(b"\n}", 1)[0]
     if recycle not in driver:
@@ -667,7 +672,7 @@ def ownership_engagement(work):
         raise RuntimeError("expected constructor recycling only in reuse mode")
 
 
-def check(path, runtime, levels, conventions, matrix):
+def check(path, runtime, levels, conventions, replay):
     try:
         with TemporaryDirectory() as folder:
             work = Path(folder)
@@ -678,7 +683,7 @@ def check(path, runtime, levels, conventions, matrix):
             if expected[2]:
                 raise RuntimeError(f"reference failed {expected}")
             for general in conventions:
-                for mode, ir in variants(path, work, general, matrix):
+                for mode, ir in variants(path, work, general, replay):
                     bc = compile_ir(path, work, ir)
                     for level in levels:
                         exe = work / "program"
@@ -737,15 +742,23 @@ def main():
                 paths += list(core.effect_modules(work))
                 paths += [c.path for c in native.order_cases(work)]
         conventions = [True, False] if opts.suite else [False]
+        replay = None
         if opts.ownership_matrix:
-            ownership_engagement(work)
-            rc_engagement(work)
+            # Keep the v39-built frontend and reference executables. Build
+            # the ownership replay tool with the compiler under test, as for
+            # the standalone emitter, and check every invocation for leaks.
+            replay = work / "replay"
+            host = Path(os.getenv("PRISM_HOST", ROOT / "target/standalone/bin/prism"))
+            subprocess.run([host, "build", ROOT / "src/Driver.pr", "--backend-opt", "0",
+                            "-o", replay], check=True)
+            ownership_engagement(work, replay)
+            rc_engagement(work, replay)
         if opts.suite:
             engagement()
             handler_budget(work)
         passed = 0
         with ThreadPoolExecutor(opts.j) as pool:
-            for line in pool.map(lambda p: check(p, runtime, ["-O0", "-O2"], conventions, opts.ownership_matrix), paths):
+            for line in pool.map(lambda p: check(p, runtime, ["-O0", "-O2"], conventions, replay), paths):
                 print(line, flush=True)
                 passed += line.startswith("PASS")
         print(f"{passed}/{len(paths)} matched")

@@ -23,7 +23,7 @@ type Spine = Spine {
 }
 
 fn call(ty, name, vs) =
-  Comp { result = ty, node = Direct(name, [], [], vs, []) }
+  Comp { origin = None, result = ty, node = Direct(name, [], [], vs, []) }
 
 -- Only the second field can depend on the recursive answer. In particular
 -- do not lift a delayed reference to the answer into the next iteration.
@@ -78,13 +78,17 @@ fn finish(s : Spine, nil : Variant, name : String) : CoreFn ! {Fresh} =
   let node = Packed(s.cons, s.types, [use_local(h), use_local(out)])
   let empty = (
       Unpack(nil, s.types, []),
-      Comp { result = ty, node = Return(use_local(out)) },
+      Comp { origin = None, result = ty, node = Return(use_local(out)) },
     )
   let more = (
       Unpack(s.cons, s.types, [Some(h), Some(t)]),
       call(ty, name, [use_local(t), node]),
     )
-  let body = Comp { result = ty, node = Switch(use_local(xs), [empty, more]) }
+  let body = Comp {
+    origin = None,
+    result = ty,
+    node = Switch(use_local(xs), [empty, more])
+  }
   CoreFn {
     name = name,
     params = [xs, out],
@@ -155,12 +159,18 @@ fn join_loop(s : Spine, nil : Variant) =
   let next = local("joined", TString)
   let name = "$join.{fresh()}"
   let combine = Comp {
+    origin = None,
     result = TString,
     node = BuiltinCall(join_text(), [use_local(h), use_local(out)])
   }
   let loop_call = call(TString, name, [use_local(t), use_local(next)])
-  let stop = Comp { result = TString, node = Return(use_local(out)) }
-  let step = Comp { result = TString, node = Bind(combine, next, loop_call) }
+  let stop =
+    Comp { origin = None, result = TString, node = Return(use_local(out)) }
+  let step = Comp {
+    origin = None,
+    result = TString,
+    node = Bind(combine, next, loop_call)
+  }
   let arms = [
       (Unpack(nil, s.types, []), stop),
       (Unpack(s.cons, s.types, [Some(h), Some(t)]), step),
@@ -171,7 +181,7 @@ fn join_loop(s : Spine, nil : Variant) =
     rows = [],
     row = [],
     params = [xs, out],
-    body = Comp { result = TString, node = Switch(use_local(xs), arms) }
+    body = Comp { origin = None, result = TString, node = Switch(use_local(xs), arms) }
   }
 
 fn gather(proof : Analysis, s : Spine, body : Comp, slot : Int) : Option(Comp) =

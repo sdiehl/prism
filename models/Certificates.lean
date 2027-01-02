@@ -1,4 +1,7 @@
+import Regions
+import Safety
 import Observations
+import TraceReplay
 
 /-
 These hand-written examples prove results for the displayed machine terms.
@@ -20,6 +23,120 @@ def factΓ : Core := ⟨[⟨"fact", ["n"],
       (.bind (.prim .sub (.var "n") (.int 1)) "m"
         (.bind (.call "fact" [.var "m"]) "r"
           (.prim .mul (.var "n") (.var "r")))))⟩]⟩
+
+namespace RegionChecks
+
+open Regions
+
+-- Address 0 lives in an outer region. A heap closure at 1 captures
+-- address 2 in the closing region. Its own allocation domain tells us
+-- nothing about the safety of the captured address.
+private def heap : Heap where
+  owner x := if x = 0 then some 7 else if x = 2 then some 8 else none
+  edge x y := x = 1 ∧ y = 2
+
+private def entry : Regions.Env Addr := fun _ => 0
+
+example : Safe heap 8 0 := by
+  have frame : Regions.Frame heap 8 (fun x => x = 0) := by
+    constructor
+    · intro x hx
+      subst x
+      decide
+    · intro x y hx edge
+      exact absurd (hx.symm.trans edge.1) (by decide)
+  have run : Eval heap entry (.bind 1 (.var 0) (.var 1)) 0 :=
+    .bind .var .var
+  intro z path
+  exact clean_exit frame (ρ := entry) (fun _ => rfl)
+    (.outsideResult run rfl) (.inr rfl) path
+
+example : ¬ Safe heap 7 0 := fun safe => safe .here rfl
+
+private def escape : Regions.Expr := .bind 1 .product (.closure [1])
+
+example : Eval heap entry escape 1 := by
+  apply Eval.bind (x := 2) .product
+  apply Eval.closure rfl
+  intro y edge
+  exact ⟨1, by decide, edge.2.symm⟩
+
+example : ¬ Safe heap 8 1 :=
+  fun safe => safe (.via (y := 2) ⟨rfl, rfl⟩ .here) rfl
+
+example : outside (fun _ => true) escape = false := rfl
+example : outside (fun _ => true) (.choice (.var 0) escape) = false := rfl
+example : outside (fun _ => true) (.field .unknown) = false := rfl
+example : outside (fun _ => true) (.bind 1 .product (.closure [0])) = true := rfl
+
+end RegionChecks
+
+namespace TypeSafety
+
+open Safety
+
+private def signatures : Signatures := fun name =>
+  if name = "fact" then some ([integer], .returns integer) else none
+
+private theorem linked : Linked factΓ signatures := by
+  intro name As T sig
+  unfold signatures at sig
+  split at sig
+  · subst name
+    cases sig
+    unfold factΓ
+    refine ⟨_, rfl, rfl, ?_⟩
+    intro vs args
+    cases args with
+    | cons value rest =>
+      cases rest
+      obtain ⟨n, rfl⟩ := value
+      refine .bind (A := boolean) (.prim (.compare (by simp))) ?_
+      rintro _ ⟨b, rfl⟩
+      refine .ite ⟨b, rfl⟩ (.ret ⟨1, rfl⟩) ?_
+      refine .bind (A := integer) (.prim (.arith (by simp))) ?_
+      rintro _ ⟨m, rfl⟩
+      refine .bind (A := integer) (.call (As := [integer]) rfl (.cons ⟨m, rfl⟩ .nil)) ?_
+      rintro _ ⟨r, rfl⟩
+      exact .prim (.arith (by simp))
+  · contradiction
+
+/-- The recursive fixture is safe at every input and every step count. -/
+theorem factorial (n : Int) {c : Comp} (run : Steps factΓ (.call "fact" [.int n]) c) :
+    Typed signatures c (.returns integer) ∧ ¬Stuck factΓ c :=
+  typeSafety linked (.call (As := [integer]) rfl (.cons ⟨n, rfl⟩ .nil)) run
+
+/-- A suspended function can cross a bind and still be applied at its type. -/
+theorem suspendedIdentity (n : Int) :
+    Typed signatures
+      (.bind (.ret (.thunk (.lam ["x"] (.ret (.var "x"))))) "k"
+        (.app (.force (.var "k")) [.int n])) (.returns integer) := by
+  refine .bind (A := suspended signatures (.arrow [integer] (.returns integer))) ?_ ?_
+  · refine .ret ⟨_, rfl, .lam rfl ?_⟩
+    intro vs args
+    cases args with
+    | cons value rest =>
+      cases rest
+      obtain ⟨m, rfl⟩ := value
+      exact .ret ⟨m, rfl⟩
+  · rintro _ ⟨body, rfl, ok⟩
+    exact .app (.force ok) (.cons ⟨n, rfl⟩ .nil)
+
+/-- The untyped progress theorem allows these stuck terms. No result type
+can make them pass the typed judgment. -/
+theorem badAdd (T : ResultType) :
+    ¬Typed signatures (.prim .add (.bool true) (.int 1)) T :=
+  fun h => (typeSafety linked h .refl).2 (.primStuck _ _ _ rfl)
+
+theorem zeroDivisor (n : Int) (T : ResultType) :
+    ¬Typed signatures (.prim .div (.int n) (.int 0)) T :=
+  fun h => (typeSafety linked h .refl).2 (.primStuck _ _ _ rfl)
+
+theorem missingArm (T : ResultType) :
+    ¬Typed signatures (.case (.bool false) [(.bool true, .ret .unit)]) T :=
+  fun h => (typeSafety linked h .refl).2 (.caseNoMatch _ _ rfl)
+
+end TypeSafety
 
 def askBody : Comp :=
   .handle
@@ -147,5 +264,46 @@ theorem pending_argument :
       some (.fault (.ret (.int 1), [.args [] []])) := rfl
 
 end Observations
+
+namespace RepeatedReads
+
+open TraceReplay
+
+private def twice : Comp :=
+  .bind .readInt "x" (.bind (.print (.var "x")) "_"
+    (.bind .readInt "y" (.print (.var "y"))))
+
+private def echo (y : Int) : List TraceReplay.Observation :=
+  [.reply () 7, .output (.print (.int 7)), .reply () y, .output (.print (.int y))]
+
+private def play := TraceReplay.check (cek Γ0) 16 (load twice)
+
+/-- The two reads have identical answers and separate output events. -/
+theorem parent : play (echo 7) = some (echo 7, (.ret .unit, [])) := rfl
+
+/-- Changing the second answer preserves the first print. -/
+theorem edit_second : play (echo 9) = some (echo 9, (.ret .unit, [])) := rfl
+
+/-- Reusing the parent’s last print after the edit fails replay. -/
+theorem stale_output :
+    play ((echo 9).take 3 ++ [.output (.print (.int 7))]) = none := rfl
+
+/-- A prefix ending at the second read is incomplete. -/
+theorem truncated : play ((echo 7).take 2) = none := rfl
+
+/-- Even an identical unused reply invalidates a complete tape. -/
+theorem trailing : play (echo 7 ++ [.reply () 7]) = none := rfl
+
+/-- A valid tape cannot compensate for an exhausted step budget. -/
+theorem exhausted : TraceReplay.check (cek Γ0) 2 (load twice) (echo 7) = none := rfl
+
+private def clock : Machine Bool String Int Unit
+  | false => .ask "time" fun _ => true
+  | true => .halt
+
+/-- The same answer to a different request cannot satisfy the clock read. -/
+theorem wrong_request : TraceReplay.check clock 3 false [.reply "random" 7] = none := rfl
+
+end RepeatedReads
 
 end Prism.Cert

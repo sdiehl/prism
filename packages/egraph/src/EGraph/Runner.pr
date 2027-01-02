@@ -1,0 +1,147 @@
+-- | Search a single clean snapshot per round. Only count new equalities.
+import EGraph (..)
+import EGraph.Rewrite (apply_round)
+import EGraph.Schedule (
+  Schedule, strict, adaptive, scan, batches, deferred, advance
+)
+import Data.List (reverse)
+
+-- | Search and growth limits roll back incomplete rounds. Time is checked between rounds.
+pub type Limits = Limits {
+  iterations: Int,
+  nodes: Int,
+  probes: Int,
+  nanos: Int
+} deriving (Eq, Show)
+
+let round_limit = 30
+
+let node_limit = 10000
+
+let probe_limit = 50000
+
+let ten_seconds = 10000000000
+
+-- | The original runner limits plus a per-round search budget.
+pub let defaults =
+  Limits {
+    iterations = round_limit,
+    nodes = node_limit,
+    probes = probe_limit,
+    nanos = ten_seconds
+  }
+
+-- | GoalReached certifies only the caller’s predicate. Saturated requires a fixed point.
+pub type Stop
+  = Saturated
+  | GoalReached
+  | ProbeLimit(Int)
+  | NodeLimit(Int)
+  | IterLimit(Int)
+  | TimeLimit(Int)
+  deriving (Eq, Show)
+
+-- | Snapshot sizes, successful rule unions and elapsed nanoseconds.
+pub type Iteration = Iteration {
+  before_classes: Int,
+  before_nodes: Int,
+  applied: Int,
+  deferred_rules: Int,
+  elapsed: Int
+} deriving (Eq, Show)
+
+-- The graph is opaque and has no structural equality.
+-- lint: allow(L0203)
+-- | A clean graph with completed rounds in order and a reason for stopping.
+pub type Run = Run { graph: Graph, history: List(Iteration), reason: Stop }
+
+fn finish(g, history, reason) =
+  Run { graph = g, history = reverse(history), reason = reason }
+
+type Progress = Progress(Int, Int, List(Iteration))
+
+type Plan = Plan(Schedule, Limits, (Graph) -> Bool)
+
+fn before_round(g, limits : Limits, goal, i) =
+  if node_count(g) > limits.nodes then
+    Some(NodeLimit(node_count(g)))
+  elif goal(g) then
+    Some(GoalReached)
+  elif i >= limits.iterations then
+    Some(IterLimit(i))
+  else
+    None
+
+fn rounds(
+  g : Graph,
+  plan : Plan,
+  tick : () -> Int ! {| e},
+  progress : Progress
+) : Run ! { | e} =
+  let Progress(start, i, history) = progress
+  let Plan(schedule, limits, goal) = plan
+  match before_round(g, limits, goal, i) of
+    Some(stop) => finish(g, history, stop)
+    None =>
+      let before = tick()
+      let Some(scanned) = scan(g, schedule, limits.probes)
+      else
+        finish(g, history, ProbeLimit(limits.probes))
+      let Ok((updated, n)) = apply_round(g, batches(scanned), limits.nodes)
+      else
+        finish(g, history, NodeLimit(limits.nodes + 1))
+      let next = rebuild_graph(updated)
+      let after = tick()
+      let row =
+        Iteration {
+          before_classes = class_count(g),
+          before_nodes = node_count(g),
+          applied = n,
+          deferred_rules = deferred(scanned),
+          elapsed = after - before
+        }
+      let log_rows = row :: history
+      match continuation(limits, after - start, row, scanned) of
+        Err(reason) => finish(next, log_rows, reason)
+        Ok(updated_schedule) =>
+          let more = Plan(updated_schedule, limits, goal)
+          rounds(next, more, tick, Progress(start, i + 1, log_rows))
+
+fn continuation(limits : Limits, elapsed, row : Iteration, scanned) =
+  if elapsed > limits.nanos then
+    Err(TimeLimit(elapsed))
+  elif row.applied == 0 && row.deferred_rules == 0 then
+    Err(Saturated)
+  else
+    let Some(next) = advance(scanned, row.applied > 0, limits.probes)
+    else
+      Err(ProbeLimit(limits.probes))
+    Ok(next)
+
+-- | Supply a monotonic nanosecond clock for timed runs.
+pub fn run_with_clock(g, rules, limits, tick) =
+  rounds(
+      rebuild_graph(g),
+      Plan(strict(rules), limits, \(_) -> false),
+      tick,
+      Progress(tick(), 0, []),
+    )
+
+-- | Deterministic iteration and node limits. Supply a nanosecond clock above for a deadline.
+pub fn saturate(g, rules, limits) = run_with_clock(g, rules, limits, \() -> 0)
+
+-- | Check a pure goal on the initial clean graph and between rounds.
+-- A false result leaves normal saturation and resource limits in force.
+pub fn run_until(g, rules, limits, goal) =
+  rounds(
+      rebuild_graph(g),
+      Plan(strict(rules), limits, goal),
+      \() -> 0,
+      Progress(0, 0, []),
+    )
+
+-- | Defer expensive rules independently. Pass a constantly false goal to
+-- require saturation. Every round still obeys the shared hard probe cap.
+pub fn run_adaptive(g, rules, limits : Limits, goal) =
+  let plan = Plan(adaptive(rules, limits.probes), limits, goal)
+  rounds(rebuild_graph(g), plan, \() -> 0, Progress(0, 0, []))

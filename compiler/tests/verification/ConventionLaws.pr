@@ -12,7 +12,7 @@ fn entry(name) =
     variables = [],
     params = [],
     row = [],
-    body = Comp { result = TUnit, node = Return(UnitVal) }
+    body = Comp { origin = None, result = TUnit, node = Return(UnitVal) }
   }
 
 fn permitted(facts, callee, dest, plan) =

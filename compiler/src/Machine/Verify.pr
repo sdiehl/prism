@@ -1,6 +1,7 @@
 -- | Structural checks every later stage relies on.
 -- lint: allow(L0106)
 import Machine.IR (..)
+import Machine.Classes (consistent)
 import Control.Validate (Validate, dispute, exec_validate)
 import Data.Dataflow (backward_growing_sets)
 import Data.List (map, foldl, foldr, flatten, take, replicate)
@@ -277,6 +278,8 @@ fn check_function(t : Table, f : Function) : Unit ! {Validate(String)} =
       let labels = map_from_list(map(block_entry, f.blocks))
       check_blocks(t, labels, f, f.blocks, set_empty)
       check_flow(f, entry, labels)
+      if not(consistent(f)) then
+        dispute("{f.name}: inconsistent word and double register classes")
 
 fn check_functions(t : Table, fs : List(Function)) : Unit ! {Validate(String)} =
   match fs of

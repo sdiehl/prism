@@ -1,0 +1,466 @@
+-- | A branch is a checked edit of one observation. Parent and child are
+-- ordinary native traces. Reconstruct with the Core worker, then require
+-- native replay of the complete proposed trace before publishing it.
+import Tool.Checkpoint (Session, Target, inspect_run)
+import Tool.Evidence (field)
+import Tool.Execution (launch)
+import Tool.Journal (publish_private)
+import Tool.Observations (observe_host)
+import Execution.Native (
+  open_native, native_inputs, sealed_trace, fork_trace, encode_frame
+)
+import Data.List (
+  take, drop, append, count, filter, filter_map, foldl, map, reverse
+)
+import Data.Map (map_empty, map_to_list, map_insert, map_lookup_default)
+import Tool.Debugger (debug_log, location)
+import Driver.Request (Inputs, Frontend, TimelineRequest, encode_request)
+import Driver.Local (local_request)
+import Data.Foldable (length, elem)
+import Data.Bytes (hex_decode, hex_encode, string_to_bytes)
+import Json (Json, JStr, JInt, JArr, JObj, JBool, encode, decode)
+
+-- | Replay a test, inspect a timeline, compare runs, or change one answer.
+pub type Inspection
+  = Regression
+  | Timeline
+  | Compare(String)
+  | Branch(String, String, String, String)
+
+-- | The source and runtime are shared by both sides of a comparison.
+pub type Inspector = Inspector {
+  session: Session,
+  binary: String,
+  identity: String,
+  dir: String
+}
+
+type Run = Run { rows: List(Json), doc: Json }
+
+fn operation(row) =
+  let JStr(op) = field(row, "op") else "unknown"
+  op
+
+fn event(row) = "{operation(row)} at {location(row)}"
+
+fn incomplete(doc, n : Int) =
+  let op =
+    match (field(doc, "state"), field(doc, "request")) of
+      (_, JArr([JStr(name), _])) => name
+      (JStr(state), _) => state
+      _ => "unknown"
+  let at = location(field(doc, "boundary"))
+  "E7501: unmatched request {n + 1} ({op}) at {at}"
+
+fn reconstruct(session, inputs) =
+  inspect_run(session, Target("branch", "", 0), inputs)
+
+fn finished(doc) =
+  let JArr(rows) = field(doc, "rows") else Err("missing Core observations")
+  let JStr(state) = field(doc, "state") else Err("missing replay status")
+  if state == "done" then
+    Ok(Run { rows = rows, doc = doc })
+  else
+    Err(incomplete(doc, length(rows)))
+
+-- | Run the replay-only executable against a private trace.
+pub fn native_check(ctx : Inspector, trace, label : String) =
+  let status = launch(ctx.binary, ["debug", trace, ctx.identity, "{ctx.dir}/{label}.log"])?
+  if status == 0 then
+    Ok(())
+  else
+    Err("E7501: native replay refused")
+
+fn load_run(ctx : Inspector, trace, label) =
+  native_check(ctx, trace, label)?
+  let raw = read_file_bytes(trace)
+  let run = verified_run(ctx.session, ctx.identity, raw, "branch")?
+  Ok((run, raw))
+
+-- | Refuse a stale, failed or divergent parent before proposing edits.
+pub fn successful_inputs(ctx : Inspector, raw) =
+  let path = "{ctx.dir}/verified-parent"
+  publish_private(path, raw)?
+  let (parent, _) = load_run(ctx, path, "parent")?
+  match field(parent.doc, "exit") of
+    JInt(code) if code /= 0 => Err("expected a successful parent")
+    _ => native_inputs(raw, ctx.identity)
+
+fn verified_run(session, identity, raw, mode) =
+  let inputs = native_inputs(raw, identity)?
+  let doc = inspect_run(session, Target(mode, "", 0), inputs)?
+  let run = finished(doc)?
+  let checked = sealed_trace(identity, run.rows, field(doc, "exit"))?
+  if buf_eq(checked, raw) then
+    Ok(run)
+  else
+    Err("E7501: Core and native observations differ")
+
+-- | Older traces and unsupported Core programs retain native event scrubbing.
+-- Only show source sites after reproducing every byte of the recording.
+pub fn debug_verified(session, trace, log) =
+  let raw = read_file_bytes(trace)
+  let (identity, _, _) = open_native(raw)?
+  let Ok(inputs) = native_inputs(raw, identity) else debug_log(log)
+  let Session(dir, worker, (file, lib, roots)) = session
+  let path = "{dir}/debug-request"
+  let request =
+    JArr([JStr("session"), JStr(identity), JStr(buf_hash(raw)), JArr(inputs)])
+  let _written = write_file(path, encode(request))?
+  let src = Inputs { entry = file, library = lib, roots = roots }
+  let req = Frontend(TimelineRequest(path), src)
+  -- A split worker inherits the terminal. A unified image stays in process.
+  let outcome =
+    match local_request(worker, req) of
+      Some(Ok(_)) => Ok(0)
+      Some(Err(_)) => Ok(1)
+      None => launch(worker, encode_request(req))
+  let status = outcome?
+  if status == 0 then
+    Ok(0)
+  else
+    debug_log(log)
+
+fn visible_rows(run : Run) =
+  match (field(run.doc, "exit"), field(run.doc, "boundary")) of
+    (JInt(_), JObj(fields)) =>
+      append(run.rows, [
+          JObj(("op", JStr("exit")) :: ("preview", JStr("")) :: fields),
+        ])
+    _ => run.rows
+
+fn answer(row) =
+  let op = operation(row)
+  let JStr(s) = field(row, "preview") else None
+  match field(row, "arguments") of
+    JArr(keys) => Some(JArr([JStr(op), JArr(keys), JStr(s)]))
+    _ if op == "Console.read_line" => Some(JStr(s))
+    _ if op == "Console.read_int" =>
+      let Some(n) = parse_int(s) else None
+      Some(JInt(n))
+    _ => None
+
+fn replacement(row, value) =
+  let op = operation(row)
+  let invalid = Err("E7501: incompatible reply for {op}")
+  match (answer(row), value) of
+    (Some(JStr(_)), JStr(_)) => Ok(value)
+    (Some(JInt(_)), JInt(n)) if int_of_i64(to_i64(n)) == n => Ok(value)
+    (Some(JArr([key, keys, _])), _) =>
+      let text =
+        match value of
+          JStr(s) if elem(op, ["Env.getenv", "Env.arg", "FileSystem.read_file"]) =>
+            Ok(s)
+          JStr(s) if op == "FileSystem.read_file_bytes" =>
+            let Some(_) = hex_decode(s) else invalid
+            Ok(s)
+          JBool(b) if op == "FileSystem.file_exists" => Ok(show(b))
+          JInt(n) if elem(op, ["Clock.wall_now", "Clock.mono_now", "Random.rand", "Entropy.read", "Env.args_count"]) && n >= 0 && int_of_i64(to_i64(n)) == n =>
+            Ok(show(n))
+          _ => invalid
+      let s = text?
+      Ok(JArr([key, keys, JStr(s)]))
+    _ => Err("E7501: expected an input event with a matching JSON reply")
+
+let live_limit = 64
+
+-- A script edits one read and supplies answers for immediate retries of
+-- that same request. Each answer retains the original operation and key.
+fn script(row, items, allowed) =
+  let JArr([JStr(op), JArr(keys)]) :: answers = items
+  else
+    Err("expected [[operation, arguments], reply, ...]")
+  if allowed /= "" then
+    Err("E7501: scripted replies are offline only")
+  elif (op /= operation(row)
+      || encode(JArr(keys)) /= encode(field(row, "arguments"))) then
+    Err("E7501: selected request does not match the recording")
+  elif length(answers) == 0 || length(answers) > live_limit then
+    Err("expected one to {live_limit} scripted answers")
+  else
+    foldl(
+        \(acc, value) -> prepend_reply(row, value, acc),
+        Ok([]),
+        reverse(answers),
+      )
+
+fn prepend_reply(row, value, acc) =
+  let rest = acc?
+  let next = replacement(row, value)?
+  Ok(next :: rest)
+
+fn changed(rows, index, value, allowed) =
+  let item :: _ = drop(index - 1, rows) else Err("event outside trace")
+  let before = filter_map(answer, take(index - 1, rows))
+  let after = filter_map(answer, drop(index, rows))
+  match value of
+    JArr(items) =>
+      let replies = script(item, items, allowed)?
+      let prefix = append(before, replies)
+      Ok((append(prefix, after), prefix))
+    _ =>
+      let reply = replacement(item, value)?
+      Ok((append(before, reply :: after), []))
+
+-- Explicit permission covers only the selected read capability. After a
+-- divergence discard the unmatched suffix. Never search ahead in it.
+fn continue_run(session, doc, allowed, fuel) =
+  match field(doc, "request") of
+    JArr([JStr(op), keys]) if op == allowed && allowed /= "" && fuel > 0 =>
+      let JArr(rows) = field(doc, "rows") else Err("missing prefix")
+      let s = observe_host(field(doc, "request"))?
+      let next = JArr([JStr(op), keys, JStr(s)])
+      let inputs = append(filter_map(answer, rows), [next])
+      let child = reconstruct(session, inputs)?
+      continue_run(session, child, allowed, fuel - 1)
+    _ =>
+      let result = finished(doc)?
+      Ok((result, live_limit - fuel))
+
+fn same_event(a, b) =
+  let Ok(x) = encode_frame(a) else false
+  let Ok(y) = encode_frame(b) else false
+  buf_eq(x, y)
+
+fn difference(xs, ys, i : Int) =
+  match (xs, ys) of
+    ([], []) => None
+    (x :: rest, y :: more) if same_event(x, y) => difference(rest, more, i + 1)
+    _ => Some(i)
+
+fn describe(run : Run, i) =
+  match drop(i - 1, run.rows) of
+    row :: _ => event(row)
+    _ => termination(run)
+
+fn output(row) =
+  elem(operation(row), ["Console.print", "Console.newline", "Console.eprint"])
+
+fn mutation(row) =
+  elem(operation(row), [
+      "FileSystem.write_file",
+      "FileSystem.append_file",
+      "FileSystem.write_bytes",
+      "FileSystem.remove_file",
+    ])
+
+fn changed_part(a, b, i) =
+  match (drop(i - 1, a), drop(i - 1, b)) of
+    (x :: _, y :: _) if operation(x) == operation(y) =>
+      if (encode(field(x, "arguments")) /= encode(field(y, "arguments"))) then
+        "request changed"
+      elif output(x) then
+        "output changed"
+      else
+        "reply changed"
+    _ => "operation changed"
+
+fn compare_stream(label : String, a, b) =
+  match difference(a, b, 1) of
+    None => println("{label}: identical")
+    Some(i) =>
+      let left =
+        match drop(i - 1, a) of
+          x :: _ => event(x)
+          _ => "end"
+      let right =
+        match drop(i - 1, b) of
+          y :: _ => event(y)
+          _ => "end"
+      println(
+          "{label}: difference {i} ({changed_part(a, b, i)}): {left} -> {right}",
+        )
+
+fn cost(run : Run) =
+  let steps = encode(field(run.doc, "total_steps"))
+  let terminal =
+    match field(run.doc, "exit") of
+      JInt(_) => 1
+      _ => 0
+  "{steps} Core steps, {length(run.rows) + terminal} events, writes={count(mutation, run.rows)}"
+
+-- Only model the observable changes to files. An append carries the
+-- symbolic initial file as a prefix. Never open the file to guess its state.
+fn update_file(files, row) =
+  let JArr(JStr(path) :: data) = field(row, "arguments") else files
+  let JStr(s) = field(row, "preview") else files
+  if s /= "" then
+    files
+  else
+    let op = operation(row)
+    match data of
+      [] => map_insert(path, ("absent", []), files)
+      [JStr(text)] if op == "FileSystem.append_file" =>
+        let (base, chunks) = map_lookup_default(path, ("initial", []), files)
+        map_insert(
+            path,
+            (base, hex_encode(string_to_bytes(text)) :: chunks),
+            files,
+          )
+      [JStr(text)] if op == "FileSystem.write_bytes" =>
+        map_insert(path, ("bytes", [text]), files)
+      [JStr(text)] =>
+        map_insert(path, ("bytes", [hex_encode(string_to_bytes(text))]), files)
+      _ => files
+
+fn final_files(rows) =
+  let files = foldl(update_file, map_empty, filter(mutation, rows))
+  map(
+      \((path, (base, parts))) -> (path, base, concat_all(reverse(parts))),
+      map_to_list(files),
+    )
+
+fn termination(run : Run) =
+  match field(run.doc, "exit") of
+    JInt(code) => "exit {code} at {location(field(run.doc, "boundary"))}"
+    _ => "return"
+
+fn compare_runs(a : Run, b : Run) =
+  match difference(a.rows, b.rows, 1) of
+    Some(i) =>
+      println(
+          "first difference at event {i} ({changed_part(a.rows, b.rows, i)}): {describe(a, i)} -> {describe(b, i)}",
+        )
+    None if encode(field(a.doc, "exit")) /= encode(field(b.doc, "exit")) =>
+      println(
+          "first difference at event {length(a.rows) + 1}: {termination(a)} -> {termination(b)}",
+        )
+    None => println("events: identical")
+  compare_stream("output", filter(output, a.rows), filter(output, b.rows))
+  compare_stream("writes", filter(mutation, a.rows), filter(mutation, b.rows))
+  let state =
+    if final_files(a.rows) == final_files(b.rows) then
+      "identical"
+    else
+      "different"
+  println("file effects: {state}")
+  println("termination: {termination(a)} -> {termination(b)}")
+  println("cost: {cost(a)} -> {cost(b)}")
+
+fn fork_run(ctx : Inspector, parent : Run, original, options) =
+  let (at, raw, dest, allowed) = options
+  let Some(index) = parse_int(at) else Err("expected --at EVENT")
+  let Ok(value) = decode(raw) else Err("expected --reply JSON")
+  if index < 1 || index > length(parent.rows) then
+    Err("event outside trace")
+  elif dest == "" || file_exists(dest) then
+    Err("expected a fresh --out path")
+  elif (not(elem(allowed, [
+        "",
+        "FileSystem.read_file",
+        "FileSystem.read_file_bytes",
+        "FileSystem.file_exists",
+        "Env.getenv",
+        "Clock.wall_now",
+        "Clock.mono_now",
+        "Entropy.read",
+      ]))) then
+    Err("unsupported read capability")
+  else
+    edit_answer(ctx, parent, original, (index, value, dest, allowed))
+
+fn edit_answer(ctx : Inspector, parent : Run, original, options) =
+  let (index, value, dest, allowed) = options
+  let (inputs, required) = changed(parent.rows, index, value, allowed)?
+  let doc = reconstruct(ctx.session, inputs)?
+  let (child, reads) = continue_run(ctx.session, doc, allowed, live_limit)?
+  validate_fork(parent.rows, child.rows, index, required)?
+  publish_branch(ctx, parent, original, child, (index, dest))?
+  report_reads(required, reads)
+  Ok(())
+
+fn report_reads(required : List(Json), reads : Int) =
+  if length(required) > 0 then
+    println("live reads: {reads}")
+
+fn validate_fork(parent, rows, index, required : List(Json)) =
+  if difference(parent, rows, 1) /= Some(index) then
+    Err("E7501: unchanged reply or differing prefix")
+  elif (length(required) > 0
+      && encode(JArr(take(length(required), filter_map(answer, rows))))
+        /= encode(JArr(required))) then
+    Err("E7501: unused or mismatched scripted reply")
+  else
+    Ok(())
+
+fn publish_branch(ctx : Inspector, parent, original, child : Run, target) =
+  let (index, dest) = target
+  let trace = fork_trace(
+      original,
+      index - 1,
+      drop(index - 1, child.rows),
+      field(child.doc, "exit"),
+    )?
+  save_child(ctx, parent, child, dest, trace)
+
+fn save_child(ctx : Inspector, parent, child : Run, dest, trace) =
+  let stage = "{ctx.dir}/candidate"
+  publish_private(stage, trace)?
+  native_check(ctx, stage, "child")?
+  publish_private(dest, trace)?
+  compare_runs(parent, child)
+  Ok(())
+
+fn list_events(rows, index : Int) =
+  match rows of
+    [] => ()
+    row :: rest =>
+      println("{index}  {event(row)}")
+      list_events(rest, index + 1)
+
+-- | Show only identities, locations and costs. Payloads stay private.
+pub fn inspect_trace(ctx : Inspector, trace, action) =
+  let (parent, raw) = load_run(ctx, trace, "parent")?
+  match action of
+    Regression =>
+      println("offline replay passed: {cost(parent)}")
+      Ok(())
+    Timeline =>
+      list_events(visible_rows(parent), 1)
+      println(cost(parent))
+      Ok(())
+    Compare(other) =>
+      let (child, _) = load_run(ctx, other, "other")?
+      compare_runs(parent, child)
+      Ok(())
+    Branch(at, reply, dest, allowed) =>
+      fork_run(ctx, parent, raw, (at, reply, dest, allowed))
+
+-- | A separate comparison never relaxes ordinary replay's program pin.
+-- Compare the ordered requests, responses, outputs and terminal frame.
+-- Only after Core agrees, replay a privately repinned copy natively.
+pub fn compare_source(original : Inspector, trace, edited : Inspector) =
+  let (parent, raw) = load_run(original, trace, "original-events")?
+  let inputs = native_inputs(raw, original.identity)?
+  let doc = reconstruct(edited.session, inputs)?
+  let JArr(rows) = field(doc, "rows") else Err("missing Core observations")
+  compare_events(edited, parent, doc, rows)
+
+fn compare_events(edited, parent : Run, doc, rows) =
+  let candidate = Run { rows = rows, doc = doc }
+  match difference(parent.rows, rows, 1) of
+    Some(i) if i <= length(rows) =>
+      Err(
+          "E7501: event {i} ({changed_part(parent.rows, rows, i)}): {describe(parent, i)} -> {describe(candidate, i)}",
+        )
+    Some(i) =>
+      let _complete = finished(doc)?
+      Err(
+          "E7501: missing event {i}: {describe(parent, i)} -> {termination(candidate)}",
+        )
+    None =>
+      let _complete = finished(doc)?
+      if (encode(field(parent.doc, "exit")) /= encode(field(doc, "exit"))) then
+        Err(
+            "E7501: termination changed: {termination(parent)} -> {termination(candidate)}",
+          )
+      else
+        confirm_match(edited, candidate)
+
+fn confirm_match(edited : Inspector, candidate : Run) =
+  let checked = sealed_trace(edited.identity, candidate.rows, field(candidate.doc, "exit"))?
+  let path = "{edited.dir}/comparison.trace"
+  publish_private(path, checked)?
+  native_check(edited, path, "edited-events")?
+  println("exact observation match: {cost(candidate)}")
+  Ok(())

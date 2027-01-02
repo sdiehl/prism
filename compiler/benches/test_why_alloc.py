@@ -28,14 +28,14 @@ def check(work, tool):
     assert not cold and not hot
     assert new["events"][0][1:] == [0, 1, 0]
     assert new["events"][1][1:] == [0, 0, 0]
-    alloc = ["why-alloc", "shrink", source, "-O", "0", "--json", "--profile"]
+    alloc = ["why", "alloc", "shrink", source, "-O", "0", "--json", "--profile"]
     report = json.loads(run(COMPILER, *alloc, baseline))
     assert report["subject"] == old["subject"]
     assert report["sites"][0]["observed"]["hits"] == 1
     assert report["sites"][1]["observed"] is None
     rejects("stale", *alloc, current)
 
-    compare = ["why-slower", "shrink", current, "--against", baseline, "--json"]
+    compare = ["why", "slower", "shrink", current, "--against", baseline, "--json"]
     # Simulate a uniqueness miss to exercise the comparison independently
     # of the current ownership policies, which now agree on shrinking.
     new["events"][0][1:] = [1, 0, 1]

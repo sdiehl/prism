@@ -12,16 +12,25 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Guest faults report their diagnostic before entering this hook.
+ * replay.c supplies its own hook to seal or verify the terminal event.
+ * Explicit guest exit codes and recorder failures have their own paths. */
+#ifndef PRISM_REPLAY_TRAPS
+_Noreturn void prism_runtime_trap(void) {
+    exit(1);
+}
+#endif
+
 _Noreturn void prism_div_zero(void) {
     fprintf(stderr, "fatal: division by zero\n");
-    exit(1);
+    prism_runtime_trap();
 }
 
 /* Reached only on an arity bug: a closure dispatched to an apply_n with no
  * matching lambda tag. A diagnostic abort beats raw `unreachable` UB. */
 _Noreturn void prism_apply_error(void) {
     fprintf(stderr, "fatal: closure applied at wrong arity\n");
-    exit(1);
+    prism_runtime_trap();
 }
 
 /* Reached only if a `case` scrutinee carries a tag no arm covers: exhaustiveness
@@ -31,23 +40,27 @@ _Noreturn void prism_apply_error(void) {
  * error instead of forking native semantics into undefined behavior. */
 _Noreturn void prism_match_error(void) {
     fprintf(stderr, "fatal: no matching pattern in case\n");
-    exit(1);
+    prism_runtime_trap();
 }
 
 _Noreturn void prism_fatal(long s) {
     fputs("fatal: ", stderr);
     fwrite(prism_str_data(s), 1, (size_t)prism_str_len_bytes(s), stderr);
     fputc('\n', stderr);
-    exit(1);
+    prism_runtime_trap();
 }
 
 /* `error(n)` raises the Exn fault: the interpreter reports it and terminates
  * with status 1, so native must too, rather than treating the payload as a
  * process exit code (that is `exit`, a separate builtin). exit() flushes stdout,
  * so any output printed before the fault is preserved on both backends. */
-_Noreturn void prism_error_int(long n) {
-    fprintf(stderr, "error(%ld)\n", n);
-    exit(1);
+_Noreturn void prism_error_value(long w) {
+    long text = prism_show_int(w);
+    fputs("error(", stderr);
+    fwrite(prism_str_data(text), 1, (size_t)prism_str_len_bytes(text), stderr);
+    fputs(")\n", stderr);
+    prism_rc_dec(text);
+    prism_runtime_trap();
 }
 
 long prism_prim_read_int(void) {
@@ -61,7 +74,7 @@ long prism_prim_read_int(void) {
     if (len < 0) {
         free(buf);
         fprintf(stderr, "fatal: read_int: no integer on stdin\n");
-        exit(1);
+        prism_runtime_trap();
     }
     errno = 0;
     char *end = 0;
@@ -78,7 +91,7 @@ long prism_prim_read_int(void) {
     free(buf);
     if (!ok) {
         fprintf(stderr, "fatal: read_int: no integer on stdin\n");
-        exit(1);
+        prism_runtime_trap();
     }
     /* Return an encoded Int, not the raw machine word: a value in
      * (2^62, 2^63) fits an i64 but not the 63-bit tagged immediate, so
@@ -103,7 +116,7 @@ long prism_prim_read_line(void) {
     if (!prism_utf8_valid((const unsigned char *)buf, n)) {
         free(buf);
         fprintf(stderr, "fatal: read_line: stream did not contain valid UTF-8\n");
-        exit(1);
+        prism_runtime_trap();
     }
     long cell = prism_str_lit(buf, n);
     free(buf);
@@ -191,7 +204,7 @@ long prism_prim_entropy(void) {
     }
     if (got != sizeof v) {
         fputs("fatal: entropy source unavailable\n", stderr);
-        exit(EXIT_FAILURE);
+        prism_runtime_trap();
     }
     return prism_int_of_long((long)(v >> 1));
 }
@@ -229,7 +242,7 @@ static _Noreturn void prism_read_fatal(const char *why, long path) {
     fprintf(stderr, "prism: read_file: %s: ", why);
     fwrite(prism_str_data(path), 1, (size_t)prism_str_len_bytes(path), stderr);
     fputc('\n', stderr);
-    exit(1);
+    prism_runtime_trap();
 }
 
 /* Paths and commands have no length at the libc boundary. Check exactly
@@ -237,7 +250,7 @@ static _Noreturn void prism_read_fatal(const char *why, long path) {
 static char *prism_host_string(long value) {
     if (memchr(prism_str_data(value), 0, (size_t)prism_str_len_bytes(value))) {
         fputs("prism: interior NUL in path or command\n", stderr);
-        exit(1);
+        prism_runtime_trap();
     }
     return prism_str_cstr(value);
 }
@@ -432,7 +445,7 @@ long prism_remove_file(long path) {
     if (remove(name) != 0 && errno != ENOENT) {
         fprintf(stderr, "prism: remove_file: cannot remove %s (errno %d)\n", name, errno);
         free(name);
-        exit(1);
+        prism_runtime_trap();
     }
     free(name);
     return 0;

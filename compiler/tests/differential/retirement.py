@@ -18,7 +18,7 @@ GROUPS = (
     ("semantic graph", "store patch lineage why-output diff", "Cross-read a reference store and check identities after reopening."),
     ("execution", "exec run repl", "Replay a pinned trace and compare output, status and suspension state."),
     ("packages", "pkg clean config", "Compare lock changes and offline resolution in disposable project copies."),
-    ("compiler", "check dump build report verify why-alloc why-slower", "Compare diagnostics and artifact bytes on valid and rejected inputs."),
+    ("compiler", "check dump build report verify why why-alloc why-slower", "Compare diagnostics and artifact bytes on valid and rejected inputs."),
     ("project tests", "bootstrap test", "Exercise a passing and failing project and verify the exit status."),
     ("search", "search synth", "Compare ranked results and typecheck each candidate."),
 )

@@ -7,6 +7,7 @@ import Store.Tree (
   project_index, Review, ledger_of, verified_files, object, external_inputs,
   write_member, write_member_bytes, project_tree, parsed
 )
+import Refactor.Plan (format_edit)
 import Refactor.Apply (load_bindings, apply_plan)
 import Refactor.Bindings (
   token, subject, key, describe_all, bind_all, deserialize, serialize
@@ -190,7 +191,8 @@ fn apply_source(edits, m : Member) =
       { m | row = updated, text = raw, edited = ["file {m.file}"] }
     _ => reject("duplicate source edit in {m.file}")
 
-fn module_of(m : Member) =
+-- | Parse a stored module, skipping opaque carried files.
+pub fn module_of(m : Member) =
   match split(tab, m.row) of
     [kind, file, owner, _] if kind == "file" =>
       Some(parsed(owner, file, m.text))
@@ -229,9 +231,14 @@ fn projected(index, m : Member) =
       { m | text = u.raw, row = row }
     None => m
 
-fn prepare(r : Revision, inputs) =
+fn prepare(r : Revision, inputs, normalize) =
   match structural_plan(r.id, inputs) of
-    Some(rows) =>
+    Some(edits) =>
+      let rows =
+        if normalize then
+          map(format_edit, edits)
+        else
+          edits
       let files = members(r)
       let units = filter_map(module_of, files)
       let (updated, ledger, checks) =
@@ -280,12 +287,15 @@ fn changed_unit(dir, pair : (String, Member)) =
       reject("expected source")
     Some((before, after))
 
-fn plan(r : Revision, file, work, expected) =
+type Input = Prime | Sealed(String) | Plan(String)
+
+fn plan(r : Revision, input, work, expected) =
   let (files, ledger, checks) =
-    if file == "" then
-      (members(r), r.ledger, [])
-    else
-      prepare(r, lines(store_text(file)))
+    match input of
+      Prime => (members(r), r.ledger, [])
+      Sealed(file) => prepare(r, lines(store_text(file)), false)
+      Plan(file) =>
+        prepare(r, [refactor_proposal(r.id, store_text(file))], true)
   let [entry] = filter(\(m : Member) -> m.entry, files)
   else
     reject("expected one project entry")
@@ -307,8 +317,10 @@ fn plan(r : Revision, file, work, expected) =
         ),
     )
   let _changed =
-    if file /= "" && projection == r.projection then
-      reject("unchanged source projection")
+    match input of
+      Prime => ()
+      _ if projection == r.projection => reject("unchanged source projection")
+      _ => ()
   (
       "{work}/{entry.file}",
       delta,
@@ -321,24 +333,37 @@ fn plan(r : Revision, file, work, expected) =
     )
 
 -- | Stage a checked generation without invoking the backend.
-pub fn stage(dir, file, expected) = run_edit(dir, file, expected, "")
+pub fn stage(dir, file, expected) =
+  let checked = run_edit(dir, Sealed(file), expected, "")?
+  Ok(checked.report)
+
+-- | Seal a structural plan against this revision and check it in memory.
+pub fn stage_plan(dir, file) = run_edit(dir, Plan(file), "", "")
 
 -- | The empty edit path is reserved for priming an exact known generation.
 pub fn graph_build(dir, file, out) =
   if out == "" then
     Err("missing executable path")
   else
-    run_edit(dir, file, "", out)
+    let input =
+      if file == "" then
+        Prime
+      else
+        Sealed(file)
+    let checked = run_edit(dir, input, "", out)?
+    Ok(checked.report)
 
-fn run_edit(dir, file, reviewed, out) =
+fn run_edit(dir, input, reviewed, out) =
   let r = attempt(\() -> revision(dir))?
+  run_revision(r, input, reviewed, out)
+
+fn run_revision(r : Revision, input, reviewed, out) =
   let expected =
-    if file == "" then
-      r.id
-    else
-      reviewed
+    match input of
+      Prime => r.id
+      _ => reviewed
   with_cache(r.store) fn(work, cache)
-    let (entry, delta, review) = attempt(\() -> plan(r, file, work, expected))?
+    let (entry, delta, review) = attempt(\() -> plan(r, input, work, expected))?
     let ready =
       if file_exists("vendor") then
         let cp = search_tool("cp")?
@@ -377,9 +402,15 @@ pub fn transition(dir, candidate) =
 -- under its writer lock only after the immutable generation is durable.
 pub fn publish(dir, plan_file, candidate) =
   let (before, after) = attempt(\() -> transition(dir, candidate))?
-  let report = stage(dir, plan_file, after.id)?
+  publish_input(before, Sealed(plan_file), after)
+
+-- | Recheck the raw plan against the exact candidate reviewed by the user.
+pub fn publish_plan(before, file, after) = publish_input(before, Plan(file), after)
+
+fn publish_input(before : Revision, input, after : Revision) =
+  let checked = run_revision(before, input, after.id, "")?
   publish_head(before.store, before.id, after.id)?
-  Ok(report)
+  Ok(checked.report)
 
 fn restore_head(before : Revision, after : Revision) =
   utility(installation().store_host, [

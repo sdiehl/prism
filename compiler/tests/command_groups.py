@@ -28,7 +28,7 @@ def compare(previous, candidate, root):
     (root / "Main.pr").write_text("fn main() = println(42)\n")
     for argv in (("check", "--no-cache", "missing.pr"), ("dump", "invalid", "Main.pr"),
                  ("build", "--json", "missing.pr"), ("patch", "create-native"),
-                 ("store", "read"), ("why-effect", "main"), ("docs", "missing.pr")):
+                 ("store", "read"), ("why", "effect", "main"), ("docs", "missing.pr")):
         assert same(*argv)[0] != 0, argv
     for general in (False, True):
         expected = saved_build(previous, root, general)

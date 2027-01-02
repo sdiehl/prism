@@ -1,0 +1,14 @@
+tests/faults/BoundedEquality.pr	af4fb4edcd6a1945db8ab1646abed7befad84b3af28469e0e8c6fb17b8aaae0d	E3028	instance method `eq` takes its signature from class Eq
+tests/faults/ConstructorNames.pr	02ba22bfe65714b12002997e045e2badcbfe53a9c9763dbda12d038d5ac783a9	E1998	W is not compatible with OrNull
+tests/faults/Hygiene.pr	fe5581bfc1aabdc129a6c66dcece9012f50c61a2ce5ed5d587201df67c976e63	E1016	function expects 0 arguments, got 1
+tests/faults/NullTag.pr	3bb990ae41b1bd7363bbf1d4001f69ee759e874b24e03e5d86fdcb6a4affa88a	E1998	J is not compatible with OrNull
+tests/faults/Scopes.pr	aff23c416871bcaa51dce06b181108788879a061f66ce1103966d8e27b5f4232	E6053	`@ noescape` certifies a function declaration
+tests/faults/TopClosure.pr	eac077d70cfd823fa893653ae1319e99d303a0b683ed1c4b0a42a5d0ad389a2e	E9996	call targets unknown function g
+tests/faults/TotalOnce.pr	42d80583ea9ad2e87f5a2e11a57e77231ae384d51ac4067df7450b9fcb21b7ca	E6028	handler clause for `ask` exceeds its declared grade `once`
+tests/faults/TupleClosure.pr	aae28e5a0e189cc047eac1ad2dacb088fe2866b659fc49ac1acd139f0043b1fb	E1998	in `main`: cannot instantiate
+tests/faults/abi/Inputs.pr	db79354950a455a6758815a2164349d4683d1c779faf3e898e7dea41c3d77639	E2000	unbound variable 'prim_terminal_finish'
+tests/fixtures/research/Notes.pr	45f07c5aae7f6b85e8063972e3b47152b3aef98ef54f1b556e2d649c758f2c3b	E5001	unknown effect `Foreign`
+tests/foreign/Call.pr	b8ec81ecd25ad200298af4c3c1d5d0f59c0abff8b9d7ad3dafacdd3591c69405	E5001	unknown effect `Foreign`
+tests/library/Inspect.pr	34b2b9a8840e9e6835b3cac890a731092b3a0c3017634f3a2fdb91d9c05b7649	E2000	unbound variable 'inspect_checked'
+tests/library/LoopControl.pr	3b7a7ec530773ec171d109bf60dbb5ddd8d12dfdc659a9244aab91b4182f7e48	E7100	'if' is a keyword
+tests/repl/Terminal.pr	b9109f84e66a76e770a4ac4f68cd4a0571684f06633ad6bb8e1fbc3a5170609a	E2000	unbound variable 'prim_terminal_read'

@@ -13,7 +13,7 @@ import Data.Set (set_from_list, set_to_list)
 -- | Source name, path and first line of the body by linkage name.
 alias Locations = Map(String, (String, String, Int))
 
-fn collect(rows, acc) =
+fn collect(rows, acc, root) =
   match rows of
     [] => Ok(acc)
     JArr([JStr(name), JStr(path), JInt(line)]) :: rest if line > 0 =>
@@ -22,13 +22,23 @@ fn collect(rows, acc) =
           "$lower.main"
         else
           name
-      collect(rest, map_insert(native_symbol(symbol), (name, path, line), acc))
+      let n = byte_len(root)
+      let file =
+        if (n > 0 && n < byte_len(path) && prim_str_slice(path, 0, n) == root) then
+          prim_str_slice(path, n, byte_len(path))
+        else
+          path
+      collect(
+          rest,
+          map_insert(native_symbol(symbol), (name, file, line), acc),
+          root,
+        )
     _ => Err("invalid native source position")
 
 -- | Decode the worker's separate source record.
-pub fn locations(header : String) : Result(Locations, String) =
+pub fn locations(header : String, root : String) : Result(Locations, String) =
   match decode(header) of
-    Ok(JArr(rows)) => collect(rows, map_empty)
+    Ok(JArr(rows)) => collect(rows, map_empty, root)
     _ => Err("invalid native source table")
 
 -- | All three sections travel together. Only absolute text references

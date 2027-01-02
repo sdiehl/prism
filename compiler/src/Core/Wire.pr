@@ -8,12 +8,13 @@ import Core.Verify (
 )
 import Core.Contracts (contracts)
 import Data.Index (index_by)
+import Data.String (str_join, str_repeat)
 import Control.Writer (Writer, tell, exec_writer)
 import Data.Name (Name, bound_name, name_id)
 import Data.Foldable (length, elem, any)
 import Data.List (
   map, split_at, foldl, filter, reverse, zip, take, is_nil, partition, append,
-  concat_map
+  concat_map, chunks_of, drop, replicate
 )
 import Core.Unboxed (TupleLayout, RecordLayout)
 import Data.Set (set_insert, set_member, set_from_list)
@@ -526,13 +527,6 @@ fn note_owner(
     JStr(s) if set_member(s, owners) => set_insert(s, found)
     _ => found
 
--- Core token arrays can contain hundreds of thousands of entries. Copy
--- each fragment once, retaining Json's scalar encoding and sorted keys.
-fn comma_list(parts : List(String)) =
-  match parts of
-    [] => ""
-    x :: rest => concat_all(x :: map(\(part) -> concat(",", part), rest))
-
 let first_printable = 32
 
 let quote_byte = 34
@@ -565,25 +559,26 @@ fn scalar(j : Json) : String =
     JInt(n) => show_int(n)
     _ => encode(j)
 
--- Stream the comma-separated scalars without recursive list maps.
-fn scalar_list(xs : List(Json), out : Buf) : String =
-  match xs of
-    [] => string_of_buf(out)
-    x :: rest =>
-      let next =
-        if buf_len(out) == 0 then
-          out
-        else
-          buf_push(out, ord(','))
-      scalar_list(rest, buf_append_str(next, scalar(x)))
+-- A captured builder can copy its prefix on every append. Bound each
+-- join even when the general effect driver holds the accumulator.
+let batch_size = 128
+
+fn join_parts(parts : List(String)) : String =
+  match drop(batch_size, parts) of
+    [] => str_join(",", parts)
+    _ =>
+      let batches = chunks_of(batch_size, parts)
+      join_parts(map(\(xs) -> str_join(",", xs), batches))
+
+fn scalar_list(xs : List(Json)) = join_parts(map(scalar, xs))
 
 fn encode_document(version : Int, tokens : List(Json), records : List(String)) =
-  let functions = "\"functions\":[{comma_list(reverse(records))}]"
+  let functions = "\"functions\":[{join_parts(reverse(records))}]"
   let schema = "\"schema\":\"prism.typed-core/{version}\""
   if version == functions_only then
     "\{{functions},{schema}\}"
   else
-    let declarations = scalar_list(tokens, buf_empty())
+    let declarations = scalar_list(tokens)
     "\{\"declarations\":[{declarations}],{functions},{schema}\}"
 
 -- | Check the linked functions and encode a complete module as JSON.
@@ -653,7 +648,7 @@ fn record_function(
         let handled =
           foldl(\(acc, name) -> set_insert(name, acc), found, answered(f.body))
         foldl(\(acc, t) -> note_owner(names, acc, t), handled, tokens)
-  let body = scalar_list(tokens, buf_empty())
+  let body = scalar_list(tokens)
   let text = "\{\"span\":[{span.lo},{span.hi}],\"tokens\":[{body}]\}"
   (next, Cons(text, records))
 
@@ -748,3 +743,13 @@ pub fn operation_tokens(op : Operation) =
     match op.grade of
       Some(g) => tag(g)
       None => ()
+
+-- Put an escaped string just beyond a full batch.
+test fn scalar_batch_boundary() =
+  let tail = JStr("π\n\"\\")
+  let xs = append(replicate(batch_size, JInt(1)), [tail])
+  let expected = concat(str_repeat("1,", batch_size), encode(tail))
+  if scalar_list(xs) == expected then
+    ()
+  else
+    fail()

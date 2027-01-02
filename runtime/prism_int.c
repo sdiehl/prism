@@ -457,6 +457,63 @@ static unsigned long int_low64(long w) {
     return big_count(w) < 0 ? (unsigned long)(~lo) + 1UL : lo;
 }
 
+/* A promoted Int cannot index an addressable object. Preserve the sign
+ * for clamping slices without letting its low word alias a valid index. */
+long prism_index_word(long w) {
+    if (w & 1) return w >> 1;
+    return big_count(w) < 0 ? -(1L << 62) : (1L << 62) - 1;
+}
+
+long prism_take_index(long w) {
+    long result = prism_index_word(w);
+    if (!(w & 1)) prism_rc_dec(w);
+    return result;
+}
+
+/* Only compiler-issued tokens and booleans may use this path. */
+long prism_immediate_word(long w) {
+    if (!(w & 1)) {
+        fputs("fatal: expected an immediate word\n", stderr);
+        prism_runtime_trap();
+    }
+    return w >> 1;
+}
+
+/* Deadlines and recorded clock requests use signed 64-bit nanoseconds.
+ * Inspect the magnitude first, including the asymmetric negative endpoint. */
+long prism_deadline_word(long w) {
+    if (w & 1) return w >> 1;
+    unsigned long limit = big_count(w) < 0 ? 1UL << 63 : (1UL << 63) - 1;
+    if (big_mag(w) != 1 || big_limbs(w)[0] > limit) {
+        fputs("fatal: deadline outside signed 64-bit range\n", stderr);
+        prism_runtime_trap();
+    }
+    return (long)int_low64(w);
+}
+
+/* Negative precision means zero digits. Refuse unbounded output before
+ * computing the length or allocating the string. */
+long prism_precision_word(long w) {
+    const long max_digits = 1000000;
+    long n = prism_index_word(w);
+    if (n > max_digits) {
+        fputs("fatal: float precision exceeds 1000000 digits\n", stderr);
+        prism_runtime_trap();
+    }
+    return n < 0 ? 0 : n;
+}
+
+/* Byte constructors, writes and conversions all wrap modulo 256. */
+long prism_byte_word(long w) {
+    return (long)(int_low64(w) & 0xffUL);
+}
+
+long prism_take_byte(long w) {
+    long result = prism_byte_word(w);
+    if (!(w & 1)) prism_rc_dec(w);
+    return result;
+}
+
 long prism_to_i64(long w) {
     return prism_box((long)int_low64(w));
 }

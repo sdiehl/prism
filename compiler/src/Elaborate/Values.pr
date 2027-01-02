@@ -132,7 +132,7 @@ fn print_value(
   if performs_output(head.ty) then
     output_call(ctx, first, newline)
   else
-    direct_print(env, first, newline)
+    direct_print(env, first, newline, ctx.origin)
 
 fn performs_output(ty : VTy) : Bool =
   match ty of
@@ -155,32 +155,60 @@ fn output_call(
       invoke(ctx.evidence, Need(Display, x.ty), [use_local(x)])
   let op = lookup_op(ctx.ops, if newline then "out_println" else "out_print")
   let r = Request { op = op, types = [] }
-  bind_result(first, x, bind_result(text, shown, comp(TUnit, Perform(r, [
-      use_local(shown),
-    ]))))
+  bind_result(
+      first,
+      x,
+      bind_result(
+          text,
+          shown,
+          Comp {
+            origin = ctx.origin,
+            result = TUnit,
+            node = Perform(r, [use_local(shown)])
+          },
+        ),
+    )
 
 -- | Emit a value using its primitive representation or Display evidence.
 pub fn direct_print(
   env : EvidenceScope,
   first : Comp,
-  newline : Bool
+  newline : Bool,
+  origin : Option(SourcePoint)
 ) : Comp ! {Fresh, Refusal} =
   let x = local("printed", first.result)
   let write =
     if first.result == TInt then
-      comp(TUnit, PrintInt(use_local(x)))
+      Comp { origin = origin, result = TUnit, node = PrintInt(use_local(x)) }
     elif first.result == TString then
-      comp(TUnit, PrintText(use_local(x)))
+      Comp { origin = origin, result = TUnit, node = PrintText(use_local(x)) }
     else
       let shown = local("shown", TString)
       bind_result(
           invoke(env, Need(Display, first.result), [use_local(x)]),
           shown,
-          comp(TUnit, PrintText(use_local(shown))),
+          Comp {
+            origin = origin,
+            result = TUnit,
+            node = PrintText(use_local(shown))
+          },
         )
   if newline then
     let done = local("done", TUnit)
-    bind_result(first, x, bind_result(write, done, comp(TUnit, Newline)))
+    let ending =
+      match origin of
+        Some(SourcePoint(span, bindings, _, _)) =>
+          Some(SourcePoint(span, bindings, false, None))
+        None => None
+    bind_result(
+        first,
+        x,
+        bind_result(
+            write,
+            done,
+            Comp { origin = ending, result = TUnit, node = Newline },
+          ),
+      )
   else
     bind_result(first, x, write)
 
@@ -389,6 +417,30 @@ pub fn intrinsic(ctx : Context, key : String) : Option(Intrinsic) =
   else
     map_lookup(key, intrinsics)
 
+-- Check the full Int before conversion, even when only ord(chr(n)) is used.
+fn scalar_below(x, limit, yes : Comp, no) =
+  let b = local("below", TBool)
+  bind_result(
+      comp(TBool, IntPrim(IntLt, x, IntVal(limit))),
+      b,
+      comp(yes.result, IfThenElse(use_local(b), yes, no)),
+    )
+
+fn character(x, ty) =
+  let surrogate_start = 0xd800
+  let surrogate_end = 0xe000
+  let unicode_end = 0x110000
+  let invalid = comp(ty, DeferredFault("chr: invalid Unicode scalar value"))
+  let valid = comp(ty, Return(AsChar(x)))
+  let lower = scalar_below(x, 0, invalid, valid)
+  let upper = scalar_below(x, unicode_end, valid, invalid)
+  scalar_below(
+      x,
+      surrogate_start,
+      lower,
+      scalar_below(x, surrogate_end, invalid, upper),
+    )
+
 -- | Lower a call to a recognized compiler intrinsic.
 pub fn intrinsic_call(
   ctx : Context,
@@ -401,16 +453,12 @@ pub fn intrinsic_call(
   match known of
     Scalar =>
       let x = local("scalar", first.result)
-      bind_result(
-          first,
-          x,
-          comp(
-              ty,
-              Return(
-                  if key == "chr" then AsChar(use_local(x)) else AsInt(use_local(x)),
-                ),
-            ),
-        )
+      let result =
+        if key == "chr" then
+          character(use_local(x), ty)
+        else
+          comp(ty, Return(AsInt(use_local(x))))
+      bind_result(first, x, result)
     Shown(line) => print_value(ctx, head, first, line)
     Halved => pair_projection(ctx.site, key, first, ty)
     Faulted =>
@@ -489,4 +537,4 @@ pub fn exit_call(
 ) : Comp ! {Fresh, Refusal} =
   let op = lookup_op(ctx.ops, name)
   let row = [NamedEffect(op.owner, [])]
-  perform_call(op, [], ty, TThunk(TFunction([], [], ty, row)))
+  perform_call(op, [], ty, TThunk(TFunction([], [], ty, row)), ctx.origin)

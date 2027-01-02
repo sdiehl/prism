@@ -9,8 +9,8 @@ import Optimize.Constants (Number, Truth, immediate, fold_int)
 
 -- | A typed expression with the same answer as its last computation.
 pub fn bind_value(x : Local, v : Value, body : Comp) =
-  let rhs = Comp { result = x.ty, node = Return(v) }
-  Comp { result = body.result, node = Bind(rhs, x, body) }
+  let rhs = Comp { origin = None, result = x.ty, node = Return(v) }
+  Comp { origin = None, result = body.result, node = Bind(rhs, x, body) }
 
 -- | Beta reduction binds each actual once. A later pass can propagate
 -- constants without copying a closure into every use of a parameter.

@@ -63,6 +63,16 @@ fn digits_end(s : Src, i : Int) : Int =
   else
     i
 
+fn month_days(year, month) =
+  match month of
+    2 =>
+      if year % 4 == 0 && (year % 100 /= 0 || year % 400 == 0) then
+        29
+      else
+        28
+    4 | 6 | 9 | 11 => 30
+    _ => 31
+
 -- A date `YYYY-MM-DD` at `i`, returning the offset past it or -1.
 fn date_end(s : Src, i : Int) : Int =
   let shaped = digits_at(s, i, 4)
@@ -74,7 +84,8 @@ fn date_end(s : Src, i : Int) : Int =
       && two(s, i + 5) >= 1
       && two(s, i + 5) <= 12
       && two(s, i + 8) >= 1
-      && two(s, i + 8) <= 31) then
+      && two(s, i + 8)
+        <= month_days(two(s, i) * 100 + two(s, i + 2), two(s, i + 5))) then
     i + 10
   else
     0 - 1

@@ -1,0 +1,62 @@
+-- A, B, A registrations must service B independently and preserve A's FIFO.
+import Concurrent (
+  Async, Chan, fork, cancel, yield, bounded, send, recv, await, run_async,
+  run_waiting, await_ready, Selected, Expired
+)
+
+fn offer(c : Chan, value : String) : String ! {Async(String)} =
+  send(c, value)
+  value
+
+fn senders() : String ! {Async(String)} =
+  let a = bounded(0)
+  let b = bounded(0)
+  let _first = fork(\() -> offer(a, "a"))
+  let _other = fork(\() -> offer(b, "b"))
+  let dropped = fork(\() -> offer(a, "x"))
+  let _last = fork(\() -> offer(a, "c"))
+  yield()
+  cancel(dropped)
+  let other = recv(b)
+  let first = recv(a)
+  let last = recv(a)
+  "{other}{first}{last}"
+
+fn receivers() : String ! {Async(String)} =
+  let a = bounded(0)
+  let b = bounded(0)
+  let first = fork(\() -> recv(a))
+  let other = fork(\() -> recv(b))
+  let dropped = fork(\() -> recv(a))
+  let last = fork(\() -> recv(a))
+  yield()
+  cancel(dropped)
+  send(b, "b")
+  send(a, "a")
+  send(a, "c")
+  let x = await(first)
+  let y = await(other)
+  let z = await(last)
+  "{x}{y}{z}"
+
+fn reader(label : String, ticket : Int) : String ! {Async(String), IO} =
+  if await_ready(ticket) then
+    println("selected {label}")
+  else
+    println("expired {label}")
+  label
+
+fn parked() : String ! {Async(String), IO} =
+  let _first = fork(\() -> reader("a", 1))
+  let _other = fork(\() -> reader("b", 0))
+  let last = fork(\() -> reader("c", 1))
+  await(last)
+
+fn main() =
+  println(run_async(senders))
+  println(run_async(receivers))
+  let result = run_waiting(
+      parked,
+      \(pending) -> if pending == [1, 0, 1] then Selected(1) elif pending == [0, 1] then Expired else fail(),
+    )
+  println(result)

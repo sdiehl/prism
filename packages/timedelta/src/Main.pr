@@ -1,0 +1,58 @@
+import Timedelta (..)
+import Time (
+  format_rfc3339, wall_add, parse_rfc3339, nanos, hours, minutes, seconds,
+  micros, millis, dur_nanos, wall_diff
+)
+import Test (expect_equal)
+
+fn main() =
+  let year = 2027
+  let friday = -2
+  let Some(sunday) = easter(year) else fail()
+  println(format_rfc3339(wall_add(sunday, days(friday))))
+  println(format_rfc3339(sunday))
+  println(format_rfc3339(wall_add(sunday, days(1))))
+
+test fn signed_units() =
+  expect_equal(nanos(0), timedelta([]))
+  expect_equal(hours(-1), timedelta([days(-1), hours(23)]))
+  expect_equal(days(8), timedelta([weeks(1), days(1)]))
+  expect_equal(days(14), weeks(2))
+  expect_equal(seconds(90), timedelta([minutes(2), seconds(-30)]))
+  expect_equal(nanos(1002003), timedelta([millis(1), micros(2), nanos(3)]))
+
+test fn negative_remainder() =
+  expect_equal((-1, nanos(0)), split_days(days(-1)))
+  expect_equal((-1, hours(23)), split_days(hours(-1)))
+  let (whole, rest) = split_days(nanos(-1))
+  expect_equal(-1, whole)
+  expect_equal(dur_nanos(days(1)) - 1, dur_nanos(rest))
+
+test fn leap_and_year_boundaries() =
+  let Some(start) = parse_rfc3339("2000-03-01T00:00:00Z") else fail()
+  let leap = wall_add(start, days(-1))
+  expect_equal("2000-02-29T00:00:00Z", format_rfc3339(leap))
+  expect_equal(days(1), wall_diff(leap, start))
+  let Some(march) = parse_rfc3339("2100-03-01T00:00:00Z") else fail()
+  expect_equal(
+      "2100-02-28T00:00:00Z",
+      format_rfc3339(wall_add(march, days(-1))),
+    )
+  let Some(december_end) = parse_rfc3339("2026-12-31T00:00:00Z") else fail()
+  expect_equal(
+      "2027-01-01T00:00:00Z",
+      format_rfc3339(wall_add(december_end, days(1))),
+    )
+  let last_tick = wall_add(start, nanos(-1))
+  expect_equal("2000-02-29T23:59:59.999999999Z", format_rfc3339(last_tick))
+  expect_equal(start, wall_add(last_tick, nanos(1)))
+
+test fn western_easter() =
+  expect_equal(None, easter(1582))
+  expect_equal(parse_rfc3339("1583-04-10T00:00:00Z"), easter(1583))
+  expect_equal(parse_rfc3339("1818-03-22T00:00:00Z"), easter(1818))
+  expect_equal(parse_rfc3339("1943-04-25T00:00:00Z"), easter(1943))
+  expect_equal(parse_rfc3339("1954-04-18T00:00:00Z"), easter(1954))
+  expect_equal(parse_rfc3339("2027-03-28T00:00:00Z"), easter(2027))
+  expect_equal(parse_rfc3339("9999-03-28T00:00:00Z"), easter(9999))
+  expect_equal(None, easter(10000))

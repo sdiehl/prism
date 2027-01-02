@@ -9,6 +9,7 @@
 long prism_show_float(long f);
 void prism_print_float(long f);
 long prism_show_float_prec(long f, long digits);
+long prism_parse_float_bits(long s);
 long prism_parse_float(long s);
 long prism_pow_float(long a, long b);
 long prism_atan2(long a, long b);

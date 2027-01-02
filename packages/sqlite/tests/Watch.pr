@@ -1,0 +1,14 @@
+import Sqlite (..)
+
+fn main() =
+  let [file] = args() else exit(1)
+  let batch = [
+      Statement("CREATE TABLE counter(n INTEGER NOT NULL)", []),
+      Statement("INSERT INTO counter VALUES (2)", []),
+      Statement("SELECT n FROM counter", []),
+      Statement("UPDATE counter SET n = n + 3", []),
+      Statement("SELECT n FROM counter", []),
+    ]
+  let Ok(rows) = transaction_once(file, "example", 1, batch) else exit(1)
+  let Ok(receipt) = row_receipt("counter", rows) else exit(1)
+  print(receipt)

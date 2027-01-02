@@ -4,8 +4,8 @@ pub let historical_pin =
 
 -- | Source pin of the installed prelude closure.
 pub let library_pin =
-  "a469e2eecf1bd659ea0fd050bb796944b2b607bb3d14aa56f6b1fe27efc288d0"
+  "f1653210c659331419f02e487c4e0d2be80e58b11bff4425ec58e934dd449f3c"
 
 -- | Root of the full checked source and signature inventory.
 pub let library_root =
-  "f109bb7044af4f635d6ea015f1f59dfc237c4313ed1230d81b0c0df707d6f51c"
+  "c14a793ce0c24906b3531e817b501c75f724388791bfc8d919e8c35479596d61"

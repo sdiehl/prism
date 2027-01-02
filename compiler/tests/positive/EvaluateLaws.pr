@@ -1,9 +1,10 @@
 import Core (..)
 import Core.Verify (verify_function)
 import Control.Fresh (Fresh, run_fresh)
+import Core.State (Datum, MInt, MFloat, MBuf)
 import Core.Evaluate (
-  Datum, Exhausted, Illformed, Forbidden, Stuck, Trapped, MInt, MFloat, MBuf,
-  function_table, run_function, run_pinned, run_session, TraceMismatch
+  Exhausted, Illformed, Forbidden, Stuck, Trapped, function_table, run_function,
+  run_pinned, run_session, TraceMismatch
 )
 import Execution.Trace (
   NextInteger, LineInput, IntegerInput, Missing, Unexpected, Written,
@@ -14,7 +15,7 @@ import Core.Locals (empty_locals, extend_local, local_value)
 import Data.List (foldl, range)
 import Data.Map (map_empty)
 
-fn int(n : CompNode) : Comp = Comp { result = TInt, node = n }
+fn int(n : CompNode) : Comp = Comp { origin = None, result = TInt, node = n }
 
 fn lit(x : Int) : Comp = int(Return(IntVal(x)))
 
@@ -61,8 +62,11 @@ fn total() : CoreFn ! {Fresh} =
           int(Bind(recur, rest, sum)),
         ),
     )
-  let test =
-    Comp { result = TBool, node = IntPrim(IntEq, use_local(n), IntVal(0)) }
+  let test = Comp {
+    origin = None,
+    result = TBool,
+    node = IntPrim(IntEq, use_local(n), IntVal(0))
+  }
   let choice = int(IfThenElse(use_local(zero), lit(0), step))
   define("total", [n], int(Bind(test, zero, choice)))
 
@@ -78,12 +82,14 @@ fn ask() : Request =
       inputs = [],
       answer = TInt,
       private_cell = false,
+      written_cell = None,
       grade = None
     }
   Request { op = op, types = [] }
 
 fn resumed(k : Local, x : Int) : Comp =
   let callee = Comp {
+    origin = None,
     result = TFunction([], [TInt], TInt, []),
     node = Force(use_local(k))
   }
@@ -212,7 +218,8 @@ fn sequence(first : Comp, rest : Comp) : Comp ! {Fresh} =
 
 fn echo_twice() : CoreFn ! {Fresh} =
   let x = local("x", TInt)
-  let output = Comp { result = TUnit, node = PrintInt(use_local(x)) }
+  let output =
+    Comp { origin = None, result = TUnit, node = PrintInt(use_local(x)) }
   let action =
     int(Bind(int(Perform(ask(), [])), x, sequence(output, read_number())))
   define("echo_twice", [], handled(action, both))
@@ -253,9 +260,14 @@ fn streams() : CoreFn ! {Fresh} =
       params = [TString],
       result = TUnit
     }
-  let output = Comp { result = TUnit, node = PrintText(TextVal("before")) }
-  let err = Comp { result = TUnit, node = BuiltinCall(op, [TextVal("oops")]) }
-  let nl = Comp { result = TUnit, node = Newline }
+  let output =
+    Comp { origin = None, result = TUnit, node = PrintText(TextVal("before")) }
+  let err = Comp {
+    origin = None,
+    result = TUnit,
+    node = BuiltinCall(op, [TextVal("oops")])
+  }
+  let nl = Comp { origin = None, result = TUnit, node = Newline }
   let stop = int(Trap(TextVal("stop")))
   define("streams", [], sequence(output, sequence(err, sequence(nl, stop))))
 
@@ -293,7 +305,11 @@ test fn a_forwarding_handler_preserves_the_mask() =
 
 fn float_negation() : CoreFn ! {Fresh} =
   let x = local("x", TFloat)
-  define("neg", [x], Comp { result = TFloat, node = Negate(use_local(x)) })
+  define(
+      "neg",
+      [x],
+      Comp { origin = None, result = TFloat, node = Negate(use_local(x)) },
+    )
 
 test fn negation_flips_the_sign_of_zero() =
   let table = function_table([run_fresh(float_negation)])

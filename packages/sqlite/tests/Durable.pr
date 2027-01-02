@@ -1,0 +1,38 @@
+import Sqlite (..)
+
+fn increment(delta) =
+  [
+      Statement("CREATE TABLE IF NOT EXISTS counter(n INTEGER NOT NULL)", []),
+      Statement(
+          "INSERT INTO counter SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM counter)",
+          [],
+        ),
+      Statement("UPDATE counter SET n=n+?", [SqlInt(delta)]),
+      Statement("SELECT n FROM counter", []),
+    ]
+
+let usage_error = 2
+
+let changed_delta = 2
+
+fn main() =
+  let [file, workflow, step, action] = args() else exit(usage_error)
+  let Some(ordinal) = parse_int(step) else exit(usage_error)
+  let batch =
+    if action == "fail" then
+      [
+          Statement("UPDATE counter SET n=n+1", []),
+          Statement("SELECT * FROM missing", []),
+        ]
+    elif action == "tamper" then
+      [Statement("DELETE FROM prism_receipts_v1", [])]
+    elif action == "conflict" then
+      increment(changed_delta)
+    else
+      increment(1)
+  match transaction_once(file, workflow, ordinal, batch) of
+    Ok([[SqlInt(n)]]) => println(n)
+    Err(RequestConflict) => println("conflict")
+    Err(SqliteError(code, _)) => println("sqlite {code}")
+    Err(InvalidStatement(_)) => println("invalid")
+    _ => exit(1)

@@ -113,8 +113,13 @@ fn confirm(root, seen, p : Pointer, replacement : Option((String, String))) =
     reject("unlogged package {p.name}@{p.tag}")
   -- A republish can restore a missing or damaged bundle before we
   -- finish a pending index. The store independently checks its address.
-  match replacement of
-    Some((digest, blob)) if digest == p.digest =>
+  let repair =
+    match replacement of
+      Some((digest, blob)) if digest == p.digest => Some(blob)
+      _ => None
+  match repair of
+    Some(blob) =>
+      let digest = p.digest
       match attempt(\() -> get_object(root, digest)) of
         Ok(_) => ()
         Err(_) =>

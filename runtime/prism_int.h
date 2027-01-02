@@ -26,6 +26,13 @@ long prism_rt_int_rem(long a, long b);
 long prism_rt_int_cmp(long a, long b);
 long prism_show_int(long w);
 
+long prism_immediate_word(long w);
+long prism_deadline_word(long w);
+long prism_precision_word(long w);
+long prism_byte_word(long w);
+long prism_take_byte(long w);
+long prism_index_word(long w);
+long prism_take_index(long w);
 long prism_to_i64(long w);
 long prism_to_u64(long w);
 long prism_int_to_float(long w);

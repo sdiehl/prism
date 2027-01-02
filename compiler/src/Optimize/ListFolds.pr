@@ -130,7 +130,7 @@ fn symbol(walk) =
     Test(true) => "$list.all"
     Test(false) => "$list.any"
 
-fn term(t, n) = Comp { result = t, node = n }
+fn term(t, n) = Comp { origin = None, result = t, node = n }
 
 -- Use normal Core calls. In particular, no host loop runs a predicate
 -- outside the handler stack. Callback lifting still needs its own proof.

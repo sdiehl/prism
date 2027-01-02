@@ -532,7 +532,7 @@ void prism_print_float(long f) {
     fwrite(out, 1, (size_t)o, stdout);
 }
 
-long prism_parse_float(long s) {
+long prism_parse_float_bits(long s) {
     /* Mirror the interpreter's ASCII-trimmed strict grammar. The parsed end is
      * compared with the length-derived boundary rather than a NUL byte, so an
      * embedded NUL cannot hide a suffix. `strtod` additionally admits hex and
@@ -563,7 +563,11 @@ long prism_parse_float(long s) {
     free(owned);
     long bits;
     memcpy(&bits, &d, 8);
-    return prism_box(bits);
+    return bits;
+}
+
+long prism_parse_float(long s) {
+    return prism_box(prism_parse_float_bits(s));
 }
 
 /* The boxed-float binary transcendentals. Each unpacks two boxed doubles, calls

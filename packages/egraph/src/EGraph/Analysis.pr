@@ -1,0 +1,108 @@
+-- | Iterate over finite derivations. A join returns None when nothing changed.
+import EGraph (..)
+import Data.List (foldl)
+import Data.List.Traversal (each_some)
+import Data.Map (map_empty, map_lookup, map_insert, map_to_list)
+
+-- | Compute a fact from children and join it with the existing class fact.
+pub type Analysis(a) = Analysis {
+  make: (String, List(a)) -> a,
+  improve: (a, a) -> Option(a)
+}
+
+fn examine(a : Analysis(t), k : ClassId, state, n : Node) =
+  let (table, _) = state
+  let Node(op, ids) = n
+  let Some(vs) = each_some(\(i) -> map_lookup(i, table), ids) else state
+  let make_value = a.make
+  let improve = a.improve
+  let value = make_value(op, vs)
+  let change =
+    match map_lookup(k, table) of
+      None => Some(value)
+      Some(old) => improve(old, value)
+  match change of
+    None => state
+    Some(x) => (map_insert(k, x, table), true)
+
+fn step(a, state, pair) =
+  foldl(\(acc, n) -> examine(a, fst(pair), acc, n), state, snd(pair))
+
+fn iterate_facts(
+  a : Analysis(t),
+  groups : List((ClassId, List(Node))),
+  table : Map(ClassId, t),
+  fuel : Int
+) : Option(Map(ClassId, t)) =
+  if fuel <= 0 then
+    None
+  else
+    let (next, changed) =
+      foldl(\(acc, pair) -> step(a, acc, pair), (table, false), groups)
+    if changed then
+      iterate_facts(a, groups, next, fuel - 1)
+    else
+      Some(next)
+
+-- | Returns None on budget exhaustion. Keys are representatives in the rebuilt graph.
+pub fn analyze(g, a, rounds) =
+  iterate_facts(a, classes(rebuild_graph(g)), map_empty, rounds)
+
+let changes_per_class = 2
+
+-- | Conflicting integer literals invalidate a folding run.
+pub type Constant = Unknown | Known(Int) | Conflict deriving (Eq, Show)
+
+fn evaluate(op, vs : List(Constant)) =
+  match vs of
+    [] =>
+      match parse_int(op) of
+        Some(n) => Known(n)
+        None => Unknown
+    [Known(a), Known(b)] =>
+      if op == "+" then
+        Known(a + b)
+      elif op == "-" then
+        Known(a - b)
+      elif op == "*" then
+        Known(a * b)
+      else
+        Unknown
+    [Known(a)] if op == "neg" => Known(-a)
+    _ => Unknown
+
+fn combine(old, new_value) =
+  match (old, new_value) of
+    (Conflict, _) | (_, Unknown) => None
+    (Unknown, v) => Some(v)
+    (Known(a), Known(b)) if a == b => None
+    _ => Some(Conflict)
+
+-- | Interpret integer literals, addition, subtraction, multiplication and negation.
+pub let constants = Analysis { make = evaluate, improve = combine }
+
+fn materialize(g, entry) =
+  let Known(n) = snd(entry) else g
+  let (next, k) = add(g, Node(show(n), []))
+  merge(next, fst(entry), k)
+
+-- | Distinguish inconsistent input from an exhausted analysis budget.
+pub type FoldError = Inconsistent(ClassId) | NoFixedPoint deriving (Eq, Show)
+
+fn check_constants(entries) =
+  match entries of
+    [] => None
+    (k, Conflict) :: _ => Some(k)
+    _ :: rest => check_constants(rest)
+
+-- | A contradicted equality is a bad input, not a choice of constant.
+pub fn fold_constants(g) =
+  let base = rebuild_graph(g)
+  let Some(data) =
+    analyze(base, constants, changes_per_class * class_count(base) + 1)
+  else
+    Err(NoFixedPoint)
+  let entries = map_to_list(data)
+  match check_constants(entries) of
+    Some(k) => Err(Inconsistent(k))
+    None => Ok(rebuild_graph(foldl(materialize, base, entries)))

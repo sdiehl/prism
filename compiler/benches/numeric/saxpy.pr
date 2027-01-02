@@ -1,0 +1,11 @@
+fn saxpy(x : FloatBuf, y : FloatBuf, n : Int) =
+  var out := y
+  var i := 0
+  while i < n do
+    out := tbuf_set(out, i, 1.25 * tbuf_get(x, i) + tbuf_get(out, i))
+    i += 1
+  tbuf_sum(out)
+
+fn main() =
+  let n = read_int()
+  println(saxpy(tbuf_new(n, 2.0), tbuf_new(n, 1.0), n))

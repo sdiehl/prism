@@ -223,6 +223,7 @@ fn runtime() : List((String, String)) =
           "prim_terminal_read",
           "(String, String) -> Result(String, Int) ! \{IO\}",
         ),
+      ("prim_wait_until", "(Int, String) -> Int ! \{IO\}"),
       ("prim_wall_now", "() -> Int ! \{IO\}"),
       ("prim_write_bytes", "(String, Buf) -> Result(Unit, String) ! \{IO\}"),
     ]

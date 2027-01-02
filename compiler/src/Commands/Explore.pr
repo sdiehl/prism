@@ -1,0 +1,121 @@
+-- | A recording is data. Only compile the source named by the caller.
+import Cli (arg_str, opt_str, switch, build3, build4)
+import Commands.Arguments (leaf, tuple4)
+import Commands.Run (ctx_inspect)
+import Tool.Execution (scratch)
+import Tool.Causes (paired_search)
+import Tool.Explore (campaign, recheck)
+import Tool.Portable (bounded_file)
+import Execution.Recording (check_tape, unpack_recording)
+import Execution.Native (Frame, tag_getenv)
+import Data.String (ends_with)
+import Data.Foldable (any, elem)
+
+-- | Source, trace or regression case, and offline search options.
+pub type SearchRun = SearchRun(
+  String,
+  String,
+  (String, String, String, (Bool, Bool, String, String))
+)
+
+let max_trials = 4096
+
+-- | Keep the property explicit. A handled fault alone is never a failure.
+pub fn explore_command(lift) =
+  let flags = build4(
+      tuple4,
+      switch(
+          "forbid-writes",
+          "",
+          "Fail on any write after the injected answer",
+        ),
+      switch("check", "", "Recheck a saved .case against this source"),
+      opt_str(
+          "causes",
+          "",
+          "GOOD",
+          "Pair a failing recording with its successful parent",
+          "",
+        ),
+      opt_str("seed", "", "N", "First clock offset for paired trials", "1"),
+    )
+  let options = build4(
+      tuple4,
+      opt_str("budget", "", "N", "Maximum search or paired trials", "100"),
+      opt_str(
+          "fault",
+          "",
+          "NAME",
+          "Text protocol: timeout, empty or busy",
+          "timeout",
+        ),
+      opt_str("out", "o", "DIR", "Directory for new witnesses", "failures"),
+      flags,
+    )
+  leaf(
+      lift,
+      "explore",
+      "Find counterexamples in a successful recording",
+      build3(
+          \(f) -> \(t) -> \(o) -> SearchRun(f, t, o),
+          arg_str("FILE", "Trusted source program"),
+          arg_str("TRACE", "Native trace, portable recording or saved case"),
+          options,
+        ),
+    )
+
+fn parent_bytes(file) =
+  let bytes = bounded_file(file)?
+  let opened =
+    if ends_with(".prt", file) then
+      let doc = unpack_recording(bytes)?
+      Ok(doc.tape)
+    else
+      check_tape(bytes)
+  let tape = opened?
+  if (tape.cut /= 0 || any(\(f : Frame) -> f.tag == tag_getenv, tape.events)) then
+    Err("expected a complete recording without environment replies")
+  else
+    Ok(tape.raw)
+
+-- | Search never grants live capabilities to the program.
+pub fn execute_explore(request) =
+  let SearchRun(file, trace, (limit, policy, out, (forbid, check, good, seed))) =
+    request
+  let Some(n) = parse_int(limit) else Err("expected an integer budget")
+  if n <= 0 || n > max_trials then
+    Err("expected a budget between 1 and {max_trials}")
+  elif good /= "" && check then
+    Err("choose either --causes or --check")
+  elif not(elem(policy, ["timeout", "empty", "busy"])) || out == "" then
+    Err("expected a fault protocol and output directory")
+  else
+    let text =
+      if policy == "empty" then
+        ""
+      else
+        policy
+    scratch() fn(dir)
+      let ctx = ctx_inspect(file, dir, "candidate")?
+      run_search(ctx, file, trace, (check, good, seed), (n, text, forbid, out))
+
+fn run_search(ctx, file, trace, mode, options) =
+  let (check, good, seed) = mode
+  let (n, _, forbid, out) = options
+  if check then
+    recheck(ctx, trace)
+  elif good == "" then
+    let parent = parent_bytes(trace)?
+    campaign(ctx, file, parent, options)
+  else
+    let Some(k) = parse_int(seed) else Err("expected a clock offset")
+    if k < 1 || k > max_trials then
+      Err("expected a seed between 1 and {max_trials}")
+    else
+      compare_failure(ctx, file, trace, good, (n, forbid, out, k))
+
+fn compare_failure(ctx, file, trace, good, options) =
+  let parent = parent_bytes(good)?
+  let bytes = bounded_file(trace)?
+  let failed = unpack_recording(bytes)?
+  paired_search(ctx, file, parent, failed.tape, options)

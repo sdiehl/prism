@@ -3,7 +3,7 @@ import Lower.Cleanup (analyze_cleanup, needs_guard)
 import Control.Fresh (run_fresh)
 import Test (expect_equal)
 
-fn unit(node) = Comp { result = TUnit, node = node }
+fn unit(node) = Comp { origin = None, result = TUnit, node = node }
 
 let no_effect = unit(Return(UnitVal))
 

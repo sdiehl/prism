@@ -1,0 +1,9 @@
+fn kernel(n : Int) =
+  var out := tbuf_new(n, 1.0)
+  var i := 0
+  while i < n do
+    out := tbuf_set(out, i, tbuf_get(out, i) + 1.0)
+    i += 1
+  tbuf_sum(out)
+
+fn main() = println(kernel(read_int()))

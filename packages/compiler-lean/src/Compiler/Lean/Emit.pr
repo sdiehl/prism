@@ -3,13 +3,13 @@ import Compiler.Lean.Model (
   Arrow, Operation, Perform, Interpret, Ty, Named, Product, Layout, Local,
   Pattern, Wild, Whole, Split, Unpack, Expr, Ref, Number, WordLiteral,
   FloatLiteral, Truth, UnitLit, Pack, Construct, Invoke, ApplyPure, Closure,
-  Specialize, Literal, Builtin, Binary, Negative, Failure, Recover, Bind,
+  Specialize, Literal, Builtin, Binary, Negative, Failure, Fault, Recover, Bind,
   Choose, Inspect, Definition, Refusal, reject, within
 )
 import Compiler.Lean.Requests (request_support)
 import Compiler.Lean.Plan (
-  Plan, layout, structural, bounded, divisor, checks_division, uses_builtin,
-  uses, resume_uses, simple
+  Plan, layout, structural, bounded, divisor, checks_fault, checks_division,
+  uses_builtin, uses, resume_uses, simple
 )
 import Compiler.Lean.Types (
   Mode, Total, Guarded, Requests, callback_params, result_text, indices,
@@ -674,6 +674,7 @@ fn term(s : Scope, e : Expr) : String ! {Refusal} =
       let fields = map(\(pair) -> arm_field(s, pair), arms)
       "(«#Run».fold ({compute(nested(s), body)}) {render(ret)} \{\n{s.indent}  {str_join(",\n{s.indent}  ", fields)} \})"
     Failure => "({carrier(s)}.error .failed)"
+    Fault(msg) => "({carrier(s)}.error (.fault {show(msg)}))"
     Recover(body, x, success, fallback) =>
       recover_text(s, body, x, success, fallback)
     Bind(x, rhs, body) => binding(s, x, rhs, body)
@@ -695,7 +696,7 @@ fn compute(s : Scope, e : Expr) : String ! {Refusal} =
       Bind(_, _, _) | Choose(_, _, _) | Inspect(_, _, _) => term(s, e)
       Invoke(_, _, _) | ApplyPure(_, _) => term(s, e)
       Perform(_, _) | Interpret(_, _, _) => term(s, e)
-      Failure | Recover(_, _, _, _) => term(s, e)
+      Failure | Fault(_) | Recover(_, _, _, _) => term(s, e)
       Builtin(op, _, [size, init]) if op == "ArrayNew" || op == "TbufNew" || op == "IbufNew" =>
         let n = term(s, size)
         "(if {n} < 0 then {carrier(s)}.error .bounds else {carrier(s)}.ok (Array.replicate (Int.toNat {n}) {term(s, init)}))"
@@ -866,8 +867,12 @@ pub fn module_text(program : Plan) : String ! {Refusal} =
           " | failed"
         else
           ""
-      let stops =
-        "inductive ExtractionStop where | exhausted | bounds{div}{fail_case}"
+      let fault_case =
+        if checks_fault(program) then
+          " | fault (message : String)"
+        else
+          ""
+      let stops = "inductive ExtractionStop where | exhausted | bounds{div}{fail_case}{fault_case}"
       if program.requests /= [] then
         stops :: append(early, [request_support(program.families, program.requests)])
       else

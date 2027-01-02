@@ -101,7 +101,12 @@ pub type Use = Use {
 pub type Proof = Proof { at: Int, target: String, dictionaries: List(String) }
 
 -- | The binding and operation names of a scoped mutable cell.
-pub type CellInfo = CellInfo { owner: String, read: String, write: String }
+pub type CellInfo = CellInfo {
+  source_name: String,
+  owner: String,
+  read: String,
+  write: String
+}
 
 -- | The private copy a named handler instance makes of one operation of the
 -- effect it handles.
@@ -439,7 +444,7 @@ pub fn solve_goal(
     Some(d) => d
     None =>
       if length(seen) > instance_depth_limit then
-        tc_fail(Mismatch("instance depth", goal.cls))
+        tc_fail(InstanceDepth(goal.cls))
       match (position(\(g) -> g.cls == goal.cls && g.arg == goal.arg, seen)) of
         Some(_) => tc_fail(Mismatch("cyclic instance", goal.cls))
         None =>
@@ -554,6 +559,7 @@ pub fn prove(
           handle solve_goals(items, assumptions, goals, []) with
             never tc_abort(err) =>
               match err of
+                InstanceDepth(cls) => tc_fail(GoalAt("E3008", u.at, cls))
                 Mismatch(want, cls) if want == want_instance =>
                   let code =
                     match goals of

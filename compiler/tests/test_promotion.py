@@ -20,7 +20,9 @@ class Promotion(unittest.TestCase):
         self.jobs = [
             dict(name=name, head_sha=self.sha, run_id=12, run_attempt=1, conclusion="success",
                  steps=[dict(name=step, conclusion="success")
-                        for step in (promotion.PINNED_INPUTS, promotion.GENERAL_CORPUS)])
+                        for step in (promotion.PINNED_INPUTS, promotion.GENERAL_CORPUS,
+                                     "Reproduce native objects and executables",
+                                     "Qualify optimization, ownership and both code generators")])
             for name in promotion.required_jobs()
         ]
         self.artifacts = [
@@ -48,10 +50,12 @@ class Promotion(unittest.TestCase):
             promotion.check_jobs(self.run, self.jobs)
 
     def test_full_general_corpus_required(self):
-        for branch, jobs in (("main", self.jobs), ("v0.44.0", self.release_jobs())):
+        for branch, jobs in (("main", self.jobs), ("v0.44.0", self.jobs)):
             corpus = next(j for j in jobs if " / corpus on " in j["name"])
             for result in ("failure", "skipped", None):
-                corpus["steps"] = [dict(name=promotion.GENERAL_CORPUS, conclusion=result)] if result else []
+                corpus["steps"] = [dict(name=promotion.PINNED_INPUTS, conclusion="success")]
+                if result:
+                    corpus["steps"].append(dict(name=promotion.GENERAL_CORPUS, conclusion=result))
                 with self.subTest(branch=branch, result=result), self.assertRaisesRegex(ValueError, "general corpus"):
                     promotion.check_jobs(dict(self.run, head_branch=branch), jobs)
 
@@ -59,8 +63,7 @@ class Promotion(unittest.TestCase):
         first = self.jobs[0]
         retry = dict(first, run_attempt=2)
         first["conclusion"] = "failure"
-        schedule = dict(first, name="Legacy Prism / tests", conclusion="skipped")
-        promotion.check_jobs(self.run, [retry, schedule, *self.jobs])
+        promotion.check_jobs(self.run, [retry, *self.jobs])
         with self.assertRaisesRegex(ValueError, "pin"):
             promotion.check_jobs(self.run, [*self.jobs, retry, dict(first, run_attempt=3)])
 
@@ -96,30 +99,40 @@ class Promotion(unittest.TestCase):
             retry[0]["conclusion"] = "success"
             self.assertEqual(promotion.select(self.repo, self.sha), self.run["id"])
 
-    def release_jobs(self):
-        steps = ["Reproduce native objects and executables",
-                 "Qualify optimization, ownership and both code generators"]
-        return [dict(self.jobs[0], name=name, steps=self.jobs[0]["steps"] +
-                     [dict(name=s, conclusion="success") for s in steps])
-                for name in promotion.required_jobs(release=True)]
-
     def test_only_the_matching_release_branch_can_qualify(self):
         run = dict(self.run, head_branch="v0.44.0")
         promotion.check_run(run, self.repo, self.sha, self.sha, "v0.44.0")
         with self.assertRaises(ValueError):
             promotion.check_run(run, self.repo, self.sha, self.sha, "v0.45.0")
-        jobs = self.release_jobs()
-        promotion.check_jobs(run, jobs)
-        for job in jobs:
-            if job["name"] not in set(promotion.required_jobs()):
-                with self.subTest(name=job["name"]), self.assertRaises(ValueError):
-                    promotion.check_jobs(run, [j for j in jobs if j != job])
-            if "Legacy routes" in job["name"]:
-                step = next(s for s in job["steps"] if s["name"] == "Reproduce native objects and executables")
-                step["conclusion"] = "skipped"
-                with self.assertRaisesRegex(ValueError, "full qualification"):
-                    promotion.check_jobs(run, jobs)
-                step["conclusion"] = "success"
+        promotion.check_jobs(run, self.jobs)
+
+    def test_failed_legacy_checks_are_advisory(self):
+        prefix = "platform (ubuntu-24.04) / "
+        names = ["Legacy Prism / tests", "Legacy Prism / duplicates",
+                 prefix + "Build legacy reference", prefix + "Independent v39 bootstrap on ubuntu-24.04",
+                 prefix + "Legacy routes on ubuntu-24.04"]
+        advisory = [dict(self.jobs[0], name=name, conclusion="failure") for name in names]
+        promotion.check_jobs(self.run, self.jobs + advisory)
+
+    def test_main_and_release_require_all_nightly_evidence(self):
+        for branch in ("main", "v0.44.0"):
+            run = dict(self.run, head_branch=branch)
+            for job in self.jobs:
+                name = job["name"]
+                if name == "Current release qualification" or name.endswith("Lean Core oracle"):
+                    rest = [j for j in self.jobs if j is not job]
+                    for extra in ([], [dict(job, conclusion="skipped")]):
+                        with self.subTest(branch=branch, name=name), self.assertRaises(ValueError):
+                            promotion.check_jobs(run, rest + extra)
+                if "Native qualification" in name:
+                    for step in job["steps"]:
+                        if step["name"].startswith("Reproduce native") or (
+                            step["name"].startswith("Qualify optimization") and name.endswith("ubuntu-24.04")
+                        ):
+                            step["conclusion"] = "skipped"
+                            with self.subTest(branch=branch, name=name), self.assertRaisesRegex(ValueError, "full qualification"):
+                                promotion.check_jobs(run, self.jobs)
+                            step["conclusion"] = "success"
 
     def test_no_mixed_or_ambiguous_evidence(self):
         for change in (dict(run_id=13), dict(head_sha="changed"), {}):
@@ -131,7 +144,7 @@ class Promotion(unittest.TestCase):
     def test_release_dispatch_after_landing(self):
         run = dict(self.run, head_branch="v0.44.0")
         runs = [dict(run, head_branch="unrelated"), run, self.run]
-        jobs = self.release_jobs()
+        jobs = self.jobs
         main = [self.sha, self.sha]
 
         def api(cmd):

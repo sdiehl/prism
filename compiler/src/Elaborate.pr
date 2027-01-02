@@ -24,11 +24,13 @@ import Elaborate.Traverse (Traversal, traversal_functions)
 import Core.Wire (
   check_fragment, document, checked_document, verify_module, verified_entries
 )
-import Execution.Report (observation, run_example, step_ruler, timeline)
+import Execution.Report (
+  inspect_sites, observation, run_example, step_ruler, timeline
+)
 import Infer.Coverage (
   ReportMode, Identify, SemanticIndex, SemanticBundle, TraceEffect,
-  CoreCoverage, EmitTrace, EmitPlan, EmitOptimized, EmitNative, GraphNative,
-  SaveCore, EmitMachine, LiveContext, AllocationSites, SessionCore,
+  CoreCoverage, EmitTrace, EmitPlan, EmitRemarks, EmitOptimized, EmitNative,
+  GraphNative, SaveCore, EmitMachine, LiveContext, AllocationSites, SessionCore,
   SessionValue, EmitSelected, EmitReadable, EmitConfig, ConfigProfile,
   ConfigRefusal, ObserveEntry, EmitHir, EmitBrowser, RunExample, StepRuler,
   Timeline
@@ -38,7 +40,7 @@ import Driver.Configure (
 )
 import Driver.Native (
   native_module, machine_module, browser_module, selected_core, pass_documents,
-  optimized_program
+  optimization_remarks, optimized_program
 )
 import Optimize.Trace (trace_documents, optimized_document)
 import Data.List (..)
@@ -144,7 +146,7 @@ fn lower_body(
   let body =
     if (not(scope.preserve_result) && h.name == "main" && not(h.result == TUnit)) then
       if scope.display_result && is_nil(effects_of(answer)) then
-        direct_print(ctx.evidence, answer, true)
+        direct_print(ctx.evidence, answer, true, None)
       else
         bind_result(answer, local("result", h.result), pure_unit)
     else
@@ -378,14 +380,17 @@ fn require_entry(fs : List(Header), mode : ReportMode) =
             ),
         )
     [] =>
-      refuse(
-          located(
-              "elaborate",
-              "Core requires a main() without parameters",
-              "",
-              Span { lo = 0, hi = 0 },
-            ),
-        )
+      match mode of
+        SemanticIndex(_) => ()
+        _ =>
+          refuse(
+              located(
+                  "elaborate",
+                  "Core requires a main() without parameters",
+                  "",
+                  Span { lo = 0, hi = 0 },
+                ),
+            )
 
 fn module_rules(input : ModuleInput) =
   let items = input.items
@@ -475,7 +480,11 @@ fn emit_module(
         || mode == SessionValue
         || mode == SessionCore(true),
       display_result = mode == EmitBrowser,
-      tracing = match mode of { AllocationSites(_, _, _) => true, _ => false },
+      tracing = match mode of {
+        AllocationSites(_, _, _) => true,
+        Timeline(request, _) => inspect_sites(request),
+        _ => false
+      },
       methods = method_index(rules),
       visitors = visitors,
       ops = ops,
@@ -500,7 +509,7 @@ fn emit_module(
       entries,
       candidates,
       input.restored,
-      { scope | functions = functions },
+      { scope | functions = functions, tracing = match mode of { Timeline(_, _) => false, _ => scope.tracing } },
     )
   let program = link_loops(linked)
   let headers = append(fs, imports)
@@ -513,6 +522,8 @@ fn emit_module(
     else
       []
   match mode of
+    Timeline(request, _) if inspect_sites(request) =>
+      (output_module(input, mode, data, resolved, headers), map(fst, resolved))
     SessionCore(expression) =>
       let functions = map(fst, resolved)
       check_fragment(data, map(snd, map_to_list(slots)), functions)
@@ -598,6 +609,18 @@ fn output_module(
           label,
           optimized_program(data, program),
         )
+    EmitRemarks(level, route, json, file) =>
+      let sites = concat_map(
+          \((owner, i)) -> match i of { IDecl { decl = d, .. } if owner == "" => [(d.name, d.span)], _ => [] },
+          input.items,
+        )
+      optimization_remarks(
+          (level, route, json),
+          (file, sites),
+          ops,
+          data,
+          program,
+        )
     EmitPlan(level, compare) =>
       pass_documents(ops, data, program, level, compare)
     EmitTrace => trace_documents(ops, data, program)
@@ -625,9 +648,14 @@ fn output_module(
           verify_module(data, program),
         )
     ObserveEntry => observation(verify_module(data, program))
-    Timeline(request) =>
+    Timeline(request, files) =>
       let verified = verify_module(data, program)
-      match (timeline(verified, checked_document(ops, data, verified), request)) of
+      match (timeline(
+            verified,
+            checked_document(ops, data, verified),
+            request,
+            files,
+          )) of
         Ok(text) => text
         Err(msg) =>
           refuse(located("execution", msg, "", Span { lo = 0, hi = 0 }))

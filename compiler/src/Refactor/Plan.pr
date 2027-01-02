@@ -8,6 +8,7 @@ import Data.Map (map_from_list, map_lookup, map_size)
 import Data.Foldable (length)
 import Syntax.Token (TIdent, TUid)
 import Syntax.Lex (lex_raw)
+import Syntax.Format (format)
 
 -- | A constructor fragment names the enclosing data declaration.
 pub type Definition = Definition { source: String, parent: String }
@@ -19,6 +20,23 @@ pub type Edit
   | Delete(DefId)
   | Rename(DefId, String)
   | Move(DefId, String)
+  | Unimport(String, String, String)
+
+-- | Only the new declaration is formatted. Constructor alternatives
+-- need their parent grammar and are validated as part of the data type.
+pub fn format_edit(row : Json) =
+  let JObj(fields) = row else row
+  let index = map_from_list(fields)
+  match (map_lookup("source", index), map_lookup("type", index)) of
+    (Some(JStr(text)), None) =>
+      let Ok(formatted) = format(text) else reject("cannot parse edit source")
+      JObj(
+          map(
+              \((k, v)) -> if k == "source" then (k, JStr(formatted)) else (k, v),
+              fields,
+            ),
+        )
+    _ => row
 
 fn field(fields, name : String) =
   match map_lookup(name, fields) of
@@ -47,6 +65,12 @@ fn operation(index, row : Json) =
   let op = field(fields, "op")
   if op == "add" then
     Add(field(fields, "module"), definition(fields))
+  elif op == "unimport" then
+    Unimport(
+        field(fields, "module"),
+        field(fields, "from"),
+        identifier(field(fields, "name")),
+      )
   else
     targeted(index, fields, op)
 

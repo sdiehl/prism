@@ -2,18 +2,21 @@
 -- A word of unknown provenance carries no callable or nominal type proof.
 import Data.List.Traversal (list_each)
 import Lowered (..)
+import Runtime.Layout (cell_layout_matches)
+import Runtime.Builtins (arena_builtin, contracts)
+import Infer.IntegerRange (fits_signed, fits_immediate)
 import Runtime.Primitive (select_primitive, Unsupported)
 import Ownership.Names (bindings)
 import Common.Refusal (Refusal, reject, attempt)
 import Data.Foldable (length, elem)
 import Data.Index (index_by)
 import Data.List (append, foldl)
-import Data.Map (map_empty, map_insert, map_lookup)
+import Data.Map (map_empty, map_insert, map_lookup, map_delete, map_to_list)
 
 type Shape = Unknown | Callable(Int) | Block(Int, Int)
 
 type Tables = Tables {
-  builtins: Map(String, Builtin),
+  layout: Layout,
   entries: Map(String, Entry),
   lifted: Map(Int, Lifted),
   literals: Map(Int, (String, Int)),
@@ -41,6 +44,8 @@ fn count(label : String, want : Int, got : Int) =
 fn atom(t : Tables, env : Map(String, Shape), a : Atom) : Shape ! {Refusal} =
   match a of
     NamedLocal(x) => lookup(env, x)
+    Immediate(w) if not(fits_immediate(w) || fits_signed(w)) =>
+      reject("immediate outside machine word")
     Immediate(_) | BoxedWord(_) => Unknown
     TextLiteral(id) =>
       match map_lookup(id, t.literals) of
@@ -64,6 +69,39 @@ fn slots(shape, pat) =
       count("constructor {tag}", n, length(xs))
     _ => ()
 
+-- The imported layout controls address arithmetic, token tagging and who
+-- releases the result. Check those against the runtime before trusting a
+-- bump or exit. The runtime checks nesting and, with PRISM_VERIFY_ARENAS,
+-- that neither exit policy leaves a path into the region being destroyed.
+fn arena_contract(layout : Layout, op, spec : Builtin) =
+  if (not(cell_layout_matches(layout)) || arena_builtin(op) /= Some(spec)) then
+    reject("invalid arena ABI for {op}")
+
+fn cell_size(w) =
+  match untagged(w) of
+    Some(n) if n >= 0 => n
+    _ => reject("invalid arena cell size")
+
+-- A raw allocation is a single-use capability, never an arbitrary word.
+-- Ownership insertion may retain fields between the bump and the fill.
+-- Keep the fresh binder out of scope for those operations and the payload.
+fn fills_cell(body : Action) =
+  match body of
+    Bind(Primitive(op, _), _, rest) if op == "Dup" || op == "Drop" =>
+      fills_cell(rest)
+    Initialize(_, _) => true
+    _ => false
+
+fn initialize(t, env, cell, size, body : Action) : Shape ! {Refusal} =
+  match body of
+    Bind(Primitive(op, xs), name, rest) if name /= cell && (op == "Dup" || op == "Drop") =>
+      let _prefix = action(t, env, Primitive(op, xs))
+      initialize(t, map_insert(name, Unknown, env), cell, size, rest)
+    Initialize(NamedLocal(x), Product(tag, origin, xs)) if x == cell =>
+      count("arena cell", size, length(xs))
+      atom(t, env, Product(tag, origin, xs))
+    _ => reject("expected a fresh arena cell and boxed product")
+
 fn action(
   t : Tables,
   env : Map(String, Shape),
@@ -74,7 +112,10 @@ fn action(
     Yield(a) => read(a)
     Bind(first, x, rest) =>
       let shape = action(t, env, first)
-      action(t, map_insert(x, shape, env), rest)
+      match first of
+        BuiltinCall(op, [Immediate(w)]) if op == "Bump" && fills_cell(rest) =>
+          initialize(t, map_delete(x, env), x, cell_size(w), rest)
+        _ => action(t, map_insert(x, shape, env), rest)
     Direct(name, xs) =>
       match map_lookup(name, t.entries) of
         None => reject("unknown entry {name}")
@@ -112,22 +153,46 @@ fn action(
       list_each(read, xs)
       Unknown
     BuiltinCall(op, xs) =>
-      let Some(spec) = map_lookup(op, t.builtins)
+      let Some(spec) = map_lookup(op, t.layout.builtins)
       else
         reject("unknown builtin {op}")
       count(op, length(spec.inputs), length(xs))
+      if (op == "Bump"
+          || op == "ArenaEnter"
+          || op == "ArenaExit"
+          || op == "ArenaExitClean") then
+        arena_contract(t.layout, op, spec)
+      match xs of
+        [Immediate(w)] if op == "Bump" =>
+          let _size = cell_size(w)
+          ()
+        _ => ()
       list_each(read, xs)
       Unknown
-    Initialize(a, b) =>
-      let _cell = read(a)
-      let _value = read(b)
-      Unknown
+    Initialize(_, _) =>
+      reject("arena initialization requires a fresh constant-size bump")
     Recycle(x, a, rest) =>
       let _source = read(a)
       action(t, map_insert(x, Unknown, env), rest)
     Rebuild(x, a) =>
       let _token = lookup(env, x)
       read(a)
+
+fn verify_convention(expected, row : (String, Builtin)) =
+  let (op, spec) = row
+  if map_lookup(op, expected) /= Some(spec) then
+    match arena_builtin(op) of
+      Some(_) => reject("invalid arena ABI for {op}")
+      None => reject("invalid runtime ABI for {op}")
+
+-- | Check the table once per revision, including unused and borrowed calls.
+-- An imported layout cannot silently substitute wrapping for bounds checks.
+pub fn verify_conventions(layout : Layout) : Unit ! {Refusal} =
+  let expected = contracts()
+  list_each(
+      \(row) -> verify_convention(expected, row),
+      map_to_list(layout.builtins),
+    )
 
 -- | Validate a subset of bodies against the entire revision's symbol tables.
 -- The caller must still verify the final combined program.
@@ -136,6 +201,7 @@ pub fn verify_bodies(
   direct : List(Entry),
   lifted_bodies : List(Lifted)
 ) : Unit ! {Refusal} =
+  verify_conventions(p.layout)
   let entries = index_by(\(f : Entry) -> f.name, p.entries)
   let lifted = index_by(\(f : Lifted) -> f.id, p.lambdas)
   match (entries, lifted, index_by(snd, p.strings)) of
@@ -145,7 +211,7 @@ pub fn verify_bodies(
     (Ok(es), Ok(ls), Ok(ss)) =>
       let t =
         Tables {
-          builtins = p.layout.builtins,
+          layout = p.layout,
           entries = es,
           lifted = ls,
           literals = ss,

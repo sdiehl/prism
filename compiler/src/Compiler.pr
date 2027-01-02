@@ -1,4 +1,5 @@
 -- | Installed compiler. Only explicit dumps expose intermediate artifacts.
+import Tool.Draft.Transaction (synchronize)
 import Stage0 (compiler_version)
 import Cli (Parsed, ShowHelp, BadUsage, run_argv)
 import Tool.Global (global_args, inherited_help)
@@ -16,6 +17,10 @@ fn main() = compiler_entry()
 -- | Run the installed compiler with the process arguments, starting the REPL when none are given.
 pub fn compiler_entry() =
   match args() of
+    [flag, dir, base, action] if flag == "--draft-sync" =>
+      match synchronize(dir, base, action) of
+        Err(msg) => cli_failure(msg, 1)
+        Ok(_) => ()
     [] =>
       match interactive(false) of
         Err(msg) => cli_failure(msg, 1)

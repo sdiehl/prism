@@ -1,6 +1,7 @@
 """Build the frontend and the native driver with the reference compiler."""
 from pathlib import Path
 import seed
+import legacy_solver
 import os
 import shutil
 import subprocess
@@ -28,6 +29,8 @@ def stage_reference(src):
         lib = Path(folder) / "lib"
         seed.sources("lib", lib, release=True)
         shutil.copytree(lib / "std/Syntax", src / "Syntax", dirs_exist_ok=True)
+        shutil.copytree(lib / "std/Project", src / "Project", dirs_exist_ok=True)
+        shutil.copyfile(lib / "std/Project.pr", src / "Project.pr")
         # The reference library predates these compiler-facing helpers.
         for module in ("Data/Dataflow.pr", "Data/List/Traversal.pr"):
             (src / module).parent.mkdir(parents=True, exist_ok=True)
@@ -41,6 +44,7 @@ def build():
     with TemporaryDirectory(dir=OUT) as folder:
         src = Path(folder) / "src"
         stage_reference(src)
+        legacy_solver.stage(src)
         units = [("Driver.pr", DRIVER), ("Main.pr", FRONT)]
         # v39's selective effect lowering exhausts its 64 MiB entry stack
         # during Core verification. Only the reference build uses this route.

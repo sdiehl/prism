@@ -10,7 +10,7 @@ Commands:
   config                Check or evaluate pure configurations
   pkg                   Manage packages
   lineage               Inspect recorded inputs and outputs
-  why-output            Explain an output
+  why                   Explain an output, effect, allocation, slowdown or rebuild
   explain               Explain a diagnostic code with an example and a fix
   fmt                   Format files, directories or stdin
   lint                  Check source files or directories
@@ -20,6 +20,7 @@ Commands:
   clean                 Remove the package build directory
   run                   Build and run a native program
   exec                  Inspect recorded executions
+  explore               Find counterexamples in a successful recording
   verify                Check contracts and termination with an external SMT solver
   test                  Run native tests
   bootstrap             Check or rebuild the installed compiler
@@ -27,11 +28,8 @@ Commands:
   diff                  Compare sources, project snapshots or lineage receipts. Defaults to Git HEAD and the working tree.
   build                 Build a native executable
   store                 Maintain and query the semantic store
-  why-effect            Trace a checked effect through calls and handlers
-  why-alloc             Explain reuse in verified ownership output
-  why-slower            Compare profiles with matching runtime and output
   patch                 Review and publish semantic patches and project transactions
-  why-rebuild           Compare current sources with the last successful check
+  draft                 Edit a graph in a resumable JSON session
   search                Search checked interfaces by type
   synth                 Generate and check expressions for a typed hole
   check                 Check a module and its imports
@@ -53,6 +51,8 @@ Inherited options (where applicable):
       --direct-object  Direct host object compilation (already the default, no ThinLTO)
       --verify-opt     Compare bounded Core observations after each pass
       --opt-stats
+      -Wmissed-optimization  Explain missed optimizations
+      --optimization-remarks=json  Write missed optimizations as JSON
       --compiler-stats
       --explain-cache
       --time-compile

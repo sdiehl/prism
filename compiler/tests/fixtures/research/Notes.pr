@@ -1,0 +1,13 @@
+import Sqlite (..)
+
+fn main() =
+  let [file, text] = args() else exit(1)
+  let batch = [
+      Statement("CREATE TABLE notes(body TEXT NOT NULL)", []),
+      Statement("INSERT INTO notes VALUES (?)", [SqlText(text)]),
+      Statement("SELECT body FROM notes", []),
+    ]
+  let Ok([[SqlText(saved)]]) = transaction_once(file, "research", 1, batch)
+  else
+    exit(1)
+  println(saved)

@@ -51,6 +51,12 @@ def contracts(tmp, driver, env):
         else:
             assert result.returncode == 1 and error in result.stderr, result
 
+    run("Boundaries", b"true\n" * 5)
+    run("LoopControl", b"1\n" * 6 + b"3\n1\n")
+    run("Queues", b"true\n0\nfirst\nsecond\nlast\njoined last\n")
+    run("Waiters", b"bac\nabc\nselected a\nexpired b\nexpired c\nc\n")
+    (tmp / "cycle").symlink_to("cycle")
+    run("Inspect", b"refused\n")
     run("Contracts", b"true\n" * 14)
     run("MapInsert", b"720\ntrue\n")
     run("CancelRoot", b"cleanup\ncancelled\n")

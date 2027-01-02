@@ -1,0 +1,28 @@
+-- A repeated operand and a value that escapes into a product must stay safe
+-- even when the loop is ineligible for unboxed arithmetic.
+fn accumulate(xs : FloatBuf, n : Int, start : Float) =
+  var total := start
+  var i := 0
+  while i < n do
+    total := (total - tbuf_get(xs, i)) / 2.0
+    i += 1
+  total
+
+fn squares(xs : FloatBuf, n : Int) =
+  var out := xs
+  var i := 0
+  while i < n do
+    let x = tbuf_get(out, i)
+    out := tbuf_set(out, i, x * x)
+    i += 1
+  (out, xs)
+
+fn main() =
+  let xs = tbuf_new(3, 2.0)
+  let start = tbuf_get(xs, 2)
+  println(accumulate(xs, 0, start))
+  println(accumulate(xs, 3, start))
+  println(start)
+  let (changed, old) = squares(xs, 3)
+  println(tbuf_sum(changed))
+  println(tbuf_sum(old))

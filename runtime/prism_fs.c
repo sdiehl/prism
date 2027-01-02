@@ -182,17 +182,27 @@ static unsigned char prism_fs_kind(mode_t mode) {
 
 /* Is `path` a directory, following a link to one? Otherwise the code that
  * names what is there instead. */
-static int prism_fs_directory(const char *path) {
+static int prism_fs_directory(const char *path, prism_fs_answer *a) {
     struct stat st;
-    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return PRISM_FS_OK;
-    return lstat(path, &st) == 0 ? PRISM_FS_NOT_DIRECTORY : PRISM_FS_MISSING;
+    if (stat(path, &st) == 0) return S_ISDIR(st.st_mode) ? PRISM_FS_OK : PRISM_FS_NOT_DIRECTORY;
+    if (errno != ENOENT && errno != ENOTDIR) {
+        prism_fs_refuse(a, errno);
+        return a->code;
+    }
+    if (lstat(path, &st) == 0) return PRISM_FS_NOT_DIRECTORY;
+    if (errno == ENOENT || errno == ENOTDIR) return PRISM_FS_MISSING;
+    prism_fs_refuse(a, errno);
+    return a->code;
 }
 
 /* The kind byte, and for a regular file its size in decimal. Nothing there is
  * an empty answer, not a refusal. */
 static void prism_fs_inspect(const char *path, prism_fs_answer *a) {
     struct stat st;
-    if (lstat(path, &st) != 0) return;
+    if (lstat(path, &st) != 0) {
+        if (errno != ENOENT && errno != ENOTDIR) prism_fs_refuse(a, errno);
+        return;
+    }
     unsigned char kind = prism_fs_kind(st.st_mode);
     prism_fs_put(&a->out, &kind, 1);
     if (kind == 'f') {
@@ -205,7 +215,7 @@ static void prism_fs_inspect(const char *path, prism_fs_answer *a) {
 /* One record per name: the kind byte, the name, a NUL. A name that vanishes
  * between the read and the look is left out. */
 static void prism_fs_list(const char *path, prism_fs_answer *a) {
-    a->code = prism_fs_directory(path);
+    a->code = prism_fs_directory(path, a);
     if (a->code != PRISM_FS_OK) return;
     DIR *d = opendir(path);
     int fd = d == NULL ? -1 : dirfd(d);
@@ -290,7 +300,7 @@ static void prism_fs_make(char *path, prism_fs_answer *a) {
             return;
         }
     }
-    if (prism_fs_directory(path) != PRISM_FS_OK) a->code = PRISM_FS_NOT_DIRECTORY;
+    a->code = prism_fs_directory(path, a);
 }
 
 /* Keep each parent open while traversing a child. Its readdir name stays
@@ -377,12 +387,15 @@ static void prism_fs_move(const char *from, const char *to, prism_fs_answer *a) 
     struct stat src;
     struct stat dst;
     if (fstatat(AT_FDCWD, from, &src, AT_SYMLINK_NOFOLLOW) != 0) {
-        a->code = PRISM_FS_MISSING;
+        if (errno == ENOENT || errno == ENOTDIR)
+            a->code = PRISM_FS_MISSING;
+        else
+            prism_fs_refuse(a, errno);
     } else if (fstatat(AT_FDCWD, to, &dst, 0) == 0 && S_ISDIR(dst.st_mode)) {
         a->code = PRISM_FS_IS_DIRECTORY;
     } else if (prism_fs_rename(from, to, S_ISDIR(src.st_mode)) != 0) {
         int failure = errno;
-        if (failure == EISDIR || (failure == EEXIST && prism_fs_directory(to) == PRISM_FS_OK))
+        if (failure == EISDIR || (failure == EEXIST && prism_fs_directory(to, a) == PRISM_FS_OK))
             a->code = PRISM_FS_IS_DIRECTORY;
         else
             prism_fs_refuse(a, failure == EEXIST ? ENOTDIR : failure);
@@ -391,7 +404,7 @@ static void prism_fs_move(const char *from, const char *to, prism_fs_answer *a) 
 
 /* A directory that did not exist before the call; the answer is its path. */
 static void prism_fs_fresh(const char *dir, const char *prefix, prism_fs_answer *a) {
-    a->code = prism_fs_directory(dir);
+    a->code = prism_fs_directory(dir, a);
     if (a->code != PRISM_FS_OK) return;
     size_t size = strlen(dir) + 1 + strlen(prefix) + sizeof PRISM_FS_FRESH_SUFFIX;
     char *made = (char *)malloc(size);

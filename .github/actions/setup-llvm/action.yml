@@ -26,10 +26,9 @@ runs:
         echo "packages=llvm-22-dev libpolly-22-dev clang-22 lld-22 $EXTRA_PACKAGES" >> "$GITHUB_OUTPUT"
 
     # Caches the resolved .deb set keyed by the package list, so the download
-    # (the slow part) is skipped on a hit. Pinned to a version tag; pin to a
-    # commit SHA to harden the supply chain further.
+    # (the slow part) is skipped on a hit.
     - name: Install LLVM 22 (cached)
-      uses: awalsh128/cache-apt-pkgs-action@v1
+      uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1
       with:
         packages: ${{ steps.llvm.outputs.packages }}
         # Keep Noble packages separate from caches produced on other Ubuntu releases.
@@ -63,6 +62,6 @@ runs:
     # of the pipeline uses: prism selects it explicitly rather than inheriting
     # whichever linker happens to own `ld` on the host.
     - name: Install mold linker
-      uses: rui314/setup-mold@v1
+      uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf # v1
       with:
         make-default: true

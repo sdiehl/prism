@@ -1,0 +1,16 @@
+effect Counter
+  add(Int) : Unit
+
+fn main() =
+  var count := 2
+  handle add(increment) with
+    add(delta) resume k =>
+      count := count + delta
+      k(())
+    return r => r
+  count := expected
+  println(count)
+
+let increment = 3
+
+let expected = 5

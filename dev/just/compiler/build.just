@@ -7,8 +7,7 @@ stage0:
 # Build the frontend with the stage-zero compiler.
 [group('build')]
 build: stage0
-    mkdir -p target
-    PRISM_SCC_BACKEND={{backend}} "{{compiler}}" src/Main.pr -o target/prism-in-prism
+    PRISM_SCC_BACKEND={{backend}} python3 scripts/legacy.py "{{compiler}}" build
 
 # The bridge consumes only a verified interchange document. Nightly CI checks
 # out the reference; locally, place the pinned Rust release at ../prism.

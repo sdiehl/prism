@@ -1,11 +1,13 @@
--- | Prepared statements executed together on a fresh in-memory SQLite database.
+-- | Prepared statements executed together on SQLite.
 import Data.Bytes (
   Bytes, bytes_eq, bytes_to_string, hex_decode, hex_encode, string_to_bytes
 )
 import Data.List (map, reverse)
 import Data.Foldable (any)
 import Data.Result (ok_of_option)
-import Data.String (contains, split, starts_with, str_join, str_slice)
+import Data.String (
+  contains, split, starts_with, str_join, str_of_char, str_slice
+)
 import Json (decode_lossy, JFloat)
 
 -- | A SQLite binary value with bytewise equality.
@@ -44,6 +46,7 @@ pub type SqlError
   = SqliteError(Int, String)
   | InvalidStatement(String)
   | InvalidReply(String)
+  | RequestConflict
   deriving (Eq, Show)
 
 fn encode_text(text) = hex_encode(string_to_bytes(text))
@@ -141,3 +144,20 @@ pub fn encode_transaction(statements : List(Statement)) : Result(String, SqlErro
 pub fn transaction_key(statements : List(Statement)) =
   let raw = encode_transaction(statements)?
   Ok(blake3("sqlite.transaction\n{raw}"))
+
+-- | Identify a logical write separately from its payload. Use a distinct
+-- workflow ID per run and the same position on every retry of that write.
+pub fn request_key(workflow : String, ordinal : Int) =
+  if workflow == "" || ordinal < 0 then
+    Err(InvalidStatement("expected a workflow ID and nonnegative position"))
+  else
+    Ok(blake3("sqlite.once/1\n{ordinal}\n{workflow}"))
+
+-- | File-backed requests carry an absolute path, stable key and original batch.
+pub fn encode_once(path, workflow, ordinal, statements) =
+  if (not(starts_with("/", path)) || contains(str_of_char(chr(0)), path)) then
+    Err(InvalidStatement("expected an absolute SQLite filename"))
+  else
+    let key = request_key(workflow, ordinal)?
+    let batch = encode_transaction(statements)?
+    Ok("{encode_text(path)}\t{key}\n{batch}")

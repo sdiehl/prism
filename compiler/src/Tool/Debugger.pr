@@ -1,9 +1,11 @@
 -- | The debugger only sees events from a validated replay. Moving the
 -- cursor never reads from the guest's environment or repeats a write.
-import Data.Foldable (length)
-import Data.List (map, take, drop, reverse, filter)
+import Tool.Changes (last_change)
+import Tool.Cursor (History, Cursor, seek, at_event, inspect_scope)
+import Data.Foldable (length, elem)
+import Data.List (map, take, drop, reverse, filter, append)
 import Data.String (split, str_join, trim)
-import Json (JStr)
+import Json (Json, JStr, JInt, JArr)
 import Tool.Evidence (field, packet)
 
 let newline = 10
@@ -11,9 +13,25 @@ let newline = 10
 let space = 32
 
 let commands =
-  "commands: n(ext), b(ack), g(oto) N, p(rint state), l(ist trace), h(elp), q(uit)"
+  "commands: n(ext), b(ack), g(oto) N, p(rint state), l(ist trace), h(elp), q(uit)\nstate, locals, stack, handlers, line, call, effect, back-line, back-call, back-effect\nbreak [FILE:]LINE or NAME, continue, reverse-continue, clear, verify, last NAME, last local NAME, last row KEY"
+
+-- | The verified lexical site is distinct from the dynamic Core step.
+pub fn location(row) =
+  match (field(row, "definition"), field(row, "step")) of
+    (JStr(owner), JInt(step)) =>
+      let label = "{owner} step {step}"
+      match ((field(row, "file"), field(row, "line"), field(row, "column"))) of
+        (JStr(file), JInt(line), JInt(col)) => "{file}:{line}:{col} in {label}"
+        _ => "{label} (source unavailable)"
+    _ => "end"
 
 fn describe_row(row) =
+  let (label, text) = summary(row)
+  match field(row, "definition") of
+    JStr(_) => ("{label} at {location(row)}", text)
+    _ => (label, text)
+
+fn summary(row) =
   let JStr(op) = field(row, "op") else ("unknown", "")
   let JStr(s) = field(row, "preview") else ("unknown", "")
   if op == "read_line" || op == "Console.read_line" then
@@ -53,54 +71,145 @@ fn listing(rows : List((String, String)), pos : Int, n : Int) =
       println("{mark} {pos}: {label}")
       listing(rest, pos + 1, n)
 
-fn prompt(rows : List((String, String)), n : Int, total : Int, changed : Bool) =
+type Session = Session {
+  recover: (Json) -> Result(Json, String),
+  history: History,
+  rows: List((String, String)),
+  total: Int
+}
+
+fn jump(session : Session, n) =
+  prompt(session, at_event(session.history, min(n, session.total)), true)
+
+fn move(session : Session, pos : Cursor, kind, backwards) =
+  match seek(session.history, pos, kind, backwards) of
+    Some(dest) => prompt(session, dest, true)
+    None =>
+      println("no matching stop")
+      prompt(session, pos, false)
+
+fn breakpoint(session : Session, pos, specs) =
+  let h = session.history
+  println("breakpoints: {str_join(", ", specs)}")
+  prompt({ session | history = { h | breaks = specs } }, pos, false)
+
+fn navigate(session : Session, pos : Cursor, cmd, rest) =
+  let n = pos.index
+  if cmd == "q" || cmd == "quit" then
+    ()
+  elif cmd == "n" || cmd == "next" then
+    jump(session, n + 1)
+  elif cmd == "b" || cmd == "back" then
+    jump(session, max(0, if pos.source then n else n - 1))
+  elif cmd == "g" || cmd == "goto" then
+    let index =
+      match rest of
+        [s] => parse_int(s)
+        _ => None
+    match index of
+      Some(i) if i >= 0 => jump(session, i)
+      _ =>
+        println("goto needs a number 0..={session.total}")
+        prompt(session, pos, false)
+  else
+    source_command(session, pos, cmd, rest)
+
+fn source_command(session : Session, pos, cmd, rest) =
+  let h = session.history
+  if cmd == "last" then
+    match last_change(h, pos, session.recover, rest) of
+      Ok((row, (old, next))) =>
+        println("{str_join(" ", rest)}: {old} -> {next} at {location(row)}")
+      Err(reason) => println(reason)
+    prompt(session, pos, false)
+  elif cmd == "break" then
+    breakpoint(session, pos, append(rest, h.breaks))
+  elif cmd == "clear" then
+    breakpoint(session, pos, [])
+  elif elem(cmd, ["line", "call", "effect", "continue"]) then
+    move(session, pos, cmd, false)
+  elif (elem(cmd, ["back-line", "back-call", "back-effect", "reverse-continue"])) then
+    let kind =
+      match split(ord('-'), cmd) of
+        [_, kind] => kind
+        _ => cmd
+    move(session, pos, kind, true)
+  else
+    describe(cmd, session, pos)
+    prompt(session, pos, false)
+
+fn prompt(session : Session, pos : Cursor, changed : Bool) =
+  let n = pos.index
   if changed then
-    let flat = str_join("\\n", split(newline, history(rows, n)))
-    println("[{n}/{total}] {previous(rows, n)} | out: {flat}")
+    let flat = str_join("\\n", split(newline, history(session.rows, n)))
+    let label =
+      if pos.source then
+        location(pos.site)
+      else
+        previous(session.rows, n)
+    println("[{n}/{session.total}] {label} | out: {flat}")
   print("(debug) ")
   let line = read_line()
   match filter(\(x) -> x /= "", split(space, trim(line))) of
     [] => ()
-    cmd :: rest =>
-      if cmd == "q" || cmd == "quit" then
-        ()
-      elif cmd == "n" || cmd == "next" then
-        prompt(rows, min(n + 1, total), total, true)
-      elif cmd == "b" || cmd == "back" then
-        prompt(rows, max(n - 1, 0), total, true)
-      elif cmd == "g" || cmd == "goto" then
-        let index =
-          match rest of
-            [s] => parse_int(s)
-            _ => None
-        match index of
-          Some(i) if i >= 0 => prompt(rows, min(i, total), total, true)
-          _ =>
-            println("goto needs a number 0..={total}")
-            prompt(rows, n, total, false)
-      else
-        describe(cmd, rows, n, total)
-        prompt(rows, n, total, false)
+    cmd :: rest => navigate(session, pos, cmd, rest)
 
-fn describe(cmd : String, rows, n : Int, total : Int) =
+fn inspect(session : Session, row, cmd) =
+  let recover = session.recover
+  match recover(row) of
+    Ok(restored) => inspect_scope(restored, cmd)
+    Err(reason) => println("refused: {reason}")
+
+fn verify_all(
+  rows : List(Json),
+  recover : (Json) -> Result(Json, String),
+  total : Int
+) =
+  match rows of
+    [] => println("verified {total} source stops")
+    row :: rest =>
+      match recover(row) of
+        Ok(_) => verify_all(rest, recover, total + 1)
+        Err(reason) => println("refused: {reason}")
+
+fn describe(cmd : String, session : Session, pos : Cursor) =
+  let n = pos.index
   if cmd == "p" || cmd == "print" then
-    println("observation {n} of {total}")
+    println("observation {n} of {session.total}")
     if n > 0 then
-      println("last op: {previous(rows, n)}")
-    println("output so far:\n{history(rows, n)}")
+      println("last op: {previous(session.rows, n)}")
+    println("output so far:\n{history(session.rows, n)}")
+    inspect(session, pos.site, "state")
+  elif elem(cmd, ["stack", "locals", "handlers", "state"]) then
+    inspect(session, pos.site, cmd)
+  elif cmd == "verify" then
+    verify_all(session.history.stops, session.recover, 0)
   elif cmd == "l" || cmd == "list" then
-    listing(rows, 1, n)
+    listing(session.rows, 1, n)
   elif cmd == "h" || cmd == "help" then
     println(commands)
   else
     println("unknown command {show(cmd)}. {commands}")
 
--- | A timeline has one position before the first event and one after each.
-pub fn debug_rows(events) =
+-- | Only accept source stops from a checked Core replay.
+pub fn debug_source(events, snapshots, recover) =
   let rows = map(describe_row, events)
   let total = length(rows)
+  let stops =
+    match snapshots of
+      JArr(xs) => xs
+      _ => []
+  let h = History { events = events, stops = stops, breaks = [] }
   println("loaded {total} observations. {commands}")
-  prompt(rows, 0, total, true)
+  if length(stops) == 0 then
+    println("source state unavailable")
+  jump(
+      Session { recover = recover, history = h, rows = rows, total = total },
+      0,
+    )
+
+-- | A legacy recording exposes only event navigation.
+pub fn debug_rows(events) = debug_source(events, JArr([]), \(row) -> Ok(row))
 
 fn parse_log(lines, acc) =
   match lines of

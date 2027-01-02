@@ -139,7 +139,7 @@ def main():
                       workload=digest(json.dumps(args.arg).encode()), opt=args.opt,
                       input=digest(post), source=digest(args.source.read_bytes()), capture=digest(capture.read_bytes()))
         if args.installed:
-            actual = json.loads(run(installed, "why-alloc", args.function, args.source, "-O", "0", "--json"))
+            actual = json.loads(run(installed, "why", "alloc", args.function, args.source, "-O", "0", "--json"))
             if actual["subject"] != result["subject"]:
                 raise RuntimeError("installed and instrumented ownership subjects differ")
             frontend = installed.parent / "frontend"

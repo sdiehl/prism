@@ -10,18 +10,17 @@ GENERAL_CORPUS = "Exercise the complete execution corpus with general lowering"
 PINNED_INPUTS = "Reproduce offline inputs from the pinned source distribution"
 
 
-def required_jobs(release=False):
-    if release:
-        yield from ("Legacy Prism / tests", "Legacy Prism / duplicates", "Current release qualification")
+def required_jobs():
     yield from ("pin", "Stable Prism / quality", "prismup builds (static musl)", "Platform qualification")
+    yield "Current release qualification"
     for host in HOSTS:
         prefix = f"platform ({host}) / "
         for name in (
             "Build the split compiler", "Independent library reproduction",
             "Offline edits and clean rebuilds", "Release link and stripped fixed point",
-            "Build legacy reference", f"Compiler regressions on {host}",
-            f"Independent v39 bootstrap on {host}", f"routes on {host}",
-            f"Legacy routes on {host}",
+            f"Compiler regressions on {host}",
+            f"routes on {host}",
+            f"Native qualification on {host}",
         ):
             yield prefix + name
         for suite in ("cli", "incremental", "relocation"):
@@ -38,8 +37,6 @@ def required_jobs(release=False):
                 yield prefix + f"Self-hosted tests / {shard}"
             for suite in ("frontend", "differential", "corpus"):
                 yield prefix + f"{suite} on {host}"
-                yield prefix + f"Legacy {suite} on {host}"
-            yield prefix + f"Legacy cli on {host}"
 
 
 def check_run(run, repo, sha, main, release=None):
@@ -62,27 +59,25 @@ def check_jobs(run, jobs):
         if prior and prior["run_attempt"] == job["run_attempt"]:
             raise ValueError(f"ambiguous job: {job['name']}")
         latest[job["name"]] = job
-    release = run["head_branch"] != "main"
-    missing = [name for name in required_jobs(release) if latest.get(name, {}).get("conclusion") != "success"]
+    missing = [name for name in required_jobs() if latest.get(name, {}).get("conclusion") != "success"]
     if missing:
         raise ValueError("missing or unsuccessful CI jobs: " + ", ".join(missing))
-    if release:
-        # These checks share jobs with steps also run by shorter dispatches.
-        for host in HOSTS:
-            job = latest[f"platform ({host}) / Legacy routes on {host}"]
-            steps = ["Reproduce native objects and executables"]
-            if host == "ubuntu-24.04":
-                steps.append("Qualify optimization, ownership and both code generators")
-            for step in steps:
-                if not any(s["name"] == step and s["conclusion"] == "success" for s in job["steps"]):
-                    raise ValueError(f"missing full qualification on {host}: {step}")
     # An override of prism_ref skips this step and cannot qualify a release.
-    corpus = latest["platform (ubuntu-24.04) / Legacy corpus on ubuntu-24.04"]
+    corpus = latest["platform (ubuntu-24.04) / corpus on ubuntu-24.04"]
     if not any(s["name"] == PINNED_INPUTS and s["conclusion"] == "success" for s in corpus["steps"]):
         raise ValueError("missing comparison with the pinned reference")
-    general = latest["platform (ubuntu-24.04) / corpus on ubuntu-24.04"]
-    if not any(s["name"] == GENERAL_CORPUS and s["conclusion"] == "success" for s in general["steps"]):
+    if not any(s["name"] == GENERAL_CORPUS and s["conclusion"] == "success" for s in corpus["steps"]):
         raise ValueError("missing full general corpus")
+
+    # Require the steps as well as the job so a skipped gate cannot qualify.
+    for host in HOSTS:
+        job = latest[f"platform ({host}) / Native qualification on {host}"]
+        steps = ["Reproduce native objects and executables"]
+        if host == "ubuntu-24.04":
+            steps.append("Qualify optimization, ownership and both code generators")
+        for step in steps:
+            if not any(s["name"] == step and s["conclusion"] == "success" for s in job["steps"]):
+                raise ValueError(f"missing full qualification on {host}: {step}")
 
 
 def check_artifacts(run, artifacts):

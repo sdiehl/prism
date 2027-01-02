@@ -2,9 +2,9 @@
 -- guest host request. Unsupported arguments and exhaustion count as skips.
 import Core (CoreFn, Local, TInt, TFloat, TString, TBool, TUnit)
 import Core.Wire (verified_entries)
+import Core.State (MInt, MText, MUnit, MBool, MFloat)
 import Core.Evaluate (
-  run_pinned, function_table, MInt, MText, MUnit, MBool, MFloat, Exited,
-  Trapped, TraceMismatch
+  run_pinned, function_table, Exited, Trapped, TraceMismatch
 )
 import Data.Foldable (length)
 import Data.List (filter_map, map, foldl)

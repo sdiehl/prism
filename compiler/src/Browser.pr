@@ -5,7 +5,10 @@ import Frontend.Highlight (highlight)
 import Syntax.Format (format)
 import Reports.Render (render_problem)
 import Infer (infer_sources)
-import Infer.Coverage (EmitBrowser, CheckJson, ShowTypes, EmitHir, EmitCore)
+import Json (JArr, JStr, JInt, encode, decode)
+import Infer.Coverage (
+  Timeline, EmitBrowser, CheckJson, ShowTypes, EmitHir, EmitCore
+)
 import Data.Map (map_insert, map_empty, map_lookup, map_member)
 import Data.Maybe (unwrap_or)
 import Data.List (take_while, drop_while, map)
@@ -55,7 +58,11 @@ fn compile_source(
         k(buf_of_string(unwrap_or("", map_lookup(p, tree))))
       return r => r
   let deps = loaded?
-  let report = infer_sources(parsed, deps, base, mode)?
+  let selected =
+    match mode of
+      Timeline(query, _) => Timeline(query, ("", "Main.pr", text) :: deps.files)
+      _ => mode
+  let report = infer_sources(parsed, deps, base, selected)?
   if report.complete then
     Ok(report.text)
   else
@@ -63,6 +70,12 @@ fn compile_source(
 
 fn request(action : String, text, prelude, entries) =
   match action of
+    a if a == "debug" =>
+      let Ok(JArr([JStr(source), JArr(inputs)])) = decode(text)
+      else
+        Err("expected source and recorded answers")
+      let query = encode(JArr([JStr("debug"), JStr(""), JInt(0), JArr(inputs)]))
+      compile_source(Timeline(query, []), source, prelude, entries)
     a if a == "tokens" => Ok(highlight(text))
     a if a == "format" =>
       match format(text) of

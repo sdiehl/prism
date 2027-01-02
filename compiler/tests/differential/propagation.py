@@ -30,7 +30,7 @@ def exercise(image, root):
     write("Main", "import Fence (stable_value)\nfn main() = stable_value() + 1")
     compare("full cold")
     write("Leaf", "pub fn value() = true")
-    why = json.loads(run("why-rebuild", "--json").stdout)
+    why = json.loads(run("why", "rebuild", "--json").stdout)
     if why["path"] != ["Leaf", "Relay", "Fence", "Main"] or why["stopped_at"] != "Fence":
         raise ValueError(why)
     compare("interface changed Leaf, stopped at Fence")

@@ -1,0 +1,71 @@
+let limit = 3
+
+fn stop() = break
+
+fn nested() =
+  var i := 0
+  while i < limit do
+    i += 1
+    for _x in srange(0, limit) do
+      stop()
+    println(i)
+    break
+  println(i)
+
+fn iterator() =
+  var i := 0
+  while i < limit do
+    i += 1
+    for x in if true then break else srange(0, limit) do
+      println(x)
+    println("unreachable")
+  println(i)
+
+fn call(f) = f()
+
+fn skip() = continue
+
+-- The callback supplies the effect. There is no direct break in this loop.
+fn forwarded() =
+  var n := 0
+  for _x in srange(0, limit) do
+    n += 1
+    call(stop)
+  println(n)
+
+fn stream() =
+  var i := 0
+  while i < limit do
+    i += 1
+    for _x in srange(0, max(i, limit)) do
+      call(stop)
+    println(i)
+    break
+  println(i)
+
+fn advance() =
+  var n := 0
+  for i in srange(0, limit) do
+    if i == 0 then
+      call(skip)
+    n += i
+  println(n)
+
+-- A break in the iterator belongs to the surrounding loop even when
+-- the inner body also needs its own break handler.
+fn construct() =
+  var i := 0
+  while i < limit do
+    i += 1
+    for _x in if true then break else srange(0, limit) do
+      call(stop)
+    println("unreachable")
+  println(i)
+
+fn main() =
+  nested()
+  iterator()
+  forwarded()
+  stream()
+  advance()
+  construct()

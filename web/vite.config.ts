@@ -26,6 +26,7 @@ export default defineConfig(({ mode }) => ({
         main: "index.html",
         ...(mode === "pages" ? {} : demos),
         viewer: "viewer.html",
+        debug: "debug.html",
       },
     },
   },

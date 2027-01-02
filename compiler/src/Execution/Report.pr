@@ -1,22 +1,34 @@
 -- | Observe a verified entry before native lowering discards its result.
+import Execution.Explore (explore)
+import Execution.Scope (stop_site, stop_fields)
 import Core.Wire (Verified, verified_entries)
 import Common.Content (digest)
 import Execution.Machine (execute, prepare)
+import Core.State (Datum, MInt, MFloat, MBool, MText, MUnit, MTuple, MData)
 import Core.Evaluate (
-  Datum, MInt, MFloat, MBool, MText, MUnit, MTuple, MData, stuck_message,
-  function_table, run_until, Exhausted, TraceMismatch, BeforeCall, BeforeOp,
-  Controlled, Interpreting, Playground, Exited
+  stuck_message, Execution, function_table, run_until, Exhausted, TraceMismatch,
+  Exited, Trapped, HistoryLimit
+)
+import Execution.Policy (
+  EventSite, BeforeCall, BeforeOp, Controlled, Interpreting, Inspecting,
+  InspectSource, Playground
 )
 import Execution.Trace (
-  PrintedBreak, HostRequest, HostInput, Answered, Written, Diagnostic, Consumed,
-  LineInput, IntegerInput, Missing, NextLine, NextInteger
+  Event, CheckedHost, PrintedBreak, HostRequest, HostInput, Answered, Written,
+  Diagnostic, Consumed, LineInput, IntegerInput, Missing, Unexpected, NextLine,
+  NextInteger
 )
 import Data.List (foldl, map, concat_map, zip, reverse, is_nil)
-import Json (JObj, JStr, JInt, JNull, JArr, encode, decode)
+import Json (JObj, JStr, JInt, JNull, JBool, JArr, encode, decode)
 import Data.String (str_join)
+import Data.Map (map_empty, map_from_list, map_lookup)
+import Data.SourceMap (source_file, source_path, line_column, source_size)
+import Data.List (filter_map, append)
+import Data.Set (set_from_list, set_member)
 import Data.Foldable (elem)
 
-let report_steps = 1000000
+-- | Maximum transitions in a recorded report.
+pub let report_steps = 1000000
 
 fn printed(d : Datum) : String =
   match d of
@@ -96,20 +108,20 @@ fn console_text(event) =
     Written(text) | Diagnostic(text) => [text]
     Consumed(_) | Answered(_, _, _) => []
 
-fn observation_row(pair) =
-  let (step, event) = pair
+fn observation_row(pair : (EventSite, Event)) =
+  let (site, event) = pair
   let (op, preview) =
     match event of
       PrintedBreak => ("Console.print", "\n")
       Written(s) if s == "\n" => ("Console.newline", s)
       Written(s) => ("Console.print", s)
       Diagnostic(s) => ("Console.eprint", s)
-      Consumed(HostInput(_)) => ("invalid", "")
+      Consumed(HostInput(_)) | Consumed(CheckedHost(_, _, _)) => ("invalid", "")
       Answered(name, _, value) => (name, value)
       Consumed(LineInput(s)) => ("Console.read_line", s)
       Consumed(IntegerInput(n)) => ("Console.read_int", show(n))
   let fields =
-    [("step", JInt(step)), ("op", JStr(op)), ("preview", JStr(preview))]
+    [("step", JInt(site.step)), ("op", JStr(op)), ("preview", JStr(preview))]
   match event of
     Answered(_, arguments, _) =>
       JObj(("arguments", JArr(map(JStr, arguments))) :: fields)
@@ -121,7 +133,7 @@ pub fn step_ruler(program : Verified) =
   match report.result of
     Err(why) => Err(stuck_message(why))
     Ok((_, total)) =>
-      let rows = map(observation_row, zip(report.event_steps, report.events))
+      let rows = map(observation_row, zip(report.event_sites, report.events))
       Ok(encode(JObj([
           ("format", JStr("prism-step-ruler-v1")),
           ("total_steps", JInt(total)),
@@ -129,17 +141,42 @@ pub fn step_ruler(program : Verified) =
           ("rows", JArr(rows)),
         ])))
 
+fn key_text(acc, value) =
+  let rest = acc?
+  let JStr(s) = value else Err("invalid request argument")
+  Ok(s :: rest)
+
 fn pinned_input(acc, value) =
   let rest = acc?
   match value of
     JStr(s) => Ok(LineInput(s) :: rest)
+    JArr([JStr(op), JArr(arguments), JStr(reply)]) =>
+      let keys = foldl(key_text, Ok([]), reverse(arguments))?
+      Ok(CheckedHost(op, keys, reply) :: rest)
     JArr([JStr(reply)]) => Ok(HostInput(reply) :: rest)
     JInt(n) => Ok(IntegerInput(n) :: rest)
     _ => Err("invalid pinned input")
 
+-- | Decode the same input stream for a forward pass and its sparse index.
+pub fn pinned_inputs(values) = foldl(pinned_input, Ok([]), reverse(values))
+
+fn policy(kind : String, label, n) =
+  if kind == "interpret" then
+    Interpreting
+  elif kind == "debug" || kind == "witness" || kind == "paired" then
+    InspectSource
+  elif kind == "branch" then
+    Inspecting
+  elif kind == "call" then
+    BeforeCall(label, n)
+  elif kind == "op" then
+    BeforeOp(label, n)
+  else
+    Controlled
+
 -- | A checkpoint is a verified replay prefix. A missing input is a request
 -- to the driver, which alone can read stdin. No guest resumption owns it.
-pub fn timeline(program : Verified, core : String, request : String) =
+pub fn timeline(program : Verified, core : String, request : String, files) =
   let pin = digest(core)
   let decoded =
     match decode(request) of
@@ -152,16 +189,8 @@ pub fn timeline(program : Verified, core : String, request : String) =
           Err("checkpoint program mismatch")
       _ => Err("invalid timeline request")
   let (kind, label, n, values) = decoded?
-  let inputs = foldl(pinned_input, Ok([]), reverse(values))?
-  let cut =
-    if kind == "interpret" then
-      Interpreting
-    elif kind == "call" then
-      BeforeCall(label, n)
-    elif kind == "op" then
-      BeforeOp(label, n)
-    else
-      Controlled
+  let inputs = pinned_inputs(values)?
+  let cut = policy(kind, label, n)
   let interpreter_budget = 100000000
   let budget =
     if kind == "interpret" then
@@ -171,28 +200,68 @@ pub fn timeline(program : Verified, core : String, request : String) =
     else
       report_steps
   let functions = function_table(map(fst, verified_entries(program)))
-  let report = run_until(functions, ("main", []), budget, inputs, cut)
-  if not(is_nil(report.remaining)) then
+  if kind == "explore" then
+    let Ok(JArr([JStr(policy_name), JBool(forbid)])) = decode(label)
+    else
+      Err("invalid exploration policy")
+    let findings = explore(functions, inputs, budget, n, (policy_name, forbid))?
+    Ok(encode(findings))
+  else
+    let report = run_until(functions, ("main", []), budget, inputs, cut)
+    describe(report, kind, pin, files)
+
+fn describe(report : Execution, kind, pin, files) =
+  let branching = kind == "branch" || kind == "witness" || kind == "paired"
+  let inspecting = branching || kind == "debug"
+  if not(branching) && not(is_nil(report.remaining)) then
     Err("unused recorded inputs")
   else
     let status =
       match report.result of
         Ok((_, total)) => Ok(("done", total, []))
+        Err(Exhausted(_, _)) | Err(HistoryLimit) if kind == "paired" =>
+          Ok(("exhausted", 0, []))
         Err(Exhausted(total, names)) if kind == "step" || total < report_steps =>
           Ok(("paused", total, names))
         Err(TraceMismatch(Missing(NextLine))) => Ok(("line", 0, []))
         Err(TraceMismatch(Missing(NextInteger))) => Ok(("integer", 0, []))
         Err(TraceMismatch(Missing(HostRequest(_, _)))) => Ok(("host", 0, []))
-        Err(Exited(_, total)) => Ok(("done", total, []))
+        Err(Exited(_, site)) => Ok(("done", site.step, []))
+        Err(Trapped(_)) if kind == "witness" || kind == "paired" =>
+          Ok(("trap", 0, []))
+        Err(TraceMismatch(_)) if branching => Ok(("blocked", 0, []))
         Err(why) => Err(stuck_message(why))
     let (state, count, stack) = status?
-    let rows = map(observation_row, zip(report.event_steps, report.events))
-    Ok(encode(JObj([
+    let pairs = zip(report.event_sites, report.events)
+    let maps =
+      if inspecting then
+        site_index(
+            files,
+            append(map(stop_site, report.stops), report.event_sites),
+            report.blocked,
+            report.result,
+          )
+      else
+        map_empty
+    let rows =
+      if inspecting then
+        map(\(pair) -> located_row(maps, pair), pairs)
+      else
+        map(observation_row, pairs)
+    let stops =
+      if kind == "debug" then
+        [("stops", JArr(map(\(stop) -> stop_row(maps, stop), report.stops)))]
+      else
+        []
+    let extra =
+      match report.result of
+        Err(Trapped(why)) if kind == "paired" =>
+          [("trap_id", JStr(digest(why)))]
+        _ => stops
+    Ok(encode(JObj(append(extra, [
+        ("boundary", last_site(maps, report)),
         ("format", JStr("prism-step-ruler-v1")),
-        (
-            "request",
-            match report.result of { Err(TraceMismatch(Missing(HostRequest(name, arguments)))) => JArr([JStr(name), JArr(map(JStr, arguments))]), _ => JNull },
-          ),
+        ("request", requested(report.result)),
         ("program", JStr(pin)),
         ("state", JStr(state)),
         (
@@ -206,4 +275,88 @@ pub fn timeline(program : Verified, core : String, request : String) =
             match report.result of { Err(Exited(code, _)) => JInt(code), _ => JNull },
           ),
         ("rows", JArr(rows)),
-      ])))
+      ]))))
+
+-- | Collect spans only for debugger requests. Ordinary checkpoint digests
+-- and execution identities remain independent of source presentation.
+pub fn inspect_sites(request) =
+  match decode(request) of
+    Ok(JArr(JStr(kind) :: _)) =>
+      elem(kind, ["branch", "debug", "explore", "witness", "paired"])
+    _ => false
+
+fn module_key(site) = Common.Content.definition_owner(definition(site))
+
+fn definition(site : EventSite) =
+  match site.origin of
+    Some(((name, _, _), _)) => name
+    None => site.owner
+
+fn site_index(files, sites, blocked, result) =
+  let last =
+    match (blocked, result) of
+      (Some(s), _) | (_, Err(Exited(_, s))) => [s]
+      _ => []
+  let needed = set_from_list(map(module_key, append(sites, last)))
+  map_from_list(
+      filter_map(
+          \((key, path, text)) -> if set_member(key, needed) then Some((key, source_file(path, text))) else None,
+          files,
+        ),
+    )
+
+fn location(maps, site : EventSite) =
+  let name = definition(site)
+  let span =
+    match ((site.origin, map_lookup(Common.Content.definition_owner(name), maps))) of
+      (Some(((_, lo, hi), position)), Some(file)) if lo >= 0 && hi > lo && hi <= source_size(file) =>
+        let (line, column) = line_column(file, lo)
+        [
+            ("source_step", JInt(position)),
+            ("file", JStr(source_path(file))),
+            ("line", JInt(line)),
+            ("column", JInt(column)),
+          ]
+      _ => []
+  ("definition", JStr(name)) :: span
+
+fn stop_row(maps, stop) =
+  let site = stop_site(stop)
+  JObj(
+      ("step", JInt(site.step)) :: append(location(maps, site), stop_fields(stop)),
+    )
+
+fn located_row(maps, pair) =
+  let row = observation_row(pair)
+  let JObj(fields) = row else row
+  JObj(append(fields, location(maps, fst(pair))))
+
+fn last_site(maps, report : Execution) =
+  match report.result of
+    Err(Trapped(_)) =>
+      match reverse(report.stops) of
+        stop :: _ => boundary(maps, report.result, Some(stop_site(stop)))
+        [] => JNull
+    _ => boundary(maps, report.result, report.blocked)
+
+fn boundary(maps, result, blocked : Option(EventSite)) =
+  match (blocked, result) of
+    (Some(s), _) | (_, Err(Exited(_, s))) =>
+      JObj(("step", JInt(s.step)) :: location(maps, s))
+    _ => JNull
+
+fn requested(result) =
+  match result of
+    Err(
+      TraceMismatch(Missing(HostRequest(name, arguments)))
+    ) | Err(TraceMismatch(Unexpected(HostRequest(name, arguments), _))) =>
+      JArr([JStr(name), JArr(map(JStr, arguments))])
+    Err(
+      TraceMismatch(Missing(NextLine))
+    ) | Err(TraceMismatch(Unexpected(NextLine, _))) =>
+      JArr([JStr("Console.read_line"), JArr([])])
+    Err(
+      TraceMismatch(Missing(NextInteger))
+    ) | Err(TraceMismatch(Unexpected(NextInteger, _))) =>
+      JArr([JStr("Console.read_int"), JArr([])])
+    _ => JNull

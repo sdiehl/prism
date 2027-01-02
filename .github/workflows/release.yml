@@ -351,7 +351,12 @@ jobs:
   # emits amd64 only; it has no per-architecture runners or manifest assembly.
   docker:
     name: Docker image
-    needs: [gate, build]
+    needs: [gate, build, publish]
+    # Manual rehearsals build and smoke-test locally. Only a published tag can push.
+    if: >-
+      !cancelled() && needs.gate.result == 'success' && needs.build.result == 'success' &&
+      (needs.publish.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && needs.publish.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -378,7 +383,7 @@ jobs:
           tar -xzf "$pkg.tar.gz" --strip-components=1 -C ../container "$pkg/prism"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: needs.publish.result == 'success'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -398,9 +403,9 @@ jobs:
           DOCKER_BUILD_SUMMARY: "false"
         with:
           context: ./container
-          load: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          load: ${{ needs.publish.result != 'success' }}
+          push: ${{ needs.publish.result == 'success' }}
           tags: ${{ steps.meta.outputs.tags }}
       - name: Smoke
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ needs.publish.result != 'success' }}
         run: docker run --rm ghcr.io/sdiehl/prism:latest --version

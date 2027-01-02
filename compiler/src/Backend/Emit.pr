@@ -6,13 +6,15 @@ import LLVM.IR (..)
 import LLVM.Builder (..)
 import Lowered (..)
 import Backend.Walk (..)
+import Backend.Numeric (numeric_loops)
 import Backend.ABI (
   Context, context, closure_tag, externals, words, word, invoke_name,
   invoke_mode, helper, parameters, cell_tag, cell_field, allocate, fill
 )
 import Backend.Mangle (literal_name, native_symbol, lambda_symbol, apply_symbol)
 import Backend.Runtime (
-  binary_op, primitive, release, runtime_guards, builtin_call, math_declarations
+  float_bits, binary_op, primitive, release, runtime_guards, builtin_call,
+  math_declarations
 )
 import Runtime.ABI (
   alloc_symbol, closure_symbol, take_symbol, reuse_symbol, box_symbol,
@@ -76,6 +78,7 @@ fn visit(c : Context, action : Visit(Value)) : Value ! {Build} =
     ReleaseWord(x) =>
       release(x)
       word(0)
+    FloatBits(op, x, y) => float_bits(op, x, y)
     BinaryValue(op, x, y) => binary_op(c, op, x, y)
     BuiltinValue(op, xs) => builtin_call(c, op, xs)
     PrimitiveValue(op, xs) => primitive(c, op, xs)
@@ -156,4 +159,4 @@ pub fn emit_module(p : Program) : Result(Module, String) =
 
 -- | Profiling builds retain unwind metadata without changing the call ABI.
 pub fn emit_with_tables(p : Program, unwind : Bool) : Result(Module, String) =
-  attempt(\() -> generate(p, unwind))
+  attempt(\() -> generate(numeric_loops(p), unwind))

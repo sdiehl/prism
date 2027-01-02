@@ -2,6 +2,7 @@
  * copied from prism_array_set/prism_buf_set. See prism_tbuf.h. */
 #include "prism_tbuf.h"
 #include "prism_mem.h"
+#include "prism_io.h"
 #include "prism_simd.h"
 
 /* The length word sits first in the payload; the element words follow it. */
@@ -10,7 +11,7 @@
 
 _Noreturn void prism_tbuf_oob(void) {
     fprintf(stderr, "fatal: " PRISM_BUFFER_INDEX_ERROR "\n");
-    exit(1);
+    prism_runtime_trap();
 }
 
 static long tbuf_len(long *p) {

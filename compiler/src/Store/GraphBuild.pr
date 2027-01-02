@@ -146,4 +146,5 @@ fn check_and_link(job : TargetBuild, entry, review) =
     Ok(report)
   else
     link(job.cache, job.output, lowered)?
-    write_report(job, source, report, linked)
+    let text = write_report(job, source, report.report, linked)?
+    Ok({ report | report = text })

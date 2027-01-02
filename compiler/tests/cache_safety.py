@@ -49,7 +49,7 @@ def exercise(image, root):
         return hashes, elapsed
 
     def report():
-        p = run("why-rebuild", "Main.pr", "--json", "--reuse-core", cache)
+        p = run("why", "rebuild", "Main.pr", "--json", "--reuse-core", cache)
         assert not p.returncode, p.stderr
         data = json.loads(p.stdout)["checked_imports"]
         assert data["graph_bytes"] == sum(f.stat().st_size for f in cache.glob("*.graph"))
@@ -82,7 +82,7 @@ def exercise(image, root):
     assert run("check", "Main.pr").returncode == 0
     before = report()
     leaf.write_text(original.replace("+ 1", "+ 2"))
-    query = run("why-rebuild", "--reuse-core", cache, "--json", "Main.pr")
+    query = run("why", "rebuild", "--reuse-core", cache, "--json", "Main.pr")
     assert query.returncode == 0, query
     changed = json.loads(query.stdout)
     assert changed["checked_imports"] == before and changed["changed"], changed

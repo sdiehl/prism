@@ -1,0 +1,21 @@
+-- | Build a queue of n runnable fibers, then rotate it once. Await only
+-- the last child so result lookup and waiter scans stay constant size.
+import Concurrent (Async, fork, yield, await, run_async)
+
+fn worker(i : Int) : Int ! {Async(Int)} =
+  yield()
+  i
+
+fn fill(i : Int, n : Int) : Int ! {Async(Int)} =
+  let child = fork(\() -> worker(i))
+  if i == n then
+    await(child)
+  else
+    fill(i + 1, n)
+
+fn main() =
+  let [size] = args() else exit(1)
+  let Some(n) = parse_int(size) else exit(1)
+  if n < 1 then
+    exit(1)
+  println(run_async(\() -> fill(1, n)))

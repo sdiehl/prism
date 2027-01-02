@@ -10,8 +10,8 @@ from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 TOOLCHAIN = HERE.parents[2] / "models/lean-toolchain"
-LIST = "6997c7587cf68cfd6bbf0d352e7b5278a9fb40e137c727b041f3845eee90507f"
-REFERENCE = "4d6b4fe194a0bf8471b6288032155c92e31bda7988e229c14b68b195bb1b583d"
+LIST = "642dea6092bf588ffb1925173feb42b58205052d378466e16462a98715168c0b"
+REFERENCE = "36ae8cdb30b0118725a67eef4173dce369c382eaa7c079e34a6070a7572c6b41"
 HEADER = "pub fn candidate(xs : List(a), ys : List(a)) : List(a) ="
 LIMIT = 4096
 SECONDS = 30

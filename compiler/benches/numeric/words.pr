@@ -1,0 +1,5 @@
+fn main() =
+  let old = ibuf_new(2, to_i64(77))
+  let next = ibuf_set(old, 0, to_i64(-7))
+  println(show_i64(ibuf_get(next, 0)))
+  println(show_i64(ibuf_get(old, 0)))

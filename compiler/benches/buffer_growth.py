@@ -53,19 +53,48 @@ fn main() =
 def audit(run, binary, runtime):
     # Only the diagnostic copy of the IR is changed. Keep counters and timings separate.
     ir = binary.with_suffix(".ll").read_text()
-    if "call i64 @prism_tbuf_set(" not in ir:
+    setter = next((op for op in ("prism_tbuf_set_bits", "prism_tbuf_set_owned", "prism_tbuf_set")
+                   if f"call i64 @{op}(" in ir), None)
+    if setter is None:
         raise ValueError("store call absent, update the copy probe")
     source = binary.with_suffix(".observed.ll")
-    source.write_text(ir.replace("@prism_tbuf_set(", "@observed_set("))
+    source.write_text(ir.replace(f"@{setter}(", "@observed_set("))
     exe = binary.with_suffix(".observed")
     run(os.getenv("PRISM_CC", "clang"), "-Wno-override-module", "-O2", source,
-        HERE / "buffer_probe.c", runtime / "libprism_rt.a", runtime / "libprism_libm.a",
+        f"-Dprism_tbuf_set={setter}", HERE / "buffer_probe.c", runtime / "libprism_rt.a", runtime / "libprism_libm.a",
         "-lm", "-pthread", "-o", exe)
     p = run(exe, stdin=b"1000\n")
     assert p.stdout == b"1\n", p
     match = re.fullmatch(rb"(\d+) calls (\d+) copies\n", p.stderr)
     assert match and int(match[1]) == 1000, p
     return int(match[2])
+
+
+def numeric_loops(run, driver, work, flags):
+    # Check the actual IO exit, a tuple exit and a live alias on both routes.
+    totals = {}
+    for name, answer in (("update", b"2000\n"), ("shared", b"2000\n1000\n"),
+                         ("shared_kernel", b"2000\n1000\n"), ("dot", b"3000\n"),
+                         ("words", b"-7\n77\n"),
+                         ("boundary", b"2\n-1.5\n2\n12\n6\n"),
+                         ("collections", b"old\nnew\nold\n2\nabc\naxc!ok\n4\n9\n-5\n11\n")):
+        exe = work / name
+        run(driver, "build", HERE / "numeric" / f"{name}.pr", "-O2", *flags, "-o", exe)
+        p = run(exe, stdin=b"1000\n", extra=dict(PRISM_ALLOC_STATS="1", PRISM_RC_STATS="1",
+                                                 PRISM_CHECK_LEAKS="1"))
+        if p.stdout != answer or b"0 cells leaked" not in p.stderr:
+            raise ValueError((name, flags, p.stdout, p.stderr))
+        log = exe.with_suffix(".stats")
+        log.write_bytes(p.stderr)
+        totals[name] = counters(log)
+    if not flags:
+        for name, counts in totals.items():
+            if counts["allocated_bytes"] > 24000 or counts["cells"] > 100:
+                raise ValueError((name, "loop allocation budget exceeded", counts))
+        for name in ("update", "shared", "shared_kernel"):
+            if totals[name]["rc_inc"] > 1200:
+                raise ValueError((name, "extra retain per store", totals[name]))
+    return totals
 
 
 def exercise(driver, work, full, require_linear):
@@ -86,6 +115,8 @@ def exercise(driver, work, full, require_linear):
     report = dict(compiler=digest(driver), fixture=digest(SOURCE), routes={})
     for route, flags in [("default", []), ("general", ["--general"])]:
         rows = report["routes"][route] = {}
+        if require_linear:
+            rows["numeric"] = numeric_loops(run, driver, work, flags)
         smoke = {"loop", "recursive"}
         if require_linear:
             smoke.add("hoisted")

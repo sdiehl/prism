@@ -1,0 +1,89 @@
+-- These are symbolic identities for the example languages, not arbitrary Prism programs.
+
+-- | Arith rules from the original Rust example.
+pub let arith_rules =
+  [
+      ("comm-add", "(+ ?a ?b)", "(+ ?b ?a)"),
+      ("comm-mul", "(* ?a ?b)", "(* ?b ?a)"),
+      ("assoc-add-l", "(+ ?a (+ ?b ?c))", "(+ (+ ?a ?b) ?c)"),
+      ("assoc-add-r", "(+ (+ ?a ?b) ?c)", "(+ ?a (+ ?b ?c))"),
+      ("assoc-mul-l", "(* ?a (* ?b ?c))", "(* (* ?a ?b) ?c)"),
+      ("assoc-mul-r", "(* (* ?a ?b) ?c)", "(* ?a (* ?b ?c))"),
+      ("add-zero", "(+ ?a 0)", "?a"),
+      ("mul-one", "(* ?a 1)", "?a"),
+      ("mul-zero", "(* ?a 0)", "0"),
+      ("distrib", "(* ?a (+ ?b ?c))", "(+ (* ?a ?b) (* ?a ?c))"),
+      ("add-self", "(+ ?a ?a)", "(* 2 ?a)"),
+    ]
+
+-- | Arith cases from the original Rust example.
+pub let arith_cases =
+  [
+      "(+ x 0)",
+      "(+ 0 x)",
+      "(* (+ a b) 2)",
+      "(+ (+ a b) (+ c 0))",
+      "(* x (+ y 0))",
+      "(+ (* 2 x) (* 2 x))",
+    ]
+
+-- | Array rules from the original Rust example.
+pub let array_rules =
+  [
+      ("map-fuse", "(map ?f (map ?g ?xs))", "(map (compose ?f ?g) ?xs)"),
+      ("map-id", "(map id ?xs)", "?xs"),
+      ("length-map", "(length (map ?f ?xs))", "(length ?xs)"),
+      ("length-range", "(length (range ?n))", "?n"),
+      ("sum-ones", "(fold + 0 (map (const 1) ?xs))", "(length ?xs)"),
+      ("compose-id-l", "(compose id ?f)", "?f"),
+      ("compose-id-r", "(compose ?f id)", "?f"),
+    ]
+
+-- | Array cases from the original Rust example.
+pub let array_cases =
+  [
+      "(map id xs)",
+      "(map f (map g xs))",
+      "(length (range 100))",
+      "(fold + 0 (map (const 1) xs))",
+      "(length (map h xs))",
+      "(compose id (compose f id))",
+    ]
+
+-- | Boolean rules from the original Rust example.
+pub let boolean_rules =
+  [
+      ("comm-and", "(and ?a ?b)", "(and ?b ?a)"),
+      ("comm-or", "(or ?a ?b)", "(or ?b ?a)"),
+      ("assoc-and-l", "(and ?a (and ?b ?c))", "(and (and ?a ?b) ?c)"),
+      ("assoc-and-r", "(and (and ?a ?b) ?c)", "(and ?a (and ?b ?c))"),
+      ("assoc-or-l", "(or ?a (or ?b ?c))", "(or (or ?a ?b) ?c)"),
+      ("assoc-or-r", "(or (or ?a ?b) ?c)", "(or ?a (or ?b ?c))"),
+      ("idemp-and", "(and ?a ?a)", "?a"),
+      ("idemp-or", "(or ?a ?a)", "?a"),
+      ("and-true", "(and ?a true)", "?a"),
+      ("or-false", "(or ?a false)", "?a"),
+      ("and-false", "(and ?a false)", "false"),
+      ("or-true", "(or ?a true)", "true"),
+      ("absorb-and", "(and ?a (or ?a ?b))", "?a"),
+      ("absorb-or", "(or ?a (and ?a ?b))", "?a"),
+      ("dm-and", "(not (and ?a ?b))", "(or (not ?a) (not ?b))"),
+      ("dm-or", "(not (or ?a ?b))", "(and (not ?a) (not ?b))"),
+      ("dneg", "(not (not ?a))", "?a"),
+    ]
+
+-- | Boolean cases from the original Rust example.
+pub let boolean_cases =
+  [
+      "(and x x)",
+      "(or x false)",
+      "(or x (and x y))",
+      "(and x (or x y))",
+      "(not (not p))",
+      "(not (and a b))",
+      "(or (and x y) (and x (not y)))",
+    ]
+
+-- | Constfold cases from the original Rust example.
+pub let constfold_cases =
+  ["(+ 2 3)", "(* (+ 1 2) (- 10 4))", "(+ x (* 2 3))", "(neg (+ 1 2))"]

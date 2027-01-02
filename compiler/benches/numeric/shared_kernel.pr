@@ -1,0 +1,13 @@
+fn kernel(n : Int) =
+  let old = tbuf_new(n, 1.0)
+  var out := old
+  var i := 0
+  while i < n do
+    out := tbuf_set(out, i, tbuf_get(out, i) + 1.0)
+    i += 1
+  (tbuf_sum(out), tbuf_sum(old))
+
+fn main() =
+  let (next, previous) = kernel(read_int())
+  println(next)
+  println(previous)

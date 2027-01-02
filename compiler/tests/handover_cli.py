@@ -61,6 +61,27 @@ fi
         assert (f"Lib@{tag} ".encode() in run("pkg", "audit").stdout) == committed
 
 
+# Frame tags from src/Runtime/replay.c.
+DEFINITIONS, INTENT = 253, 254
+
+
+def journal_frames(data):
+    """Split a durable journal into observations and its index and intent tags."""
+    at = len(b"prism.durable/1\n") + 64
+    plain, tags = data[:at], []
+    while at < len(data):
+        size = int.from_bytes(data[at:at + 8], "little")
+        assert int.from_bytes(data[at + 8:at + 16], "little") == size ^ (2**64 - 1), at
+        end = at + 16 + size + 64
+        assert end <= len(data), at
+        if data[at + 16] in (DEFINITIONS, INTENT):
+            tags.append(data[at + 16])
+        else:
+            plain += data[at:end]
+        at = end
+    return plain, tags
+
+
 def exercise(image, root):
     driver = image / "bin/prism"
     env = dict(PATH=os.environ["PATH"], HOME=str(root), PRISM_STORE_PATH=str(root / "store"))
@@ -165,7 +186,14 @@ def exercise(image, root):
     run("exec", "migrate", "Main.pr", "old", "-o", "new", fail=True)
     assert run("run", "Main.pr", "--durable", "new", stdin=b"other\n").stdout == b""
     assert run("run", "Main.pr", "--durable", "fresh", stdin=b"foo\n").stdout == b"foo\n"
-    assert (root / "new").read_bytes() == (root / "fresh").read_bytes()
+    # A new recording also holds a definition index and an intent before each
+    # write (the line and its newline). A migrated journal has neither, and its
+    # observations must match.
+    migrated, tags = journal_frames((root / "new").read_bytes())
+    assert tags == [], tags
+    recorded, tags = journal_frames((root / "fresh").read_bytes())
+    assert tags == [DEFINITIONS, INTENT, INTENT], tags
+    assert migrated == recorded
     assert old.read_bytes() == prefix + b"C80:\xc3"
     source.write_text('fn main() = println("changed")\n')
     run("exec", "migrate", "Main.pr", "old", "-o", "bad", fail=True)

@@ -1,5 +1,5 @@
 import Solve (Scheme)
-import Core.Evaluate (Datum)
+import Core.State (Datum)
 import Semantic.Analysis (SourceSnapshot)
 import Core (CoreFn, CoreSignature)
 -- Inference covers bodies. Imports and declaration headers have separate
@@ -64,6 +64,7 @@ pub type ReportMode
   | TraceEffect(String, String)
   | EmitTrace
   | EmitPlan(Level, Bool)
+  | EmitRemarks(Level, Route, Bool, (String, String))
   | EmitOptimized
   | EmitSelected(Level)
   | EmitReadable(Level)
@@ -79,7 +80,7 @@ pub type ReportMode
   | EmitBrowser
   | RunExample
   | StepRuler
-  | Timeline(String)
+  | Timeline(String, List((String, String, String)))
   | ConfigProfile(String, String, Int, String, List((String, String)))
   | ConfigRefusal(String, String, List((String, String)))
   | EmitConfig

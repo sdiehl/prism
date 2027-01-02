@@ -133,6 +133,7 @@ jobs:
           python3 tests/commands.py target/standalone
           python3 tests/handover_cli.py target/standalone
           python3 tests/explanations.py target/standalone
+          python3 tests/project_session.py target/standalone
       - name: Compare generated edits with clean builds
         if: matrix.suite == 'incremental'
         working-directory: compiler
@@ -169,7 +170,9 @@ jobs:
       - name: Record and replay compiled programs offline
         if: matrix.suite == 'relocation'
         working-directory: compiler
-        run: python3 tests/native_replay.py target/standalone
+        run: |
+          python3 tests/native_replay.py target/standalone
+          python3 tests/portable_recording.py target/standalone
 
       - name: Check linked foreign calls and offline SQLite replay
         if: matrix.suite == 'relocation'
@@ -177,6 +180,8 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then sudo apt-get install -y libsqlite3-dev; fi
           bash compiler/tests/foreign/check.sh compiler/target/standalone/bin/prism
           bash examples/guest/tests/check.sh compiler/target/standalone/bin/prism
+          python3 compiler/tests/durable/check.py compiler/target/standalone/bin/prism
+          python3 compiler/tests/counterfactual.py compiler/target/standalone/bin/prism
 
       - name: Exercise native stack traces
         if: matrix.suite == 'relocation'
@@ -374,6 +379,7 @@ jobs:
         if: matrix.suite == 'graph'
         working-directory: compiler
         run: |
+          python3 tests/project_session.py target/release-image/image
           python3 tests/project_roundtrip.py target/release-image/image --library target/llvm-o2/image/lib --pack target/project-graph.tar
           python3 tests/project_rebuild.py target/release-image/image target/project-graph.tar
           zstd -q -19 --long=27 -f target/project-graph.tar
@@ -420,6 +426,41 @@ jobs:
       - name: Replay arena inputs and compare checked runtimes
         run: python3 compiler/tests/sanitizers.py compiler/target/standalone/bin/prism ${{ matrix.backend }}
 
+  web:
+    if: inputs.host == 'ubuntu-24.04'
+    name: Web and parser checks
+    needs: image
+    runs-on: ${{ inputs.host }}
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *llvm-linux
+      - *download
+      - *restore
+      - name: Reproduce the Refract parsers
+        run: PRISM="$PWD/compiler/target/standalone/bin/prism" bash packages/refract/tests/verify.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check integer narrowing on WebAssembly
+        working-directory: compiler
+        run: |
+          target/standalone/bin/prism build tests/faults/abi/Narrowing.pr --backend wasm -o "$RUNNER_TEMP/narrow.wasm"
+          count=$(node target/standalone/runtime/run.mjs "$RUNNER_TEMP/narrow.wasm")
+          test "$count" = 32
+      - name: Generate the viewer index and check the web clients
+        run: |
+          PRISM_DOC_IMAGE="$PWD/compiler/target/standalone" bash docs/scripts/build-book.sh index
+          cd web
+          npm install --prefix "$RUNNER_TEMP/tools" --no-audit --no-fund pnpm@11.6.0
+          export PATH="$RUNNER_TEMP/tools/node_modules/.bin:$PATH"
+          pnpm install --frozen-lockfile
+          pnpm run lint
+          pnpm run typecheck
+          pnpm run check:runner
+          pnpm run check:viewer
+
   lean:
     if: inputs.host == 'ubuntu-24.04'
     name: Lean Core oracle
@@ -437,6 +478,8 @@ jobs:
       - *llvm-linux
       - *download
       - *restore
+      - name: Exercise the benchmark judge with the installed compiler and Lean
+        run: python3 compiler/benches/helper/test_helper.py compiler/target/standalone
       - name: Check extracted list and map proofs and compare both backends
         run: bash packages/compiler-lean/tests/check.sh "$PWD/compiler/target/standalone/bin/prism" --installed
       - name: Check contract proofs against the pinned solver results
@@ -485,6 +528,8 @@ jobs:
       - name: Check compiler package laws and generated code
         if: inputs.host == 'macos-15'
         run: |
+          compiler/target/standalone/bin/prism test packages/egraph/tests --fail-if-no-tests
+          compiler/target/standalone/bin/prism run packages/egraph/tests/Campaign.pr
           compiler/target/standalone/bin/prism test packages/compiler-dataflow/tests/Laws.pr
           compiler/target/standalone/bin/prism test packages/compiler-liveness/tests/Laws.pr
           compiler/target/standalone/bin/prism test packages/compiler-rewrite/tests/Trial.pr
@@ -612,6 +657,29 @@ jobs:
         if: matrix.suite == 'corpus'
         working-directory: compiler
         run: python3 scripts/inputs.py target/standalone/bin/prism .. "$RUNNER_TEMP/release-inputs" --check-release
+      # Only source files are needed here. A failed Rust build must not
+      # prevent the current compiler from reproducing its offline inputs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: matrix.suite == 'corpus' && inputs.nightly && !inputs.prism_ref
+        with:
+          ref: refs/tags/v${{ inputs.legacy_version }}
+          path: pinned-source
+          persist-credentials: false
+          sparse-checkout: |
+            lib
+            runtime
+      - name: Reproduce offline inputs from the pinned source distribution
+        if: matrix.suite == 'corpus' && inputs.nightly && !inputs.prism_ref
+        working-directory: compiler
+        run: |
+          mkdir "$RUNNER_TEMP/inputs"
+          # The runtime and library belong to the predecessor. Package pins
+          # follow the compiler being built, including its diagnostic renderer.
+          cp -RP ../pinned-source/LICENSE ../pinned-source/lib ../pinned-source/runtime "$RUNNER_TEMP/inputs/"
+          git -C .. archive HEAD packages | tar -xf - -C "$RUNNER_TEMP/inputs"
+          python3 scripts/inputs.py target/standalone/bin/prism "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/rebuilt" --check
+          python3 scripts/semantic_prelude.py target/standalone --check
+
       - name: Run the full campaigns and cross-host corpus
         if: >-
           matrix.suite == 'routes' && inputs.host == 'ubuntu-24.04-arm' &&
@@ -627,9 +695,37 @@ jobs:
           path: target/behavior/
           if-no-files-found: ignore
 
+  native:
+    name: Native qualification on ${{ inputs.host }}
+    if: inputs.nightly
+    needs: image
+    runs-on: ${{ inputs.host }}
+    timeout-minutes: 240
+    steps:
+      - *checkout
+      - *llvm-macos
+      - *llvm-linux
+      - *download
+      - *restore
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - name: Qualify optimization, ownership and both code generators
+        if: inputs.host == 'ubuntu-24.04'
+        working-directory: compiler
+        run: |
+          PRISM="$PWD/target/standalone/bin/prism" python3 tests/lowering/check_passes.py
+          python3 tests/semantic_index.py target/standalone
+          python3 tests/differential/backends.py target/standalone/bin/prism --optimization
+
+      - name: Reproduce native objects and executables
+        working-directory: compiler
+        run: |
+          just backends
+          target/standalone/bin/prism bootstrap --backend native
+
   # Pin the override to a commit before sharing its native executables.
   # Build the Linux store reader here while Cargo still has its dependencies.
   reference:
+    continue-on-error: true
     name: Build legacy reference
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ inputs.host }}
@@ -694,7 +790,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Report advisory failure
+        if: failure()
+        run: |
+          echo "::warning::legacy reference build on ${{ inputs.host }} failed. See the failed step for the original diagnostic."
+          echo "### Advisory failure in legacy reference build on ${{ inputs.host }}" >> "$GITHUB_STEP_SUMMARY"
+
   legacy:
+    continue-on-error: true
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: Legacy ${{ matrix.suite }} on ${{ inputs.host }}
     needs: [image, reference]
@@ -804,21 +907,13 @@ jobs:
             compiler/target/refusals.json
           if-no-files-found: ignore
 
-      - name: Qualify optimization, ownership and both code generators
+      - name: Compare optimization, ownership and code generation with v39
         if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'routes' && inputs.host == 'ubuntu-24.04' && inputs.nightly }}
         working-directory: compiler
         run: |
-          python3 tests/semantic_index.py target/standalone
           just optimizer-check
           just backend-check
           just native-check ownership-check
-
-      - name: Reproduce native objects and executables
-        if: matrix.suite == 'routes' && inputs.nightly
-        working-directory: compiler
-        run: |
-          just backends
-          target/standalone/bin/prism bootstrap --backend native
 
       - name: Replay repaired cases and run scheduled mutations
         if: matrix.suite == 'differential'
@@ -846,18 +941,6 @@ jobs:
             compiler/target/resumptions/failures/*.json
           if-no-files-found: ignore
 
-      - name: Reproduce offline inputs from the pinned source distribution
-        if: matrix.suite == 'corpus' && !inputs.prism_ref
-        working-directory: compiler
-        run: |
-          mkdir "$RUNNER_TEMP/inputs"
-          # The runtime and library belong to the predecessor. Package pins
-          # follow the compiler being built, including its diagnostic renderer.
-          cp -RP ../prism/LICENSE ../prism/lib ../prism/runtime "$RUNNER_TEMP/inputs/"
-          git -C .. archive HEAD packages | tar -xf - -C "$RUNNER_TEMP/inputs"
-          python3 scripts/inputs.py target/standalone/bin/prism "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/rebuilt" --check
-          python3 scripts/semantic_prelude.py target/standalone --check
-
       - name: Check the pinned reference corpus and rejection boundary
         if: ${{ !cancelled() && steps.restored.outcome == 'success' && matrix.suite == 'corpus' }}
         working-directory: compiler
@@ -871,7 +954,14 @@ jobs:
         run: |
           python3 tests/differential/core.py "$PRISM" ../prism/target/release/examples/core-native --focus --cold --installed target/standalone
 
+      - name: Report advisory failure
+        if: failure()
+        run: |
+          echo "::warning::legacy ${{ matrix.suite }} on ${{ inputs.host }} failed. See the failed step for the original diagnostic."
+          echo "### Advisory failure in legacy ${{ matrix.suite }} on ${{ inputs.host }}" >> "$GITHUB_STEP_SUMMARY"
+
   legacy-bootstrap:
+    continue-on-error: true
     name: Independent v39 bootstrap on ${{ inputs.host }}
     if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ inputs.host }}
@@ -914,3 +1004,8 @@ jobs:
               break
             fi
           done
+      - name: Report advisory failure
+        if: failure()
+        run: |
+          echo "::warning::v39 bootstrap on ${{ inputs.host }} failed. See the failed step for the original diagnostic."
+          echo "### Advisory failure in v39 bootstrap on ${{ inputs.host }}" >> "$GITHUB_STEP_SUMMARY"

@@ -10,9 +10,7 @@
  * live-cell balance returns to its baseline after every scenario; a mismatched
  * bracket aborts instead of corrupting.
  *
- * Compiled and run by `arena_region_hostile_harness` in src/codegen/rt.rs
- * against the materialized embedded runtime, the same flow as the kont lookup
- * harness.
+ * Run against the same runtime archive as compiled programs.
  */
 #include <assert.h>
 #include <signal.h>
@@ -218,9 +216,14 @@ static void nested_regions(void) {
     /* The outer region is intact: its cell still carries the arena bit and its
      * exit still balances. */
     assert(is_arena(outer_cell));
-    long out = prism_arena_exit(tok1, IMM(3));
-    assert(out == IMM(3));
     prism_rc_dec(promoted);
+    assert(((long *)outer_cell)[PRISM_TAG_W] == 1);
+    assert(!(((long *)outer_cell)[PRISM_RC_W] & PRISM_ARENA_FORWARDED));
+    long out = prism_arena_exit(tok1, outer_cell);
+    assert(arena_free_deep(out));
+    assert(((long *)out)[PRISM_TAG_W] == 1);
+    assert(((long *)out)[PRISM_HDR_WORDS] == IMM(21));
+    prism_rc_dec(out);
     assert(prism_live_cells == base);
 }
 
@@ -272,6 +275,33 @@ static void unbalanced_exit_traps(void) {
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
 }
 
+/* Both exit policies must leave the result independent of this region.
+ * An outer cell remains valid through an inner exit. */
+static void check_exit_proof(void) {
+    long outer = prism_arena_enter();
+    long x = arena_ctor(1, 0, NULL);
+    long inner = prism_arena_enter();
+    assert(prism_arena_exit_clean(inner, x) == x);
+    prism_arena_exit(outer, IMM(0));
+
+    for (int mode = 0; mode < 4; mode++) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(2);
+            long token = prism_arena_enter();
+            long v = mode < 2 ? arena_ctor(1, 0, NULL) : prism_tbuf_scratch(2, 7);
+            if (mode == 1) v = prism_ctor(2, 1, &v);
+            if (mode == 3) prism_arena_exit(token, v);
+            else prism_arena_exit_clean(token, v);
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    }
+}
+
 /* Scratch storage keeps array elements alive and honors buffer snapshots. */
 static void scratch_storage(void) {
     long base = prism_live_cells;
@@ -311,6 +341,7 @@ long prismfn_main(void) {
     children_released_at_destroy();
     clean_exit_transfers_result();
     scratch_storage();
+    if (getenv("PRISM_VERIFY_ARENAS")) check_exit_proof();
     unbalanced_exit_traps();
     printf("arena_hostile: OK\n");
     return IMM(0);

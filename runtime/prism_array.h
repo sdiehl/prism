@@ -14,8 +14,11 @@ long prism_array_scratch(long n, long init);
 long prism_array_len(long a);
 long prism_array_get(long a, long i);
 long prism_array_set(long a, long i, long x);
+long prism_array_set_owned(long a, long i, long x);
 long prism_array_push(long a, long x);
+long prism_array_push_owned(long a, long x);
 long prism_array_pop(long a);
+long prism_array_pop_owned(long a);
 long prism_string_of_array(long arr);
 long prism_string_of_bytes(long arr);
 /* Lossy UTF-8 decode of a raw byte span into a fresh string cell (ill-formed

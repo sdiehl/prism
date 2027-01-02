@@ -1,0 +1,121 @@
+-- | Retain sparse machine states in the frontend that owns the verified Core.
+-- Guest exchanges can consume only the suffix saved with the continuation.
+import Core.Evaluate (function_table, index_source, restore, restart_step)
+import Execution.Report (pinned_inputs, report_steps)
+import Execution.Native (sealed_trace)
+import Execution.Scope (stop_fields, stop_site)
+import Driver.Frontend (infer_source)
+import Infer.Coverage (Timeline)
+import Tool.Debugger (debug_source)
+import Tool.Evidence (field, packet)
+import Common.Content (digest)
+import Json (JObj, JArr, JStr, JInt, encode)
+import Data.List (
+  map, reverse, append, map_accum, filter, zip, drop_while, take_while
+)
+import Data.Map (map_lookup, map_size, map_to_list, map_from_list)
+import Data.Foldable (length)
+import Execution.Policy (source_stride)
+
+-- Keep navigation metadata and a commitment to the forward observation.
+-- A seek must reconstruct locals, active handlers and callers from Core.
+fn fingerprint(row) =
+  digest(encode(JArr([
+      field(row, "change"),
+      field(row, "bindings"),
+      field(row, "call"),
+      field(row, "effect"),
+      field(row, "locals"),
+      field(row, "calls"),
+      field(row, "handlers"),
+    ])))
+
+fn compact(i : Int, row) =
+  let JObj(fields) = row else (i + 1, row)
+  let keep = filter(
+      \((key, _)) -> key /= "bindings" && key /= "locals" && key /= "calls" && key /= "handlers",
+      fields,
+    )
+  (
+      i + 1,
+      JObj(
+          ("ordinal", JInt(i)) :: ("expected", JStr(fingerprint(row))) :: keep,
+        ),
+    )
+
+fn rebuild(functions, saved, spacing, row) =
+  let JInt(i) = field(row, "ordinal") else Ok(row)
+  let JInt(step) = field(row, "step") else Err("missing source step")
+  let Some((point, future)) = map_lookup(i - i % spacing, saved)
+  else
+    Err("missing checkpoint")
+  let segment = restore(functions, point, step)
+  let stop :: _ = reverse(segment.stops) else Err("empty checkpoint segment")
+  let expected = take_while(\(item) -> fst(item) < step, future)
+  let actual = zip(map(\(e) -> e.step, segment.event_sites), segment.events)
+  if expected /= actual then
+    Err("checkpoint events disagree at step {step}")
+  else
+    validate(row, stop, step, length(segment.stops) == i % spacing + 1)
+
+fn validate(row, stop, step, distance_ok) =
+  let site = stop_site(stop)
+  let fields = stop_fields(stop)
+  let actual = JObj(fields)
+  let JStr(expected) = field(row, "expected") else Err("missing forward state")
+  let JStr(owner) = field(row, "definition") else Err("missing definition")
+  if (site.step /= step
+      || not(distance_ok)
+      || owner /= site.owner
+      || expected /= fingerprint(actual)) then
+    Err("checkpoint disagrees with forward state at step {step}")
+  else
+    Ok(actual)
+
+-- | Keep reduced navigation records separate from executable checkpoints.
+pub fn source_history(file, search, values) =
+  let query = encode(JArr([JStr("debug"), JStr(""), JInt(0), JArr(values)]))
+  let report = infer_source(file, search, read_file(file), Timeline(query, []))?
+  let doc = packet(report.text)?
+  let JArr(stops) = field(doc, "stops") else Err("missing stops")
+  let (_, sites) = map_accum(compact, 0, stops)
+  let inputs = pinned_inputs(values)?
+  Ok((function_table(report.functions), inputs, sites, doc))
+
+-- | The same index and recovery function serve the debugger and benchmark.
+pub fn build_index(functions, inputs, spacing) =
+  let run = index_source(functions, report_steps, inputs, spacing)
+  let events = zip(map(\(site) -> site.step, run.event_sites), run.events)
+  let (_, indexed) = map_accum(attach_suffix, events, map_to_list(run.saved))
+  let saved = map_from_list(indexed)
+  (map_size(saved), \(row) -> rebuild(functions, saved, spacing, row))
+
+-- Share the forward log. Each seek compares just its own half-open interval.
+fn attach_suffix(events, pair) =
+  let (i, point) = pair
+  let step = restart_step(point)
+  let future = drop_while(\(item) -> fst(item) < step, events)
+  (future, (i, (point, future)))
+
+fn checked_events(doc, identity, seal) =
+  let JStr(state) = field(doc, "state") else Err("incomplete replay")
+  let JArr(rows) = field(doc, "rows") else Err("missing events")
+  let status = field(doc, "exit")
+  let trace = sealed_trace(identity, rows, status)?
+  if state /= "done" || buf_hash(trace) /= seal then
+    Err("native observations differ")
+  else
+    match (status, field(doc, "boundary")) of
+      (JInt(_), JObj(fields)) =>
+        Ok(append(rows, [
+            JObj(("op", JStr("exit")) :: ("preview", JStr("")) :: fields),
+          ]))
+      _ => Ok(rows)
+
+-- | The exact native recording must agree before any state becomes visible.
+pub fn inspect_recording(file, search, identity, seal, values) =
+  let (functions, inputs, sites, doc) = source_history(file, search, values)?
+  let events = checked_events(doc, identity, seal)?
+  let (_, recover) = build_index(functions, inputs, source_stride)
+  debug_source(events, JArr(sites), recover)
+  Ok(())

@@ -1,18 +1,20 @@
 /* Growable arrays and the array-to-string conversions. */
 #include "prism_array.h"
 #include "prism_mem.h"
+#include "prism_io.h"
+#include "prism_int.h"
 #include "prism_string.h"
 
 _Noreturn void prism_array_oob(void) {
     fprintf(stderr, "fatal: array index out of bounds\n");
-    exit(1);
+    prism_runtime_trap();
 }
 
 /* Growable polymorphic array as an ordinary cell
    { rc, tag=0, arity=cap+1, len, elem0..elem_{cap-1} }, so prism_rc_dec already
    recurses into it: the length word is stored odd-tagged (skipped as an
-   immediate), live slots hold elements, spare slots hold 0 (also skipped). All
-   ops BORROW their cell args (the call site drops them afterward), so each
+   immediate), live slots hold elements, spare slots hold 0 (also skipped). The original
+   ops borrow their cell args (the call site drops them afterward), so each
    retains a ref by inc-ing what it stores or returns. Indices arrive raw. */
 #define PRISM_ARR_ELEM0 (PRISM_HDR_WORDS + 1)
 static long arr_len(long *p) {
@@ -63,15 +65,15 @@ long prism_array_get(long a, long i) {
     return e;
 }
 
-long prism_array_set(long a, long i, long x) {
+static long array_set_update(long a, long i, long x, int take) {
     long *p = (long *)a;
     long len = arr_len(p);
     if (i < 0 || i >= len) prism_array_oob();
     if (p[PRISM_RC_W] == 1) { /* uniquely owned: write in place (FBIP) */
         prism_rc_dec(p[PRISM_ARR_ELEM0 + i]);
-        prism_rc_inc(x);
+        if (!take) prism_rc_inc(x);
         p[PRISM_ARR_ELEM0 + i] = x;
-        prism_rc_inc(a); /* survive the caller's drop of the borrowed arg */
+        if (!take) prism_rc_inc(a);
         return a;
     }
     long *q = prism_alloc(len + 1); /* shared: copy compactly then set */
@@ -82,19 +84,28 @@ long prism_array_set(long a, long i, long x) {
         q[PRISM_ARR_ELEM0 + j] = e;
     }
     prism_rc_dec(q[PRISM_ARR_ELEM0 + i]);
-    prism_rc_inc(x);
+    if (!take) prism_rc_inc(x);
     q[PRISM_ARR_ELEM0 + i] = x;
+    if (take) prism_rc_dec(a);
     return (long)q;
 }
 
-long prism_array_push(long a, long x) {
+long prism_array_set(long a, long i, long x) {
+    return array_set_update(a, i, x, 0);
+}
+
+long prism_array_set_owned(long a, long i, long x) {
+    return array_set_update(a, prism_take_index(i), x, 1);
+}
+
+static long array_push_update(long a, long x, int take) {
     long *p = (long *)a;
     long len = arr_len(p), cap = arr_cap(p);
     if (p[PRISM_RC_W] == 1 && len < cap) { /* room and unique: append in place */
-        prism_rc_inc(x);
+        if (!take) prism_rc_inc(x);
         p[PRISM_ARR_ELEM0 + len] = x;
         arr_setlen(p, len + 1);
-        prism_rc_inc(a); /* survive the caller's drop */
+        if (!take) prism_rc_inc(a);
         return a;
     }
     /* full (grow, doubling) or shared (copy): one fresh array of the new size */
@@ -106,13 +117,22 @@ long prism_array_push(long a, long x) {
         prism_rc_inc(e);
         q[PRISM_ARR_ELEM0 + j] = e;
     }
-    prism_rc_inc(x);
+    if (!take) prism_rc_inc(x);
     q[PRISM_ARR_ELEM0 + len] = x;
     for (long j = len + 1; j < ncap; j++) q[PRISM_ARR_ELEM0 + j] = 0; /* skip-safe spare */
+    if (take) prism_rc_dec(a);
     return (long)q;
 }
 
-long prism_array_pop(long a) {
+long prism_array_push(long a, long x) {
+    return array_push_update(a, x, 0);
+}
+
+long prism_array_push_owned(long a, long x) {
+    return array_push_update(a, x, 1);
+}
+
+static long array_pop_update(long a, int take) {
     long *p = (long *)a;
     long len = arr_len(p);
     if (len <= 0) prism_array_oob();
@@ -120,7 +140,7 @@ long prism_array_pop(long a) {
         prism_rc_dec(p[PRISM_ARR_ELEM0 + len - 1]);
         p[PRISM_ARR_ELEM0 + len - 1] = 0; /* skip-safe spare */
         arr_setlen(p, len - 1);
-        prism_rc_inc(a);
+        if (!take) prism_rc_inc(a);
         return a;
     }
     long *q = prism_alloc(len); /* shared: copy len-1 elements */
@@ -130,7 +150,16 @@ long prism_array_pop(long a) {
         prism_rc_inc(e);
         q[PRISM_ARR_ELEM0 + j] = e;
     }
+    if (take) prism_rc_dec(a);
     return (long)q;
+}
+
+long prism_array_pop(long a) {
+    return array_pop_update(a, 0);
+}
+
+long prism_array_pop_owned(long a) {
+    return array_pop_update(a, 1);
 }
 
 /* Concatenate every string in an array into one fresh string with a single
@@ -253,14 +282,13 @@ long prism_string_of_raw(const unsigned char *raw, long n) {
     return (long)out;
 }
 
-/* Build a string from an array of byte values (each a small Int 0..255, stored
-   tagged so `>> 1` recovers it). Borrows the array. */
+/* Borrow the array, taking the low byte of each arbitrary-precision Int. */
 long prism_string_of_bytes(long arr) {
     long *p = (long *)arr;
     long n = arr_len(p);
     unsigned char *raw = malloc((size_t)(n > 0 ? n : 1));
     if (!raw) abort();
-    for (long i = 0; i < n; i++) raw[i] = (unsigned char)((p[PRISM_ARR_ELEM0 + i] >> 1) & 0xFF);
+    for (long i = 0; i < n; i++) raw[i] = (unsigned char)prism_byte_word(p[PRISM_ARR_ELEM0 + i]);
     long out = prism_string_of_raw(raw, n);
     free(raw);
     return out;

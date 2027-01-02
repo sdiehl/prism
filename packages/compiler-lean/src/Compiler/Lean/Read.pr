@@ -5,7 +5,8 @@ import Compiler.Lean.Model (
   Local, Wild, Whole, Split, Unpack, Expr, Ref, Number, WordLiteral,
   FloatLiteral, Truth, UnitLit, Pack, Construct, Invoke, ApplyPure, Closure,
   Specialize, Literal, Builtin, Binary, Negative, Operation, Perform, Interpret,
-  Failure, Recover, Bind, Choose, Inspect, Definition, Refusal, reject, attempt
+  Failure, Fault, Recover, Bind, Choose, Inspect, Definition, Refusal, reject,
+  attempt
 )
 import Compiler.Lean.Handlers (
   Action, Value, Sequence, Branch, Cases, Request, Install, Lambda, Apply, Call,
@@ -533,6 +534,7 @@ fn computation() : (Ty, Expr) ! {State(Cursor), Refusal} =
   let body =
     match word() of
       tag if tag == "Return" => value()
+      tag if tag == "DeferredFault" => Fault(word())
       tag if tag == "Do" =>
         if can_fail && is_failure() then
           failure_operation()

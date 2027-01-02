@@ -2,6 +2,7 @@
 -- effects belong to the client. No instruction or register vocabulary
 -- crosses this boundary.
 import Lowered (..)
+import Backend.Numeric (float_math)
 import Backend.Mangle (
   native_symbol, literal_name, apply_symbol, lambda_symbol, arm_label
 )
@@ -30,6 +31,7 @@ pub type Visit(v)
   | ApplyCall(String, List(v))
   | KnownCall(String, List(v), List(v))
   | ReleaseWord(v)
+  | FloatBits(String, v, v)
   | BinaryValue(String, v, v)
   | BuiltinValue(String, List(v))
   | PrimitiveValue(String, List(v))
@@ -176,6 +178,10 @@ fn emit_term(
       deliver(c, dest, result)
     BuiltinCall(op, xs) =>
       deliver(c, dest, (c.visit)(BuiltinValue(op, operands(c, env, xs))))
+    Primitive(op, [a, b]) if float_math(op) =>
+      let x = operand(c, env, a)
+      let y = operand(c, env, b)
+      deliver(c, dest, (c.visit)(FloatBits(op, x, y)))
     Primitive(op, xs) =>
       deliver(c, dest, (c.visit)(PrimitiveValue(op, operands(c, env, xs))))
     Initialize(cell, Product(tag, _, xs)) =>

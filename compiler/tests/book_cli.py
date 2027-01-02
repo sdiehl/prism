@@ -47,7 +47,7 @@ def tour(prism, root):
     documented("build Main.pr -o hello")
     assert subprocess.check_output([root / "hello"], cwd=root, env=env, text=True, timeout=10) == answer
     assert "1 tests passed" in documented("test Arithmetic.pr")
-    assert "main ! IO" in documented("why-effect main IO Main.pr")
+    assert "main ! IO" in documented("why effect main IO Main.pr")
     replacement = re.search(r"Put `(fn inc[^\n`]+)` in `Replacement.pr`", chapter)[1]
     (root / "Replacement.pr").write_text(replacement + "\n")
     patch = documented("patch create Main.pr inc Replacement.pr")

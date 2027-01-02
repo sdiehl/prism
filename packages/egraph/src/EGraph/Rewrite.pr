@@ -1,0 +1,228 @@
+-- | E-matching binds each variable to a canonical class, never a particular term.
+import Data.Foldable (elem)
+import EGraph (..)
+import EGraph.Language (parse, Expr, Term, ParseError)
+import Data.String (starts_with)
+import Data.List (map, foldl, concat_map, filter_map, reverse)
+
+-- | A hole binds a whole class. A symbol matches at a fixed arity.
+pub type Pattern = Hole(String) | Apply(String, List(Pattern)) deriving (Eq, Show)
+
+-- | A malformed pattern or an unbound replacement variable.
+pub type RuleError = Syntax(ParseError) | Unbound(String) deriving (Eq, Show)
+
+opaque type Rule = Rule { label: String, lhs: Pattern, rhs: Pattern }
+
+-- | A pattern variable paired with its class ID.
+pub type Binding = Binding(String, ClassId) deriving (Eq, Show)
+
+-- | All distinct substitutions for one matching class.
+pub type Matches = Matches {
+  owner: ClassId,
+  substitutions: List(List(Binding))
+} deriving (Eq, Show)
+
+fn pattern_of(e : Expr) : Pattern =
+  match e of
+    Term(op, []) if starts_with("?", op) => Hole(op)
+    Term(op, xs) => Apply(op, map(pattern_of, xs))
+
+-- | Interpret atoms starting with a question mark as variables.
+pub fn parse_pattern(text) =
+  match parse(text) of
+    Err(e) => Err(Syntax(e))
+    Ok(x) => Ok(pattern_of(x))
+
+fn collect_vars(out : List(String), p : Pattern) : List(String) =
+  match p of
+    Hole(v) =>
+      if elem(v, out) then
+        out
+      else
+        v :: out
+    Apply(_, xs) => foldl(collect_vars, out, xs)
+
+-- | List distinct variables in first occurrence order.
+pub fn variables(p) = reverse(collect_vars([], p))
+
+fn validate(known : List(String), rest) =
+  match rest of
+    [] => None
+    v :: vs =>
+      if elem(v, known) then
+        validate(known, vs)
+      else
+        Some(v)
+
+-- | Check that the replacement uses only variables bound by the left side.
+pub fn rewrite(label, left, right) =
+  match (parse_pattern(left), parse_pattern(right)) of
+    (Err(e), _) | (_, Err(e)) => Err(e)
+    (Ok(lhs), Ok(rhs)) =>
+      match validate(variables(lhs), variables(rhs)) of
+        Some(v) => Err(Unbound(v))
+        None => Ok(Rule { label = label, lhs = lhs, rhs = rhs })
+
+-- | Return the label supplied when constructing the rule.
+pub fn rule_name(r : Rule) = r.label
+
+-- | Look up a variable including its leading question mark.
+pub fn binding(name, subst : List(Binding)) =
+  match subst of
+    [] => None
+    Binding(v, k) :: rest =>
+      if name == v then
+        Some(k)
+      else
+        binding(name, rest)
+
+effect Budget
+  charge() : Unit
+
+fn match_at(
+  g : Graph,
+  p : Pattern,
+  k : ClassId,
+  env : List(Binding)
+) : List(List(Binding)) ! {Budget} =
+  charge()
+  let root = find(g, k)
+  match p of
+    Hole(v) =>
+      match binding(v, env) of
+        None => [Binding(v, root) :: env]
+        Some(i) =>
+          if root == i then
+            [env]
+          else
+            []
+    -- A ground leaf has a single owner. Probe the index instead of
+    -- rescanning a large class for every occurrence of a literal.
+    Apply(op, []) =>
+      charge()
+      if lookup(g, Node(op, [])) == Some(root) then
+        [env]
+      else
+        []
+    Apply(op, ps) =>
+      concat_map(\(n) ->
+        let _ = charge() in let Node(sym,ids) = n in
+        if sym == op then match_args(g,ps,ids,env) else [], nodes(g, root))
+
+fn match_args(g, ps, ids, env) : List(List(Binding)) ! {Budget} =
+  match (ps, ids) of
+    ([], []) => [env]
+    (p :: more, i :: rest) =>
+      concat_map(
+          \(next) -> match_args(g, more, rest, next),
+          match_at(g, p, i, env),
+        )
+    _ => []
+
+-- In a clean graph a substitution fixes every node of the pattern.
+-- Each canonical node has a single owner, so no duplicate paths remain.
+fn matches_at(g, p, k) = map(reverse, match_at(g, p, k, []))
+
+fn hits_at(g, p, k) =
+  match matches_at(g, p, k) of
+    [] => None
+    hits => Some(Matches { owner = k, substitutions = hits })
+
+fn scan_graph(g, p) = filter_map(\(k) -> hits_at(g, p, k), class_ids(g))
+
+-- | Match a pattern against one class.
+pub fn search_class(g, p, k) =
+  let base = rebuild_graph(g)
+  handle matches_at(base, p, k) with
+    charge() resume k0 => k0(())
+    return result => result
+
+-- | Return only classes with at least one substitution.
+pub fn search(g, p) =
+  handle scan_graph(rebuild_graph(g), p) with
+    charge() resume k => k(())
+    return result => result
+
+-- | Match the left side without applying the rewrite.
+pub fn search_rule(g, r : Rule) = search(g, r.lhs)
+
+-- | Return complete batches and unused probes. A failed search spent its entire allowance.
+pub fn search_counted(g, rules : List(Rule), limit) =
+  let base = rebuild_graph(g)
+  var remaining := limit
+  handle map(\(r) -> (r, scan_graph(base, r.lhs)), rules) with
+    charge() resume k =>
+      if remaining <= 0 then
+        None
+      else
+        remaining := remaining - 1
+        k(())
+    return batches => Some((batches, remaining))
+
+-- | Bound visits to pattern positions and candidate nodes before applying any rule.
+pub fn search_round(g, rules, limit) =
+  let Some((batches, _)) = search_counted(g, rules, limit) else None
+  Some(batches)
+
+effect Growth
+  allocated(Int) : Unit
+
+fn instantiate(
+  g : Graph,
+  env : List(Binding),
+  p : Pattern
+) : Option((Graph, ClassId)) ! {Growth} =
+  match p of
+    Hole(v) =>
+      let Some(k) = binding(v, env) else None
+      Some((g, find(g, k)))
+    Apply(op, ps) =>
+      let Some((next, ids)) = build_args(g, env, ps, []) else None
+      let (updated, k) = add(next, Node(op, ids))
+      if node_count(updated) > node_count(next) then
+        allocated(node_count(updated))
+      Some((updated, k))
+
+-- Rebuild right-hand arguments in order while threading the updated graph.
+-- lint: allow(L0105)
+fn build_args(g, env, ps, ids) : Option((Graph, List(ClassId))) ! {Growth} =
+  match ps of
+    [] => Some((g, reverse(ids)))
+    p :: more =>
+      let Some((next, k)) = instantiate(g, env, p) else None
+      build_args(next, env, more, k :: ids)
+
+fn apply_one(state, rhs, owner, env) =
+  let (g, applied) = state
+  let Some((next, k)) = instantiate(g, env, rhs) else state
+  if equivalent(next, owner, k) then
+    (next, applied)
+  else
+    (merge(next, owner, k), applied + 1)
+
+fn apply_hits(g, r : Rule, hits : List(Matches)) =
+  foldl(
+      \(state, m) -> foldl(\(acc, env) -> apply_one(acc, r.rhs, m.owner, env), state, m.substitutions),
+      (g, 0),
+      hits,
+    )
+
+-- | Matches must come from this rule on the same graph or its ancestor.
+pub fn apply_matches(g, rule, hits) =
+  handle apply_hits(g, rule, hits) with
+    allocated(_) resume k => k(())
+    return result => result
+
+fn apply_batch(state, batch) =
+  let (next, n) = apply_hits(fst(state), fst(batch), snd(batch))
+  (next, snd(state) + n)
+
+-- | Drop the entire speculative round on the first excess node, even within a replacement.
+pub fn apply_round(g, batches, limit) =
+  handle foldl(apply_batch, (g, 0), batches) with
+    allocated(size) resume k =>
+      if size > limit then
+        Err(size)
+      else
+        k(())
+    return result => Ok(result)

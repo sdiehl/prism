@@ -27,11 +27,11 @@ type Fault
   | RepeatedForward
   deriving (Eq, Show)
 
-fn int(node) = Comp { result = TInt, node = node }
+fn int(node) = Comp { origin = None, result = TInt, node = node }
 
 let one = int(Return(IntVal(1)))
 
-let output = Comp { result = TUnit, node = Newline }
+let output = Comp { origin = None, result = TUnit, node = Newline }
 
 fn entry(row, body) =
   CoreFn {
@@ -55,6 +55,7 @@ fn request(name) =
       inputs = [],
       answer = TInt,
       private_cell = false,
+      written_cell = None,
       grade = None
     }
   Request { op = op, types = [] }
@@ -117,7 +118,7 @@ fn handled(fault, bad) =
     elif bad && fault == CleanupRow then
       Some(output)
     else
-      Some(Comp { result = TUnit, node = Return(UnitVal) })
+      Some(Comp { origin = None, result = TUnit, node = Return(UnitVal) })
   let performed = int(Perform(get, []))
   let action =
     if bad && fault == ResidualRow then
@@ -150,6 +151,7 @@ fn sample(fault : Fault, bad : Bool) : CoreFn ! {Fresh} =
         else
           TInt
       let f = Comp {
+        origin = None,
         result = TFunction([], [TInt], result, []),
         node = Lam([], [x], read)
       }

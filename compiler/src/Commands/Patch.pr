@@ -1,6 +1,9 @@
 import Cli (Command, Tree, arg_str, opt_str, build2, build3, build4, map_p)
 import Tool.GraphImport (graph_import)
-import Tool.GraphGit (graph_diff, graph_commit, graph_verify)
+import Tool.GraphGit (
+  graph_diff, graph_commit, graph_verify, graph_project, graph_land
+)
+import Tool.GraphEdit (inspect_binding, preview_plan)
 import Store.Edit (
   graph_build, propose, stage, publish, list_bindings, refactor, rollback
 )
@@ -10,6 +13,7 @@ import Tool.PatchSession (PatchContext, patch_session)
 import Tool.Patch (run_patch, fetch_native)
 import Driver.Source (with_target)
 import Driver.Request (IndexOutput)
+import Data.List (append)
 import Commands.Arguments (leaf)
 import Commands.Context (bundle, bundle_for)
 
@@ -19,6 +23,10 @@ pub type PatchRequest
   | StageEdits(String, String)
   | PublishEdits(String, String, String)
   | ListBindings(String)
+  | InspectBinding(String, String)
+  | PreviewPlan(String, String)
+  | LandPlan(String, String, String)
+  | ProjectFiles(String, String)
   | GraphBuild(String, String, String)
   | Refactor(String, String)
   | Rollback(String, String)
@@ -71,6 +79,50 @@ fn bindings_command(lift, base) =
       map_p(ListBindings, base),
     )
 
+fn graph_commands(lift, base, candidate) =
+  let plan = arg_str("PLAN", "Ordered JSON array of definition edits")
+  [
+      leaf(
+          lift,
+          "inspect",
+          "Read a binding by name or ID with its source and Core edges",
+          build2(
+              \(b) -> \(n) -> InspectBinding(b, n),
+              base,
+              arg_str("TARGET", "Binding key or ID"),
+            ),
+        ),
+      leaf(
+          lift,
+          "preview",
+          "Check a plan and print its candidate and source diff as JSON",
+          build2(\(b) -> \(f) -> PreviewPlan(b, f), base, plan),
+        ),
+      leaf(
+          lift,
+          "land",
+          "Publish a reviewed plan and project it into tracked source files",
+          build3(
+              \(b) -> \(f) -> \(c) -> LandPlan(b, f, c),
+              base,
+              plan,
+              candidate,
+            ),
+        ),
+      leaf(
+          lift,
+          "project",
+          "Retry projection of an already published transition",
+          build2(\(b) -> \(c) -> ProjectFiles(b, c), base, candidate),
+        ),
+      leaf(
+          lift,
+          "refactor",
+          "Seal an ordered JSON plan of definition edits",
+          build2(\(b) -> \(f) -> Refactor(b, f), base, plan),
+        ),
+    ]
+
 -- | Parse patch commands.
 pub fn patch_commands(lift) =
   let root =
@@ -87,20 +139,10 @@ pub fn patch_commands(lift) =
   Command {
     name = "patch",
     about = "Review and publish semantic patches and project transactions",
-    body = Tree([
+    body = Tree(append(graph_commands(lift, base, candidate), [
         prime_command(lift, base),
         build_command(lift, base, edits),
         bindings_command(lift, base),
-        leaf(
-            lift,
-            "refactor",
-            "Seal an ordered JSON plan of definition edits",
-            build2(
-                \(b) -> \(f) -> Refactor(b, f),
-                base,
-                arg_str("PLAN", "Edit array"),
-              ),
-          ),
         leaf(
             lift,
             "rollback",
@@ -126,7 +168,7 @@ pub fn patch_commands(lift) =
             "git-verify",
             "Reimport a Git commit and its parent and verify both project generations",
             build3(
-                \(b) -> \(c) -> GitVerify(b, c),
+                \(b) -> \(c) -> \(rev) -> GitVerify(b, c, rev),
                 base,
                 candidate,
                 arg_str("REVISION", "Git commit or branch"),
@@ -228,7 +270,7 @@ pub fn patch_commands(lift) =
           ),
         leaf(lift, "commit", "Publish the staged patch", simple("commit")),
         leaf(lift, "discard", "Drop the staged patch", simple("discard")),
-      ])
+      ]))
   }
 
 fn patch_command(verb, root, file, values) =
@@ -250,7 +292,7 @@ fn patch_command(verb, root, file, values) =
   println(output)
   Ok(())
 
-fn emit(result : Result(String, String)) =
+fn print_patch_result(result : Result(String, String)) =
   let text = result?
   println(text)
   Ok(())
@@ -258,21 +300,25 @@ fn emit(result : Result(String, String)) =
 -- | Run a parsed patch command.
 pub fn execute_patch(request : PatchRequest) =
   match request of
-    GraphBuild(b, f, out) => emit(graph_build(b, f, out))
-    ListBindings(b) => emit(list_bindings(b))
-    Refactor(b, f) => emit(refactor(b, f))
-    Rollback(c, b) => emit(rollback(c, b))
-    GitImport(b, file) => emit(graph_import(b, file))
-    GitVerify(b, c, rev) => emit(graph_verify(b, c, rev))
+    GraphBuild(b, f, out) => print_patch_result(graph_build(b, f, out))
+    ListBindings(b) => print_patch_result(list_bindings(b))
+    InspectBinding(b, n) => print_patch_result(inspect_binding(b, n))
+    PreviewPlan(b, f) => print_patch_result(preview_plan(b, f))
+    LandPlan(b, f, c) => print_patch_result(graph_land(b, f, c))
+    ProjectFiles(b, c) => print_patch_result(graph_project(b, c))
+    Refactor(b, f) => print_patch_result(refactor(b, f))
+    Rollback(c, b) => print_patch_result(rollback(c, b))
+    GitImport(b, file) => print_patch_result(graph_import(b, file))
+    GitVerify(b, c, rev) => print_patch_result(graph_verify(b, c, rev))
     GitDiff(b, c) =>
       let text = graph_diff(b, c)?
       print(text)
       Ok(())
     GitCommit(b, c, branch, message) =>
-      emit(graph_commit(b, c, branch, message))
-    ProposeEdit(b, n, f) => emit(propose(b, n, f))
-    StageEdits(b, f) => emit(stage(b, f, ""))
-    PublishEdits(b, f, c) => emit(publish(b, f, c))
+      print_patch_result(graph_commit(b, c, branch, message))
+    ProposeEdit(b, n, f) => print_patch_result(propose(b, n, f))
+    StageEdits(b, f) => print_patch_result(stage(b, f, ""))
+    PublishEdits(b, f, c) => print_patch_result(publish(b, f, c))
     CreateNative(file, name, replacement) =>
       if not(file_exists(replacement)) then
         Err("missing replacement")

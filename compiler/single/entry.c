@@ -21,6 +21,7 @@
 int prism_runtime_main(int, char **);
 int prism_store_main(int, char **);
 void prism_lock_store(const char *, int);
+void prism_lock_draft(const char *, int);
 
 struct asset { const char *name; size_t offset, size; };
 #include "assets.inc"
@@ -243,7 +244,10 @@ int main(int argc, char **argv) {
     if (setenv("PRISM_INTERNAL_WORKER", worker ? "1" : "0", 1)) fail("worker");
     if (!worker) {
         if (setenv("PRISM_STDERR_TTY", isatty(2) ? "1" : "0", 1)) fail("tty");
-        lock_writer(argc, argv);
+        if (argc == 4 && !strcmp(argv[1], "draft") && argv[2][0] != '-')
+            prism_lock_draft(argv[2], 0);
+        else
+            lock_writer(argc, argv);
     }
     if (!setting("PRISM_HOME", NULL) &&
         !(argc == 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "--help"))))

@@ -1,0 +1,89 @@
+-- | Inspect ownership decisions before either backend emits numeric loops.
+import Backend.Numeric (numeric_decision)
+import Lower.Terms (target)
+import Lowered (
+  Action, Entry, Program, Direct, Lifted, Atom, Bind, Primitive, BuiltinCall,
+  NamedLocal
+)
+import Data.Traversal (collect_map)
+import Data.List (zip, map, append, concat_map, filter_map)
+import Data.Map (map_lookup, map_from_list)
+import Data.Foldable (elem, any)
+import Optimize.Remark (Boxed, SharedBuffer)
+
+fn destination(a : Action) =
+  match a of
+    BuiltinCall(op, NamedLocal(x) :: _) if elem(op, ["TbufSet", "IbufSet", "TbufStore2", "IbufStore2"]) =>
+      Some(x)
+    _ => None
+
+-- A retain must be for the destination of this update. Retaining the index
+-- or a value loaded earlier is not evidence that the buffer is shared.
+fn retained(a : Action, copies : List(String)) : Bool =
+  match a of
+    Bind(Primitive(op, [NamedLocal(x)]), _, next) if op == "Dup" =>
+      retained(next, x :: copies)
+    BuiltinCall(_, _) => elem(destination(a), map(Some, copies))
+    _ => any(\(child) -> retained(child, []), children(a))
+
+-- | Private loop names are supplied by the transformation that created them.
+pub fn numeric_misses(
+  p : Program,
+  locals,
+  loops : List((String, Result(String, String)))
+) =
+  let original = map(\(name) -> (target(name), name), locals)
+  let workers = filter_map(
+      \((name, worker)) -> match worker of { Ok(w) => Some((target(w), name)), Err(_) => None },
+      loops,
+    )
+  let owners = map_from_list(append(original, workers))
+  let local = concat_map(\(f) -> inspect_entry(owners, p.entries, f), p.entries)
+  if workers == [] then
+    local
+  else
+    append(local, shared_workers(p, map_from_list(workers)))
+
+fn inspect_entry(owners, entries, f : Entry) =
+  let Some(owner) = map_lookup(f.name, owners) else []
+  let shared =
+    if retained(f.body, []) then
+      [(owner, SharedBuffer)]
+    else
+      []
+  match numeric_decision(entries, f, true) of
+    Ok(_) => shared
+    Err(reason) => (owner, Boxed(reason)) :: shared
+
+-- A first update in a lifted loop can also copy when the initial buffer
+-- occupies two argument positions, even if the back edge is unique.
+fn shared_workers(p : Program, names) =
+  let table = map_from_list(filter_map(\(f) -> updates(names, f), p.entries))
+  let calls = \(a) -> collect_map(\(node) -> shared_call(table, node), a)
+  append(
+      concat_map(\(f : Entry) -> calls(f.body), p.entries),
+      concat_map(\(f : Lifted) -> calls(f.body), p.lambdas),
+    )
+
+fn updates(names, f : Entry) =
+  let Some(owner) = map_lookup(f.name, names) else None
+  let writes = collect_map(destination, f.body)
+  Some((f.name, (owner, map(\(x) -> elem(x, writes), f.params))))
+
+fn shared_call(table, a : Action) =
+  let Direct(name, args) = a else None
+  let Some((owner, writes)) = map_lookup(name, table) else None
+  if (any(\(pair) -> fst(pair) && repeated(snd(pair), args), zip(writes, args))) then
+    Some((owner, SharedBuffer))
+  else
+    None
+
+fn repeated(a : Atom, args : List(Atom)) =
+  let NamedLocal(x) = a else false
+  let matches = filter_map(
+      \(arg) -> match arg of { NamedLocal(y) if x == y => Some(y), _ => None },
+      args,
+    )
+  match matches of
+    _ :: _ :: _ => true
+    _ => false

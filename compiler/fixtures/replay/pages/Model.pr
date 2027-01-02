@@ -1,0 +1,54 @@
+import Pages (..)
+import Data.List (reverse)
+import Data.Foldable (elem, length)
+import Test.Differential (Agree, Different, Inconclusive)
+import Test.Reduce (Strategy, reduce_case_by, delete_chunk)
+import Test.Replay (Receipt, replay_reduction)
+
+let last_page = 5
+
+let budget = 64
+
+let failure = "partial save after fifth page timeout"
+
+fn simulate(faults : List((Int, Bool))) =
+  var writes := []
+  let result =
+    handle research() with
+      fetch(i, path, retry) resume k =>
+        let answer =
+          if elem((i, retry), faults) then
+            Timeout
+          else
+            Page(path)
+        k(answer)
+      save(text) resume k =>
+        writes := text :: writes
+        k(())
+      return output => output
+  (result, reverse(writes))
+
+fn trial(faults) =
+  match simulate(faults) of
+    (status, [text]) if status == "failed" && text == "abcd" =>
+      Different(failure)
+    (status, [text]) if status == "abcdb" && text == status => Agree
+    (status, []) if status == "failed" => Agree
+    _ => Inconclusive("other write")
+
+fn child(xs, i) = delete_chunk(xs, length(xs), i)
+
+fn key(xs : List((Int, Bool))) = show(xs)
+
+fn main() =
+  let minimal = [(last_page, false), (last_page, true)]
+  println(show(simulate([(last_page, false)])))
+  println(show(simulate(minimal)))
+  let seed = (1, false) :: minimal
+  if trial(seed) == Different(failure) then
+    let strategy = Strategy { key = key, size = length, child = child }
+    let best = reduce_case_by(seed, failure, budget, strategy, trial)
+    let receipt = Receipt(key(seed), key(best.value), failure, best.path)
+    match replay_reduction(receipt, seed, key, child, trial) of
+      Ok(xs) if xs == minimal => println("reproduced {key(xs)}")
+      _ => exit(1)

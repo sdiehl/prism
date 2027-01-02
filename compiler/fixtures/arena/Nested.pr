@@ -1,0 +1,15 @@
+import Arena (with_arena)
+
+type Tree = Leaf(Int) | Pair(Tree, Tree)
+
+fn read(t : Tree) : Int =
+  match t of
+    Leaf(i) => i
+    Pair(l, r) => read(l) + read(r)
+
+fn outer() =
+  let x = Leaf(1)
+  let y = with_arena(\() -> Pair(x, x))
+  Pair(x, y)
+
+fn main() = println(read(with_arena(outer)))

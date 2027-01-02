@@ -14,7 +14,7 @@ import Data.List (filter)
 import Data.String (split)
 import Findings (Finding, fd_codes, fd_l0203)
 import Limits (lm_max_module_lines)
-import Rules (lint_report)
+import Rules (lint_file)
 import Syntax.Codec (codec_error_message, decode_surface)
 import Syntax.Source (line_col)
 
@@ -81,7 +81,7 @@ fn lint_one(
   match decode_surface(doc_text) of
     Err(e) => println("ERROR\t{path}\t{codec_error_message(e)}")
     Ok(doc) =>
-      let report = lint_report(known, lm_max_module_lines, doc)
+      let report = lint_file(path, known, lm_max_module_lines, doc)
       println("SUPPRESSED\t{path}\t{report.suppressed}")
       print_findings(path, doc.source.text, report.findings)
 

@@ -59,3 +59,9 @@ if __name__ == "__main__":
             results = list(in_browser(site, sys.argv[2]))
             print(results, flush=True)
             assert results == [{"name": "viewer navigation", "code": 0}], results
+        if (book / "debug/index.html").is_file():
+            shutil.copytree(book / "debug", site / "debug")
+            shutil.copy(TESTS / "debug.html", site / "stack.html")
+            results = list(in_browser(site, sys.argv[2]))
+            print(results, flush=True)
+            assert results == [{"name": "debugger replay", "code": 0}], results

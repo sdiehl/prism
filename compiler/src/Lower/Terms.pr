@@ -1,6 +1,7 @@
 -- | Post-effect terms before closure conversion. A suspension, transfer
 -- or handler is now ordinary data. Only actions can be sequenced.
 import Data.List (map)
+import Lower.Provenance (Boundary)
 
 -- | An evaluated operand. Lambda bodies remain open until lifting.
 pub type WordValue
@@ -76,10 +77,12 @@ pub type Term
   | MathOp(String, WordValue)
   | PortOp(String, List(WordValue))
   | RuntimeOp(String, List(WordValue))
+  | InitializeWord(WordValue, WordValue)
   | MakeCell(WordValue)
   | ReadCell(WordValue)
   | WriteCell(WordValue, WordValue)
   | FailWith(WordValue)
+  | Scoped(Boundary(Term))
 
 -- | Top-level definitions have no free variables.
 pub type Definition = Definition(String, List(String), Term)

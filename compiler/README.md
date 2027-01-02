@@ -6,6 +6,8 @@
 
 A [Prism](https://github.com/sdiehl/prism) compiler written in Prism.
 
+For agent changes to Prism source and tests, [edit the graph and project the reviewed change](../docs/src/tutorial/projects-identity.md#edit-the-graph-and-update-the-working-tree). Only edit Prism source directly to repair the graph tools when they block the change.
+
 ## Bootstrap
 
 Requires Clang, ar, just and Python 3.11+ on macOS arm64 or Linux arm64/x86-64.
@@ -26,6 +28,8 @@ python3 tests/library_cases.py target/standalone --source
 ```
 
 The second command runs the same examples against the installed compiler and the development sources.
+
+After a library change, use `--refresh-release` in place of `--check-release` to update the bundles and both compiler pins together. Rerun the check in a fresh directory.
 
 ## Stages
 

@@ -1,0 +1,24 @@
+-- | An unrelated clock and a missing response are controls for paired replay.
+let beyond_history = 1000000
+
+fn countdown(n : Int) : Int =
+  if n == 0 then
+    0
+  else
+    countdown(n - 1)
+
+fn main() =
+  let mode = read_file("mode")
+  if mode == "" then
+    println(read_file("unscripted"))
+  elif mode == "timeout" then
+    println(show(countdown(beyond_history)))
+  else
+    let _time = prim_wall_now()
+    let page = read_file("page")
+    if page == "timeout" then
+      let _partial = append_file("report", "partial")
+      println("partial")
+    else
+      let _saved = append_file("report", page)
+      println(page)

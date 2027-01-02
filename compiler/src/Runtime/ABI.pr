@@ -1,9 +1,43 @@
 -- | Runtime prototypes for the native word ABI.
+import Lowered (
+  InputMode, PassWord, KnownImmediate, IndexWord, CheckedDeadline,
+  CheckedPrecision, WrappingByte, WrappingWord, Unbox
+)
 import Runtime.Foreign (foreign_symbol)
 import Data.List (flatten, replicate)
 
 -- | Borrow an Int and return its low machine word.
 pub let int_word_symbol = "prism_int_word"
+
+-- | Borrow an index without truncating promoted integers.
+pub let index_word_symbol = "prism_index_word"
+
+let immediate_symbol = "prism_immediate_word"
+
+let byte_symbol = "prism_byte_word"
+
+let precision_symbol = "prism_precision_word"
+
+let deadline_symbol = "prism_deadline_word"
+
+-- | Only ShiftOrCall allows LLVM to bypass a helper for tagged values.
+pub type Conversion = ForwardWord | ShiftOrCall(String) | ConvertWord(String)
+
+-- | Shared by both selectors. Every narrowing has an explicit contract.
+pub fn conversion(mode : InputMode) =
+  match mode of
+    PassWord => ForwardWord
+    KnownImmediate => ShiftOrCall(immediate_symbol)
+    IndexWord => ShiftOrCall(index_word_symbol)
+    WrappingWord => ShiftOrCall(int_word_symbol)
+    WrappingByte => ConvertWord(byte_symbol)
+    CheckedPrecision => ConvertWord(precision_symbol)
+    CheckedDeadline => ShiftOrCall(deadline_symbol)
+    Unbox => ConvertWord(unbox_symbol)
+
+-- | Runtime helpers with the common signed immediate fast path.
+pub let guarded_conversions =
+  [immediate_symbol, index_word_symbol, int_word_symbol, deadline_symbol]
 
 -- | Order two canonical Ints without promoting either operand.
 pub let int_compare_symbol = "prism_int_compare"
@@ -25,6 +59,15 @@ pub let box_symbol = "prism_box"
 
 -- | Read the raw bits of a boxed word.
 pub let unbox_symbol = "prism_unbox"
+
+-- | Read a raw binary64 lane through the word ABI.
+pub let load_bits_symbol = "prism_tbuf_get_bits"
+
+-- | Write a raw binary64 lane through the word ABI.
+pub let store_bits_symbol = "prism_tbuf_set_bits"
+
+-- | Parse directly to a raw binary64 lane.
+pub let parse_bits_symbol = "prism_parse_float_bits"
 
 -- | Nonzero when reference count instrumentation is enabled.
 pub let stats_symbol = "prism_rc_stats"
@@ -70,10 +113,10 @@ fn declarations0() : List((String, String, List(String))) =
       words("prism_array_get", binary),
       words("prism_array_len", unary),
       words("prism_array_new", binary),
-      words("prism_array_pop", unary),
-      words("prism_array_push", binary),
+      words("prism_array_pop_owned", unary),
+      words("prism_array_push_owned", binary),
       words("prism_array_scratch", binary),
-      words("prism_array_set", ternary),
+      words("prism_array_set_owned", ternary),
       words("prism_atan2", binary),
       words("prism_big_lit", unary),
       words("prism_blake3", unary),
@@ -82,7 +125,7 @@ fn declarations0() : List((String, String, List(String))) =
 fn declarations1() : List((String, String, List(String))) =
   [
       words(box_symbol, unary),
-      words("prism_buf_append_str", binary),
+      words("prism_buf_append_str_owned", binary),
       words("prism_buf_cat", binary),
       words("prism_buf_cmp", binary),
       words("prism_buf_empty", nullary),
@@ -93,8 +136,8 @@ fn declarations1() : List((String, String, List(String))) =
       words("prism_buf_load_u32_le", binary),
       words("prism_buf_new", binary),
       words("prism_buf_of_string", unary),
-      words("prism_buf_push", binary),
-      words("prism_buf_set", ternary),
+      words("prism_buf_push_owned", binary),
+      words("prism_buf_set_owned", ternary),
       words("prism_buf_slice", ternary),
       words("prism_buf_utf8_valid", unary),
       words("prism_bump", unary),
@@ -110,8 +153,8 @@ fn declarations2() : List((String, String, List(String))) =
       ("prism_drive_step", "Void", []),
       ("prism_effop_alloc", "Void", ["Word"]),
       words("prism_eprint", unary),
-      ("prism_error_int", "Void", ["Word"]),
-      words("prism_exit", unary),
+      ("prism_error_value", "Void", ["Word"]),
+      words("prism_exit_int", unary),
       ("prism_fatal", "Void", ["Word"]),
       words("prism_fmod", binary),
       words("prism_hypot", binary),
@@ -133,7 +176,12 @@ fn declarations3() : List((String, String, List(String))) =
       words("prism_int_of_i64", unary),
       words("prism_int_of_long", unary),
       words("prism_int_to_float", unary),
+      words(immediate_symbol, unary),
+      words(byte_symbol, unary),
+      words(precision_symbol, unary),
+      words(deadline_symbol, unary),
       words(int_word_symbol, unary),
+      words(index_word_symbol, unary),
       words(int_compare_symbol, binary),
       words("prism_int_of_u64", unary),
       ("prism_m_acos", "Double", ["Double"]),
@@ -203,6 +251,7 @@ fn declarations6() : List((String, String, List(String))) =
       words("prism_terminal_begin", binary),
       words("prism_terminal_finish", unary),
       words("prism_terminal_read", binary),
+      words("prism_prim_wait_until", binary),
       words("prism_prim_wall_now", nullary),
       words("prism_prim_write_bytes", binary),
       ("prism_print_float", "Void", ["Word"]),
@@ -293,6 +342,9 @@ fn declarations10() : List((String, String, List(String))) =
       words("prism_taq_uncons", unary),
       words("prism_tbuf_blit", five_args),
       words("prism_tbuf_get", binary),
+      words(load_bits_symbol, binary),
+      words(store_bits_symbol, ternary),
+      words(parse_bits_symbol, unary),
       words("prism_tbuf_len", unary),
       words("prism_tbuf_load2", binary),
       words("prism_tbuf_matmul", five_args),
@@ -301,8 +353,8 @@ fn declarations10() : List((String, String, List(String))) =
       words("prism_tbuf_prefix_sum", unary),
       words("prism_tbuf_read_pair", binary),
       words("prism_tbuf_scratch", binary),
-      words("prism_tbuf_set", ternary),
-      words("prism_tbuf_store2", ternary),
+      words("prism_tbuf_set_owned", ternary),
+      words("prism_tbuf_store2_owned", ternary),
       words("prism_tbuf_sum", unary),
       words("prism_tbuf_sum_mul_add", six_args),
       words("prism_tbuf_write_pair", quaternary),
