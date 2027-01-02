@@ -1,0 +1,13 @@
+import Arena (with_arena)
+
+fn observe() =
+  let tmp = tbuf_new(1, 1.0)
+  tbuf_get(tmp, 0)
+
+fn keep() = (tbuf_new(1, 1.0), array_new(1, "saved"))
+
+fn main() =
+  let x = with_arena(observe)
+  let (ys, zs) = with_arena(keep)
+  println(show(x + tbuf_get(ys, 0)))
+  println(array_get(zs, 0))

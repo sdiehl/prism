@@ -1,0 +1,7 @@
+import Arena (with_arena)
+
+fn pair() = (1, 1)
+
+fn main() =
+  let (x, y) = with_arena(pair)
+  println(x + y)

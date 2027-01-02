@@ -60,7 +60,94 @@ exec ./replay emit annotated.lowered
     assert build(False) == build(True)
 
 
+def check_missed(image, work):
+    def invoke(*args, failure=False):
+        p = subprocess.run([image / "bin/prism", *args], cwd=work, timeout=90,
+                           capture_output=True, text=True)
+        assert (p.returncode == 1 if failure else p.returncode == 0), p
+        return p
+
+    def report(source):
+        rows = json.loads(invoke("why", "slower", source, "--json").stdout)
+        for row in rows:
+            assert row["file"] == str(source) and row["line"] > 0 and row["column"] > 0, row
+            assert row["pass"] and row["reason"] and row["help"], row
+        return rows
+
+    numeric = ROOT / "benches/numeric"
+    for clean in ("dot_kernel.pr", "update_kernel.pr"):
+        assert report(numeric / clean) == []
+    for case in ("shared.pr", "words.pr"):
+        assert [r["code"] for r in report(numeric / case)] == ["W0403"]
+    assert [(r["code"], r["function"]) for r in report(numeric / "boundary.pr")] == [
+        ("W0401", "squares"), ("W0403", "squares")]
+
+    source = work / "Loops.pr"
+    source.write_text("""fn main() =
+  var i := 0
+  while i < 4 do
+    println(i)
+    i += 1
+  println(i)
+""")
+    output = work / "loops"
+    build = ("build", source, "-O2", "--save-temps", "-o", output)
+    assert not invoke(*build).stderr
+    before = output.with_suffix(".ll").read_bytes()
+    message = invoke(*build, "-Wmissed-optimization").stderr
+    assert message.count("warning[W0402]") == 1 and "loop body" in message, message
+    assert before == output.with_suffix(".ll").read_bytes()
+    assert "warnings denied" in invoke(*build, "-Wmissed-optimization", "--deny-warnings",
+                                       failure=True).stderr
+    rows = report(source)
+    assert [r["code"] for r in rows] == ["W0402"]
+    flag = "--optimization-remarks=json"
+    assert json.loads(invoke(*build, flag).stderr) == rows
+    assert json.loads(invoke(*build, "--general", flag).stderr) == []
+
+    callback = work / "Callback.pr"
+    callback.write_text(r"""import Data.List (map)
+fn cb(xs : List(Int)) = map(\(x) -> x + read_int(), xs)
+fn main() = println(show(cb([1, 2, 3])))
+""")
+    assert [(r["code"], r["function"]) for r in report(callback)] == [("W0404", "cb")]
+    fusion = ROOT / "tests/lowering/cases/ListFusion.pr"
+    assert [(r["code"], r["function"]) for r in report(fusion)] == [("W0405", "trapped")]
+    quiet = invoke("build", fusion, "-O2", "--no-fuse", flag, "-o", output)
+    assert json.loads(quiet.stderr) == []
+
+
+def check_spellings(image, work):
+    """The flat spellings behave like the nested commands and stay out of help."""
+    def invoke(*args):
+        p = subprocess.run([image / "bin/prism", *args], cwd=work, timeout=90, capture_output=True)
+        return p.returncode, p.stdout, p.stderr
+
+    source = work / "Spelling.pr"
+    source.write_text("type Box = Box(Int)\nfn grow(b : Box) =\n  let Box(n) = b\n  Box(n + 1)\n"
+                      "fn main() =\n  let Box(n) = grow(Box(41))\n  println(n)\n")
+    assert invoke("check", source)[0] == 0
+    cases = (("output", (work / "absent",), 1), ("effect", ("main", "IO", source), 0),
+             ("alloc", ("grow", source, "-O0"), 0), ("slower", (source, "--json"), 0),
+             ("rebuild", (source, "--json"), 0))
+    for name, args, status in cases:
+        flat = f"why-{name}"
+        for rest, expected in ((args, status), (("--help",), 0), (("--unknown",), 2)):
+            result = invoke("why", name, *rest)
+            assert result[0] == expected, (name, rest, result)
+            assert invoke(flat, *rest) == result, (flat, rest)
+        assert invoke("help", flat) == invoke("help", "why", name) == invoke("why", name, "--help")
+    # Inherited optimization flags are forwarded from either side of the command.
+    for command in (("why", "alloc"), ("why-alloc",)):
+        leading = invoke("-O0", *command, "grow", source, "--json")
+        assert leading == invoke(*command, "grow", source, "-O0", "--json") and leading[0] == 0
+    status, top, _ = invoke("--help")
+    assert status == 0 and b"\n  why " in top and b"why-" not in top
+
+
 def exercise(image, work):
+    check_spellings(image, work)
+    check_missed(image, work)
     def cli(*args, error=None):
         p = subprocess.run([image / "bin/prism", *args], cwd=work, timeout=90,
                            text=True, capture_output=True)
@@ -76,7 +163,7 @@ def exercise(image, work):
         return result
 
     ask = ROOT / "fixtures/core/Ask.pr"
-    trace = query("why-effect", "main", "Ask", ask)
+    trace = query("why", "effect", "main", "Ask", ask)
     assert trace["row"] == "absent" and not trace["truncated"]
     assert [s["kind"] for s in trace["steps"]] == ["row", "handled", "call", "perform"]
     assert [s["parent"] for s in trace["steps"]] == [-1, 0, 1, 2]
@@ -87,13 +174,13 @@ def exercise(image, work):
 fn masked_call() = mask<Ask>(ask())
 fn main() = ()
 """)
-    steps = query("why-effect", "masked_call", "Ask", masked)["steps"]
+    steps = query("why", "effect", "masked_call", "Ask", masked)["steps"]
     assert [step["kind"] for step in steps] == ["row", "mask", "perform"], steps
     assert steps[2]["parent"] == steps[1]["id"]
-    assert all(step["kind"] != "mask" for step in query("why-effect", "masked_call", "ask", masked)["steps"])
+    assert all(step["kind"] != "mask" for step in query("why", "effect", "masked_call", "ask", masked)["steps"])
 
     def resumption(name, label, source):
-        result = query("why-effect", name, label, source)
+        result = query("why", "effect", name, label, source)
         assert not result["o2_truncated"]
         site, = result["o2_resumptions"]
         return (site["direct_sites"], site["tail_sites"], site["opaque_uses"],
@@ -120,11 +207,11 @@ fn main() =
     More(f) => let _ = f(42) in println(42)
 """)
     assert resumption("main", "Read", stored) == (0, 0, 1, "KeepClosure")
-    assert query("why-effect", "read_env", "Ask", ask)["row"] == "required"
-    assert "read_env" in cli("why-effect", "main", "Ask", ask)
-    poly = query("why-effect", "invoke", "Output", ROOT / "fixtures/core/CallbackRow.pr")
+    assert query("why", "effect", "read_env", "Ask", ask)["row"] == "required"
+    assert "read_env" in cli("why", "effect", "main", "Ask", ask)
+    poly = query("why", "effect", "invoke", "Output", ROOT / "fixtures/core/CallbackRow.pr")
     assert poly["row"] == "open" and poly["steps"][1]["kind"] == "callback"
-    cli("why-effect", "missing", "Ask", ask, error="unknown function")
+    cli("why", "effect", "missing", "Ask", ask, error="unknown function")
     src = work / "Main.pr"
     src.write_text("""effect E
   one(Int) : Int
@@ -143,7 +230,7 @@ fn run() : Int =
 
 fn main() = println(run())
 """)
-    partial = query("why-effect", "run", "E", src)
+    partial = query("why", "effect", "run", "E", src)
     assert {"handled", "forwarded"} <= {step["kind"] for step in partial["steps"]}
     src.write_text("""type Shape = Large(Int, Int) | Small(Int)
 fn shrink(x) =
@@ -152,7 +239,7 @@ fn shrink(x) =
     Small(a) => Small(a)
 fn main() = print(shrink(Large(5, 6)))
 """)
-    alloc = ["why-alloc", "shrink", src, "-O0"]
+    alloc = ["why", "alloc", "shrink", src, "-O0"]
     before = cli("dump", "llvm", src, "-O0")
     report = query(*alloc)
     assert before == cli("dump", "llvm", src, "-O0")
@@ -169,7 +256,7 @@ fn main() = print(shrink(Large(5, 6)))
     assert [step["pass"] for step in analysis["history"]] == ["linked"]
     assert analysis["history"][0]["first_change"] is None
     literal = ROOT / "tests/optimizer/cases/DirectLiteral.pr"
-    full = ["why-alloc", "main", literal, "-O2"]
+    full = ["why", "alloc", "main", literal, "-O2"]
     direct = evidence(query(*full))["analysis"]
     fallback = evidence(query(*full, "--general"))["analysis"]
     assert direct["lowering"] == {"definition": "main", "route": "direct", "reason": "proved"}
@@ -201,7 +288,7 @@ fn main() = print(shrink(Large(5, 6)))
     current.write_text(json.dumps(profile))
     site = query(*alloc, "--profile", current)["sites"][0]
     assert site["observed"]["misses"] == 1 and site["observed"]["fresh"] == 1
-    compare = ["why-slower", "shrink", current, "--against", baseline]
+    compare = ["why", "slower", "shrink", current, "--against", baseline]
     diff = query(*compare)
     assert diff["timing"] == "slower samples" and diff["first_divergence"]
     assert evidence(diff)["first_site_change"] is None
@@ -219,7 +306,7 @@ fn main() = print(shrink(Large(5, 6)))
     profile.update(function="leaf", definition=names["leaf"])
     baseline.write_text(json.dumps(profile))
     current.write_text(json.dumps(profile))
-    lookup = ["why-slower", "leaf", current, "--against", baseline,
+    lookup = ["why", "slower", "leaf", current, "--against", baseline,
               "--baseline-store", store, "--current-store", store]
     assert evidence(query(*lookup))["current_definition"]["address"] == names["leaf"]
     profile.update(definition=names["caller"])

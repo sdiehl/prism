@@ -117,7 +117,7 @@ def capture(driver, client, tool, source, name, work, *, lowered=None):
     run(sys.executable, HERE / "why_alloc.py", name, entry.name, "--backend", "prism",
         "--tool", tool, "--installed", driver, "--ownership", body, "--runs", "1", "-o", profile,
         *(["--lowered", lowered] if lowered else []), cwd=entry.parent)
-    report = run(driver, "why-alloc", name, entry.name, "-O0", "--profile", profile, "--json", cwd=entry.parent)
+    report = run(driver, "why", "alloc", name, entry.name, "-O0", "--profile", profile, "--json", cwd=entry.parent)
     events = [["definition", name, packet], ["why-alloc", address, report.decode()],
               ["ownership", address, body.read_text()], ["profile", address, profile.read_text()]]
     path = work / "events"

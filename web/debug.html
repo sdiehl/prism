@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/png" href="/prism.png" />
+    <title>Prism with Multiverse Time Travel</title>
+    <meta name="description" content="Run Prism in your browser, rewind through effects and local values, and branch from recorded inputs." />
+    <meta name="theme-color" content="#2f6f4f" />
+  </head>
+  <body>
+    <header>
+      <a class="logo-link" href="https://github.com/sdiehl/prism" title="GitHub"><img class="logo" src="/prism.png" alt="Prism" width="26" height="26" /></a>
+      <h1><b>Prism</b></h1>
+      <span class="tag">with Multiverse Time Travel</span>
+      <div class="grow"></div>
+      <div class="controls">
+        <a class="ctl-link" href="../play/">Playground</a>
+        <a class="ctl-link" href="../viewer/">Viewer</a>
+        <a class="ctl-link" href="../debug/" aria-current="page">Debugger</a>
+        <a class="ctl-link" href="../">Docs</a>
+      </div>
+    </header>
+    <main>
+      <section class="toolbar">
+        <select id="example" aria-label="Example"></select>
+        <span class="grow"></span>
+        <form id="input-form" hidden>
+          <select id="reads" aria-label="Recorded input"></select>
+          <label for="answer" id="input-name"></label>
+          <input id="answer" autocomplete="off" spellcheck="false" />
+          <button id="fork" class="primary">Create branch</button>
+        </form>
+        <button id="edit">Edit source</button>
+      </section>
+      <div id="status" role="status">Loading the Prism compiler…</div>
+      <div id="workspace" hidden>
+        <div class="panels">
+          <section class="source">
+            <h2><span id="file">Main.pr</span><span class="grow"></span><span class="sub">Click a line to revisit it</span></h2>
+            <div id="code"></div>
+          </section>
+          <aside>
+            <h2 id="locals-title">Locals</h2>
+            <div id="locals"></div>
+            <h2 id="calls-title">Call stack</h2>
+            <div id="calls"></div>
+            <h2 id="handlers-title">Handlers</h2>
+            <div id="handlers"></div>
+            <h2 id="console-title">Console</h2>
+            <pre id="output"></pre>
+          </aside>
+        </div>
+        <section class="transport" aria-label="Timeline">
+          <div id="history" hidden>
+            <div id="runs" aria-label="Recorded branches"></div>
+            <button id="clear">Clear branches</button>
+          </div>
+          <div class="bar">
+            <button id="first" aria-label="Start" title="Start (Home)"></button>
+            <button id="back" aria-label="Step back" title="Step back (←)"></button>
+            <button id="play" class="primary" aria-label="Play" title="Play or pause (Space)"></button>
+            <button id="next" aria-label="Step forward" title="Step forward (→)"></button>
+            <button id="last" aria-label="End" title="End (End)"></button>
+            <span id="position"></span>
+            <span id="location" class="sub"></span>
+            <span class="grow"></span>
+          </div>
+          <input id="cursor" type="range" min="0" aria-label="Recorded position" />
+          <div id="events" aria-label="Jump to an event"></div>
+
+        </section>
+      </div>
+    </main>
+    <dialog id="editor">
+      <form id="form">
+        <h2 id="prompt">Edit source</h2>
+        <textarea id="source" spellcheck="false" aria-label="Main.pr"></textarea>
+        <pre id="error" role="alert"></pre>
+        <div class="bar">
+          <button type="button" id="reset">Restore example</button>
+          <span class="grow"></span>
+          <button type="button" id="cancel">Cancel</button>
+          <button class="primary" id="record">Record</button>
+        </div>
+      </form>
+    </dialog>
+    <script type="module" src="/src/debugger.ts"></script>
+  </body>
+</html>

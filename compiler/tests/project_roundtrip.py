@@ -188,6 +188,98 @@ def private_operations(run, work):
         assert graph(source.replace(original, changed))["root"] != base["root"], changed
 
 
+def agent_fixture(work, modules):
+    """Two tracked modules and a test file in a fresh project."""
+    repo = work / "checkout"
+    src = repo / "src"
+    src.mkdir(parents=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
+            cwd=repo, env=env, text=True)
+
+    git("init", "-q")
+    (repo / "prism.pr").write_text(MANIFEST)
+    (repo / "prism.lock").write_text(LOCK)
+    for name, text in modules.items():
+        (src / name).write_text(text)
+    tests = src / "Tests.pr"
+    tests.write_text("test fn truth() = guard(true)\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    return repo, git
+
+
+def agent_edits(run, work):
+    """Review a plan by binding ID, then project it without touching the Git index."""
+    repo, git = agent_fixture(work, {"Main.pr": MAIN, "Leaf.pr": LEAF})
+    src = repo / "src"
+    main, leaf = src / "Main.pr", src / "Leaf.pr"
+    tests = src / "Tests.pr"
+    head = git("rev-parse", "HEAD")
+    store = work / "store"
+    base = Path(snapshot(run, store, repo, "src/Main.pr")["generation"])
+
+    def patch(*args, refused=None):
+        return run("patch", *args, cwd=repo, refused=refused)
+
+    def inspect(root, name):
+        return json.loads(patch("inspect", root, name))
+
+    before = inspect(base, "Leaf.hidden")
+    uid = before["id"]
+    assert before["generation"] == base.name and before["file"] == "src/Leaf.pr"
+    assert before["source"] == "fn hidden(x : Int) = x * 2", before
+    assert "def Leaf.twice" in before["core"]["dependents"], before
+    assert inspect(base, "def Leaf.inc")["source"].startswith("pub fn inc")
+    assert inspect(base, "ctor Circle")["source"] == "Circle(Int)"
+    patch("inspect", base, "Leaf.missing", refused="expected one definition")
+    plan = work / "plan.json"
+    edits = [dict(op="replace", target=uid, source="fn hidden(x : Int) = x * 3"),
+             dict(op="rename", target="def Leaf.inc", name="increment")]
+    plan.write_text(json.dumps(edits))
+    preview = json.loads(patch("preview", base, plan))
+    candidate = Path(preview["candidate"])
+    assert preview["base"] == str(base)
+    assert "x * 3" in preview["diff"] and "increment(20)" in preview["diff"]
+    assert not git("status", "--porcelain") and not (store / "HEAD").exists()
+    plan.write_text(json.dumps(edits[:1]))
+    patch("land", base, plan, candidate, refused="rechecked generation differs")
+    assert not git("status", "--porcelain") and not (store / "HEAD").exists()
+    plan.write_text(json.dumps(edits))
+    leaf.write_text(LEAF + "-- concurrent edit\n")
+    assert inspect(base, uid) == before
+    patch("land", base, plan, candidate, refused="working source")
+    assert not (store / "HEAD").exists() and main.read_text() == MAIN
+    leaf.write_text(LEAF)
+    patch("land", base, plan, candidate)
+    assert git("rev-parse", "HEAD") == head and not git("diff", "--cached")
+    assert (store / "HEAD").read_text() == f"{base.name} {candidate.name}\n"
+    assert leaf.read_text() == LEAF.replace("fn inc(", "fn increment(").replace("* 2", "* 3")
+    assert main.read_text() == MAIN.replace("inc", "increment")
+    after = inspect(candidate, uid)
+    assert after["address"] != before["address"] and after["source"] == edits[0]["source"]
+    assert run("run", "src/Main.pr", cwd=repo) == "63\ntrue\ncircle\n"
+    patch("project", base, candidate)
+
+    # Graph editing also covers test-only modules without executable entry points.
+    library = Path(snapshot(run, work / "spec", repo, "src/Tests.pr")["generation"])
+    test_id = inspect(library, "test truth")["id"]
+    plan.write_text(json.dumps([
+        dict(op="replace", target=test_id, source="test fn truth()=guard(1==1)"),
+        dict(op="add", module="", source="test fn extra()=guard(true)"),
+    ]))
+    checked = json.loads(patch("preview", library, plan))["candidate"]
+    patch("land", library, plan, checked)
+    assert inspect(checked, test_id)["source"] == "test fn truth() = guard(1 == 1)"
+    assert inspect(checked, "test extra")["source"] == "test fn extra() = guard(true)"
+    assert not git("diff", "--cached")
+    run("build", "src/Tests.pr", cwd=repo, refused="main()")
+
+
 def controls(run, work, manifest):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     subprocess.run(["git", "init", "-q"], cwd=work, env=env, check=True)
@@ -410,6 +502,7 @@ def main():
             directory.mkdir()
             controls(run, directory, name)
             transactions(run, snapshot, directory / "transactions", name, manifest, LOCK)
+        agent_edits(run, work / "agent")
         structural(run, snapshot, work / "structural", MANIFEST, LOCK, LEAF, MAIN)
         instance_change(run, snapshot, work / "instance")
         (work / "private").mkdir()

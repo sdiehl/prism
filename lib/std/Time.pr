@@ -350,8 +350,8 @@ pub fn run_clock_real(action : () -> a ! {Clock, IO | e}) : a =
   g(0)
 
 -- Civil-calendar conversions (Howard Hinnant's algorithms), valid for the
--- proleptic Gregorian calendar. Every intermediate is non-negative for dates at
--- or after the epoch, so truncating division coincides with floor division.
+-- proleptic Gregorian calendar. Floor the era division so the
+-- year and day within an era are nonnegative even before March of year zero.
 
 -- Days since 1970-01-01 for the given civil date.
 fn days_from_civil(y : Int, m : Int, d : Int) : Int @ bounded_stack =
@@ -360,7 +360,7 @@ fn days_from_civil(y : Int, m : Int, d : Int) : Int @ bounded_stack =
       y - 1
     else
       y
-  let era = yy / 400
+  let era = fst(split_time(yy, 400))
   let yoe = yy - era * 400
   let mp =
     if m > 2 then
@@ -374,7 +374,7 @@ fn days_from_civil(y : Int, m : Int, d : Int) : Int @ bounded_stack =
 -- Civil (year, month, day) for a day count since 1970-01-01.
 fn civil_from_days(z0 : Int) : (Int, Int, Int) @ bounded_stack =
   let z = z0 + 719468
-  let era = z / 146097
+  let era = fst(split_time(z, 146097))
   let doe = z - era * 146097
   let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
   let y = yoe + era * 400

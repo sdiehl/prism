@@ -1,11 +1,14 @@
 -- | Keep the expected observation independent of all optimization passes.
 import Control.Fresh (Fresh, run_fresh)
 import Core (..)
-import Core.Wire (verify_declarations)
-import Core.Evaluate (MUnit, TraceMismatch)
+import Core.Wire (verify_declarations, function_tokens)
+import Json (encode, JArr)
+import Core.State (MUnit)
+import Core.Evaluate (TraceMismatch)
 import Execution.Machine (prepare, execute)
 import Execution.Trace (
-  LineInput, IntegerInput, NextLine, Unexpected, Consumed, Written
+  LineInput, IntegerInput, NextLine, Unexpected, Consumed, Written, CheckedHost,
+  HostRequest, begin_trace, advance_trace, finish_trace
 )
 import Optimize (pipeline, run_pass)
 import Optimize.Substitute (Pass)
@@ -23,9 +26,12 @@ fn read_echo() : List((CoreFn, Span)) ! {Fresh} =
       params = [],
       result = TString
     }
-  let read = Comp { result = TString, node = BuiltinCall(op, []) }
-  let write = Comp { result = TUnit, node = PrintText(use_local(line)) }
-  let body = Comp { result = TUnit, node = Bind(read, line, write) }
+  let read =
+    Comp { origin = None, result = TString, node = BuiltinCall(op, []) }
+  let write =
+    Comp { origin = None, result = TUnit, node = PrintText(use_local(line)) }
+  let body =
+    Comp { origin = None, result = TUnit, node = Bind(read, line, write) }
   let f =
     CoreFn {
       name = "echo",
@@ -37,19 +43,21 @@ fn read_echo() : List((CoreFn, Span)) ! {Fresh} =
     }
   [(f, Span { lo = 0, hi = 0 })]
 
+let echo_budget = 64
+
 fn agrees(entries : List((CoreFn, Span))) =
   let Ok(module_) =
     attempt(\() -> verify_declarations([], Some(["prim_read_line"]), entries))
   else
     false
   let program = prepare(module_)
-  let wrong = IntegerInput(42)
-  let bad = execute(program, "echo", [wrong], 64)
-  let Err(TraceMismatch(Unexpected(NextLine, IntegerInput(42)))) = bad.result
+  let wrong = IntegerInput(1)
+  let bad = execute(program, "echo", [wrong], echo_budget)
+  let Err(TraceMismatch(Unexpected(NextLine, IntegerInput(1)))) = bad.result
   else
     false
   let input = LineInput("hello")
-  let out = execute(program, "echo", [input, wrong], 64)
+  let out = execute(program, "echo", [input, wrong], echo_budget)
   let Ok((MUnit, _)) = out.result else false
   bad.remaining == [wrong]
     && bad.events == []
@@ -69,3 +77,26 @@ fn stages(
 
 test fn console_order_survives_every_pass() =
   expect_equal(true, run_fresh(\() -> stages(read_echo(), pipeline)))
+
+fn same_tokens(entries : List((CoreFn, Span))) =
+  let [(f, _)] = entries else false
+  let located =
+    { f.body | origin = Some(SourcePoint(("echo", 0, 1), [], true, None)) }
+  let Ok(a) = function_tokens(f) else false
+  let Ok(b) = function_tokens({ f | body = located }) else false
+  encode(JArr(a)) == encode(JArr(b))
+
+test fn inspection_sites_do_not_change_core_tokens() =
+  expect_equal(true, run_fresh(\() -> same_tokens(read_echo())))
+
+test fn a_new_request_cannot_skip_a_recorded_answer() =
+  let op = "FileSystem.read_file"
+  let first = CheckedHost(op, ["a"], "one")
+  let inputs = [first, CheckedHost(op, ["b"], "two")]
+  let cursor = begin_trace(inputs)
+  let request = HostRequest(op, ["b"])
+  let mismatch =
+    match advance_trace(cursor, request) of
+      Err(why) => why == Unexpected(request, first)
+      Ok(_) => false
+  expect_equal(true, mismatch && finish_trace(cursor) == ([], inputs))

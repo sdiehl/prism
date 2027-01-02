@@ -8,6 +8,7 @@ import subprocess
 import time
 from tempfile import TemporaryDirectory
 
+from narrowing import narrowing
 from harness import (CAMPAIGN, CHECK, REBUILD, RUN, add_selection, clean_env,
                      replace_once, run as invoke, scenarios)
 
@@ -43,6 +44,7 @@ ANSWERS = {
                   + "]\nI3:-42S3:λ:B1:1O0:S0:\nrejected\nS5:firstS11:hel\nfirst\n".encode()),
     "OnceForward": b"42\n",
     "TupleClosure": b"2\n",
+    "NestedClosure": b"1\n2\n7\n8\n",
     "ManualTraverse": b"3\n4\n6\n",
     "StoredCleanup": b"cleanup\ncleanup\n5\n",
     "ConditionalRow": b"7\n14\nmissing\nsecond\n",
@@ -249,15 +251,35 @@ def closure_campaign(run, driver, root, seed=42):
     print(f"Closure campaign passed at seed {seed}", flush=True)
 
 
+def invalid_char(run, driver, root):
+    source = CASES / "abi/InvalidChar.pr"
+    constant = root / "InvalidScalar.pr"
+    constant.write_text("fn main() = println(ord(chr(2 ^ 64 + 65)))\n")
+    observed = run(*worker(driver, root, "observe", constant))
+    if observed.stdout != b"output: []\nstopped: chr: invalid Unicode scalar value\n":
+        raise AssertionError(observed)
+    binary = root / "invalid-char"
+    for flags in ([], ["--general"], ["--backend", "native-stack"], ["--backend", "native"]):
+        run(driver, "build", source, "-O2", *flags, "-o", binary)
+        # 0 and 1 select promoted integers with the same low word as 'A'.
+        for n in (0, 1, -1, 0xD800, 0xDFFF, 0x110000):
+            result = run(binary, stdin=f"{n}\n".encode(), expect=1)
+            if result.stdout or result.stderr != b"fatal: chr: invalid Unicode scalar value\n":
+                raise AssertionError((flags, n, result))
+
+
 def integer_abi(run, driver, root):
     # These need a trusted answer. Legacy native code also used address bits.
     # SplitMix64 first draws for low words 0, 7, -7 and 2**63.
     draws = (b"4073552104164651883\n1797772400223093621\n"
              b"1947672806076484188\n1299200705590623478\n")
-    for name, expected, status in (("PromotedSeed", draws, 0), ("PromotedExit", b"", 37)):
+    chars = b"0\n55295\n57344\n1114111\nA\ntrue\n"
+    for name, expected, status in (("Narrowing", b"32\n", 0), ("PromotedSeed", draws, 0), ("PromotedExit", b"", 37),
+                                   ("WrappedExit", b"", 1), ("ScalarRange", chars, 0),
+                                   ("NetworkRange", b"6\n" * 5, 0)):
         file = root / f"{name}.pr"
         file.write_bytes((CASES / "abi" / file.name).read_bytes())
-        check_answer(run, driver, file, expected, status=status, native=True)
+        check_answer(run, driver, file, expected, oracle=name == "ScalarRange", status=status, native=True)
 
     source = root / "AllocationControl.pr"
     source.write_bytes((CASES / "abi" / source.name).read_bytes())
@@ -391,7 +413,7 @@ def exercise(image, selected=(), *, list_only=False):
         probe = Path(tmp) / "refusal"
         checks = (host_io, nested_checks, certificate_campaign, closure_campaign,
                   loop_location, logic_location, world_selection, checker_controls,
-                  deep_plate, operation_shadowing, integer_abi, recursive_main)
+                  deep_plate, operation_shadowing, integer_abi, narrowing, invalid_char, recursive_main)
         cases = {fn.__name__: fn for fn in checks}
         cases.update({name: partial(refusal, probe=probe, name=name) for name in REFUSALS})
         cases.update({name: partial(answer, name=name) for name in ANSWERS})

@@ -93,6 +93,7 @@ def compare_primitives(ctx):
                         "name\tArray", "name\tArena.Cell"])
     expected["name\tForeign"] += 1
     expected["value\tprim_foreign_call\t(String, String) -> String ! {Foreign}"] += 1
+    expected["value\tprim_wait_until\t(Int, String) -> Int ! {IO}"] += 1
     # Native terminal editing is provided by the successor runtime.
     expected["value\tprim_terminal_begin\t(String, String) -> Int ! {IO}"] += 1
     expected["value\tprim_terminal_finish\t(Int) -> Result(String, Int) ! {IO}"] += 1

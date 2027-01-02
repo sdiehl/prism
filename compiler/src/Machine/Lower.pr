@@ -7,17 +7,20 @@ import Machine.Build (..)
 import Lowered (..)
 -- lint: allow(L0106)
 import Backend.Walk (..)
+import Backend.Numeric (numeric_loops)
 import Backend.Mangle (literal_name, native_symbol, lambda_symbol, apply_symbol)
 import Ownership.Borrow (Loans)
 import Optimize.Graph (Proof, decision, Allowed)
 import Common.Refusal (Refusal, reject, attempt)
 import Runtime.ABI (
   alloc_symbol, box_symbol, unbox_symbol, release_name, match_error_symbol,
-  apply_error_symbol, int_word_symbol, int_compare_symbol
+  apply_error_symbol, conversion, ForwardWord, ShiftOrCall, ConvertWord,
+  int_compare_symbol
 )
 import Runtime.Primitive (
-  select_primitive, CallWords, CallInt, CallDouble, RandomWord, CountWord,
-  NegDouble, ToInteger, TowardZero, Downward, Upward, MathFunction, Unsupported
+  int_ops, select_primitive, CallWords, CallAdapted, CallDouble, RandomWord,
+  CountWord, NegDouble, ToInteger, TowardZero, Downward, Upward, MathFunction,
+  Unsupported
 )
 import Data.List (
   append, map, range, zip, flatten, replicate, zip_with, concat_map
@@ -131,8 +134,6 @@ fn release(x : Value) : Unit ! {Code} =
   count_word(release_name, x)
   ()
 
-fn int_word(c, x : Value) = runtime(c, int_word_symbol, [x])
-
 fn retag(x : Value) = binary(Add, binary(Add, x, x), Imm(1))
 
 fn float_in(c : Context, x : Value) = runtime(c, unbox_symbol, [x])
@@ -165,15 +166,6 @@ let int_tests =
       ("Le", LessEqual),
       ("Gt", Greater),
       ("Ge", GreaterEqual),
-    ]
-
-let int_ops =
-  [
-      ("Add", "prism_rt_int_add"),
-      ("Sub", "prism_rt_int_sub"),
-      ("Mul", "prism_rt_int_mul"),
-      ("Div", "prism_rt_int_div"),
-      ("Rem", "prism_rt_int_rem"),
     ]
 
 -- Read both operands. The caller releases any owned words afterwards.
@@ -237,7 +229,7 @@ fn primitive(
   let result =
     match step of
       CallWords(name, args) => runtime(c, name, args)
-      CallInt(name, n) => runtime(c, name, [int_word(c, n)])
+      CallAdapted(name, mode, n) => runtime(c, name, [adapt(c, mode, n)])
       CallDouble(name, n) => runtime(c, name, [float_in(c, n)])
       RandomWord => retag(runtime(c, "prism_prim_rand", []))
       CountWord(name, n) => count_word(name, n)
@@ -265,10 +257,9 @@ fn primitive(
   result
 
 fn adapt(c : Context, mode : InputMode, x : Value) : Value ! {Code, Refusal} =
-  match mode of
-    PassWord => x
-    Untag => int_word(c, x)
-    Unbox => float_in(c, x)
+  match conversion(mode) of
+    ForwardWord => x
+    ShiftOrCall(symbol) | ConvertWord(symbol) => runtime(c, symbol, [x])
 
 fn release_all(xs : List(Value)) : Unit ! {Code} =
   match xs of
@@ -380,6 +371,11 @@ fn visit(c : Context, action : Visit(Value)) : Value ! {Code, Refusal} =
     ReleaseWord(x) =>
       release(x)
       Imm(0)
+    FloatBits(op, x, y) =>
+      let Some(bin) = assoc_get(float_ops, op)
+      else
+        reject("unknown float operation {op}")
+      binary(bin, x, y)
     BinaryValue(op, x, y) => binary_op(c, op, x, y)
     BuiltinValue(op, xs) => builtin_call(c, op, xs)
     PrimitiveValue(op, xs) => primitive(c, op, xs)
@@ -505,4 +501,4 @@ fn generate(p : Program, facts : (Proof, Loans)) : Module ! {Refusal} =
 
 -- | Lower a complete program, refusing unsupported operations.
 pub fn lower_program(p : Program, facts : (Proof, Loans)) : Result(Module, String) =
-  attempt(\() -> generate(p, facts))
+  attempt(\() -> generate(numeric_loops(p), facts))

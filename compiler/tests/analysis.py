@@ -36,17 +36,17 @@ def exercise(driver, root):
     leaf.write_text(changed)
     receipt = root / "receipt.json"
     capture = root / "alloc.json"
-    receipt.write_text(run(driver, "why-rebuild", "Main.pr", "--json"))
+    receipt.write_text(run(driver, "why", "rebuild", "Main.pr", "--json"))
     report = json.loads(receipt.read_text())
     files = [unit["file"] for unit in report["dependencies"]["units"].values()]
     assert len(files) == 3, files
     client = ["./site", capture, receipt]
     # General lowering wraps this effectful function in a generated driver.
     # Its first product has no source site. Never borrow the enclosing span.
-    generated = run(driver, "why-alloc", "Leaf.shrink", "Main.pr", "--json", "-O0", "--general")
+    generated = run(driver, "why", "alloc", "Leaf.shrink", "Main.pr", "--json", "-O0", "--general")
     capture.write_text(generated)
     run(*client, json.loads(generated)["sites"][0]["site"], *files, error="no source origin")
-    raw = run(driver, "why-alloc", "Leaf.shrink", "Main.pr", "--json", "-O0")
+    raw = run(driver, "why", "alloc", "Leaf.shrink", "Main.pr", "--json", "-O0")
     capture.write_text(raw)
     alloc = json.loads(raw)
     assert "Leaf.pr bytes" in alloc["origin"], alloc["origin"]
@@ -67,7 +67,7 @@ def exercise(driver, root):
                    subject=alloc["subject"], sites=alloc["sites"],
                    events=[[site["site"], 1, 0, 1] for site in alloc["sites"]])
     (root / "profile.json").write_text(json.dumps(profile))
-    capture.write_text(run(driver, "why-alloc", "Leaf.shrink", "Main.pr", "--json",
+    capture.write_text(run(driver, "why", "alloc", "Leaf.shrink", "Main.pr", "--json",
                            "-O0", "--profile", "profile.json"))
     assert json.loads(run(*client, path, *files))["fresh"] == 1
     capture.write_text(raw)
@@ -79,7 +79,7 @@ def exercise(driver, root):
     capture.write_text(raw)
     leaf.write_text(original)
     run(*client, path, *files, error="stale source")
-    receipt.write_text(run(driver, "why-rebuild", "Main.pr", "--json"))
+    receipt.write_text(run(driver, "why", "rebuild", "Main.pr", "--json"))
     run(*client, path, *files, error="stale source")
     print("verified site, transitive test, rebuild path and stale evidence checks passed")
 

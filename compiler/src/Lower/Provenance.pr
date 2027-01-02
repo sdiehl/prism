@@ -1,0 +1,142 @@
+-- | Check promotion proposals against the verified Core at one boundary.
+-- Each invocation projects the reachable region set onto the region about
+-- to close. A free binder predates that activation, even if it points into
+-- an outer arena. Rechecking at the outer boundary changes that answer.
+--
+-- Arena contract. A fresh bump is filled once at its declared width
+-- (Lowered.Verify). A suspending action cannot own a region. A live region
+-- closes once through its own continuation (Lower.Verify). At release the
+-- returned graph must be disjoint from this region. Prove that here or
+-- promote the result. Abandonment releases scratch storage without
+-- delivering a result. PRISM_VERIFY_ARENAS audits the graph independently.
+import Core (..)
+import Data.Name (Name, bound_name)
+import Data.Map (map_empty, map_lookup_default, map_insert, map_keys)
+import Data.List (foldl, is_nil)
+import Optimize.Facts (inspect)
+import Lower.Escape (Exit, Transfer)
+
+-- Local includes an ordinary heap root with a region-owned descendant.
+type Reach = Outside | LocalStorage | Unresolved deriving (Eq)
+
+fn join(a, b) =
+  match (a, b) of
+    (LocalStorage, _) | (_, LocalStorage) => LocalStorage
+    (Outside, Outside) => Outside
+    _ => Unresolved
+
+fn remember(env, x : Local, reach) =
+  map_insert(bound_name(x.binder), reach, env)
+
+fn provenance_of(env : Map(Name(LocalSpace), Reach), key) =
+  map_lookup_default(key, Outside, env)
+
+-- A closure is heap allocated but retains the values it captures.
+fn value(env : Map(Name(LocalSpace), Reach), v : Value) : Reach =
+  match v of
+    Var(key, _, _) => provenance_of(env, key)
+    Thunk(body) =>
+      foldl(
+          \(r, key) -> join(r, provenance_of(env, key)),
+          Outside,
+          map_keys(inspect(body).uses),
+        )
+    Packed(_, _, _) | Product(_, _) | Unboxed(_, _) => LocalStorage
+    AsChar(x) | AsInt(x) => value(env, x)
+    UnitVal | IntVal(_) | BoolVal(_) | TextVal(_) | WordVal(_) | LongVal(_) =>
+      Outside
+
+-- A projection cannot reach more storage than the scrutinee. Do not
+-- assume a field is independent just because its container is on the heap.
+fn pattern_env(env, pat, reach) =
+  match pat of
+    Otherwise => env
+    Whole(x) => remember(env, x, reach)
+    Split(xs) => foldl(\(s, x) -> remember(s, x, reach), env, xs)
+    Unpack(_, _, slots) =>
+      foldl(
+          \(s, slot) -> match slot of { None => s, Some(x) => remember(s, x, reach) },
+          env,
+          slots,
+        )
+
+fn result(env : Map(Name(LocalSpace), Reach), c : Comp) : Reach =
+  match c.node of
+    Return(v) => value(env, v)
+    Bind(a, x, b) => result(remember(env, x, result(env, a)), b)
+    IfThenElse(_, y, n) => join(result(env, y), result(env, n))
+    Switch(v, arms) if not(is_nil(arms)) =>
+      let reach = value(env, v)
+      foldl(
+          \(r, arm) -> join(r, result(pattern_env(env, fst(arm), reach), snd(arm))),
+          Outside,
+          arms,
+        )
+    _ => Unresolved
+
+-- | Unknown calls, hidden handlers and mixed paths cannot justify transfer.
+pub fn independent_result(body) = result(map_empty, body) == Outside
+
+-- Check the library clause independently of the escape predictor. The
+-- continuation must receive precisely the cell returned by the bump.
+fn forwards(arm : ClauseBody) =
+  match arm.body.node of
+    Bind(first, cell, rest) =>
+      match (arm.params, first.node, rest.node) of
+        ([size], BuiltinCall(op, [Var(n, _, [])]), App(g, [Var(input, _, [])])) =>
+          match g.node of
+            Force(Var(k, _, [])) =>
+              op.name == "Bump"
+                && n == bound_name(size.binder)
+                && input == bound_name(cell.binder)
+                && k == bound_name(arm.resume.binder)
+            _ => false
+        _ => false
+    _ => false
+
+-- | Reasons retained until the structured bracket is projected to the ABI.
+pub type Policy
+  = ScalarResult
+  | OutsideResult
+  | CopyResult
+  | CleanupOnly
+  deriving (Eq)
+
+-- The action and its exit are inseparable. Clients cannot attach an exit
+-- to another action, substitute a token or emit an unpaired return.
+opaque type Boundary(a) = Boundary(Policy, a)
+
+fn leaf(t) =
+  match t of
+    TInt | TUnit | TBool | TFloat | TString => true
+    _ => false
+
+fn decision(source : Comp) =
+  match source.node of
+    Direct(name, _, _, [_], []) if name == "Arena.with_arena" && leaf(source.result) =>
+      ScalarResult
+    Handle(body, x, ret, None, [arm], [], []) if arm.request.op.name == "Arena.alloc" && arm.request.op.grade == Some("once") =>
+      if leaf(source.result) then
+        ScalarResult
+      else
+        match ret.node of
+          Return(Var(key, _, [])) if key == bound_name(x.binder) && forwards(arm) && independent_result(body) =>
+            OutsideResult
+          _ => CopyResult
+    _ => CopyResult
+
+-- | Never upgrade the producer's conservative decision. A failed proof
+-- changes the exit policy, never the guest program's acceptance.
+pub fn certify(source : Comp, proposed : Exit, action : a) : Boundary(a) =
+  Boundary(
+      if proposed == Transfer then decision(source) else CopyResult,
+      action,
+    )
+
+-- | Abandonment always closes through the cleanup continuation.
+pub fn cleanup_boundary(action : a) : Boundary(a) = Boundary(CleanupOnly, action)
+
+-- | Inspect the sealed action and its checked exit policy together.
+pub fn boundary_parts(b : Boundary(a)) =
+  let Boundary(policy, body) = b
+  (policy, body)

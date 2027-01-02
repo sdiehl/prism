@@ -63,6 +63,11 @@ def check(prism, work, backend, cases):
     subprocess.run([CC, *SAN, "-DPRISM_ARENA_REPLAY", "-Iruntime", "tests/fixtures/fuzz_arena.c",
                     "-o", arena], cwd=ROOT, check=True)
     subprocess.run([arena], env=ENV, check=True, timeout=30)
+    hostile = work / "nested-regions"
+    subprocess.run([CC, *SAN, "-Iruntime", "tests/fixtures/arena_hostile.c",
+                    work / "sanitized/libprism_rt.a", work / "sanitized/libprism_libm.a",
+                    "-lm", "-pthread", "-o", hostile], cwd=ROOT, check=True)
+    subprocess.run([hostile], env=dict(ENV, PRISM_VERIFY_ARENAS="1"), check=True, timeout=30)
     probes = work / "probes"
     probes.mkdir()
     host_strings(prism, probes, backend)
@@ -107,5 +112,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.prism = args.prism.resolve()
     cases = sorted((ROOT / "tests/cases/run").glob("*.pr"))
+    cases.extend(sorted((ROOT / "compiler/fixtures/arena").glob("*.pr")))
+    cases.extend(sorted((ROOT / "tests/fixtures/tier_cross").glob("arena_*.pr")))
     with TemporaryDirectory() as tmp:
         check(args.prism, Path(tmp), args.backend, cases)

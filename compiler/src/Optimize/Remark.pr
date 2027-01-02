@@ -1,0 +1,89 @@
+-- | A refused optimization is evidence about cost only.
+import Data.List (map, filter_map, foldl, reverse)
+import Data.Foldable (elem, find)
+import Data.String (str_join)
+import Syntax.Source (Span, line_col)
+import Json (JArr, JObj, JInt, JStr, encode)
+
+-- | Keep warning numbers out of transformation decisions.
+pub type Miss
+  = Boxed(String)
+  | StateLoop(String)
+  | SharedBuffer
+  | Callback(String)
+  | Fusion(String)
+  deriving (Eq)
+
+fn detail(miss) =
+  match miss of
+    Boxed(reason) =>
+      (
+          "W0401",
+          "scalar unboxing",
+          reason,
+          "Keep float intermediates single-use within the loop.",
+        )
+    StateLoop(reason) =>
+      (
+          "W0402",
+          "loop state lifting",
+          reason,
+          "Keep the test, body and exit straight-line and free of other effects.",
+        )
+    SharedBuffer =>
+      (
+          "W0403",
+          "in-place buffer update",
+          "a retained buffer reference can force a copy",
+          "Use the updated buffer instead of retaining the previous value.",
+        )
+    Callback(reason) =>
+      (
+          "W0404",
+          "callback specialization",
+          reason,
+          "Use a small, non-suspending callback that does not escape.",
+        )
+    Fusion(reason) =>
+      (
+          "W0405",
+          "list fusion",
+          reason,
+          "Use total callbacks and consume the intermediate list once.",
+        )
+
+-- | Report once per distinct reason at the enclosing source declaration.
+pub fn render_misses(
+  file : (String, String),
+  sites : List((String, Span)),
+  misses : List((String, Miss)),
+  json : Bool
+) =
+  let unique =
+    foldl(\(xs, m) -> if elem(m, xs) then xs else m :: xs, [], misses)
+  let rows = filter_map(\(m) -> locate(file, sites, m), reverse(unique))
+  if json then
+    encode(JArr(map(snd, rows)))
+  else
+    str_join("\n", map(fst, rows))
+
+fn locate(file, sites : List((String, Span)), m) =
+  let (name, miss) = m
+  let Some((_, span)) = find(\(s) -> fst(s) == name, sites) else None
+  let (path, text) = file
+  let (line, column) = line_col(text, span.lo)
+  let (code, pass, reason, help) = detail(miss)
+  let message = "{path}:{line}:{column}: warning[{code}]: missed {pass} in {name}: {reason}\n  help: {help}"
+  Some((
+      message,
+      JObj([
+          ("code", JStr(code)),
+          ("function", JStr(name)),
+          ("file", JStr(path)),
+          ("line", JInt(line)),
+          ("column", JInt(column)),
+          ("pass", JStr(pass)),
+          ("reason", JStr(reason)),
+          ("help", JStr(help)),
+        ]),
+    ))

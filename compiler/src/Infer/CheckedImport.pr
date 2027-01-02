@@ -209,7 +209,7 @@ fn result_type(body) =
     Binary(op, _, _) => op_result(op)
     _ => TInt
 
-fn integer(node) = Comp { result = TInt, node = node }
+fn integer(node) = Comp { origin = None, result = TInt, node = node }
 
 fn computation(body, locals) =
   match body of
@@ -222,19 +222,26 @@ fn computation(body, locals) =
           zip(operands, slots),
         )
     Yield(x) => integer(Return(value(x, locals)))
-    Truth(b) => Comp { result = TBool, node = Return(BoolVal(b)) }
-    Text(t) => Comp { result = TString, node = Return(TextVal(t)) }
+    Truth(b) =>
+      Comp { origin = None, result = TBool, node = Return(BoolVal(b)) }
+    Text(t) =>
+      Comp { origin = None, result = TString, node = Return(TextVal(t)) }
     Binary(op, x, y) =>
       let l = local("arg", TInt)
       let r = local("arg", TInt)
       let ty = op_result(op)
-      let final =
-        Comp { result = ty, node = IntPrim(op, use_local(l), use_local(r)) }
+      let final = Comp {
+        origin = None,
+        result = ty,
+        node = IntPrim(op, use_local(l), use_local(r))
+      }
       let rest = Comp {
+        origin = None,
         result = ty,
         node = Bind(integer(Return(value(y, locals))), r, final)
       }
       Comp {
+        origin = None,
         result = ty,
         node = Bind(integer(Return(value(x, locals))), l, rest)
       }

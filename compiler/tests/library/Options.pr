@@ -1,21 +1,29 @@
-import Cli (..)
+import Cli (
+  Command, Plain, Parsed, ShowHelp, BadUsage, req_str, switch, arg_str, run_argv
+)
 import Data.String (contains)
 
 fn plain(p) = Command { name = "prog", about = "test", body = Plain(p) }
 
-fn main() =
+fn parses() =
+  let size = plain(req_str("größe", "g", "N", "size"))
+  let Parsed(n) = run_argv(size, ["--größe=5"]) else fail()
   let msg = plain(req_str("message", "m", "TEXT", "message"))
-  let sw = plain(switch("verbose", "v", "chatty"))
   let file = plain(arg_str("FILE", "file"))
   let Parsed(a) = run_argv(msg, ["--message", "-h"]) else fail()
   let Parsed(b) = run_argv(msg, ["--message=-h"]) else fail()
   let Parsed(c) = run_argv(file, ["--", "--help"]) else fail()
   let Parsed(d) = run_argv(file, ["--", "-x"]) else fail()
+  println(n == "5" && a == "-h" && a == b && c == "--help" && d == "-x")
+
+fn main() =
+  parses()
+  let msg = plain(req_str("message", "m", "TEXT", "message"))
+  let sw = plain(switch("verbose", "v", "chatty"))
   let ShowHelp(_) = run_argv(msg, ["--help"]) else fail()
   let BadUsage(missing) = run_argv(msg, []) else fail()
   let BadUsage(repeated) = run_argv(msg, ["-m", "a", "--message=b"]) else fail()
   let BadUsage(value) = run_argv(sw, ["--verbose=1"]) else fail()
-  println(a == "-h" && a == b && c == "--help" && d == "-x")
   println(contains("Usage: prog --message TEXT", missing))
   println(contains("more than once", repeated))
   println(contains("takes no value", value))

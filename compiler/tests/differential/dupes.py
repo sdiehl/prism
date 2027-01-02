@@ -22,8 +22,8 @@ def declarations(src):
     return locations
 
 
-def groups(compiler, src, entries):
-    locations = declarations(src)
+def groups(compiler, src, entries, *, authored=None, pin=False):
+    locations = declarations(authored or src)
     own, other = defaultdict(set), defaultdict(set)
     for entry in entries:
         result = subprocess.check_output([compiler, "dump", "namespace", src / (entry + ".pr")])
@@ -43,14 +43,21 @@ def groups(compiler, src, entries):
             raise ValueError(f"no authored functions found for {entry}")
     for key in sorted(own.keys() & other.keys()):
         print("dependency match", sorted(own[key]), sorted(other[key]))
-    return {"\t".join(sorted(names)) for names in own.values() if len(names) > 1}, locations
+    groups = set()
+    for digest, names in own.items():
+        if len(names) > 1:
+            row = "\t".join(sorted(names))
+            groups.add(f"{digest}\t{row}" if pin else row)
+    return groups, locations
 
 
 def main():
-    found, locations = groups(sys.argv[1], Path("src"), ("Main", "Compiler", "Driver"))
+    # The staged imports include compatibility modules and vendor sources.
+    authored = Path(__file__).resolve().parents[2] / "src"
+    found, locations = groups(sys.argv[1], Path("src"), ("Main", "Compiler", "Driver"), authored=authored, pin=True)
     expected = set(BASELINE.read_text().splitlines())
     for group in sorted(found - expected):
-        print("duplicate", *(f"{name} ({locations[name]})" for name in group.split("\t")))
+        print("duplicate", *(f"{name} ({locations[name]})" for name in group.split("\t")[1:]))
     for group in sorted(expected - found):
         print("stale exception", group)
     print(f"{len(found)} exact duplicate groups")

@@ -18,6 +18,19 @@
 // preprocessor) falls back to a plain Run button.
 (function () {
   var playground = new URL("../play/", document.currentScript.src);
+  var toolbar = document.querySelector("#mdbook-menu-bar .right-buttons");
+  if (toolbar) {
+    var tools = document.createElement("nav");
+    tools.className = "prism-tools";
+    tools.setAttribute("aria-label", "Prism tools");
+    [["Playground", "play"], ["Viewer", "viewer"], ["Debugger", "debug"]].forEach(function (item) {
+      var link = document.createElement("a");
+      link.href = new URL("../" + item[1] + "/", playground).href;
+      link.textContent = item[0];
+      tools.appendChild(link);
+    });
+    toolbar.prepend(tools);
+  }
   var ready;
 
   var ICON_RUN =

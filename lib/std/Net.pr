@@ -245,7 +245,7 @@ fn net_endpoint(
   if str_len(host) == 0 || not(starts_with(":", rest)) then
     Err(Invalid)
   else
-    match net_port_of(str_slice(rest, 1, str_len(rest))) of
+    match net_port_of(str_slice(rest, 1, byte_len(rest))) of
       None => Err(Invalid)
       Some(port) => Ok((host, port))
 
@@ -261,7 +261,7 @@ pub fn split_address(address : String) : Result((String, Int), NetError) =
     else
       net_endpoint(
           str_slice(address, 1, close),
-          str_slice(address, close + 1, str_len(address)),
+          str_slice(address, close + 1, byte_len(address)),
         )
   else
     let colon = index_of(":", address)
@@ -270,7 +270,7 @@ pub fn split_address(address : String) : Result((String, Int), NetError) =
     else
       net_endpoint(
           str_slice(address, 0, colon),
-          str_slice(address, colon, str_len(address)),
+          str_slice(address, colon, byte_len(address)),
         )
 
 -- Close a bracket's socket. A close that fails has nothing left to release, and

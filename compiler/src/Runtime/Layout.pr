@@ -10,6 +10,12 @@ let header_bytes = 24
 
 let tag_offset = 8
 
+-- | A bump reserves exactly the header and field words used by both emitters.
+pub fn cell_layout_matches(layout : Layout) =
+  layout.word == word_bytes
+    && layout.tag == tag_offset
+    && layout.header == header_bytes
+
 -- | Static cells may be read-only. Arena cells are region owned.
 pub let static_bit = 60
 

@@ -4,6 +4,11 @@ import Lower.Analysis (
   Analysis, analyze_with, unknown, needs_cleanup, deepen, deepened, recursive
 )
 import Driver.Policy (Route, Stepwise, Bounded)
+import Lower.Escape (scalar_exit, handler_exit)
+import Lower.Region (
+  Regions, Closed, Suspends, regions, installs, installer, lifetime,
+  callback_scope, bracket, product, local_buffer
+)
 import Lower.Mobility (Mobility, analyze_mobility, slots)
 import Data.Set (set_member)
 import Lower.Verify (verify_walks, Checked)
@@ -37,6 +42,8 @@ import Core.Wire (Verified, verified_entries)
 
 type Context = Context {
   facts: Analysis,
+  regions: Regions,
+  local_region: Bool,
   known: Option(Name(LocalSpace)),
   cleanup: Bool,
   guards: Cleanup,
@@ -143,7 +150,8 @@ fn sequence(
     -- around a single call would allocate a thunk just to invoke a thunk.
     let action =
       match a.node of
-        Direct(name, _, _, vs, _) => named_call(ctx, name, vs, Scheduled)
+        Direct(name, _, _, vs, row) =>
+          named_call(ctx, name, vs, (row, Some(a)), Scheduled)
         App(g, vs) => application(ctx, g, vs, Scheduled)
         _ => lower(ctx, a)
     frame(ctx, chain(action, binder(x), body))
@@ -226,6 +234,8 @@ fn immediate(ctx : Context, c : Comp) : Term ! {Refusal} =
       match (op.convention, args) of
         (Unary, [x]) => MathOp(op.name, x)
         (Port, _) => io(op.name, args)
+        _ if ctx.local_region && op.name == "ArrayNew" =>
+          RuntimeOp("ArrayScratch", args)
         _ if op.name == "KontEncode" =>
           RuntimeOp("MobileSeal", WText(ctx.mobility.bundle) :: args)
         _ if op.name == "KontResume" =>
@@ -241,12 +251,45 @@ fn lower(ctx : Context, c : Comp) : Term ! {Refusal} =
 fn emit_body(ctx : Context, c : Comp, form : ResultForm) : Term ! {Refusal} =
   match c.node of
     Return(v) =>
-      if form == WordResult then
-        ret(atom(ctx, v))
-      else
-        done(atom(ctx, v))
-    Bind(a, x, b) => sequence(ctx, a, x, emit_body(ctx, b, form), form)
-    Direct(name, _, _, vs, _) => named_call(ctx, name, vs, TailOf(form))
+      let value = atom(ctx, v)
+      let allocation =
+        if ctx.local_region then
+          product(value)
+        else
+          None
+      match allocation of
+        Some(init) if form == WordResult => init
+        Some(init) => bound(init, "$built", done(ref("$built")))
+        None =>
+          if form == WordResult then
+            ret(value)
+          else
+            done(value)
+    Bind(a, x, b) =>
+      let scope =
+        if (ctx.regions.enabled
+            && not(ctx.regions.aborts)
+            && callback_scope(ctx.regions, a, x, b)) then
+          { ctx | local_region = true }
+        else
+          ctx
+      let body = emit_body(ctx, b, form)
+      let scratch =
+        if scope.local_region then
+          local_buffer(a, x, b)
+        else
+          None
+      match scratch of
+        Some((prefix, vs)) =>
+          let init = RuntimeOp("TbufScratch", atoms(ctx, vs))
+          foldr(
+              \((part, key), next) -> sequence(ctx, part, key, next, form),
+              bound(init, binder(x), body),
+              prefix,
+            )
+        None => sequence(scope, a, x, body, form)
+    Direct(name, _, _, vs, row) =>
+      named_call(ctx, name, vs, (row, Some(c)), TailOf(form))
     IfThenElse(v, yes, no) =>
       cond(atom(ctx, v), emit_body(ctx, yes, form), emit_body(ctx, no, form))
     Switch(v, arms) =>
@@ -260,15 +303,32 @@ fn emit_body(ctx : Context, c : Comp, form : ResultForm) : Term ! {Refusal} =
     _ if form == WordResult => immediate(ctx, c)
     Perform(r, vs) =>
       perform(identity_of(ctx, r.op.name), atoms(ctx, vs), ctx.cleanup)
-    Handle(a, x, ret_body, cleanup, arms, _, _) =>
+    Handle(a, x, ret_body, cleanup, arms, _, row) =>
+      let mode =
+        if installs(arms) && not(installer(ctx.owner)) then
+          lifetime(ctx.regions, row)
+        else
+          Suspends
+      let inner =
+        if mode == Closed && not(ctx.regions.aborts) then
+          { ctx | local_region = true }
+        else
+          ctx
       let complete = bound(ret(ref("value")), binder(x), lower(ctx, ret_body))
       let guard_abort = not(is_nil(arms)) && needs_guard(ctx.guards, a)
       let handled = frame(
           ctx,
-          install(lower(ctx, a), complete, dispatch(ctx, arms, guard_abort)),
+          install(lower(inner, a), complete, dispatch(ctx, arms, guard_abort)),
         )
       match cleanup of
-        None => handled
+        None if mode == Closed =>
+          bracket(
+              mode,
+              c,
+              handler_exit(c.result, a, x, ret_body, arms),
+              handled,
+            )
+        None => bracket(mode, c, scalar_exit(c.result), handled)
         Some(_) if not(ctx.cleanup) =>
           reject("missing finalizer in cleanup analysis")
         Some(fin) => frame(ctx, ensure(handled, closure([], lower(ctx, fin))))
@@ -286,13 +346,27 @@ fn emit_body(ctx : Context, c : Comp, form : ResultForm) : Term ! {Refusal} =
     App(g, vs) => application(ctx, g, vs, TailOf(form))
     _ => bound(immediate(ctx, c), "result", done(ref("result")))
 
-fn named_call(ctx : Context, name, vs, dest) =
+fn named_call(ctx : Context, name, vs, signature, dest) =
+  let (row, source) = signature
   let callee =
     if deepened(ctx.facts, name) then
       deep_name(target(name))
     else
       target(name)
-  adapt(ctx.facts, Named(name), dest, call(callee, atoms(ctx, vs)))
+  let mode =
+    if installer(name) then
+      lifetime(ctx.regions, row)
+    else
+      Suspends
+  let operands = atoms(
+      if mode == Closed && not(ctx.regions.aborts) then { ctx | local_region = true } else ctx,
+      vs,
+    )
+  let invocation = adapt(ctx.facts, Named(name), dest, call(callee, operands))
+  match source of
+    Some(c) if mode /= Suspends =>
+      bracket(mode, c, scalar_exit(c.result), invocation)
+    _ => invocation
 
 fn application(ctx : Context, g : Comp, vs, dest) =
   match (ctx.known, vs) of
@@ -301,8 +375,15 @@ fn application(ctx : Context, g : Comp, vs, dest) =
       let invocation = ApplyTerm(lower(ctx, g), atoms(ctx, vs))
       adapt(ctx.facts, Indirect, dest, invocation)
 
+fn function_context(ctx : Context, f : CoreFn) =
+  { ctx
+  | owner = f.name
+  , kinds = slots(ctx.mobility, f)
+  , local_region = set_member(f.name, ctx.regions.exclusive)
+  }
+
 fn definition(ctx : Context, f : CoreFn) : Definition ! {Refusal} =
-  let inner = { ctx | owner = f.name, kinds = slots(ctx.mobility, f) }
+  let inner = function_context(ctx, f)
   let form = result_form(ctx.facts, Named(f.name))
   let t = emit_body(inner, f.body, form)
   let body =
@@ -315,7 +396,7 @@ fn definition(ctx : Context, f : CoreFn) : Definition ! {Refusal} =
 -- The stepped twin keeps its recursion on the driver. The word entry beside
 -- it runs one driver to completion.
 fn twins(ctx : Context, f : CoreFn) : List(Definition) ! {Refusal} =
-  let inner = { ctx | owner = f.name, kinds = slots(ctx.mobility, f) }
+  let inner = function_context(ctx, f)
   let name = target(f.name)
   let params = map(binder, f.params)
   let deep = entry(deep_name(name), params, lower(inner, f.body))
@@ -341,20 +422,24 @@ pub fn lower_module(
       unknown()
   -- Keep one packet representation across the whole module. The proof
   -- controls only guards at the handler receiving a packet.
-  let cleanup = needs_cleanup(facts)
+  let plan = regions(fs, ops)
+  let cleanup = needs_cleanup(facts) || plan.aborts
   let ctx =
     Context {
       facts = facts,
+      regions = plan,
+      local_region = false,
       known = None,
       optimized = optimized,
       cleanup = cleanup,
-      guards = analyze_cleanup(fs, optimized, cleanup),
+      guards = analyze_cleanup(fs, optimized && not(plan.aborts), cleanup),
       ids = map_from_list(index_ops(ops, 0)),
       mobility = analyze_mobility(fs, data, ops, program, optimized),
       owner = "",
       kinds = []
     }
-  let start = entry("main", [], named_call(ctx, "main", [], ProgramEntry))
+  let start =
+    entry("main", [], named_call(ctx, "main", [], ([], None), ProgramEntry))
   let deep =
     if route == Bounded then
       recursive(facts, fs)

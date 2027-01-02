@@ -1,0 +1,220 @@
+-- | A private checkout and an ordered log, both tied to one immutable base.
+import Common.Content (digest, framed)
+import Common.Install (installation)
+import Common.Refusal (attempt, or_reject, reject)
+import Data.Foldable (elem)
+import Data.List (append, filter, map, is_nil, sort_by)
+import Data.List.Traversal (list_each)
+import Data.String (
+  contains, starts_with, split, str_join, trim, index_of, str_slice
+)
+import Json (JObj, JStr, encode)
+import Path (path, parent, path_str, file_name)
+import Proc (command, Feed, Capture, max_capture)
+import Store.Index (store_text)
+import Store.Object (valid_digest)
+import Tool.Atomic (publish_text)
+import Tool.Evidence (field, packet)
+import Tool.Host (utility, search_tool, ensure_dir, remove_tree, fresh, run)
+
+-- | Session paths are resolved once, independently of the project manifest.
+pub type Workspace = Workspace {
+  dir: String,
+  base: String,
+  store: String,
+  id: String,
+  work: String,
+  stage: String
+}
+
+-- | A single host operation, with no shell interpretation.
+pub fn host(argv) = or_reject(utility(installation().store_host, argv))
+
+-- | A required command from the host toolchain.
+pub fn tool(name, argv) = or_reject(utility(or_reject(search_tool(name)), argv))
+
+fn separate(a, b) =
+  if a == b || starts_with("{a}/", b) || starts_with("{b}/", a) then
+    reject(
+        "session must be outside the project, store and compiler installation",
+      )
+
+-- | Only an existing, locked session can modify its own workspace.
+pub fn workspace(directory, generation) =
+  let dir = trim(tool("realpath", [directory]))
+  let base = trim(tool("realpath", [generation]))
+  let Ok(location) = path(base) else reject("invalid generation")
+  let Some(folder) = parent(location) else reject("expected a store")
+  let Some(generation_id) = file_name(location)
+  else
+    reject("expected a generation")
+  if not(valid_digest(generation_id)) then
+    reject("invalid generation name")
+  let store = path_str(folder)
+  separate(dir, store)
+  separate(dir, trim(tool("pwd", ["-P"])))
+  separate(dir, installation().home)
+  Workspace {
+    dir = dir,
+    base = base,
+    store = store,
+    id = generation_id,
+    work = "{dir}/work",
+    stage = "{dir}/staged"
+  }
+
+let slash = 47
+
+-- | Reject absolute names, path traversal and option-like inputs.
+pub fn safe_name(name : String) =
+  not(starts_with("-", name) || contains("\n", name))
+    && safe_parts(split(slash, name))
+
+fn safe_parts(parts) =
+  match parts of
+    [] => true
+    item :: rest =>
+      item /= "" && item /= "." && item /= ".." && safe_parts(rest)
+
+-- | Read a mandatory string from a draft record.
+pub fn string_field(doc, key) =
+  let JStr(value) = field(doc, key) else reject("missing draft field {key}")
+  value
+
+-- | Flush the replacement before installing it and sync the directory.
+pub fn durable(dest : String, text) =
+  let Ok(target) = path(dest) else reject("invalid journal path")
+  let Some(folder) = parent(target) else reject("missing journal directory")
+  let dir = or_reject(fresh("{path_str(folder)}/.draft-"))
+  let temp = "{dir}/out"
+  let installed = attempt(
+      \() -> let _ = or_reject(publish_text(temp, text)) in let _installed = host(["replace", temp, dest]) in (),
+    )
+  let _removed = remove_tree(dir)
+  or_reject(installed)
+
+-- | A damaged log is never treated as a fresh session.
+pub fn save_record(dest, doc) =
+  let content = encode(doc)
+  durable(dest, encode(JObj([
+      ("body", JStr(content)),
+      ("checksum", JStr(digest(content))),
+    ])))
+
+-- | Check the complete record before interpreting its fields.
+pub fn read_record(dest) =
+  let doc = or_reject(packet(store_text(dest)))
+  let content = string_field(doc, "body")
+  if digest(content) /= string_field(doc, "checksum") then
+    reject("damaged draft journal")
+  or_reject(packet(content))
+
+-- | Use the same checkout roots for feedback and conflict detection.
+pub fn roots() =
+  filter(file_exists, [
+      "src",
+      "tests",
+      "prism.pr",
+      "prism.lock",
+      "prism.toml",
+      "vendor",
+    ])
+
+-- Full compiler generations have tens of thousands of object names.
+-- Let Proc enforce its hard cap and reject any truncated inventory.
+fn inventory(names, skipped : List(String)) =
+  let find = or_reject(search_tool("find"))
+  let listing =
+    command(find, append(["-L"], append(names, ["-type", "f", "-print0"])))
+  let files = or_reject(run({ listing | stdout_policy = Capture(max_capture) }))
+  let kept =
+    filter(\(name) -> name /= "" && not(elem(name, skipped)), split(0, files))
+  let sorted = sort_by(\(a, b) -> cmp(a, b), kept)
+  if is_nil(sorted) then
+    reject("missing inputs")
+  list_each(
+      \(name) -> if contains("\n", name) then reject("newline in input name") else (),
+      sorted,
+    )
+  let cwd = trim(tool("pwd", ["-P"]))
+  let text = str_join(
+      "\n",
+      map(
+          \(name) -> if starts_with("/", name) then name else "{cwd}/{name}",
+          sorted,
+        ),
+    )
+  let git = or_reject(search_tool("git"))
+  let cmd = command(git, ["hash-object", "--no-filters", "--stdin-paths"])
+  let hashes = or_reject(
+      run(
+          { cmd | stdout_policy = Capture(max_capture), input = Feed(buf_of_string("{text}\n")) },
+        ),
+    )
+  digest("{framed(text)}{hashes}")
+
+-- | Exact bytes of a generation, including its indexes.
+pub fn generation_stamp(dir) = inventory([dir], [])
+
+-- | Snapshot the inputs outside an explicitly verified write set.
+pub fn stamp(w : Workspace, skipped) =
+  let index = tool("git", ["ls-files", "--stage", "-z", "."])
+  let branch = tool("git", ["rev-parse", "HEAD"])
+  let current =
+    if file_exists("{w.store}/HEAD") then
+      store_text("{w.store}/HEAD")
+    else
+      ""
+  let here = tool("pwd", ["-P"])
+  let install = installation()
+  let engine = inventory(
+      [
+          install.compiler,
+          install.worker,
+          install.store_host,
+          install.lib,
+          install.runtime,
+        ],
+      [],
+    )
+  let tree = inventory(roots(), skipped)
+  let links = tool("find", append(roots(), [
+      "-type",
+      "l",
+      "-print0",
+      "-exec",
+      "readlink",
+      "\{\}",
+      ";",
+    ]))
+  digest(str_join("", map(framed, [
+      here,
+      w.base,
+      branch,
+      index,
+      current,
+      tree,
+      links,
+      engine,
+    ])))
+
+-- | Never rebase implicitly on another writer's changes.
+pub fn check_stamp(w, expected) =
+  if stamp(w, []) /= expected then
+    reject("stale draft: checkout, head or inputs changed")
+
+-- | Recreate only an owned directory beneath this session.
+pub fn fresh_workspace(dir) =
+  if file_exists(dir) then
+    or_reject(remove_tree(dir))
+  or_reject(ensure_dir(dir))
+
+-- | Remove private path prefixes from type and build errors.
+pub fn relative_text(prefix : String, text : String) =
+  let i = index_of(prefix, text)
+  if i < 0 || prefix == "" then
+    text
+  else
+    let before = str_slice(text, 0, i)
+    let rest = str_slice(text, i + byte_len(prefix), byte_len(text))
+    "{before}{relative_text(prefix, rest)}"

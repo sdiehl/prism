@@ -125,7 +125,7 @@ fn halve() : Function =
   function("halve", 1) fn
     close(Return(call(External("half"), [(Double, param(0))], Double)))
 
-fn guard() : Function =
+fn guard_function() : Function =
   function("guard", 1) fn
     inst(Guard("seen", param(0)))
     close(Return(Imm(0)))
@@ -144,7 +144,7 @@ fn control() : List(Function) =
       memory(),
       constant(),
       halve(),
-      guard(),
+      guard_function(),
       giving("text", Symbol("greeting")),
       giving("wide", Imm(18446744073709551615)),
     ]

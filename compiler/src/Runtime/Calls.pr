@@ -143,6 +143,7 @@ pub fn effect_calls() : List((String, String)) =
       ("prim_terminal_begin", "TerminalBegin"),
       ("prim_terminal_finish", "TerminalFinish"),
       ("prim_terminal_read", "TerminalRead"),
+      ("prim_wait_until", "WaitUntil"),
       ("prim_wall_now", "WallNow"),
       ("prim_write_bytes", "WriteBytesFile"),
       ("probe_enabled", "ProbeEnabled"),

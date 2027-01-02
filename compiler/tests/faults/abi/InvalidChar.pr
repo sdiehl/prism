@@ -1,0 +1,9 @@
+fn main() =
+  let n =
+    match read_int() of
+      0 => 2 ^ 64 + 65
+      1 => 65 - 2 ^ 64
+      other => other
+  let c = chr(n)
+  println(ord(c))
+  println(show_char(c))

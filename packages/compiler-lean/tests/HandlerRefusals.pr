@@ -27,6 +27,12 @@ fn recursive(x : Int) : Int =
     never fail() => 0
     return v => v
 
+-- A failed guard is recoverable. A bad scalar still traps.
+fn checked_scalar(x : Int) : Int =
+  handle if x == 0 then fail() else ord(chr(x)) with
+    never fail() => -1
+    return v => v
+
 fn unsafe_ratio(x : Int) : Int =
   handle if x < 0 then fail() else 1 / x with
     never fail() => 0
@@ -54,3 +60,7 @@ fn main() =
   println(try_callback(2))
   println(recursive(-1))
   println(unsafe_ratio(-1))
+  println(checked_scalar(0))
+  println(checked_scalar(65))
+  if args_count() > 0 then
+    println(checked_scalar(0xd800))

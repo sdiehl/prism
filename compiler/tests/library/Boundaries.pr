@@ -1,0 +1,43 @@
+import Wire (Bytes, Serialize, bytes_of_list, wire_len)
+import Net (split_address)
+import Time (parse_rfc3339, format_rfc3339)
+import Toml (toml_parse)
+import Data.Foldable (length)
+
+fn scalar(bs : Bytes) : (Char, Bytes) = decode(bs)
+
+fn text(bs : Bytes) : (String, Bytes) = decode(bs)
+
+fn round_trip(xs : List(a)) : (List(a), Bytes) given Serialize(a) =
+  decode(encode(xs))
+
+fn rejects(action : () -> a ! {Fail | e}) : Bool =
+  handle action() with
+    never fail() => true
+    return _ => false
+
+-- `replicate` uses a stack frame per element and can overflow at this size.
+fn units(n : Int, acc : List(Unit)) : List(Unit) =
+  if n <= 0 then
+    acc
+  else
+    units(n - 1, () :: acc)
+
+-- The byte sequences below pin malformed wire encodings.
+-- lint: allow(L0108)
+fn main() =
+  let Ok((host, port)) = split_address("grö:8080") else fail()
+  let expected_port = 8080
+  println(host == "grö" && port == expected_port)
+  let leap = "0000-02-29T00:00:00Z"
+  let Some(w) = parse_rfc3339(leap) else fail()
+  println(format_rfc3339(w) == leap)
+  let Err(_) = toml_parse("d = 2024-02-30") else fail()
+  let Ok(_) = toml_parse("d = 2024-02-29") else fail()
+  let surrogate = [128, 176, 3]
+  println(rejects(\() -> scalar(bytes_of_list(surrogate))))
+  let bad_utf8 = [1, 255]
+  println(rejects(\() -> text(bytes_of_list(bad_utf8))))
+  let n = 1048577
+  let (xs, rest) = round_trip(units(n, []))
+  println(length(xs) == n && wire_len(rest) == 0)

@@ -9,6 +9,7 @@ import Data.Map (map_member, map_lookup)
 import Data.Name (bound_name)
 import Lower.Resume (invokes)
 import Lower.StateHandler (Handler, key_of, state_handler)
+import Optimize.Specialize (closed)
 import Optimize.Facts (cheap, refers, inspect, uses)
 import Syntax.Source (Span)
 
@@ -28,12 +29,12 @@ type Segment = Segment {
 }
 
 fn bind(first, x, rest : Comp) =
-  Comp { result = rest.result, node = Bind(first, x, rest) }
+  Comp { origin = None, result = rest.result, node = Bind(first, x, rest) }
 
 fn wrap(bindings, body) =
   foldl(\(out, p) -> bind(fst(p), snd(p), out), body, bindings)
 
-fn pure(t, x) = Comp { result = t, node = Return(x) }
+fn pure(t, x) = Comp { origin = None, result = t, node = Return(x) }
 
 -- Recognize the worker by its exact control flow, including specialized
 -- copies. Both callbacks are forced once and the back edge preserves order.
@@ -85,7 +86,7 @@ fn strict_operand(v : Value) =
     TextVal(_) => true
     _ => cheap(v)
 
-fn step(c : Comp, slots : List(Slot)) =
+fn step(c : Comp, slots : List(Slot), exiting : Bool) =
   match c.node of
     Perform(r, operands) =>
       let key = key_of(r)
@@ -100,6 +101,11 @@ fn step(c : Comp, slots : List(Slot)) =
             )
           Some((pure(TUnit, UnitVal), next))
         _ => None
+    Return(Product(_, vs)) if exiting && all(strict_operand, vs) =>
+      Some((c, slots))
+    PrintInt(v) | PrintText(v) if exiting && strict_operand(v) =>
+      Some((c, slots))
+    Newline if exiting => Some((c, slots))
     Return(v) if cheap(v) => Some((c, slots))
     IntPrim(_, _, _) | FloatPrim(_, _, _) | Negate(_) => Some((c, slots))
     BuiltinCall(op, vs) if (op.convention == Call || op.convention == Unary) && all(strict_operand, vs) =>
@@ -111,16 +117,18 @@ fn step(c : Comp, slots : List(Slot)) =
 fn segment(
   c : Comp,
   slots : List(Slot),
+  exiting : Bool,
   pending : List((Local, Comp)),
   acc
 ) : Option(Segment) =
   match c.node of
-    Bind(a, x, b) => segment(a, slots, (x, b) :: pending, acc)
+    Bind(a, x, b) => segment(a, slots, exiting, (x, b) :: pending, acc)
     _ =>
-      let Some((part, next)) = step(c, slots) else None
+      let Some((part, next)) = step(c, slots, exiting) else None
       match pending of
         [] => Some(Segment { bindings = acc, final = part, slots = next })
-        (x, rest) :: later => segment(rest, next, later, (part, x) :: acc)
+        (x, rest) :: later =>
+          segment(rest, next, exiting, later, (part, x) :: acc)
 
 -- Keep strict, state-independent bindings at loop entry. Capture their
 -- results as invariant parameters. Never move a read or write outside its
@@ -136,7 +144,7 @@ fn enter_loop(
     Direct(_, _, _, _, _) => build(index, locals, initial, action)
     Perform(_, _) => None
     _ =>
-      let Some(_) = step(first, []) else None
+      let Some(_) = step(first, [], false) else None
       let Some((worker, call)) = enter_loop(index, x :: locals, initial, rest)
       else
         None
@@ -163,7 +171,6 @@ fn build(
     assemble(
         target,
         free,
-        action.result,
         initial,
         LoopBody {
           condition = condition,
@@ -188,23 +195,35 @@ fn callbacks(functions, stepped : List(String), loop_body : Comp) =
 fn assemble(
   target,
   free,
-  result,
   initial : List(Slot),
   loop_body : LoopBody
 ) : Option((CoreFn, Comp)) ! {Fresh} =
   let params = map(\(s) -> local("slot", s.rule.payload), initial)
   let state = zip_with(\(s, x) -> { s | value = use_local(x) }, initial, params)
-  let Some(check) = segment(loop_body.condition, state, [], []) else None
-  let Some(run) = segment(loop_body.iteration, check.slots, [], []) else None
-  let Some(end) = segment(loop_body.exit_body, check.slots, [], []) else None
-  let call = \(slots : List(Slot)) -> Comp { result = result, node = Direct(target, [], [], append(map(use_local, free), map(\(s) -> s.value, slots)), []) }
+  let Some(check) = segment(loop_body.condition, state, false, [], []) else None
+  let Some(run) = segment(loop_body.iteration, check.slots, false, [], [])
+  else
+    None
+  let Some(end) = finish(loop_body, check.slots) else None
+  -- The back edge is always pure. If the exit performs IO, hand the
+  -- final slots back to the caller before running that continuation.
+  let outside = not(is_nil(effects_of(end)))
+  let types = map(\(s) -> s.rule.payload, check.slots)
+  let no =
+    if outside then
+      pure(TTuple(types), Product(types, map(\(s) -> s.value, check.slots)))
+    else
+      end
+  let result = no.result
+  let call = \(slots : List(Slot)) -> Comp { origin = None, result = result, node = Direct(target, [], [], append(map(use_local, free), map(\(s) -> s.value, slots)), []) }
   let flag = local("again", TBool)
   let unit = local("step", TUnit)
   let yes = wrap(run.bindings, bind(run.final, unit, call(run.slots)))
-  let no =
-    bind(pure(TUnit, UnitVal), loop_body.done, wrap(end.bindings, end.final))
-  let branch =
-    Comp { result = result, node = IfThenElse(use_local(flag), yes, no) }
+  let branch = Comp {
+    origin = None,
+    result = result,
+    node = IfThenElse(use_local(flag), yes, no)
+  }
   let out = wrap(check.bindings, bind(check.final, flag, branch))
   let loop_fn =
     CoreFn {
@@ -215,7 +234,26 @@ fn assemble(
       row = [],
       body = out
     }
-  Some((loop_fn, call(initial)))
+  if outside then
+    let output = local("result", result)
+    let fields = map(\(ty) -> local("final", ty), types)
+    let final_slots =
+      zip_with(\(s, x) -> { s | value = use_local(x) }, check.slots, fields)
+    let Some(exit) = finish(loop_body, final_slots) else None
+    let rest = Comp {
+      origin = None,
+      result = exit.result,
+      node = Switch(use_local(output), [(Split(fields), exit)])
+    }
+    Some((loop_fn, bind(call(initial), output, rest)))
+  else
+    Some((loop_fn, call(initial)))
+
+fn finish(loop_body : LoopBody, slots) =
+  let Some(end) = segment(loop_body.exit_body, slots, true, [], []) else None
+  Some(
+      bind(pure(TUnit, UnitVal), loop_body.done, wrap(end.bindings, end.final)),
+    )
 
 fn prefix(
   functions,
@@ -232,9 +270,64 @@ fn prefix(
       else
         None
       Some((worker, wrap(acc, body)))
-    Bind(a, x, b) => prefix(functions, stepped, x :: locals, b, (a, x) :: acc)
+    Bind(a, x, b) =>
+      match a.node of
+        Return(Thunk(Comp { node = Lam([], _, _), .. })) =>
+          match prefix(functions, stepped, locals, a, []) of
+            Some((worker, first)) =>
+              Some((worker, wrap(acc, bind(first, x, b))))
+            None => prefix(functions, stepped, x :: locals, b, (a, x) :: acc)
+        _ => prefix(functions, stepped, x :: locals, b, (a, x) :: acc)
+    Return(Thunk(lam)) =>
+      let Lam([], args, inner) = lam.node else None
+      if not(closed(lam.result)) then
+        None
+      else
+        let Some((worker, body)) =
+          prefix(functions, stepped, append(args, locals), inner, [])
+        else
+          None
+        let next = { lam | node = Lam([], args, body) }
+        Some((worker, wrap(acc, { c | node = Return(Thunk(next)) })))
     _ => None
 
 -- | Lift a tail-position state loop with its exit continuation.
 pub fn state_loop(functions, stepped, f : CoreFn) =
   prefix(functions, stepped, f.params, f.body, [])
+
+-- Replay the segment checks only on a retained state handler. A driver
+-- shape is necessary: ordinary state handlers are not missed loops.
+fn blocked(functions, slots, c : Comp) : Option(String) =
+  match callbacks(functions, [], c) of
+    Some((test, body)) =>
+      let Some(check) = segment(test, slots, false, [], [])
+      else
+        Some("loop condition is outside the strict state subset")
+      let Some(_) = segment(body, check.slots, false, [], [])
+      else
+        Some("loop body is outside the strict state subset")
+      Some(
+          "loop context cannot be lifted within the current policy and growth budget",
+        )
+    None => blocked_child(functions, slots, nested_comps(c))
+
+fn blocked_child(
+  functions,
+  slots,
+  children_left : List(Comp)
+) : Option(String) =
+  let x :: rest = children_left else None
+  let reason =
+    if is_nil(slots) then
+      retained_loop(functions, x)
+    else
+      blocked(functions, slots, x)
+  match reason of
+    None => blocked_child(functions, slots, rest)
+    hit => hit
+
+-- | Return the first failed lifting precondition within a retained loop.
+pub fn retained_loop(functions, c : Comp) : Option(String) =
+  match split(c, []) of
+    Some((slots, action)) => blocked(functions, slots, action)
+    None => blocked_child(functions, [], nested_comps(c))

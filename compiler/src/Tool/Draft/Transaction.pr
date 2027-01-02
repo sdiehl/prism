@@ -1,0 +1,252 @@
+-- | Prepare a private generation, then project under the shared writer lock.
+-- The live HEAD rename is the commit point. Before it, rollback uses only
+-- witnessed before/after bytes and leaves unrelated changes alone.
+import Common.Refusal (attempt, reject, or_reject)
+import Common.Content (digest)
+import Common.Install (installation)
+import Data.List (map, append, filter, is_nil)
+import Data.List.Traversal (list_each)
+import Data.String (ends_with)
+import Json (JObj, JStr, JArr)
+import Store.Edit (revision, members)
+import Store.Index (store_text)
+import Store.Object (valid_digest)
+import Tool.Evidence (field)
+import Tool.GraphEdit (prepare_draft)
+import Tool.GraphGit (graph_project)
+import Tool.Draft.Feedback (require_clean)
+import Tool.Draft.Workspace (
+  Workspace, workspace, host, tool, durable, save_record, read_record,
+  string_field, fresh_workspace, safe_name, stamp, check_stamp,
+  generation_stamp, relative_text
+)
+
+fn head_record(w : Workspace) =
+  if file_exists("{w.store}/HEAD") then
+    store_text("{w.store}/HEAD")
+  else
+    ""
+
+fn pair(w : Workspace, next : String) = "{w.id} {next}\n"
+
+fn receipt(next : String) = ".checkout-{next}"
+
+fn next_id(doc) =
+  let value = string_field(doc, "candidate")
+  if not(valid_digest(value)) then
+    reject("invalid draft candidate")
+  value
+
+fn edits(doc) =
+  let JArr(rows) = field(doc, "writes") else reject("missing write set")
+  map(read_edit, rows)
+
+fn read_edit(row) =
+  let JArr([JStr(name), JStr(before), JStr(after)]) = row
+  else
+    reject("invalid write")
+  if not(safe_name(name) && ends_with(".pr", name)) then
+    reject("unsafe write name")
+  (name, before, after)
+
+fn move_file(src, dest) =
+  let _moved = host(["move", src, dest])
+  ()
+
+fn forget(w : Workspace) =
+  let _removed = host(["forget", "{w.store}/pending.json"])
+  ()
+
+fn restore_file(edit) =
+  let (name, before, after) = edit
+  let _regular = host(["witness", ".", name])
+  let live = store_text(name)
+  if live == after then
+    durable(name, before)
+  elif live /= before then
+    reject("concurrent edit preserved during recovery: {name}")
+
+fn restore_move(w : Workspace, name : String) =
+  if (not(file_exists("{w.stage}/{name}")) && file_exists("{w.store}/{name}")) then
+    move_file("{w.store}/{name}", "{w.stage}/{name}")
+
+-- The journal belongs to the store, not to whichever session opens next.
+-- Resolve the original staging area before restoring its unpublished files.
+fn recover_locked(caller : Workspace) =
+  let pending = "{caller.store}/pending.json"
+  if file_exists(pending) then
+    let doc = read_record(pending)
+    let w = workspace(string_field(doc, "session"), string_field(doc, "base"))
+    let next = next_id(doc)
+    if (w.store /= caller.store || string_field(doc, "cwd") /= tool("pwd", ["-P"])) then
+      reject("wrong checkout for recovery")
+    let current = head_record(w)
+    if current == pair(w, next) then
+      forget(w)
+    elif current == string_field(doc, "before") then
+      list_each(restore_file, edits(doc))
+      restore_move(w, next)
+      restore_move(w, receipt(next))
+      forget(w)
+    else
+      reject("head changed during recovery; pending draft retained")
+
+fn write_entry(change) =
+  let (name, value) = change
+  let _regular = host(["witness", ".", name])
+  JArr([JStr(name), JStr(store_text(name)), JStr(value)])
+
+fn verify_entry(row, projected) =
+  let (name, before, after) = row
+  let _regular = host(["witness", ".", name])
+  let expected =
+    if projected then
+      after
+    else
+      before
+  if store_text(name) /= expected then
+    reject("source conflict: {name}")
+  if projected then
+    let _synced = host(["sync", name])
+    ()
+
+fn install_files(w : Workspace, doc, writes, next) =
+  let dest = "{w.stage}/{next}"
+  let names = map(\((file, _, _)) -> file, writes)
+  let outside = stamp(w, names)
+  let _applied = or_reject(graph_project("{w.stage}/{w.id}", dest))
+  list_each(\(row) -> verify_entry(row, true), writes)
+  let _projected = host(["sync", "{w.dir}/projected"])
+  if (stamp(w, names) /= outside
+      || string_field(doc, "generation") /= generation_stamp(dest)) then
+    reject("stale draft: inputs changed during projection")
+  list_each(\(row) -> verify_entry(row, true), writes)
+  let tag = receipt(next)
+  move_file(dest, "{w.store}/{next}")
+  move_file("{w.stage}/{tag}", "{w.store}/{tag}")
+  let staged = "{w.dir}/next-head"
+  durable(staged, pair(w, next))
+  let _published = host(["replace", staged, "{w.store}/HEAD"])
+  ()
+
+fn commit_locked(w : Workspace, expected) =
+  let file = "{w.dir}/prepared.json"
+  let doc = read_record(file)
+  if expected /= digest(store_text(file)) then
+    reject("changed validation record")
+  let next = next_id(doc)
+  let dest = "{w.stage}/{next}"
+  let tag = receipt(next)
+  let writes = edits(doc)
+  check_stamp(w, string_field(doc, "stamp"))
+  if (is_nil(writes)
+      || string_field(doc, "session") /= w.dir
+      || string_field(doc, "base") /= w.base
+      || string_field(doc, "log") /= digest(store_text("{w.dir}/draft.json"))
+      || string_field(doc, "plan") /= digest(store_text("{w.dir}/plan.json"))
+      || string_field(doc, "receipt") /= digest(store_text("{w.stage}/{tag}"))
+      || string_field(doc, "generation") /= generation_stamp(dest)
+      || store_text("{w.stage}/HEAD") /= pair(w, next)) then
+    reject("stale draft validation")
+  if (file_exists("{w.store}/{next}") || file_exists("{w.store}/{tag}")) then
+    reject("generation already exists")
+  list_each(\(row) -> verify_entry(row, false), writes)
+  durable("{w.dir}/projected", next)
+  let pending = "{w.dir}/next-journal"
+  save_record(pending, doc)
+  let _journal = host(["replace", pending, "{w.store}/pending.json"])
+  let outcome = attempt(\() -> install_files(w, doc, writes, next))
+  if head_record(w) == pair(w, next) then
+    let _cleanup = attempt(\() -> forget(w))
+    ()
+  else
+    recover_locked(w)
+    or_reject(outcome)
+    reject("publication did not advance the head")
+
+-- | The host holds the writer lock through projection, verification and
+-- any cleanup. An interrupted child leaves a durable record for the next open.
+pub fn synchronize(directory, generation, action) =
+  attempt() fn
+    let w = workspace(directory, generation)
+    if getenv("PRISM_LOCKED_INDEX") /= w.store then
+      reject("expected store lock")
+    recover_locked(w)
+    if valid_digest(action) then
+      commit_locked(w, action)
+    elif action /= "recover" then
+      reject("invalid draft action")
+
+fn locked(w : Workspace, action) =
+  let compiler = installation().compiler
+  let _answer = host([
+      "wait-lock",
+      w.store,
+      compiler,
+      "--draft-sync",
+      w.dir,
+      w.base,
+      action,
+    ])
+  ()
+
+-- | Recovery never discards the edit log.
+pub fn recover(w : Workspace) = locked(w, "recover")
+
+fn prepare_store(w : Workspace) =
+  fresh_workspace(w.stage)
+  let extra =
+    filter(file_exists, ["{w.store}/HEAD", "{w.store}/{receipt(w.id)}"])
+  let _copied = tool("cp", append(["-R", w.base], append(extra, [w.stage])))
+  ()
+
+fn check_projection(w : Workspace, dir) =
+  let files = members(revision(dir))
+  list_each(
+      \(m) -> if store_text("{w.work}/{m.file}") /= m.text then reject("draft differs: {m.file}") else (),
+      files,
+    )
+
+-- | One plan and one whole-graph validation for the entire session.
+pub fn install_draft(w : Workspace, initial, plan, changes) =
+  check_stamp(w, initial)
+  if is_nil(changes) then
+    reject("empty draft")
+  require_clean(w, map(fst, changes))
+  let log = digest(store_text("{w.dir}/draft.json"))
+  let file = "{w.dir}/plan.json"
+  durable(file, plan)
+  prepare_store(w)
+  let staged = prepare_draft("{w.stage}/{w.id}", file)
+  let dir =
+    match staged of
+      Err(msg) =>
+        let cache = getenv("PRISM_GRAPH_CACHE")
+        let home = getenv("HOME")
+        let root =
+          if cache == "" then
+            "{home}/.cache/prism/graph"
+          else
+            cache
+        reject(relative_text("{root}/{digest(w.stage)}/work/", msg))
+      Ok(path) => path
+  let next = revision(dir).id
+  if dir /= "{w.stage}/{next}" || store_text(file) /= plan then
+    reject("changed plan")
+  check_projection(w, dir)
+  let prepared = JObj([
+      ("base", JStr(w.base)),
+      ("session", JStr(w.dir)),
+      ("stamp", JStr(initial)),
+      ("log", JStr(log)),
+      ("plan", JStr(digest(plan))),
+      ("receipt", JStr(digest(store_text("{w.stage}/{receipt(next)}")))),
+      ("generation", JStr(generation_stamp(dir))),
+      ("candidate", JStr(next)),
+      ("before", JStr(head_record(w))),
+      ("cwd", JStr(tool("pwd", ["-P"]))),
+      ("writes", JArr(map(write_entry, changes))),
+    ])
+  save_record("{w.dir}/prepared.json", prepared)
+  locked(w, digest(store_text("{w.dir}/prepared.json")))
+  "{w.store}/{next}"

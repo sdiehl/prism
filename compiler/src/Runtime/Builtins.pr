@@ -1,7 +1,11 @@
 -- | Argument adaptation, result tagging and ownership at the C boundary.
 import Runtime.Foreign (foreign_symbol)
-import Lowered (Builtin, PassWord, Untag, Unbox)
+import Lowered (
+  Builtin, PassWord, KnownImmediate, IndexWord, CheckedDeadline,
+  CheckedPrecision, WrappingByte, Unbox
+)
 import Data.List (flatten)
+import Data.Map (map_from_list)
 
 fn call(op, symbol, inputs, retag, consumes) =
   (
@@ -14,6 +18,36 @@ fn call(op, symbol, inputs, retag, consumes) =
       },
     )
 
+let enter = call("ArenaEnter", "prism_arena_enter", [], true, false)
+
+-- Both exits consume only the tagged depth produced by ArenaEnter.
+let leave =
+  call("ArenaExit", "prism_arena_exit", [KnownImmediate, PassWord], false, true)
+
+let clean =
+  call(
+      "ArenaExitClean",
+      "prism_arena_exit_clean",
+      [KnownImmediate, PassWord],
+      false,
+      true,
+    )
+
+let bump = call("Bump", "prism_bump", [IndexWord], false, false)
+
+-- | Canonical cell and region contracts, independent of an imported layout.
+pub fn arena_builtin(op : String) : Option(Builtin) =
+  if op == fst(enter) then
+    Some(snd(enter))
+  elif op == fst(leave) then
+    Some(snd(leave))
+  elif op == fst(clean) then
+    Some(snd(clean))
+  elif op == fst(bump) then
+    Some(snd(bump))
+  else
+    None
+
 fn builtins0() : List((String, Builtin)) =
   [
       call(
@@ -23,32 +57,46 @@ fn builtins0() : List((String, Builtin)) =
           false,
           false,
         ),
-      call("ArenaEnter", "prism_arena_enter", [], true, false),
-      call("ArenaExit", "prism_arena_exit", [Untag, PassWord], false, true),
-      call("Arg", "prism_prim_arg", [Untag], false, false),
+      enter,
+      leave,
+      clean,
+      call("Arg", "prism_prim_arg", [IndexWord], false, false),
       call("ArgsCount", "prism_prim_args_count", [], true, false),
       call("ArrayEmpty", "prism_array_empty", [], false, false),
-      call("ArrayGet", "prism_array_get", [PassWord, Untag], false, false),
+      call("ArrayGet", "prism_array_get", [PassWord, IndexWord], false, false),
       call("ArrayLen", "prism_array_len", [PassWord], true, false),
-      call("ArrayNew", "prism_array_new", [Untag, PassWord], false, false),
-      call("ArrayPop", "prism_array_pop", [PassWord], false, false),
-      call("ArrayPush", "prism_array_push", [PassWord, PassWord], false, false),
+      call("ArrayNew", "prism_array_new", [IndexWord, PassWord], false, false),
+      call(
+          "ArrayScratch",
+          "prism_array_scratch",
+          [IndexWord, PassWord],
+          false,
+          false,
+        ),
+      call("ArrayPop", "prism_array_pop_owned", [PassWord], false, true),
+      call(
+          "ArrayPush",
+          "prism_array_push_owned",
+          [PassWord, PassWord],
+          false,
+          true,
+        ),
       call(
           "ArraySet",
-          "prism_array_set",
-          [PassWord, Untag, PassWord],
+          "prism_array_set_owned",
+          [PassWord, PassWord, PassWord],
           false,
-          false,
+          true,
         ),
       call("Atan2", "prism_atan2", [Unbox, Unbox], false, false),
       call("BigLit", "prism_big_lit", [PassWord], false, false),
       call("Blake3", "prism_blake3", [PassWord], false, false),
       call(
           "BufAppendStr",
-          "prism_buf_append_str",
+          "prism_buf_append_str_owned",
           [PassWord, PassWord],
           false,
-          false,
+          true,
         ),
       call("BufCat", "prism_buf_cat", [PassWord, PassWord], false, false),
       call("BufCmp", "prism_buf_cmp", [PassWord, PassWord], true, false),
@@ -58,42 +106,55 @@ fn builtins1() : List((String, Builtin)) =
   [
       call("BufEmpty", "prism_buf_empty", [], false, false),
       call("BufEq", "prism_buf_eq", [PassWord, PassWord], true, false),
-      call("BufGet", "prism_buf_get", [PassWord, Untag], true, false),
+      call("BufGet", "prism_buf_get", [PassWord, IndexWord], true, false),
       call("BufHash", "prism_buf_hash", [PassWord], false, false),
       call("BufLen", "prism_buf_len", [PassWord], true, false),
       call(
           "BufLoadU32Le",
           "prism_buf_load_u32_le",
-          [PassWord, Untag],
+          [PassWord, IndexWord],
           true,
           false,
         ),
-      call("BufNew", "prism_buf_new", [Untag, Untag], false, false),
+      call("BufNew", "prism_buf_new", [IndexWord, WrappingByte], false, false),
       call("BufOfString", "prism_buf_of_string", [PassWord], false, false),
-      call("BufPush", "prism_buf_push", [PassWord, Untag], false, false),
-      call("BufSet", "prism_buf_set", [PassWord, Untag, Untag], false, false),
+      call(
+          "BufPush",
+          "prism_buf_push_owned",
+          [PassWord, PassWord],
+          false,
+          true,
+        ),
+      call(
+          "BufSet",
+          "prism_buf_set_owned",
+          [PassWord, PassWord, PassWord],
+          false,
+          true,
+        ),
       call(
           "BufSlice",
           "prism_buf_slice",
-          [PassWord, Untag, Untag],
+          [PassWord, IndexWord, IndexWord],
           false,
           false,
         ),
       call("BufUtf8Valid", "prism_buf_utf8_valid", [PassWord], true, false),
-      call("Bump", "prism_bump", [Untag], false, false),
-      call("ByteAt", "prism_byte_at", [PassWord, Untag], true, false),
+      bump,
+      call("ByteAt", "prism_byte_at", [PassWord, IndexWord], true, false),
       call("ByteLen", "prism_byte_len", [PassWord], true, false),
-      call("CharAt", "prism_char_at", [PassWord, Untag], true, false),
+      call("CharAt", "prism_char_at", [PassWord, IndexWord], true, false),
       call("Concat", "prism_str_concat", [PassWord, PassWord], false, false),
       call("DriveEnter", "prism_drive_enter", [], true, false),
     ]
 
 fn builtins2() : List((String, Builtin)) =
   [
-      call("DriveLeave", "prism_drive_leave", [Untag, PassWord], false, false),
+      -- DriveEnter returns a tagged zero or one.
+      call("DriveLeave", "prism_drive_leave", [KnownImmediate, PassWord], false, false),
       call("Entropy", "prism_prim_entropy", [], false, false),
       call("Eprint", "prism_eprint", [PassWord], false, false),
-      call("Exit", "prism_exit", [Untag], false, false),
+      call("Exit", "prism_exit_int", [PassWord], false, false),
       call("FileExists", "prism_prim_file_exists", [PassWord], true, false),
       call("Fmod", "prism_fmod", [Unbox, Unbox], false, false),
       call("ForeignCall", foreign_symbol, [PassWord, PassWord], false, false),
@@ -118,55 +179,91 @@ fn builtins3() : List((String, Builtin)) =
       call(
           "IbufBlit",
           "prism_tbuf_blit",
-          [PassWord, Untag, PassWord, Untag, Untag],
+          [PassWord, IndexWord, PassWord, IndexWord, IndexWord],
           false,
           false,
         ),
-      call("IbufGet", "prism_tbuf_get", [PassWord, Untag], false, false),
+      call("IbufGet", "prism_tbuf_get", [PassWord, IndexWord], false, false),
       call("IbufLen", "prism_tbuf_len", [PassWord], true, false),
-      call("IbufLoad2", "prism_tbuf_load2", [PassWord, Untag], false, false),
-      call("IbufNew", "prism_tbuf_new", [Untag, Unbox], false, false),
-      call("IbufSet", "prism_tbuf_set", [PassWord, Untag, Unbox], false, false),
+      call(
+          "IbufLoad2",
+          "prism_tbuf_load2",
+          [PassWord, IndexWord],
+          false,
+          false,
+        ),
+      call("IbufNew", "prism_tbuf_new", [IndexWord, Unbox], false, false),
+      call(
+          "IbufSet",
+          "prism_tbuf_set_owned",
+          [PassWord, PassWord, PassWord],
+          false,
+          true,
+        ),
       call(
           "IbufStore2",
-          "prism_tbuf_store2",
-          [PassWord, Untag, PassWord],
+          "prism_tbuf_store2_owned",
+          [PassWord, PassWord, PassWord],
           false,
-          false,
+          true,
         ),
       call("IntOfI64", "prism_int_of_i64", [PassWord], false, false),
       call("IntOfU64", "prism_int_of_u64", [PassWord], false, false),
       call("KontEncode", "prism_prim_kont_encode", [PassWord], false, false),
       call("KontResume", "prism_prim_kont_resume", [PassWord], false, false),
       call("MonoNow", "prism_prim_mono_now", [], true, false),
-      call("NetAccept", "prism_prim_net_accept", [Untag], false, false),
-      call("NetClose", "prism_prim_net_close", [Untag], false, false),
+      call("NetAccept", "prism_prim_net_accept", [IndexWord], false, false),
+      call("NetClose", "prism_prim_net_close", [IndexWord], false, false),
       call(
           "NetConnect",
           "prism_prim_net_connect",
-          [PassWord, Untag],
+          [PassWord, IndexWord],
           false,
           false,
         ),
       call(
           "NetListen",
           "prism_prim_net_listen",
-          [PassWord, Untag, Untag],
+          [PassWord, IndexWord, IndexWord],
           false,
           false,
         ),
-      call("NetLocalAddr", "prism_prim_net_local_addr", [Untag], false, false),
+      call(
+          "NetLocalAddr",
+          "prism_prim_net_local_addr",
+          [IndexWord],
+          false,
+          false,
+        ),
     ]
 
 fn builtins4() : List((String, Builtin)) =
   [
-      call("NetPeerAddr", "prism_prim_net_peer_addr", [Untag], false, false),
-      call("NetPoll", "prism_prim_net_poll", [PassWord, Untag], false, false),
-      call("NetRecv", "prism_prim_net_recv", [Untag, Untag], false, false),
+      call(
+          "NetPeerAddr",
+          "prism_prim_net_peer_addr",
+          [IndexWord],
+          false,
+          false,
+        ),
+      call(
+          "NetPoll",
+          "prism_prim_net_poll",
+          [PassWord, IndexWord],
+          false,
+          false,
+        ),
+      call(
+          "NetRecv",
+          "prism_prim_net_recv",
+          [IndexWord, IndexWord],
+          false,
+          false,
+        ),
       call(
           "NetSend",
           "prism_prim_net_send",
-          [Untag, PassWord, Untag],
+          [IndexWord, PassWord, IndexWord],
           false,
           false,
         ),
@@ -185,13 +282,14 @@ fn builtins4() : List((String, Builtin)) =
       call("ReadBytesFile", "prism_prim_read_bytes", [PassWord], false, false),
       call("ReadFile", "prism_prim_read_file", [PassWord], false, false),
       call("RemoveFile", "prism_remove_file", [PassWord], false, false),
-      call("ShowBool", "prism_show_bool", [Untag], false, false),
-      call("ShowChar", "prism_show_char", [Untag], false, false),
+      -- Bool has only two immediate inhabitants.
+      call("ShowBool", "prism_show_bool", [KnownImmediate], false, false),
+      call("ShowChar", "prism_show_char", [IndexWord], false, false),
       call("ShowFloat", "prism_show_float", [Unbox], false, false),
       call(
           "ShowFloatPrec",
           "prism_show_float_prec",
-          [Unbox, Untag],
+          [Unbox, CheckedPrecision],
           false,
           false,
         ),
@@ -212,7 +310,7 @@ fn builtins5() : List((String, Builtin)) =
       call(
           "SimdF32Extract",
           "prism_simd_fextract4",
-          [PassWord, Untag],
+          [PassWord, IndexWord],
           false,
           false,
         ),
@@ -249,7 +347,7 @@ fn builtins5() : List((String, Builtin)) =
       call(
           "SimdFExtract",
           "prism_simd_fextract",
-          [PassWord, Untag],
+          [PassWord, IndexWord],
           false,
           false,
         ),
@@ -279,7 +377,7 @@ fn builtins6() : List((String, Builtin)) =
       call(
           "SimdI32Extract",
           "prism_simd_iextract4",
-          [PassWord, Untag],
+          [PassWord, IndexWord],
           false,
           false,
         ),
@@ -304,7 +402,7 @@ fn builtins6() : List((String, Builtin)) =
       call(
           "SimdIExtract",
           "prism_simd_iextract",
-          [PassWord, Untag],
+          [PassWord, IndexWord],
           false,
           false,
         ),
@@ -328,7 +426,7 @@ fn builtins6() : List((String, Builtin)) =
       call(
           "StrSlice",
           "prism_prim_str_slice",
-          [PassWord, Untag, Untag],
+          [PassWord, IndexWord, IndexWord],
           false,
           false,
         ),
@@ -342,7 +440,7 @@ fn builtins7() : List((String, Builtin)) =
       call(
           "Substring",
           "prism_substring",
-          [PassWord, Untag, Untag],
+          [PassWord, IndexWord, IndexWord],
           false,
           false,
         ),
@@ -354,7 +452,13 @@ fn builtins7() : List((String, Builtin)) =
           true,
           false,
         ),
-      call("TerminalFinish", "prism_terminal_finish", [Untag], false, false),
+      call(
+          "TerminalFinish",
+          "prism_terminal_finish",
+          [IndexWord],
+          false,
+          false,
+        ),
       call(
           "TerminalRead",
           "prism_terminal_read",
@@ -368,13 +472,19 @@ fn builtins7() : List((String, Builtin)) =
       call(
           "TbufBlit",
           "prism_tbuf_blit",
-          [PassWord, Untag, PassWord, Untag, Untag],
+          [PassWord, IndexWord, PassWord, IndexWord, IndexWord],
           false,
           false,
         ),
-      call("TbufGet", "prism_tbuf_get", [PassWord, Untag], false, false),
+      call("TbufGet", "prism_tbuf_get", [PassWord, IndexWord], false, false),
       call("TbufLen", "prism_tbuf_len", [PassWord], true, false),
-      call("TbufLoad2", "prism_tbuf_load2", [PassWord, Untag], false, false),
+      call(
+          "TbufLoad2",
+          "prism_tbuf_load2",
+          [PassWord, IndexWord],
+          false,
+          false,
+        ),
       call(
           "TbufMatmul",
           "prism_tbuf_matmul",
@@ -389,15 +499,28 @@ fn builtins7() : List((String, Builtin)) =
           false,
           false,
         ),
-      call("TbufNew", "prism_tbuf_new", [Untag, Unbox], false, false),
+      call("TbufNew", "prism_tbuf_new", [IndexWord, Unbox], false, false),
+      call(
+          "TbufScratch",
+          "prism_tbuf_scratch",
+          [IndexWord, Unbox],
+          false,
+          false,
+        ),
       call("TbufPrefixSum", "prism_tbuf_prefix_sum", [PassWord], false, false),
-      call("TbufSet", "prism_tbuf_set", [PassWord, Untag, Unbox], false, false),
+      call(
+          "TbufSet",
+          "prism_tbuf_set_owned",
+          [PassWord, PassWord, PassWord],
+          false,
+          true,
+        ),
       call(
           "TbufStore2",
-          "prism_tbuf_store2",
-          [PassWord, Untag, PassWord],
+          "prism_tbuf_store2_owned",
+          [PassWord, PassWord, PassWord],
           false,
-          false,
+          true,
         ),
       call("TbufSum", "prism_tbuf_sum", [PassWord], false, false),
     ]
@@ -424,6 +547,13 @@ fn builtins8() : List((String, Builtin)) =
       call("U64Shr", "prism_u64_shr", [PassWord, PassWord], false, false),
       call("U64Sub", "prism_u64_sub", [PassWord, PassWord], false, false),
       call("U64Xor", "prism_u64_xor", [PassWord, PassWord], false, false),
+      call(
+          "WaitUntil",
+          "prism_prim_wait_until",
+          [CheckedDeadline, PassWord],
+          true,
+          false,
+        ),
       call("WallNow", "prism_prim_wall_now", [], true, false),
       call(
           "WriteBytesFile",
@@ -448,3 +578,26 @@ pub fn builtins() =
       builtins7(),
       builtins8(),
     ])
+
+-- | Mobility adds these contracts only when the module needs a registry.
+pub let mobile_seal =
+  call(
+      "MobileSeal",
+      "prism_mobile_seal",
+      [PassWord, PassWord, PassWord],
+      false,
+      false,
+    )
+
+-- | The inverse operation borrows the same three words.
+pub let mobile_decode =
+  call(
+      "MobileDecode",
+      "prism_mobile_decode",
+      [PassWord, PassWord, PassWord],
+      false,
+      false,
+    )
+
+-- | Imported layouts may omit unused operations, never change their ABI.
+pub fn contracts() = map_from_list(mobile_seal :: mobile_decode :: builtins())

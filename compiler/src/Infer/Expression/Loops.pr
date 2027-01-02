@@ -1,7 +1,6 @@
 import Control.Fresh (Fresh, gensym)
-import Control.Writer (Writer, tell, tells)
+import Control.Writer (Writer, tell, tells, run_writer)
 import Control.Solve (Solve)
-import Syntax.Walk (expr_children)
 import Data.Foldable (elem)
 import Data.List (..)
 import Data.Name (fresh_binder, bound_name)
@@ -9,15 +8,15 @@ import Syntax.Ast (..)
 import Solve (..)
 import Infer.Environment (
   Mutable, EnvEntry, BValue, mono, env_put, env_put_operation, InferScope,
-  with_bindings, loop_break_op, loop_continue_op
+  with_bindings, local_put, env_put_frame, loop_break_op, loop_continue_op
 )
 import Infer.Instance (Evidence, Applied, NodeType, CellOps, CellInfo)
-import Infer.Expression.Types (discharge_layer, remove_layer, Checking)
+import Infer.Expression.Types (discharge_layer, Checking)
 import Infer.Expression.Arguments (checked_events)
 import Infer.Expression.Sugar (
   generated, generated_call, cell_label, state_lambda
 )
-import Infer.Expression.Handlers (infer_handle)
+import Infer.Expression.Handlers (infer_handle, discharge_stream)
 
 -- | A mutable local is a private state handler. Reads and writes share one
 -- monomorphic cell type. The initializer runs in the enclosing environment.
@@ -36,7 +35,16 @@ pub fn infer_cell(
   let cell = fresh_ty_meta()
   let cell_row = row_closed([Label { name = owner, args = [cell] }])
   if scope.record_types then
-    tell(CellOps(CellInfo { owner = owner, read = get, write = put }))
+    tell(
+        CellOps(
+            CellInfo {
+              source_name = name,
+              owner = owner,
+              read = get,
+              write = put
+            },
+          ),
+      )
   let initial = checked_events(recur, init, cell, ambient, scope)
   let read = mono(v_fun([VUnit], c_ret(cell, cell_row)))
   let write = mono(v_fun([cell], c_ret(VUnit, cell_row)))
@@ -74,19 +82,20 @@ pub fn infer_cell(
   row_absorb(ambient, effects)
   result
 
--- | Whether the expression leaves (`breaking`) or restarts its enclosing
--- loop. Control keywords bind to the innermost loop.
-pub fn uses_control(e : Sp(Expr), breaking : Bool) : Bool =
-  match e.node of
-    EBreak => breaking
-    EContinue => not(breaking)
-    ELoop(_) | EFor(_, _, _, _) | EWhile(_, _) => false
-    _ => control_in(expr_children(e), breaking)
+-- Keep the body's control effects separate from the enclosing loop.
+-- A higher-order call may expose them only after its arguments unify.
+fn iteration_row(ambient : Solve.Row) =
+  row_open(
+      discharge_layer(ambient, ["Break", "Continue"]).labels,
+      fresh_row_meta(),
+    )
 
-fn control_in(es : List(Sp(Expr)), breaking : Bool) : Bool =
-  match es of
-    [] => false
-    e :: rest => uses_control(e, breaking) || control_in(rest, breaking)
+fn finish_iteration(ambient, inner) =
+  let used = zonk_row(inner)
+  let exits = elem(label0("Break"), used.labels)
+  let skips = elem(label0("Continue"), used.labels)
+  row_absorb(ambient, discharge_layer(used, ["Break", "Continue"]))
+  (exits, skips)
 
 fn control_open(used : Bool) : Unit ! {Writer(Evidence)} =
   if used then
@@ -106,33 +115,27 @@ pub fn infer_loop(
   ambient : Solve.Row,
   scope : InferScope
 ) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
-  let exits = uses_control(body, true)
-  let skips = uses_control(body, false)
+  let test =
+    match cond of
+      Some(e) => checked_events(recur, e, VBool, ambient, scope)
+      None => []
+  let inner = iteration_row(ambient)
+  let (_, events) = run_writer(\() -> (recur.synth)(body, inner, scope))
+  let (exits, skips) = finish_iteration(ambient, inner)
   control_open(exits)
   tell(Applied("Call"))
   tell(Applied("Var"))
   match cond of
-    Some(test) =>
+    Some(_) =>
       tell(Applied("Lam"))
-      (recur.check)(test, VBool, ambient, scope)
+      tells(test)
     None =>
       if exits then
         tell(Applied("Lam"))
         tell(Applied("Bool"))
   tell(Applied("Lam"))
   control_open(skips)
-  let inner =
-    if exits || skips then
-      row_open(ambient.labels, fresh_row_meta())
-    else
-      ambient
-  let _ignored = (recur.synth)(body, inner, scope)
-  if exits || skips then
-    let handled = append(
-        if exits then ["Break"] else [],
-        if skips then ["Continue"] else [],
-      )
-    row_absorb(ambient, discharge_layer(zonk_row(inner), handled))
+  tells(events)
   control_close(skips)
   control_close(exits)
   match cond of
@@ -156,16 +159,11 @@ fn plain_bound(e : Sp(Expr)) : Bool =
 pub fn counted_bounds(
   seq : Sp(Expr),
   quals : List(Qual),
-  body : Sp(Expr),
   env : List(EnvEntry)
 ) : Option((Sp(Expr), Sp(Expr))) =
   match (seq.node, quals) of
     (ECall(Sp { node = EVar(n), .. }, [lo, hi]), []) =>
-      if (n == "srange"
-          && has_cell(env)
-          && plain_bound(lo)
-          && plain_bound(hi)
-          && not(uses_control(body, false))) then
+      if (n == "srange" && has_cell(env) && plain_bound(lo) && plain_bound(hi)) then
         Some((lo, hi))
       else
         None
@@ -185,7 +183,9 @@ pub fn counted_loop(
   let cond = generated(EBin("<", read, generated(EVar(limit))))
   let next = generated(EBin("+", read, generated(EInt("1", SufNone))))
   let step = generated(EAssign(index, next))
-  let action = generated(ELet(gensym("@"), generated(EAnn(body, TyUnit)), step))
+  -- Advance the private counter after binding this element but before
+  -- user code, so an indirect continue cannot skip the increment.
+  let action = generated(ELet(gensym("@"), step, generated(EAnn(body, TyUnit))))
   let driver = generated(EWhile(cond, generated(ELet(name, read, action))))
   let bounded = generated(ELet(limit, generated(EAnn(hi, TyInt)), driver))
   generated(EVarDecl(index, generated(EAnn(lo, TyInt)), bounded))
@@ -217,17 +217,13 @@ pub fn infer_for(
 ) : VTy ! {Solve(Sol), TcFail, Fresh, Writer(Evidence)} =
   let run =
     Sp { node = ECall(seq, [generated(EUnit)]), span = seq.span, synth = true }
-  let binder = fresh_binder("a")
-  let elem = VVar(bound_name(binder))
-  let emit = gensym("@")
-  let op =
-    Scheme {
-      tyvars = [binder],
-      rowvars = [],
-      body = v_fun([elem], c_ret(VUnit, row_closed([
-          Label { name = "Emit", args = [elem] },
-        ])))
-    }
+  let element = fresh_ty_meta()
+  let frame = [("Emit", [element])]
+  let stream = row_open(ambient.labels, fresh_row_meta())
+  let (_, producer) = run_writer(
+      \() -> (recur.synth)(run, stream, with_bindings(scope, env_put_frame(frame, scope.env))),
+    )
+  row_absorb(ambient, discharge_stream(stream, element, scope.inputs))
   let guard_fn = gensym("@")
   let test_fn = gensym("@")
   let inner =
@@ -243,11 +239,13 @@ pub fn infer_for(
     body = v_fun([thunk], c_ret(VBool, row_open([], residual)))
   }
   let local = env_put(test_fn, test_ty, env_put(guard_fn, guard_ty, scope.env))
-  let exits = uses_control(inner, true)
-  let skips = uses_control(inner, false)
+  let row = iteration_row(ambient)
+  let bound = with_bindings(scope, local_put(name, mono(element), local))
+  let (answer, events) = run_writer(\() -> (recur.synth)(inner, row, bound))
+  let (exits, skips) = finish_iteration(ambient, row)
+  if not(skips) then
+    unify_v(answer, VUnit)
   let skip = loop_continue_op
-  let skip_ty = mono(v_fun([], c_ret(VUnit, row_closed([label0("Continue")]))))
-  let scoped = env_put_operation(skip, skip_ty, local)
   let action =
     if skips then
       generated(
@@ -264,17 +262,24 @@ pub fn infer_for(
       inner
   let done = HReturn(gensym("@"), generated(EUnit))
   control_open(exits)
-  let driver_row =
-    if exits then
-      row_open(ambient.labels, fresh_row_meta())
-    else
-      ambient
-  let result = infer_handle(recur, run, [HOnce(emit, [name], action), done], (false, action.span), (
-      driver_row,
-      with_bindings(scope, env_put_operation(emit, op, scoped)),
-    ))
-  if exits then
-    row_absorb(ambient, remove_layer(zonk_row(driver_row), "Break"))
+  tell(Applied("Handle"))
+  tells(producer)
+  tell(Applied("Call"))
+  tell(Applied("Var"))
+  control_open(skips)
+  tells(events)
+  control_close(skips)
+  let unit = generated(EUnit)
+  if scope.record_types && skips then
+    tells([
+        NodeType(unit, VUnit),
+        NodeType(unit, VUnit),
+        NodeType(action, VUnit),
+      ])
+  tell(Applied("Unit"))
+  if scope.record_types then
+    tell(NodeType(unit, VUnit))
+  let result = VUnit
   control_close(exits)
   -- The loop is recorded as the handlers it stands for, over the stream
   -- operation the source can also name.
@@ -283,7 +288,6 @@ pub fn infer_for(
       generated(EHandle(run, [HOnce("emit", [name], action), done], false))
     tell(NodeType(driver, result))
     if exits then
-      let unit = generated(EUnit)
       tells([NodeType(unit, VUnit), NodeType(unit, VUnit)])
       tell(
           NodeType(

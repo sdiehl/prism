@@ -1,6 +1,7 @@
 -- | Specialize non-suspending callbacks at a known argument position. Keep the original
 -- callee for all other sites. Follow only proven dictionary edges into workers.
 import Core (..)
+import Optimize.Remark (Miss, Callback, Fusion)
 import Core.Substitute (open_tails, type_parameters)
 import Core.Verify (FunctionIndex, function_index, verify_indexed)
 import Control.Fresh (Fresh)
@@ -47,6 +48,7 @@ type Ordering = Ordering {
 }
 
 type Copies = Copies {
+  misses: Option(List((String, Miss))),
   comparisons: Map(String, String),
   orders: Map(String, List((Comparator, Option(Ordering)))),
   private_workers: Map(String, (CoreFn, CoreFn)),
@@ -238,6 +240,7 @@ fn attempt(
               copies.stepped
           put(
               Copies {
+                misses = copies.misses,
                 private_workers = if candidate.single
                   then map_insert(name, (w, cb), copies.private_workers)
                   else copies.private_workers,
@@ -649,29 +652,66 @@ fn profitable(d : Definition, key, count, rest : Comp) =
 
 -- A single-use worker owns its callback, regardless of emission order.
 -- Consume both proofs when replacing the sink with a fused worker.
-fn combine(p : Plan, c : Comp) : Comp ! {State(Copies)} =
+fn combine(p : Plan, owner, c : Comp) : Comp ! {State(Copies)} =
   let Bind(a, _, b) = c.node else c
   let Direct(first, _, _, _, _) = a.node else c
   let Direct(second, _, _, _, _) = b.node else c
   if first == second || not(p.fusion) then
     c
   else
-    combine_pair(p, c, first, second)
+    combine_pair((p, owner), c, first, second)
 
 fn combine_pair(
-  p : Plan,
+  context : (Plan, String),
   c : Comp,
   first : String,
   second : String
 ) : Comp ! {State(Copies)} =
   let copies = get()
+  let (p, owner) = context
   let Some((source, mapper)) = map_lookup(first, copies.private_workers) else c
   let Some((sink, step)) = map_lookup(second, copies.private_workers) else c
-  let Some((worker, out)) = fuse_lists(p.index, source, sink, (mapper, step), c)
+  match fuse_lists(p.index, source, sink, (mapper, step), c) of
+    Err(reason) =>
+      missed(copies, owner, Fusion(reason))
+      c
+    Ok(None) => c
+    Ok(Some((worker, out))) =>
+      replace_workers(copies, first, second, worker)
+      out
+
+fn missed(copies : Copies, owner, why) =
+  match copies.misses of
+    None => ()
+    Some(xs) => put({ copies | misses = Some((owner, why) :: xs) })
+
+fn explain_callback(
+  p : Plan,
+  owner,
+  lam : Comp,
+  key,
+  rest
+) : Unit ! {State(Copies)} =
+  let copies = get()
+  let Some(_) = copies.misses else ()
+  -- Exclude control thunks, including the implicit world handler (Unit)
+  -- and the nullary while driver. Diagnose callbacks with data arguments.
+  let Lam([], params, body) = lam.node else ()
+  if all(\(x : Local) -> x.ty == TUnit, params) then
+    ()
   else
-    c
-  replace_workers(copies, first, second, worker)
-  out
+    let Some(_) = edge(key, rest) else ()
+    missed(copies, owner, callback_miss(p, copies, body))
+
+fn callback_miss(p : Plan, copies, body) =
+  let reason =
+    if not(non_suspending(p.analysis, body)) then
+      "callback may suspend"
+    elif not(can_afford(copies, 1)) then
+      "specialization budget exhausted"
+    else
+      "no verified direct worker for all uses within the size budget"
+  Callback(reason)
 
 fn replace_workers(copies : Copies, first, second, worker : CoreFn) =
   let kept = filter_map(
@@ -755,7 +795,11 @@ fn visit(
             let key = bound_name(x.binder)
             let count = uses(d.facts, key)
             if profitable(d, key, count, b) then
-              site(p, visible, (x, lam, count), b, d)
+              match site(p, visible, (x, lam, count), b, d) of
+                Some(out) => Some(out)
+                None =>
+                  explain_callback(p, d.fn_body.name, lam, key, b)
+                  None
             elif count == 1 && d.facts.cost > body_limit then
               next_operand(p, visible, (x, lam, count), b, d)
             else
@@ -766,7 +810,7 @@ fn visit(
         None =>
           let left = visit(p, d, visible, a)
           let right = visit(p, d, x :: visible, b)
-          combine(p, { c | node = Bind(left, x, right) })
+          combine(p, d.fn_body.name, { c | node = Bind(left, x, right) })
     IfThenElse(v, a, b) =>
       { c
       | node = IfThenElse(v, visit(p, d, visible, a), visit(p, d, visible, b))
@@ -805,10 +849,18 @@ pub fn callbacks_with(
   program : List((CoreFn, Span)),
   fusion : Bool
 ) : (List((CoreFn, Span)), List(String)) ! {Fresh} =
+  fst(callback_decisions(program, fusion, false))
+
+-- | Record only failed attempts, without retaining speculative worker edits.
+pub fn callback_decisions(
+  program : List((CoreFn, Span)),
+  fusion : Bool,
+  report : Bool
+) =
   let entries = lift_joins(program)
   let fs = map(fst, entries)
   match function_index(fs) of
-    Err(_) => (entries, [])
+    Err(_) => ((entries, []), [])
     Ok(index) =>
       let ds = map(describe, entries)
       let plan = Plan {
@@ -819,6 +871,7 @@ pub fn callbacks_with(
       }
       let start =
         Copies {
+          misses = if report then Some([]) else None,
           private_workers = map_empty,
           comparisons = map_empty,
           orders = map_empty,
@@ -830,4 +883,8 @@ pub fn callbacks_with(
         }
       let (out, copies) =
         run_state(start, \() -> map(\(d) -> specialize_definition(plan, d), ds))
-      (append(out, reverse(copies.added)), copies.stepped)
+      let misses =
+        match copies.misses of
+          None => []
+          Some(xs) => reverse(xs)
+      ((append(out, reverse(copies.added)), copies.stepped), misses)

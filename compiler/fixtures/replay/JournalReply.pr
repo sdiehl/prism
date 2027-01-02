@@ -1,0 +1,20 @@
+-- | One recorded domain reply, one write. Exercise terminal failures as well
+-- as prefixes that stop before returning.
+let busy = "ERR\t5\t62757379"
+
+let busy_status = 5
+
+let denied_status = 2
+
+let timeout_code = 123
+
+fn main() =
+  let reply = read_file("reply")
+  if reply == "timeout" then
+    error(timeout_code)
+  elif reply == busy then
+    exit(busy_status)
+  else
+    match write_file("marker", reply) of
+      Ok(_) => println("saved")
+      Err(_) => exit(denied_status)

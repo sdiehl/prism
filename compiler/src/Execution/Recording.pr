@@ -1,0 +1,203 @@
+-- | A recording is data. No path in its contents is ever resolved.
+import Execution.Native (
+  Frame, open_native, read_frame, segment, sized, word, signed, redact_native,
+  word_bytes, valid_frame, editable, terminal_frame, redacted_frame
+)
+import Data.List (reverse, nth)
+import Data.Bytes (hex_decode)
+
+let magic = "prism.recording/1\n"
+
+let digest_size = 64
+
+let max_events = 4096
+
+-- | Includes the envelope and both checksums.
+pub let recording_limit = 524288
+
+-- | A complete observation stream or an explicitly cut prefix.
+pub type Tape = Tape { program: String, raw: Buf, events: List(Frame), cut: Int }
+
+-- | The optional parent is the digest of a complete sealed recording.
+pub type Recording = Recording {
+  tape: Tape,
+  source: Buf,
+  parent: String,
+  fork: Int
+}
+
+-- | Order matches Runtime/replay.c. Redaction terminates the stream.
+pub fn event_name(tag) =
+  let Some(label) = nth(tag, [
+      "",
+      "argc",
+      "arg",
+      "getenv",
+      "file_exists",
+      "read_file",
+      "read_bytes",
+      "write_file",
+      "append_file",
+      "write_bytes",
+      "remove_file",
+      "read_line",
+      "read_int",
+      "print",
+      "print_float",
+      "newline",
+      "eprint",
+      "exit",
+      "return",
+      "wall",
+      "monotonic",
+      "entropy",
+      "random",
+      "seed",
+      "redacted",
+      "wait-until",
+    ])
+  else
+    ""
+  label
+
+fn pin(s) =
+  if byte_len(s) /= digest_size then
+    false
+  else
+    match hex_decode(s) of
+      Some(_) => true
+      None => false
+
+fn frames(data, at, index, acc) =
+  if index > max_events then
+    Err("recording exceeds event limit")
+  else
+    let (f, next) = read_frame(data, at)?
+    if not(valid_frame(f)) then
+      Err("invalid recording event")
+    elif terminal_frame(f) then
+      if next /= buf_len(data) then
+        Err("trailing recording events")
+      else
+        Ok((f :: acc, if redacted_frame(f) then index else 0))
+    else
+      frames(data, next, index + 1, f :: acc)
+
+-- | Verify the native seal and all lengths before exposing any events.
+pub fn check_tape(raw) =
+  let (program, data, start) = open_native(raw)?
+  if not(pin(program)) then
+    Err("invalid program pin")
+  else
+    let (events, cut) = frames(data, start, 1, [])?
+    Ok(
+        Tape {
+          program = program,
+          raw = raw,
+          events = reverse(events),
+          cut = cut
+        },
+      )
+
+-- | The suffix may echo any earlier answer, even in a file name.
+pub fn hide_after(tape : Tape, spec) =
+  if spec == "" then
+    Ok(tape)
+  else
+    let Some(n) = parse_int(spec) else Err("expected a redaction event")
+    if n <= 0 || n > max_events then
+      Err("invalid redaction event")
+    else
+      let Some(_) = nth(n - 1, tape.events) else Err("no such event")
+      let raw = redact_native(tape.raw, n - 1)?
+      check_tape(raw)
+
+fn divergence(xs : List(Frame), ys : List(Frame), index) =
+  match (xs, ys) of
+    (a :: rest, b :: more) =>
+      if (a.tag /= b.tag
+          || not(buf_eq(a.key, b.key) && buf_eq(a.body, b.body))
+          || a.status /= b.status) then
+        Err("branch requests differ before the edit")
+      elif buf_eq(a.answer, b.answer) then
+        divergence(rest, more, index + 1)
+      elif editable(a.tag) then
+        Ok(index)
+      else
+        Err("expected a changed input")
+    _ => Err("no changed input")
+
+-- | Recompute the fork instead of trusting a supplied event number.
+pub fn branch_point(parent : Tape, child : Tape) =
+  if parent.program /= child.program then
+    Err("different programs")
+  else
+    divergence(parent.events, child.events, 1)
+
+-- | Lengths are little endian. The domain and version are sealed too.
+pub fn pack_recording(r : Recording) =
+  let head = buf_of_string("{magic}{r.tape.program}")
+  let link = word(sized(head, buf_of_string(r.parent)), r.fork, word_bytes)
+  let body = sized(sized(link, r.source), r.tape.raw)
+  if buf_len(body) + digest_size > recording_limit then
+    Err("recording too large")
+  else
+    Ok(buf_append_str(body, buf_hash(body)))
+
+fn valid_link(parent, fork, events : List(Frame)) =
+  if parent == "" then
+    fork == 0
+  elif fork <= 0 || fork > max_events || not(pin(parent)) then
+    false
+  else
+    match nth(fork - 1, events) of
+      Some(f) => editable(f.tag)
+      None => false
+
+-- | Reject unsupported versions, extra fields and inconsistent identities.
+pub fn unpack_recording(raw) =
+  let end = buf_len(raw) - digest_size
+  let start = byte_len(magic)
+  if (buf_len(raw) > recording_limit
+      || end < start + digest_size
+      || not(buf_eq(buf_slice(raw, 0, start), buf_of_string(magic)))) then
+    Err("invalid recording size or version")
+  else
+    let body = buf_slice(raw, 0, end)
+    if (not(
+          buf_eq(
+              buf_slice(raw, end, digest_size),
+              buf_of_string(buf_hash(body)),
+            ),
+        )) then
+      Err("recording checksum mismatch")
+    else
+      decode_body(body, start)
+
+fn decode_body(body, start) =
+  let (link, pos) = segment(body, start + digest_size)?
+  if pos + word_bytes > buf_len(body) || not(buf_utf8_valid(link)) then
+    Err("invalid branch link")
+  else
+    let parent = string_of_buf(link)
+    let fork = signed(buf_slice(body, pos, word_bytes))?
+    decode_tape(body, pos + word_bytes, parent, fork)
+
+fn decode_tape(body, offset, parent, fork) =
+  let start = byte_len(magic)
+  let (source, at) = segment(body, offset)?
+  let (raw, end) = segment(body, at)?
+  let tape = check_tape(raw)?
+  if (end /= buf_len(body)
+      || not(buf_utf8_valid(source))
+      || not(
+          buf_eq(
+              buf_slice(body, start, digest_size),
+              buf_of_string(tape.program),
+            ),
+        )
+      || not(valid_link(parent, fork, tape.events))
+      || (tape.cut > 0) /= (buf_len(source) == 0)) then
+    Err("inconsistent recording")
+  else
+    Ok(Recording { tape = tape, source = source, parent = parent, fork = fork })

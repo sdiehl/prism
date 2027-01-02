@@ -4,7 +4,8 @@ import Core (..)
 import Core.Wire (verify_declarations)
 import Data.List (map, foldl)
 import Data.Foldable (length)
-import Core.Evaluate (MInt, function_table, run_function, stuck_message)
+import Core.State (MInt)
+import Core.Evaluate (function_table, run_function, stuck_message)
 import Optimize (pipeline, run_pass)
 import Optimize.Substitute (Pass, Share, Specialize)
 import Quickcheck (gen_int)
@@ -17,7 +18,7 @@ import Test.Metamorphic (check_law)
 
 type VariantCase = Plain | Renamed | Delayed deriving (Eq)
 
-fn int(node) = Comp { result = TInt, node = node }
+fn int(node) = Comp { origin = None, result = TInt, node = node }
 
 fn definition(name, params, variables, body) =
   let f =
@@ -48,7 +49,7 @@ fn build(style : VariantCase) : List((CoreFn, Span)) ! {Fresh} =
       "id",
       [p],
       [0],
-      Comp { result = p.ty, node = Return(use_local(p)) },
+      Comp { origin = None, result = p.ty, node = Return(use_local(p)) },
     )
   let q = bind_name("arg")
   let inc =

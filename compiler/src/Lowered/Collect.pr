@@ -1,5 +1,6 @@
 -- | Share deterministic closure and literal numbering across live and replayed programs.
 import Lowered (..)
+import Runtime.Builtins (mobile_seal, mobile_decode)
 import Common.Refusal (Refusal)
 import Data.Map (
   map_from_list, map_lookup, map_insert, map_empty, map_to_list, map_values,
@@ -48,18 +49,13 @@ pub fn runtime_call(op : String, values : List(Atom)) : Action ! {Collect} =
     BuiltinCall(op, values)
 
 fn mobility_layout(abi : Layout) =
-  let seal = "prism_mobile_seal"
-  let decode = "prism_mobile_decode"
-  let spec = Builtin {
-    symbol = seal,
-    inputs = [PassWord, PassWord, PassWord],
-    retag = false,
-    consumes = false
-  }
-  let ops = map_insert("MobileSeal", spec, abi.builtins)
+  let (seal, a) = mobile_seal
+  let (decode_op, b) = mobile_decode
+  let ops = map_insert(seal, a, abi.builtins)
+  let params = ["Word", "Word", "Word"]
   { abi
-  | builtins = map_insert("MobileDecode", { spec | symbol = decode }, ops)
-  , runtime = (seal, "Word", ["Word", "Word", "Word"]) :: (decode, "Word", ["Word", "Word", "Word"]) :: abi.runtime
+  | builtins = map_insert(decode_op, b, ops)
+  , runtime = (a.symbol, "Word", params) :: (b.symbol, "Word", params) :: abi.runtime
   }
 
 -- | Handle one module with fresh tables and a shared identifier supply.

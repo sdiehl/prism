@@ -14,7 +14,9 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from build import COMPILER, stage
+sys.path.insert(0, str(HERE.parent / "lowering"))
+import abi
+from build import COMPILER, stage_reference
 from runtime import libraries
 import seed
 TARGET = ROOT / "target" / "backend"
@@ -41,7 +43,7 @@ def stage_zero():
 
 
 def stage_sources(src):
-    stage(src)
+    stage_reference(src)
     return src / "Emit.pr"
 
 
@@ -54,16 +56,21 @@ def build_emitter(compiler):
         shutil.copyfile(HERE / "Balance.pr", probe)
         if b"balanced" not in run(compiler, "run", probe).splitlines():
             raise RuntimeError("ownership balance checks failed")
-        run(compiler, source, "-o", src / "emit", timeout=600)
+        # Compare v39's Inkwell output to the installed compiler's emitter.
+        # v39 miscompiles the ownership pass of the emitter itself. Keep the
+        # reference captures, observations and zero-leak check independent.
+        host = Path(os.getenv("PRISM_HOST", ROOT / "target/standalone/bin/prism"))
+        run(host, "build", ROOT / "src/Emit.pr", "--backend-opt", "0",
+            "-o", src / "emit", timeout=600)
         (src / "emit").replace(EMITTER)
 
 
 MODES = ("lowered", "conservative", "borrow", "reuse")
 
 
-def capture(compiler, mode, source, level):
+def capture(compiler, mode, source, level, layout):
     phase = "lowered-json" if mode == "lowered" else "post-effect-json"
-    return run(compiler, "dump", phase, source, "-O", level, timeout=300)
+    return abi.adapt(run(compiler, "dump", phase, source, "-O", level, timeout=300), layout)
 
 
 def corpus(reference):
@@ -92,13 +99,13 @@ def link(runtime, bc, exe, opt="-O2"):
         "-lm", "-pthread", "-o", exe, timeout=300)
 
 
-def rebuild(compiler, runtime, mode):
+def rebuild(compiler, runtime, mode, layout):
     """Hold the capture fixed and vary only the executable emitting LLVM."""
     with TemporaryDirectory(dir=TARGET) as tmp:
         work = Path(tmp)
         path = work / "emitter.json"
         source = stage_sources(work)
-        path.write_bytes(capture(compiler, mode, source, "0"))
+        path.write_bytes(capture(compiler, mode, source, "0", layout))
         first = self_ir(EMITTER, path, mode)
         assemble(first, work / "first.bc")
         second = work / "second"
@@ -130,7 +137,7 @@ def observe(exe):
     return p.stdout, p.stderr[:-len(LEAKS)], p.returncode
 
 
-def compare(compiler, runtime, emitter, source, level, tmp, mode):
+def compare(compiler, runtime, emitter, source, level, tmp, mode, layout):
     if source.name == "RefusalMain.pr":
         for relative in ("Common/Refusal.pr", "Reports/Problem.pr"):
             dest = tmp / relative
@@ -138,7 +145,7 @@ def compare(compiler, runtime, emitter, source, level, tmp, mode):
             shutil.copyfile(ROOT / "src" / relative, dest)
         source = Path(shutil.copyfile(source, tmp / source.name))
     path = tmp / "capture.json"
-    path.write_bytes(capture(compiler, mode, source, level))
+    path.write_bytes(capture(compiler, mode, source, level, layout))
     reference = run(compiler, "dump", "llvm", source, "-O", level)
     emitted = self_ir(emitter, path, mode)
     if emitted != self_ir(emitter, path, mode):
@@ -183,13 +190,13 @@ def fixtures():
     return entries + [ROOT / "fixtures/coremodules/Main.pr"]
 
 
-def compile_one(compiler, runtime, source, level, output, mode):
+def compile_one(compiler, runtime, source, level, output, mode, layout):
     if source.resolve() == output.resolve():
         raise ValueError("source and output must differ")
     with TemporaryDirectory(dir=output.absolute().parent) as work:
         tmp = Path(work)
         path = tmp / "capture.json"
-        path.write_bytes(capture(compiler, mode, source.resolve(), level))
+        path.write_bytes(capture(compiler, mode, source.resolve(), level, layout))
         run(EMITTER, "native", mode, path, tmp / "program.o", tmp / "native",
             runtime / "libprism_rt.a", runtime / "libprism_libm.a", CC, timeout=180)
         (tmp / "native").replace(output)
@@ -216,13 +223,14 @@ def main():
         parser.error("-o requires one source and one optimization level")
     compiler, runtime = stage_zero()
     build_emitter(compiler)
+    layout = abi.check()
     if args.rebuild:
-        rebuild(compiler, runtime, args.mode)
+        rebuild(compiler, runtime, args.mode, layout)
         return
     if args.build_only:
         return
     if args.output:
-        compile_one(compiler, runtime, args.files[0], args.level, args.output, args.mode)
+        compile_one(compiler, runtime, args.files[0], args.level, args.output, args.mode, layout)
         return
     files = args.files or fixtures()
     if args.corpus:
@@ -244,7 +252,7 @@ def main():
             label = f"{source.parent.name}/{source.name} -O{level}"
             with TemporaryDirectory(dir=build) as tmp:
                 try:
-                    compare(compiler, runtime, emitter, source.resolve(), level, Path(tmp), args.mode)
+                    compare(compiler, runtime, emitter, source.resolve(), level, Path(tmp), args.mode, layout)
                 except (RuntimeError, subprocess.TimeoutExpired) as e:
                     print(f"FAIL {label} {e}", file=sys.stderr, flush=True)
                     return False

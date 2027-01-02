@@ -232,11 +232,11 @@ def lineage(ws):
             "identical graph differs")
     artifact = next(n["payload"]["path"] for n in graph["nodes"] if n["kind"] == "artifact")
     a = json.loads(ws.prism("lineage", "why", doc, artifact, "--json"))
-    require(a == json.loads(ws.prism("why-output", "docs/docs", artifact, "--json")),
+    require(a == json.loads(ws.prism("why", "output", "docs/docs", artifact, "--json")),
             "lineage aliases disagree")
     require(a["selected"]["payload"]["path"] == artifact and a["compiler"],
             "missing artifact or compiler")
-    ws.prism("why-output", doc)
+    ws.prism("why", "output", doc)
     ws.prism("lineage", "verify", doc, "--certify", "proof")
     ws.prism("lineage", "check-cert", "proof", doc)
     (root / "bad").write_bytes((root / "proof").read_bytes() + b"!")

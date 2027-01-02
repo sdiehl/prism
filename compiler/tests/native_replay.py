@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 PROGRAM = """fn main() =
   println(arg(0))
   println(args_count())
-  println(getenv("TOKEN"))
+  println(getenv("COLOR"))
   println(file_exists("input"))
   println(read_file("input"))
   let data = read_file_bytes("raw")
@@ -38,8 +38,18 @@ def exercise(prism, root):
 
     def run(*args, stdin=b"", token="offline"):
         p = subprocess.run([prism, *args], cwd=root, input=stdin, capture_output=True,
-                           env=dict(os.environ, HOME=str(root), TOKEN=token), timeout=120)
+                           env=dict(os.environ, HOME=str(root), COLOR=token), timeout=120)
         return p.returncode, p.stdout, p.stderr
+
+    # An oversized index must trap before low-word truncation. A guest
+    # trap closes the trace just like an explicit nonzero exit.
+    trap = root / "Trap.pr"
+    trap.write_text("fn main() = println(array_get(array_new(1, 42), 18446744073709551616))\n")
+    fault = run("run", trap, "--record", "trap.trace")
+    assert fault == (1, b"", b"fatal: array index out of bounds\n"), fault
+    for backend in (["llvm", "native"] if ARM else ["llvm"]):
+        assert run("run", trap, "--backend", backend) == fault, backend
+        assert run("exec", "replay", trap, "trap.trace", "--backend", backend) == fault, backend
 
     def reject(*args):
         code, out, err = run(*args)
@@ -47,7 +57,7 @@ def exercise(prism, root):
 
     source.write_text('''fn main() =
   println(arg(0))
-  println(getenv("TOKEN"))
+  println(getenv("COLOR"))
   println(read_file("project-input"))
   println(0.125)
   append_file("effects", "!")
@@ -122,6 +132,13 @@ def exercise(prism, root):
     assert not trace.stat().st_mode & 0o077
     (root / "raw").unlink()
     (root / "saved").unlink()
+    code, listing, errors = run("exec", "timeline", source, trace)
+    assert (code, errors) == (0, b""), (code, errors)
+    *rows, costs = listing.splitlines()
+    assert len(rows) == 32 and b"32 events" in costs, listing
+    assert all(b"Main.pr:" in row and b"in main step " in row for row in rows), listing
+    assert b"exit at " in rows[-1] and b"Main.pr:16:" in rows[-1], rows[-1]
+    assert b"secret_fixture_value" not in listing
     replay = ("exec", "replay", source, trace)
     for backend in (["llvm", "native"] if ARM else ["llvm"]):
         for opt, flags in product(("-O0", "-O1", "-O2"), ([], ["--general"])):
@@ -135,7 +152,7 @@ def exercise(prism, root):
         trace.write_bytes(bad)
         reject(*replay)
     trace.write_bytes(original)
-    source.write_text(PROGRAM.replace("TOKEN", "OTHER"))
+    source.write_text(PROGRAM.replace("COLOR", "OTHER"))
     reject(*replay)
     # Recompute the public checksum with the installed runtime. A fresh
     # checksum must not turn a divergent request into a valid observation.
@@ -154,8 +171,8 @@ def exercise(prism, root):
     reject(*replay)
     trace.chmod(0o600)
     body = original[:-64]
-    assert b"TOKEN" in body
-    reseal(body.replace(b"TOKEN", b"OTHER"))
+    assert b"COLOR" in body
+    reseal(body.replace(b"COLOR", b"OTHER"))
     code, out, err = run(*replay)
     assert code and b"argument mismatch" in err and b"secret_fixture_value" not in out + err, (code, out, err)
     # A wrong opcode with a valid checksum must identify its position.

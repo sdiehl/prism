@@ -1,0 +1,56 @@
+-- Feed the production verifier valid and ill-typed integer primitives.
+-- Nonzero operands keep termination faults outside the typing comparison.
+import Core (..)
+import Core.Verify (verify_function)
+import Data.List.Traversal (list_each)
+
+fn judge_op(
+  op,
+  a : (Value, String),
+  b : (Value, String),
+  result : (CoreType, String)
+) =
+  let body = Comp {
+    origin = None,
+    result = fst(result),
+    node = IntPrim(op, fst(a), fst(b))
+  }
+  let entry =
+    CoreFn {
+      name = "probe",
+      params = [],
+      rows = [],
+      variables = [],
+      row = [],
+      body = body
+    }
+  let verdict =
+    match verify_function(entry) of
+      Ok(_) => "accept"
+      Err(WrongType(_, _)) => "reject"
+      Err(_) => fail()
+  println("{op_tag(op)} {snd(a)} {snd(b)} {snd(result)} {verdict}")
+
+fn judge_pair(op, a, b) =
+  judge_op(op, a, b, (TInt, "int"))
+  judge_op(op, a, b, (TBool, "bool"))
+
+fn judge_inputs(op) =
+  let values = [(IntVal(1), "int"), (BoolVal(true), "bool")]
+  list_each(\(a) -> list_each(\(b) -> judge_pair(op, a, b), values), values)
+
+fn main() =
+  let ops = [
+      IntAdd,
+      IntSub,
+      IntMul,
+      IntDiv,
+      IntRem,
+      IntEq,
+      IntNe,
+      IntLt,
+      IntLe,
+      IntGt,
+      IntGe,
+    ]
+  list_each(judge_inputs, ops)

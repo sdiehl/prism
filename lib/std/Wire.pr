@@ -92,11 +92,15 @@ import Data.List (..)
 import Data.Foldable (..)
 import Data.Map (..)
 
--- Element counts are capped because a user codec can consume zero bytes.
+-- Maximum number of elements a codec may decode without consuming bytes.
 let wire_len_max : Int = 1048576
 
 -- The largest Unicode scalar a `Char` may decode to (U+10FFFF).
 let char_max : Int = 1114111
+
+let surrogate_first : Int = 55296
+
+let surrogate_last : Int = 57343
 
 -- A byte value is masked into `0..255` on the way in, so a builder never smuggles
 -- a wider word into the buffer.
@@ -426,7 +430,7 @@ instance serializeUnit : Serialize(Unit)
 fn dec_char(bs : Bytes) : (Char, Bytes) =
   match get_uvarint(bs) of
     (n, r) =>
-      if n > char_max then
+      if (n > char_max || n >= surrogate_first && n <= surrogate_last) then
         fail()
       else
         (chr(n), r)
@@ -460,44 +464,67 @@ fn dec_string(bs : Bytes) : (String, Bytes) =
   match get_uvarint(bs) of
     (n, r) =>
       match take_bytes(r, n) of
-        (buf, rest) => (string_of_buf(buf), rest)
+        (buf, rest) =>
+          if buf_utf8_valid(buf) then
+            (string_of_buf(buf), rest)
+          else
+            fail()
 
 instance serializeString : Serialize(String)
   fn encode(s) = enc_string(s)
   fn decode(bs) = dec_string(bs)
 
--- Encode a list's elements in order, no per-element framing (the length prefix
--- fixes the count). Accumulated into a buffer builder so the whole encode is one
--- linear pass rather than a chain of copying concatenations.
-fn encode_elems(xs : List(a)) : Bytes given Serialize(a) =
-  bytes_of_buf(encode_elems_go(buf_empty(), xs))
-
-fn encode_elems_go(acc : Buf, xs : List(a)) : Buf given Serialize(a) =
+-- Counts through wire_len_max retain the original positional encoding.
+-- Larger counts used to be refused. For each excess element require at
+-- least one byte of input, adding a zero witness only to empty encodings
+-- such as Unit. Nonempty element encodings remain byte-for-byte identical.
+fn encode_elems_go(
+  acc : Buf,
+  xs : List(a),
+  remaining : Int
+) : Buf given Serialize(a) =
   match xs of
     [] => acc
-    h :: t => encode_elems_go(buf_append(acc, encode(h)), t)
+    h :: t =>
+      let body = encode(h)
+      let next =
+        if remaining > wire_len_max && wire_is_empty(body) then
+          buf_push(acc, 0)
+        else
+          buf_append(acc, body)
+      encode_elems_go(next, t, remaining - 1)
 
--- Decode exactly `n` elements, threading the remaining bytes. Each element read
--- consumes at least one byte, so a hostile length is bounded by the input.
-fn decode_elems(bs : Bytes, n : Int) : (List(a), Bytes) given Serialize(a) =
+fn decode_elems(
+  bs : Bytes,
+  n : Int,
+  acc : List(a)
+) : (List(a), Bytes) given Serialize(a) =
   if n <= 0 then
-    (Nil, bs)
+    (acc, bs)
   else
     match decode(bs) of
-      (x, r1) =>
-        match decode_elems(r1, n - 1) of
-          (xs, r2) => (Cons(x, xs), r2)
+      (x, rest) =>
+        let next =
+          if n > wire_len_max && wire_len(rest) == wire_len(bs) then
+            match wire_uncons(rest) of
+              (0, tail) => tail
+              _ => fail()
+          else
+            rest
+        decode_elems(next, n - 1, Cons(x, acc))
 
 fn enc_list(xs : List(a)) : Bytes given Serialize(a) =
-  wire_cat(put_uvarint(length(xs)), encode_elems(xs))
+  let n = length(xs)
+  wire_cat(put_uvarint(n), bytes_of_buf(encode_elems_go(buf_empty(), xs, n)))
 
 fn dec_list(bs : Bytes) : (List(a), Bytes) given Serialize(a) =
   match get_uvarint(bs) of
     (n, r) =>
-      if n > wire_len_max then
+      if n > wire_len_max + wire_len(r) then
         fail()
       else
-        decode_elems(r, n)
+        let (items, rest) = decode_elems(r, n, [])
+        (reverse(items), rest)
 
 instance serializeList : Serialize(List(a)) given Serialize(a)
   fn encode(xs) = enc_list(xs)
@@ -524,7 +551,7 @@ fn enc_bytes_go(acc : Buf, b : Bytes, i : Int, n : Int) : Buf =
 fn dec_bytes(bs : Bytes) : (Bytes, Bytes) =
   match get_uvarint(bs) of
     (n, r) =>
-      if n > wire_len_max then
+      if n > wire_len(r) then
         fail()
       else
         match r of

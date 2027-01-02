@@ -45,6 +45,7 @@ let op =
     inputs = [TBool],
     answer = TInt,
     private_cell = false,
+    written_cell = None,
     grade = None
   }
 
@@ -54,12 +55,12 @@ let arrow = TFunction([], [TInt], TInt, [])
 
 let callback = TThunk(arrow)
 
-fn int(node) = Comp { result = TInt, node = node }
+fn int(node) = Comp { origin = None, result = TInt, node = node }
 
 let zero = int(Return(IntVal(0)))
 
 fn invoke(k) =
-  let f = Comp { result = arrow, node = Force(use_local(k)) }
+  let f = Comp { origin = None, result = arrow, node = Force(use_local(k)) }
   int(App(f, [IntVal(1)]))
 
 fn prepend(a : Comp, s : Spec) =
@@ -101,25 +102,37 @@ fn generate(k, flag, layers : List(Layer)) : Spec ! {Fresh} =
         Store =>
           let fields = [callback, callback]
           let pair = Comp {
+            origin = None,
             result = TTuple(fields),
             node = Return(Product(fields, [use_local(k), use_local(k)]))
           }
           prepend(pair, { s | escapes = s.escapes + length(fields) })
         Capture =>
           let arg = local("k", TInt)
-          let lam = Comp { result = arrow, node = Lam([], [arg], invoke(k)) }
+          let lam = Comp {
+            origin = None,
+            result = arrow,
+            node = Lam([], [arg], invoke(k))
+          }
           prepend(
-              Comp { result = callback, node = Return(Thunk(lam)) },
+              Comp {
+                origin = None,
+                result = callback,
+                node = Return(Thunk(lam))
+              },
               { s | escapes = s.escapes + 1 },
             )
         Delay =>
-          let thunk = Comp { result = TInt, node = Force(Thunk(zero)) }
+          let thunk =
+            Comp { origin = None, result = TInt, node = Force(Thunk(zero)) }
           prepend(thunk, { s | certain = false })
         Shadow =>
           let arg = local("k", TInt)
-          let lam = Comp { result = arrow, node = Lam([], [arg], zero) }
+          let lam =
+            Comp { origin = None, result = arrow, node = Lam([], [arg], zero) }
           let other = local("k", callback)
-          let prefix = Comp { result = callback, node = Return(Thunk(lam)) }
+          let prefix =
+            Comp { origin = None, result = callback, node = Return(Thunk(lam)) }
           let nested = prepend(invoke(other), { s | certain = false })
           { nested | body = int(Bind(prefix, other, nested.body)) }
 

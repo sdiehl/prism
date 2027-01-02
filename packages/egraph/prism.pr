@@ -1,0 +1,12 @@
+import Project (..)
+
+fn config() : Project =
+  { project("egraph", "0.1.0")
+  | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , maintainers = ["stephen.m.diehl@gmail.com"]
+  , license = MIT
+  , description = Some("Equality saturation over symbolic expressions.")
+  , license_files = ["LICENSE"]
+  , readme_files = ["README.md"]
+  , entry = "examples/Main.pr"
+  }

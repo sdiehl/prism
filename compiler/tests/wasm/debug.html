@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Prism debugger integration</title>
+<body>
+<script type="module">
+const report = body => fetch("/", {method: "POST", body: JSON.stringify(body)});
+const frame = document.body.appendChild(document.createElement("iframe"));
+const get = id => frame.contentDocument.getElementById(id);
+async function waitFor(test) {
+  const deadline = performance.now() + 30000;
+  while (!test()) {
+    if (performance.now() > deadline) throw new Error(frame.contentDocument.body.innerText);
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+}
+function expect(id, value) {
+  const actual = get(id).textContent;
+  if (actual !== value) throw new Error(id + " got " + JSON.stringify(actual));
+}
+try {
+  frame.src = "debug/";
+  await waitFor(() => get("workspace")?.hidden === false);
+  expect("output", "100\n120");
+  if (!get("handlers").textContent.includes("Pricing.discount")) throw new Error("Missing handler");
+  get("back").click();
+  expect("output", "100\n");
+  get("next").click();
+  expect("output", "100\n120");
+  function answer(value) {
+    const input = get("answer");
+    input.value = value;
+    input.dispatchEvent(new Event("input"));
+    get("fork").click();
+  }
+  expect("input-name", "coupon");
+  get("fork").click();
+  await waitFor(() => get("runs").querySelectorAll("button").length === 2);
+  expect("output", "100\n100");
+  for (const dot of get("runs").querySelectorAll("circle")) {
+    const {width, height} = dot.getBoundingClientRect();
+    if (!width || Math.abs(width - height) > 0.1) throw new Error("Distorted timeline marker");
+  }
+  answer("30");
+  await waitFor(() => get("runs").querySelectorAll("button").length === 3);
+  expect("output", "100\n130");
+  get("runs").querySelector("button").click();
+  expect("output", "100\n120");
+  get("example").value = "A day on a budget";
+  get("example").dispatchEvent(new Event("change"));
+  await waitFor(() => get("reads").options.length === 3);
+  expect("output", "100\nPaid\n65\nPaid\n25");
+  expect("input-name", "budget");
+  get("fork").click();
+  await waitFor(() => get("input-name").textContent === "lunch");
+  answer("35");
+  await waitFor(() => get("input-name").textContent === "dinner");
+  answer("40");
+  await waitFor(() => get("output").textContent === "60\nPaid\n25\nDeclined\n25");
+  get("fork").click();
+  await waitFor(() => get("output").textContent === "60\nPaid\n25\nPaid\n5");
+  const dots = get("runs").querySelectorAll("circle");
+  if (dots[4].getAttribute("cy") !== dots[3].getAttribute("cy"))
+    throw new Error("Dinner should fork from the second budget");
+  get("edit").click();
+  get("source").value = 'fn main() =\n  let name = read_line()\n  println(name)';
+  get("record").click();
+  await waitFor(() => !get("editor").open);
+  expect("input-name", "name");
+  answer("changed 漢");
+  await waitFor(() => get("output").textContent === "changed 漢");
+  await report({name: "debugger replay", code: 0});
+} catch (e) {
+  await report({name: String(e), code: 1});
+} finally {
+  await report(null);
+}
+</script>

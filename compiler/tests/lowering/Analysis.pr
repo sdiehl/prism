@@ -1,7 +1,7 @@
 import Core (..)
 import Lower.Analysis (analyze, direct, unknown)
 
-fn unit_body(n) = Comp { node = n, result = TUnit }
+fn unit_body(n) = Comp { origin = None, node = n, result = TUnit }
 
 fn definition(name, node) =
   CoreFn {

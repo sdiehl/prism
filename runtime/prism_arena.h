@@ -29,6 +29,9 @@ void prism_arena_reset(PrismArena *a);
 /* Return every block to the system and free the arena itself. */
 void prism_arena_destroy(PrismArena *a);
 
+/* Is p inside storage handed out since this arena's last reset? */
+int prism_arena_contains(const PrismArena *a, const void *p);
+
 /* Bytes handed out since creation or the last reset (stats and tests). */
 size_t prism_arena_used(const PrismArena *a);
 

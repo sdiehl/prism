@@ -10,8 +10,9 @@ import Frontend.Parser (parse_surface, parse_source_items, parse_file_items)
 import Frontend.Resolve (Search, Sources, read_sources_for)
 import Infer (infer_sources)
 import Infer.Coverage (
-  Report, ReportMode, AllocationSites, CheckJson, ParseOnly, SemanticBundle,
-  ConfigRefusal, EmitMachine, EmitConfig, ConfigProfile, RunExample
+  Report, ReportMode, Timeline, EmitRemarks, AllocationSites, CheckJson,
+  ParseOnly, SemanticBundle, ConfigRefusal, EmitMachine, EmitConfig,
+  ConfigProfile, RunExample
 )
 import Driver.Configure (entry_declared, with_codec, profile_source, shape_rows)
 import Common.Content (framed)
@@ -105,6 +106,10 @@ pub fn check_loaded(source, mode, save, prelude_data, deps : Sources) =
   let (library, raw, base) = prelude_data
   let checked_mode =
     match mode of
+      Timeline(request, _) =>
+        Timeline(request, ("", fst(file), snd(file)) :: deps.files)
+      EmitRemarks(level, route, json, _) =>
+        EmitRemarks(level, route, json, file)
       AllocationSites(level, route, _) =>
         AllocationSites(
             level,

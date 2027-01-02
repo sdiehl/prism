@@ -1,0 +1,126 @@
+-- | Persistent state shared by the evaluator and its read-only debugger.
+import Infer.IntegerRange (fits_signed)
+import Core (
+  CoreFn, CompNode, Perform, Direct, App, Local, Comp, ClauseBody, SourcePoint,
+  Return, Thunk, Lam
+)
+import Execution.Policy (Cut, InspectSource)
+import Data.List (concat_map, foldl, drop)
+import Data.Foldable (length)
+import Core.Locals (Locals)
+
+-- | A value at run time. Types are erased: a constructor is its tag, and a
+-- character or a sized integer is its number.
+pub type Datum
+  = MUnit
+  | MInt(Int)
+  | MFloat(Float)
+  | MBool(Bool)
+  | MText(String)
+  | MTuple(List(Datum))
+  | MData(Int, String, List(Datum))
+  | MClosure(Locals(Datum), List(Local), Comp)
+  | MThunk(Locals(Datum), Comp)
+  | MBuf(Buf)
+  | MTensor(FloatBuf)
+  | MIntegers(IntBuf)
+  | MArray(Array(Datum))
+  | MResume(Int, List(Frame))
+
+-- | Work a computation left pending. Each frame that returns into a
+-- function names it, which is where a trace of the calls comes from.
+pub type Frame
+  = Then(String, Option(((String, Int, Int), Int)), Local, Comp, Locals(Datum))
+  | Applying(List(Datum))
+  | Handler(String, Option(((String, Int, Int), Int)), Local, Comp, List(ClauseBody), Locals(Datum))
+  | Masked(List(String))
+  | Unwind(Cleanup)
+  | Trigger(Int, List(Cleanup))
+  | Held(Datum, List(Cleanup))
+  | Caller(String)
+  | Landed
+
+-- | Finalization owed by a captured segment.
+pub type Cleanup = Cleanup(String, Comp, Locals(Datum))
+
+-- | A source stop retains the exact lexical environment and pending work.
+pub type Snapshot = Snapshot(Int, SourcePoint, Locals(Datum), List(Frame), String)
+
+-- | Internal effects have a source stop even if no host call follows.
+pub fn performed(node : CompNode) =
+  match node of
+    Perform(r, _) => r.op.local_name
+    _ => ""
+
+-- | Track only user calls, leaving generated helpers transparent.
+pub fn source_caller(point : SourcePoint, node : CompNode) =
+  let SourcePoint((owner, _, _), _, called, _) = point
+  match node of
+    Direct(_, _, _, _, _) | App(_, _) if called => Some(owner)
+    _ => None
+
+-- | Immutable run configuration.
+pub type Machine = Machine {
+  bindings: Map(String, Datum),
+  functions: Map(String, CoreFn),
+  budget: Int,
+  cut: Cut
+}
+
+-- | Where a run stands: the function whose body is running, the work
+-- pending around it and the steps taken so far.
+pub type Point = Point {
+  via: Option(((String, Int, Int), Int)),
+  owner: String,
+  stack: List(Frame),
+  steps: Int,
+  hits: Int,
+  parcels: Map(String, Datum),
+  taken: Map(Int, Unit)
+}
+
+-- | The clause that answers an operation, the function and bindings it was
+-- written in, and how many frames up the stack its handler sits.
+pub type Answer = Answer {
+  clause: ClauseBody,
+  owner: String,
+  env: Locals(Datum),
+  depth: Int
+}
+
+-- How many calls a report of an exhausted budget names.
+let trace_limit : Int = 16
+
+-- | Show the innermost calls, outermost first, collapsing adjacent frames
+-- owned by the same function.
+pub fn calls(at : Point) : List(String) =
+  let owners = concat_map(
+      \(f) -> match f of { Then(o, _, _, _, _) => [o], Handler(o, _, _, _, _, _) => [o], _ => [] },
+      at.stack,
+    )
+  let chain = foldl(
+      \(seen, o) -> match seen of { last :: _ if last == o => seen, _ => Cons(o, seen) },
+      [at.owner],
+      owners,
+    )
+  drop(max(0, length(chain) - trace_limit), chain)
+
+-- | A private setter returns a state transformer. Both operands exist only
+-- when that transformer runs. Attach the original assignment site to its
+-- body for this invocation, including when the handler is resumed twice.
+pub fn watch_assignment(cut, at : Point, clause : ClauseBody) =
+  let original = clause.body
+  match (cut, clause.request.op.written_cell, at.via, clause.params) of
+    (InspectSource, Some(name), Some((span, _)), [next]) =>
+      let Return(Thunk(lam)) = original.node else original
+      let Lam(ids, [old], body) = lam.node else original
+      let origin = Some(SourcePoint(span, [], false, Some((name, old, next))))
+      let marked = { lam | node = Lam(ids, [old], { body | origin = origin }) }
+      { original | node = Return(Thunk(marked)) }
+    _ => original
+
+-- | Recorded deadlines occupy a signed 64-bit field.
+pub fn deadline_fits(args_ : List(Datum)) =
+  match args_ of
+    [MInt(n), _] => fits_signed(n)
+    _ => false

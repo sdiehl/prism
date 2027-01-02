@@ -146,7 +146,8 @@ def measure(g, root, cases, out):
         if name != "original":
             rec["source"] = (work / "subject/Main.pr").read_text()
             rec["allocation"] = run(
-                "why-alloc",
+                "why",
+                "alloc",
                 "candidate",
                 "Main.pr",
                 "--json",

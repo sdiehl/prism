@@ -11,9 +11,8 @@ import Core (
 import Data.Foldable (all, any)
 import Data.List (append, concat_map, filter, is_nil, map)
 import Data.String (contains, starts_with, str_join)
-import Core.Evaluate (
-  MBuf, MTuple, Exhausted, MText, function_table, run_function, stuck_message
-)
+import Core.State (MBuf, MTuple, MText)
+import Core.Evaluate (Exhausted, function_table, run_function, stuck_message)
 import Syntax.Ast (IDecl, Item, IData, Deriving)
 import Desugar.Shape (shape_digest)
 import Data.Bytes (hex_encode)

@@ -23,7 +23,7 @@ def exercise(image, directory):
     def check(*, reason=None, path=None, stop=None, checked=None, fails=False):
         before = snapshot()
         if not fails:
-            result = run("why-rebuild", "--json")
+            result = run("why", "rebuild", "--json")
             assert result.returncode == 0, result
             data = json.loads(result.stdout)
             assert data["schema"] == "prism.why-rebuild/1"

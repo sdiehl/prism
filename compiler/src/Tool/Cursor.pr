@@ -1,0 +1,134 @@
+-- | Bidirectional navigation over a verified immutable execution.
+import Json (Json, JInt, JStr, JArr, JBool, JNull)
+import Data.List (count, reverse, filter_map, drop, drop_while)
+import Data.Foldable (find)
+import Data.String (ends_with, str_join)
+import Tool.Evidence (field)
+
+-- | A source stop precedes the effect at the same step.
+pub type Cursor = Cursor { index: Int, step: Int, site: Json, source: Bool }
+
+-- | Stops are ordered by Core step. Only the host events have event numbers.
+pub type History = History {
+  events: List(Json),
+  stops: List(Json),
+  breaks: List(String)
+}
+
+fn step(row) =
+  let JInt(i) = field(row, "step") else 0
+  i
+
+fn text(row, key) =
+  let JStr(s) = field(row, key) else ""
+  s
+
+fn line_key(row) =
+  let JInt(n) = field(row, "line") else ""
+  "{text(row, "file")}:{n}"
+
+-- | Never invent a scope when an event crosses an uninstrumented helper.
+pub fn at_event(h : History, n : Int) =
+  let start = Cursor { index = 0, step = 0, site = JNull, source = false }
+  if n <= 0 then
+    start
+  else
+    let row :: _ = drop(n - 1, h.events) else start
+    let snapshot =
+      match field(row, "source_step") of
+        JInt(at) => find(\(s) -> step(s) == at, h.stops)
+        _ => None
+    let site =
+      match snapshot of
+        Some(s) => s
+        None => row
+    Cursor { index = n, step = step(row), site = site, source = false }
+
+fn hits(spec : String, row) =
+  let place = line_key(row)
+  let owner = text(row, "definition")
+  spec == owner
+    || spec == place
+    || ends_with(":{spec}", place)
+    || ends_with("/{spec}", place)
+
+fn eligible(h : History, here : Cursor, kind : String, row) =
+  match kind of
+    _ if kind == "line" =>
+      line_key(row) /= "" && line_key(here.site) /= line_key(row)
+    _ if kind == "call" =>
+      match field(row, "call") of
+        JBool(b) => b
+        _ => false
+    _ if kind == "effect" => text(row, "effect") /= ""
+    _ => any_hit(h.breaks, row)
+
+fn any_hit(specs : List(String), row) =
+  match find(\(s) -> hits(s, row), specs) of
+    None => false
+    Some(_) => true
+
+fn ahead(here : Cursor, backwards, row) =
+  if backwards then
+    step(row) < here.step
+  else
+    step(row) > here.step
+
+fn ordered(xs, backwards) =
+  if backwards then
+    reverse(xs)
+  else
+    xs
+
+fn at_stop(h : History, row) =
+  let n = count(\(e) -> step(e) < step(row), h.events)
+  Cursor { index = n, step = step(row), site = row, source = true }
+
+-- | Include internal performs as well as external effects.
+pub fn seek(h : History, here : Cursor, kind, backwards) =
+  let remaining = drop_while(
+      \(s) -> not(ahead(here, backwards, s)),
+      ordered(h.stops, backwards),
+    )
+  let candidates =
+    if kind == "continue" then
+      drop_while(\(s) -> line_key(s) == line_key(here.site), remaining)
+    else
+      remaining
+  let source = find(\(s) -> eligible(h, here, kind, s), candidates)
+  let event =
+    if kind == "effect" then
+      find(
+          \(e) -> ahead(here, backwards, e) || not(backwards) && here.source && step(e) == here.step,
+          ordered(h.events, backwards),
+        )
+    else
+      None
+  match (source, event) of
+    (None, None) => None
+    (Some(s), None) => Some(at_stop(h, s))
+    (Some(s), Some(e)) if if backwards then step(s) > step(e) else step(s) < step(e) =>
+      Some(at_stop(h, s))
+    (_, Some(e)) =>
+      Some(at_event(h, count(\(x) -> step(x) <= step(e), h.events)))
+
+fn detail(row, name, sep) =
+  let JArr(items) = field(row, name) else "<unavailable>"
+  let values =
+    filter_map(\(v) -> match v of { JStr(s) => Some(s), _ => None }, items)
+  if values == [] then
+    "(none)"
+  else
+    str_join(sep, values)
+
+-- | Values are pre-rendered by the worker at the selected source step.
+pub fn inspect_scope(row, cmd : String) =
+  if cmd == "locals" || cmd == "state" then
+    println("locals: {detail(row, "locals", ", ")}")
+  if cmd == "stack" || cmd == "state" then
+    println("stack: {detail(row, "calls", " <- ")}")
+  if cmd == "handlers" || cmd == "state" then
+    println("handlers: {detail(row, "handlers", ", ")}")
+  match field(row, "effect") of
+    JStr(s) if s /= "" => println("perform {s}")
+    _ => ()

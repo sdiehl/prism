@@ -141,17 +141,26 @@ pub fn fuse_lists(
   c : Comp
 ) =
   let (mapper, step) = callbacks
-  let Some((ty, actuals)) = pipeline(c) else None
-  let Some(m) = walk(source, mapper) else None
-  let Some(w) = walk(sink, step) else None
-  if (m.tag.parent == w.tag.parent
-      && m.tag.tag == w.tag.tag
-      && m.head.ty == w.head.ty
-      && m.tail.ty == ty
-      && producer(source, m)
-      && total(index, mapper.body, true)
-      && total(index, step.body, true)) then
-    let Some(worker) = compose_worker(m, w, sink) else None
-    Some((worker, { c | node = Direct(sink.name, [], [], actuals, []) }))
+  let Some((ty, actuals)) = pipeline(c) else Ok(None)
+  let Some(m) = walk(source, mapper) else Ok(None)
+  let Some(w) = walk(sink, step) else Ok(None)
+  if (not(
+        m.tag.parent == w.tag.parent
+          && m.tag.tag == w.tag.tag
+          && m.head.ty == w.head.ty
+          && m.tail.ty == ty
+          && producer(source, m),
+      )) then
+    Ok(None)
+  elif (not(total(index, mapper.body, true) && total(index, step.body, true))) then
+    Err(
+        "callback totality is unproven, so interleaving could change evaluation order",
+      )
   else
-    None
+    fused_call(m, w, sink, c, actuals)
+
+fn fused_call(m, w, sink : CoreFn, c : Comp, actuals) =
+  let Some(worker) = compose_worker(m, w, sink)
+  else
+    Err("consumer cannot thread the producer captures")
+  Ok(Some((worker, { c | node = Direct(sink.name, [], [], actuals, []) })))

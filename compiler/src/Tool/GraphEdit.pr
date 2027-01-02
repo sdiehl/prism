@@ -1,0 +1,88 @@
+-- | Inspect, review and apply a definition plan against immutable generations.
+import Common.Refusal (attempt, reject)
+import Data.List (zip, filter, filter_map, map)
+import Data.Foldable (elem)
+import Json (JArr, JNull, JObj, JStr, encode)
+import Refactor.Apply (apply_plan, load_bindings, replacement_span)
+import Refactor.Bindings (address_of, key, token, subject)
+import Refactor.Projection (unit)
+import Refactor.Sites (excerpt)
+import Store.Edit (Revision, revision, members, module_of, stage_plan)
+import Refactor.Plan (format_edit)
+import Semantic.Patch (refactor_proposal, structural_plan)
+import Tool.GraphGit (graph_diff, graph_prepare)
+
+-- | Read the replacement fragment and direct Core edges without opening
+-- the checkout. A source binding need not have a linked Core subject.
+pub fn inspect_binding(base, target : String) =
+  attempt() fn
+    let r = revision(base)
+    let units = filter_map(module_of, members(r))
+    let bindings = load_bindings(units, r.ledger, r.id)
+    describe_binding(r, units, bindings, target)
+
+-- | Inspect one identity without reading a second copy of the graph.
+pub fn describe_binding(r : Revision, units, bindings, target) =
+  let [b] = filter(
+      \(x) -> token(x) == target || key(x) == target || key(x) == "def {target}",
+      bindings,
+    )
+  else
+    reject("expected one definition for {target}")
+  let u = unit(units, b.owner)
+  let source = excerpt(u.raw, replacement_span(u, bindings, b))
+  let address =
+    match address_of(r.subjects, b) of
+      Some((h, _)) => JStr(h)
+      None => JNull
+  let edges =
+    match (filter(\((s, _)) -> s.key == subject(b) || s.key == key(b), r.linked)) of
+      [(s, _)] =>
+        let users = filter_map(
+            \((other, _)) -> if elem(s.key, other.links) then Some(JStr(other.key)) else None,
+            r.linked,
+          )
+        JObj([
+            ("dependencies", JArr(map(JStr, s.links))),
+            ("dependents", JArr(users)),
+          ])
+      _ => JNull
+  encode(JObj([
+      ("generation", JStr(r.id)),
+      ("id", JStr(token(b))),
+      ("key", JStr(key(b))),
+      ("address", address),
+      ("file", JStr(u.file)),
+      ("source", JStr(source)),
+      ("core", edges),
+    ]))
+
+-- | Leave the head and working files alone until the caller accepts this diff.
+pub fn preview_plan(base, file) =
+  let checked = stage_plan(base, file)?
+  let patch = graph_diff(base, checked.dir)?
+  Ok(encode(JObj([
+      ("base", JStr(base)),
+      ("candidate", JStr(checked.dir)),
+      ("diff", JStr(patch)),
+    ])))
+
+-- | Reapply the ordered batches to the immutable base, retaining only changes.
+pub fn render_draft(r : Revision, units, line) =
+  let Some(rows) = structural_plan(r.id, [refactor_proposal(r.id, line)])
+  else
+    reject("expected definition edits")
+  let (changed, _, _) =
+    apply_plan(units, r.ledger, r.id, r.subjects, map(format_edit, rows))
+  let diff = filter_map(
+      \((a, b)) -> if a.file /= b.file then reject("unexpected unit order") elif a.raw == b.raw then None else Some((b.file, b.raw)),
+      zip(units, changed),
+    )
+  diff
+
+-- | Validate once and pin the checked transition in the session's private
+-- store. Projection still checks the live files against both generations.
+pub fn prepare_draft(base, file) =
+  let checked = stage_plan(base, file)?
+  let _ready = graph_prepare(base, checked.dir)?
+  Ok(checked.dir)

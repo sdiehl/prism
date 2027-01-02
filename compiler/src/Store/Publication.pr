@@ -47,10 +47,21 @@ fn prepare(work, store : String, base : String, next : String) =
   (mode, stamp, append(map(\((file, _, _)) -> file, inputs), copied))
 
 -- | The host checks the captured bytes again under the head lock.
-pub fn publish_head(store, base, next) =
+pub fn publish_head(store, base, next) = publish(store, base, next, false)
+
+-- | Private staging may read linked dependencies. The projection checks
+-- every edited path with a no-follow witness before and after writing.
+pub fn stage_head(store, base, next) = publish(store, base, next, true)
+
+fn publish(store, base, next, draft) =
   scratch() fn(work)
     let (mode, stamp, names) = attempt(\() -> prepare(work, store, base, next))?
+    let action =
+      if draft && mode == "publish" then
+        "draft-publish"
+      else
+        mode
     utility(
         installation().store_host,
-        append([mode, store, base, next, stamp, work], names),
+        append([action, store, base, next, stamp, work], names),
       )

@@ -123,7 +123,14 @@ pub fn goal_site(d : Decl, pos) =
 fn method_result(result : Result(Inferred, TcError), d : Decl) : Verdict =
   match result of
     Err(GoalAt(code, pos, cls)) =>
-      Located(located(code, "no instance for {cls}", "", goal_site(d, pos)))
+      Located(
+          located(
+              code,
+              diagnostic(GoalAt(code, pos, cls)),
+              "",
+              goal_site(d, pos),
+            ),
+        )
     Err(RowMismatch(a, b)) | Err(RowMismatchAt(_, _, a, b)) =>
       Located(
           located("E3006", "method effects {b} exceed {a}", "", d.body.span),

@@ -1,4 +1,5 @@
 -- | Serve typed requests for both the embedded frontend and the standalone worker.
+import Execution.Session (inspect_recording)
 import Common.Install (installation)
 import Frontend.Highlight (highlight)
 import Json (decode, JArr, JStr)
@@ -88,7 +89,7 @@ fn behavior_candidate(lib, dirs, file, candidate) =
   let Ok(JArr([JStr(raw), JStr(request)])) = decode(read_file(candidate))
   else
     reject("invalid behavior request")
-  match infer_source(file, Search(lib, dirs), raw, Timeline(request)) of
+  match (infer_source(file, Search(lib, dirs), raw, Timeline(request, []))) of
     Ok(report) if report.complete => (report.text, true)
     Err(msg) => reject(msg)
     _ => reject("incomplete behavior candidate")
@@ -119,7 +120,12 @@ fn serve(op, src : Inputs) =
     DiagnosticsRequest(warnings) => check_json(lib, dirs, file, warnings)
     ReceiptRequest(kind, place) => check_cached(kind, lib, dirs, file, place)
     TimelineRequest(path) =>
-      process_file(file, Some(search), Timeline(read_file(path)))
+      let body = read_file(path)
+      match decode(body) of
+        Ok(JArr([JStr(kind), JStr(identity), JStr(seal), JArr(values)])) if kind == "session" =>
+          or_reject(inspect_recording(file, search, identity, seal, values))
+          ("", true)
+        _ => process_file(file, Some(search), Timeline(body, []))
     ProfileRequest(entry, format, budget) =>
       process_file(
           file,

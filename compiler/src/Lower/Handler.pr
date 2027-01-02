@@ -11,7 +11,7 @@ import Data.List (..)
 import Data.Map (map_from_list, map_lookup, map_empty, map_member)
 import Data.Foldable (elem, any)
 import Lower.StateHandler (Handler, OpKey, key_of, state_handler)
-import Lower.Loop (state_loop)
+import Lower.Loop (state_loop, retained_loop)
 import Lower.Resume (invokes)
 import Optimize (describe)
 import Optimize.Facts (cheap, refers, inspect, uses, immediate_node)
@@ -46,12 +46,17 @@ type Loop = Loop { source: String, worker: String }
 
 type Path = Path { plan: Handler, loop_target: Option(Loop), output: CoreType }
 
-fn returned(ty, v) = Comp { result = ty, node = Return(v) }
+fn returned(ty, v) = Comp { origin = None, result = ty, node = Return(v) }
 
-fn sequence(a, x, b : Comp) = Comp { result = b.result, node = Bind(a, x, b) }
+fn sequence(a, x, b : Comp) =
+  Comp { origin = None, result = b.result, node = Bind(a, x, b) }
 
 fn call(ty, name, vs, state) =
-  Comp { result = ty, node = Direct(name, [], [], append(vs, [state]), []) }
+  Comp {
+    origin = None,
+    result = ty,
+    node = Direct(name, [], [], append(vs, [state]), [])
+  }
 
 -- Carry a value along the strict spine, never a mutable cell. A pending
 -- bind cannot be copied into branches or moved past a recursive edge.
@@ -66,7 +71,13 @@ fn thread(
     IfThenElse(test, yes, no) if is_nil(pending) =>
       let Some(y) = thread(p, yes, state, []) else None
       let Some(n) = thread(p, no, state, []) else None
-      Some(Comp { result = p.output, node = IfThenElse(test, y, n) })
+      Some(
+          Comp {
+            origin = None,
+            result = p.output,
+            node = IfThenElse(test, y, n)
+          },
+        )
     Direct(name, [], [], vs, _) if is_nil(pending) =>
       let Some(loop_info) = p.loop_target else None
       if name == loop_info.source then
@@ -182,6 +193,7 @@ type Index = Index {
 }
 
 type Copies = Copies {
+  loops: Option(List((String, Result(String, String)))),
   added: List((CoreFn, Span)),
   remaining: Int,
   edits: Int,
@@ -364,7 +376,8 @@ fn offset_term(v, n) =
     IntVal(_) => true
     _ => refers(v, n)
 
-fn add(x, y) = Comp { result = TInt, node = IntPrim(IntAdd, x, y) }
+fn add(x, y) =
+  Comp { origin = None, result = TInt, node = IntPrim(IntAdd, x, y) }
 
 fn accumulate(
   index : Index,
@@ -389,8 +402,11 @@ fn accumulate(
         sequence(add(use_local(acc), d.term), total, again),
       )
     let done = returned(TInt, use_local(acc))
-    let branch =
-      Comp { result = TInt, node = IfThenElse(use_local(d.flag), done, step) }
+    let branch = Comp {
+      origin = None,
+      result = TInt,
+      node = IfThenElse(use_local(d.flag), done, step)
+    }
     let body = sequence(d.test, d.flag, branch)
     let loop_fn = { f | name = worker, row = [], params = append(f.params, [acc]), body = body }
     let added = (simplify(loop_fn, span), span) :: budget.added
@@ -410,21 +426,44 @@ pub fn handlers(
   program : Verified,
   stepped : List(String)
 ) : Verified ! {Fresh, Refusal} =
+  fst(handler_decisions(program, stepped, false))
+
+-- | Link each lifted worker to its source without decoding generated names.
+pub fn handler_decisions(
+  program : Verified,
+  stepped : List(String),
+  report : Bool
+) =
   let entries = verified_entries(program)
   let index = Index {
     functions = map_from_list(map(\(p) -> (fst(p).name, p), entries)),
     stepped = stepped
   }
   let start =
-    Copies { added = [], remaining = growth_limit, edits = 0, workers = [] }
+    Copies {
+      loops = if report then Some([]) else None,
+      added = [],
+      remaining = growth_limit,
+      edits = 0,
+      workers = []
+    }
   let (out, copies) = run_state(
       start,
       \() -> map(\(p) -> (rewrite(index, fst(p), snd(p)), snd(p)), entries),
     )
-  if copies.edits > 0 then
-    reverify(program, append(out, reverse(copies.added)))
-  else
-    program
+  let verified =
+    if copies.edits > 0 then
+      reverify(program, append(out, reverse(copies.added)))
+    else
+      program
+  match copies.loops of
+    Some(rows) => (verified, reverse(rows))
+    None => (verified, [])
+
+fn note_loop(old : Copies, name, worker) =
+  match old.loops of
+    None => old
+    Some(rows) => { old | loops = Some((name, worker) :: rows) }
 
 fn rewrite(
   index : Index,
@@ -443,7 +482,7 @@ fn rewrite(
           if cost <= old.remaining then
             let added = (simplify(worker, span), span) :: old.added
             put(
-                { old | edits = old.edits + 1, added = added, remaining = old.remaining - cost },
+                { note_loop(old, f.name, Ok(worker.name)) | edits = old.edits + 1, added = added, remaining = old.remaining - cost },
               )
             simplify({ f | body = body }, span)
           else
@@ -465,6 +504,10 @@ fn ordinary(index, f : CoreFn, span) : CoreFn ! {Fresh, State(Copies)} =
   let old = get()
   let body = visit(index, f.body)
   let after = get()
+  if after.loops /= None then
+    match retained_loop(index.functions, body) of
+      None => ()
+      Some(reason) => put(note_loop(after, f.name, Err(reason)))
   if after.edits > old.edits then
     simplify({ f | body = body }, span)
   else
@@ -475,6 +518,7 @@ fn possible(c : Comp) : Bool =
   match c.node of
     Handle(_, _, _, None, [_], [], _) => true
     Bind(Comp { node = Handle(_, _, _, None, [_, _], [], _), .. }, _, _) => true
+    Return(Thunk(Comp { node = Lam([], _, body), .. })) => possible(body)
     Bind(a, _, b) => possible(a) || possible(b)
     IfThenElse(_, y, n) => possible(y) || possible(n)
     Switch(_, arms) => any(\(a) -> possible(snd(a)), arms)

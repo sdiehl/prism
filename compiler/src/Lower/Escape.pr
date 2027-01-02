@@ -1,0 +1,74 @@
+-- | Certify the result at each region boundary separately. A clean exit
+-- transfers ownership of the result without scanning or copying its graph.
+import Core (..)
+import Data.Name (bound_name, Name)
+import Data.Set (set_empty, set_member, set_insert)
+import Data.List (foldl)
+import Data.Foldable (all)
+import Optimize.Facts (refers)
+import Lower.Resume (invokes)
+
+-- | How the region hands its answer back to the caller.
+pub type Exit = Transfer | Promote deriving (Eq)
+
+-- | These checked representations never point into a region. In particular
+-- Float boxes and strings have no child pointers and use the ordinary heap.
+pub fn scalar_exit(t : CoreType) =
+  match t of
+    TInt | TUnit | TBool | TFloat | TString => Transfer
+    _ => Promote
+
+fn mark(names, x : Local) = set_insert(bound_name(x.binder), names)
+
+fn bind_pattern(names, branch) =
+  match branch of
+    Otherwise => names
+    Whole(x) => mark(names, x)
+    Split(xs) => foldl(mark, names, xs)
+    Unpack(_, _, xs) =>
+      foldl(
+          \(s, opt) -> match opt of { Some(x) => mark(s, x), None => s },
+          names,
+          xs,
+        )
+
+-- A free variable already existed at entry. Follow aliases in evaluation
+-- order, recording every local whose graph may include a new cell. Pattern
+-- projections and unknown calls do not inherit the input's provenance.
+fn independent(names : Map(Name(LocalSpace), Unit), c : Comp) : Bool =
+  match c.node of
+    Return(Var(k, _, _)) => not(set_member(k, names))
+    Bind(a, x, b) =>
+      let next =
+        if independent(names, a) then
+          names
+        else
+          mark(names, x)
+      independent(next, b)
+    IfThenElse(_, yes, no) => independent(names, yes) && independent(names, no)
+    Switch(_, arms) =>
+      all(\(arm) -> independent(bind_pattern(names, fst(arm)), snd(arm)), arms)
+    _ => false
+
+-- A custom handler could replace the answer after resumption. Follow
+-- captures only through the library's tail resume and identity return.
+fn forwards(arm : ClauseBody) =
+  match arm.body.node of
+    Bind(first, cell, rest) =>
+      match (first.node, rest.node) of
+        (BuiltinCall(op, [_]), App(g, [v])) =>
+          op.name == "Bump"
+            && invokes(bound_name(arm.resume.binder), g)
+            && refers(v, cell)
+        _ => false
+    _ => false
+
+-- | Prove scalar returns directly and follow aliases after inlining.
+pub fn handler_exit(t, action, x, ret : Comp, arms) =
+  match scalar_exit(t) of
+    Transfer => Transfer
+    Promote =>
+      match (ret.node, arms) of
+        (Return(v), [arm]) if refers(v, x) && forwards(arm) && independent(set_empty, action) =>
+          Transfer
+        _ => Promote

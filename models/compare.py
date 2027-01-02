@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -159,6 +160,48 @@ def generated(prism, oracle, pool, count, work):
             print(f"Lean generated: {i}/{count} matched both routes", flush=True)
 
 
+def safety_proofs(rows):
+    """Ask Lean to prove the verifier's verdict, including each negative control."""
+    ops = "Add Sub Mul Div Rem Eq Ne Lt Le Gt Ge".split()
+    values = {"int": "(.int 1)", "bool": "(.bool true)"}
+    types = {"int": "integer", "bool": "boolean"}
+    pending = set(product(ops, values, values, types))
+    proofs = ["import Safety", "open Prism Prism.Safety"]
+    for line in rows:
+        op, left, right, result, verdict = line.split()
+        key = op, left, right, result
+        if key not in pending or verdict not in ("accept", "reject"):
+            raise ValueError(f"unexpected verifier row: {line}")
+        pending.remove(key)
+        term = f"(.prim .{op.lower()} {values[left]} {values[right]})"
+        goal = f"Typed (fun _ => none) {term} (.returns {types[result]})"
+        if verdict == "reject":
+            proofs.append(f"example : ¬ {goal} := by\n"
+                          "  intro h\n  cases h with\n"
+                          "  | prim bh => simpa [delta, boolean, integer] using bh.result")
+        else:
+            proofs.append(f"example : {goal} := by\n"
+                          "  apply Typed.prim\n  first\n"
+                          "  | apply Binary.arith; simp; done\n"
+                          "  | apply Binary.division <;> simp <;> done\n"
+                          "  | apply Binary.compare; simp; done")
+    if pending:
+        raise ValueError(f"missing verifier judgments: {sorted(pending)}")
+    return "\n".join(proofs) + "\n"
+
+
+def check_verifier(prism, work):
+    src = work / "src"
+    shutil.copytree(HERE.parent / "compiler/src", src)
+    probe = shutil.copyfile(HERE / "SafetyProbe.pr", src / "SafetyProbe.pr")
+    rows = run([prism, "run", probe], cwd=work).decode().splitlines()
+    proof = work / "Verifier.lean"
+    proof.write_text(safety_proofs(rows))
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof],
+                   cwd=HERE, check=True, timeout=TIMEOUT)
+    print(f"Lean checked {len(rows)} Core verifier judgments", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prism", default=os.getenv("PRISM", "prism"))
@@ -179,6 +222,7 @@ def main():
         tools = (Path(prism).resolve(), Path(args.oracle).resolve(), pool)
         fixtures(*tools, args.refresh)
         if not args.refresh:
+            check_verifier(tools[0], Path(tmp))
             generated(*tools, args.cases, Path(tmp))
     return 0
 

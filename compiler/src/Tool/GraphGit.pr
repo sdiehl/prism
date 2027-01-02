@@ -1,7 +1,10 @@
 -- | Export only the reviewed projection. Git owns publication of its ref.
 -- A private index keeps the working tree, current branch and staged edits
 -- out of the commit even if another file has unrelated changes.
-import Store.Edit (Revision, Member, members, transition, reimport)
+import Store.Edit (
+  Revision, Member, members, transition, reimport, publish_plan
+)
+import Store.Publication (stage_head)
 import Tool.Package (manifest_names, folder)
 import Store.Tree (
   stored_layout, external_inputs, write_member, write_member_bytes
@@ -9,11 +12,12 @@ import Store.Tree (
 import Store.Index (store_text)
 import Tool.Execution (scratch)
 import Tool.Host (utility, search_tool, run)
-import Common.Refusal (attempt, reject)
+import Common.Refusal (attempt, reject, or_reject)
+import Common.Install (installation)
 import Proc (command, collect, run_proc, Exited, text, SetVar, Feed, check)
 import Data.List (map, append, filter, is_nil)
 import Data.Map (map_lookup, map_from_list, map_lookup_default)
-import Data.String (trim, ends_with, str_slice, split)
+import Data.String (starts_with, trim, ends_with, str_slice, split)
 import Data.Foldable (length)
 
 let tab = 9
@@ -55,7 +59,7 @@ fn export_pair(work : String, prefix : String, pair : (Member, Member)) =
   write_member("{work}/b", file, new.text)
 
 -- | Prefix used by ordinary repository-relative Git diffs.
-pub fn relative_project(git) =
+pub fn graph_prefix(git) =
   let line = utility(git, ["rev-parse", "--show-prefix"])?
   if ends_with("\n", line) then
     Ok(str_slice(line, 0, byte_len(line) - 1))
@@ -64,6 +68,28 @@ pub fn relative_project(git) =
 
 fn diff(git, work, prefix, pair : Pair) =
   attempt(\() -> map(\(p) -> export_pair(work, prefix, p), pair.edits))?
+  render_diff(git, work)
+
+-- | Compare just the edited members with their original graph text, even
+-- when the intermediate program would fail validation.
+pub fn graph_draft_diff(index, changes) =
+  if is_nil(changes) then
+    Ok("")
+  else
+    let git = search_tool("git")?
+    scratch(\(work) -> render_changes(git, work, index, changes))
+
+fn render_changes(git, work, index, changes) =
+  let _pairs = attempt(\() -> map(\(item) -> draft_pair(work, index, item), changes))?
+  render_diff(git, work)
+
+fn draft_pair(work : String, index : Map(String, String), item) =
+  let (file, after) = item
+  let Some(old) = map_lookup(file, index) else reject("unknown draft file")
+  write_member("{work}/a", file, old)
+  write_member("{work}/b", file, after)
+
+fn render_diff(git, work) =
   let cmd = command(git, [
       "-C",
       work,
@@ -89,7 +115,7 @@ pub fn graph_diff(base, candidate) =
   let pair = attempt(\() -> compare_files(base, candidate))?
   let git = search_tool("git")?
   let prefix =
-    match relative_project(git) of
+    match graph_prefix(git) of
       Ok(s) => s
       Err(_) => ""
   scratch(\(work) -> diff(git, work, prefix, pair))
@@ -100,22 +126,29 @@ fn clean(accepted, m : Member) =
     reject("working source differs from base: {m.file}")
   m.file
 
-fn published(pair : Pair) =
+fn working_paths(pair : Pair, require_head) =
   let old = pair.base
   let new = pair.candidate
-  if store_text("{old.store}/HEAD") /= "{old.id} {new.id}\n" then
+  if (require_head && store_text("{old.store}/HEAD") /= "{old.id} {new.id}\n") then
     reject("expected the published project transition")
   let accepted = map_from_list(map(\((_, m)) -> (m.file, m.text), pair.edits))
   let files = map(\(m) -> clean(accepted, m), pair.files)
   append(files, external_inputs(old.dir, "."))
 
-fn verify_worktree(git, pair) =
-  let paths = attempt(\() -> published(pair))?
+-- A generated dependency can be untracked. Its bytes must still agree
+-- with the snapshot, and we may never write to it.
+fn verify_worktree(git, pair, require_head, projecting) =
+  let paths = attempt(\() -> working_paths(pair, require_head))?
+  let tracked =
+    if projecting then
+      map(\((m, _)) -> m.file, pair.edits)
+    else
+      paths
   utility(
       git,
       append(
           ["--literal-pathspecs", "ls-files", "--error-unmatch", "--"],
-          paths,
+          tracked,
         ),
     )?
   utility(
@@ -224,7 +257,7 @@ pub fn graph_verify(base, candidate, revision) =
   verify_commit(git, pair, trim(hash))
 
 fn build_commit(git, pair, head, message) =
-  let prefix = relative_project(git)?
+  let prefix = graph_prefix(git)?
   let top = utility(git, ["rev-parse", "--show-toplevel"])?
   scratch() fn(work)
     let patch = diff(git, work, prefix, pair)?
@@ -243,10 +276,10 @@ fn build_commit(git, pair, head, message) =
 fn commit_pair(git, pair, branch : String, message : String) =
   let current = utility(git, ["rev-parse", "--verify", "HEAD"])?
   let head = trim(current)
-  verify_worktree(git, pair)?
+  verify_worktree(git, pair, true, false)?
   let hash = build_commit(git, pair, head, message)?
   verify_commit(git, pair, trim(hash))?
-  verify_worktree(git, pair)?
+  verify_worktree(git, pair, true, false)?
   install(git, head, branch, trim(hash))
 
 -- | Create a new local branch only. Never check it out or move an existing ref.
@@ -258,3 +291,67 @@ pub fn graph_commit(base, candidate, branch : String, message : String) =
     utility(git, ["check-ref-format", "refs/heads/{branch}"])?
     let pair = attempt(\() -> compare_files(base, candidate))?
     commit_pair(git, pair, branch, message)
+
+-- Only projected modules are writable. Check the path components without
+-- following links before reading the live file, even on a retry.
+fn pending(edit : (Member, Member)) =
+  let (old, new) = edit
+  if (not(
+        ends_with(".pr", old.file)
+          && starts_with("file\t", old.row)
+          && starts_with("file\t", new.row),
+      )) then
+    reject("expected an existing Prism module: {old.file}")
+  or_reject(utility(installation().store_host, ["witness", ".", old.file]))
+  store_text(old.file) /= new.text
+
+fn apply_patch(git, top, patch, flags) =
+  let argv = append(["-C", top, "apply", "--whitespace=nowarn"], flags)
+  let cmd = command(git, argv)
+  run({ cmd | input = Feed(buf_of_string(patch)) })
+
+-- Reuse the reviewed export and Git's all-hunks check. Never stage files
+-- or move a ref. A retry after publication skips exact candidate bytes.
+fn project_pair(pair : Pair, write) =
+  let git = search_tool("git")?
+  let prefix = graph_prefix(git)?
+  let root = utility(git, ["rev-parse", "--show-toplevel"])?
+  let top = trim(root)
+  attempt() fn
+    let edits = filter(pending, pair.edits)
+    or_reject(verify_worktree(git, pair, write, true))
+    if not(is_nil(edits)) then
+      let patch = or_reject(
+          scratch(\(work) -> diff(git, work, prefix, { pair | edits = edits })),
+        )
+      or_reject(apply_patch(git, top, patch, ["--check"]))
+      if write then
+        or_reject(verify_worktree(git, pair, true, true))
+        or_reject(apply_patch(git, top, patch, []))
+        if not(is_nil(filter(pending, pair.edits))) then
+          reject("working source differs after projection")
+    pair.candidate.id
+
+-- | Reuse the immutable comparison across publication, never the checks of
+-- live paths. A retry can restore the projection without republishing.
+pub fn graph_land(base, file, candidate) =
+  let pair = attempt(\() -> compare_files(base, candidate))?
+  let _ready = project_pair(pair, false)?
+  let report = publish_plan(pair.base, file, pair.candidate)?
+  match project_pair(pair, true) of
+    Ok(_) => Ok(report)
+    Err(message) =>
+      Err(
+          "graph published but projection failed: {message}\nRetry prism patch project with the same base and candidate.",
+        )
+
+-- | Project a published transition into tracked files in the working tree.
+pub fn graph_project(base, candidate) =
+  let pair = attempt(\() -> compare_files(base, candidate))?
+  project_pair(pair, true)
+
+-- | Preflight a freshly checked generation. No worktree writes here.
+pub fn graph_prepare(base, candidate) =
+  let pair = attempt(\() -> compare_files(base, candidate))?
+  let _ready = project_pair(pair, false)?
+  stage_head(pair.base.store, pair.base.id, pair.candidate.id)

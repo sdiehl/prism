@@ -2,6 +2,7 @@
  * reuse, local mutable refs, the `with_arena` region policy, and the runtime
  * instrumentation counters. */
 #include "prism_mem.h"
+#include "prism_io.h"
 #include "prism_arena.h"
 
 /* Live-cell balance, the box-1 acceptance oracle: every prism_alloc bumps it,
@@ -162,6 +163,12 @@ static PrismRegion *prism_region_top = NULL;
 static long prism_regions_entered = 0;
 static long prism_regions_exited = 0;
 static long prism_scratch_cells = 0;
+static long prism_region_cells = 0;
+static int verify_arenas;
+
+__attribute__((constructor)) static void prism_arena_checks_init(void) {
+    verify_arenas = getenv("PRISM_VERIFY_ARENAS") != NULL;
+}
 
 /* Arena bump. The arena-lowering pass rewrites a constructor built under a
  * `with_arena` scope into `alloc(n)` + `init_at`, and the handler discharges
@@ -171,8 +178,13 @@ static long prism_scratch_cells = 0;
  * open region (an `Alloc` handler outside `with_arena`, or a build without the
  * lowering) it delegates to `prism_alloc` and the cell is ordinary. */
 long prism_bump(long n_words) {
+    if (n_words < 0) {
+        fputs("fatal: negative arena cell size\n", stderr);
+        prism_runtime_trap();
+    }
     PrismRegion *r = prism_region_top;
     if (!r) return (long)prism_alloc(n_words);
+    prism_region_cells++;
     /* link word + { rc, tag, arity, fields } */
     size_t bytes = prism_ckd_words_bytes(prism_ckd_ladd(1 + PRISM_HDR_WORDS, n_words));
     long *w = prism_arena_alloc(r->arena, bytes);
@@ -241,6 +253,7 @@ __attribute__((destructor)) static void prism_promote_report(void) {
     if (getenv("PRISM_PROMOTE_STATS")) {
         fprintf(stderr, "prism: %ld regions entered\n", prism_regions_entered);
         fprintf(stderr, "prism: %ld regions exited\n", prism_regions_exited);
+        fprintf(stderr, "prism: %ld cells bumped\n", prism_region_cells);
         fprintf(stderr, "prism: %ld scratch buffers\n", prism_scratch_cells);
         fprintf(stderr, "prism: %ld promotion walks skipped\n", prism_walks_skipped);
         fprintf(stderr, "prism: %ld cells promoted\n", prism_promote_copied);
@@ -270,8 +283,8 @@ typedef struct {
     long i;
 } PrismPromoteFrame;
 
-/* The ordinary cells marked PRISM_PROMOTE_SEEN during one walk, so the marks can
- * be cleared before prism_promote returns (the region keeps these cells). */
+/* Cells whose temporary marks must be restored before returning. In a
+ * nested region the walk can also copy an outer arena cell. */
 typedef struct {
     long **cells;
     long sp, cap;
@@ -316,6 +329,7 @@ static long prism_promote(long v) {
     long out;
     if (root[PRISM_RC_W] & PRISM_ARENA_OWNED) {
         long *q = prism_promote_shell(root);
+        if (prism_region_top->next) prism_promote_see(&seen, root);
         root[PRISM_RC_W] |= PRISM_ARENA_FORWARDED;
         root[PRISM_TAG_W] = (long)q;
         out = (long)q;
@@ -363,6 +377,7 @@ static long prism_promote(long v) {
                 continue;
             }
             long *q = prism_promote_shell(cp);
+            if (prism_region_top->next) prism_promote_see(&seen, cp);
             cp[PRISM_RC_W] |= PRISM_ARENA_FORWARDED;
             cp[PRISM_TAG_W] = (long)q;
             *slot = (long)q;
@@ -392,9 +407,45 @@ static long prism_promote(long v) {
     }
     free(stack);
     /* Clear the visited marks the region's surviving cells carry. */
-    for (long k = 0; k < seen.sp; k++) { seen.cells[k][PRISM_RC_W] &= ~PRISM_PROMOTE_SEEN; }
+    for (long k = 0; k < seen.sp; k++) {
+        long *cell = seen.cells[k];
+        if (cell[PRISM_RC_W] & PRISM_ARENA_FORWARDED) {
+            /* The new graph still owns the copy. Its original can be
+             * inspected or promoted again by an enclosing scope. */
+            long *copy = (long *)cell[PRISM_TAG_W];
+            cell[PRISM_TAG_W] = copy[PRISM_TAG_W];
+            cell[PRISM_RC_W] &= ~PRISM_ARENA_FORWARDED;
+        }
+        cell[PRISM_RC_W] &= ~PRISM_PROMOTE_SEEN;
+    }
     free((void *)seen.cells);
     return out;
+}
+
+/* Check both exit policies against actual storage, independently of the
+ * compiler's escape proof and the promotion walk. Outer regions remain live.
+ * Include scratch buffers, which are not part of the bump registry. */
+static void check_result_word(const PrismArena *arena, PrismPromoteSeen *work, long v) {
+    if (!v || (v & 1)) return;
+    long *p = (long *)v;
+    if (prism_arena_contains(arena, p)) {
+        fputs("fatal: arena result reaches storage being released\n", stderr);
+        prism_runtime_trap();
+    }
+    if (p[PRISM_RC_W] & (PRISM_PROMOTE_SEEN | PRISM_STATIC_CELL)) return;
+    if (prism_cell_has_children(p)) prism_promote_see(work, p);
+}
+
+static void check_arena_result(const PrismArena *arena, long v) {
+    PrismPromoteSeen work = {NULL, 0, 0};
+    check_result_word(arena, &work, v);
+    for (long i = 0; i < work.sp; i++) {
+        const long *p = work.cells[i];
+        for (long j = 0; j < p[PRISM_ARITY_W]; j++)
+            check_result_word(arena, &work, p[PRISM_HDR_WORDS + j]);
+    }
+    for (long i = 0; i < work.sp; i++) work.cells[i][PRISM_RC_W] &= ~PRISM_PROMOTE_SEEN;
+    free((void *)work.cells);
 }
 
 static long arena_finish(long token, long v, int clean) {
@@ -406,6 +457,7 @@ static long arena_finish(long token, long v, int clean) {
     }
     long out = clean ? v : prism_promote(v);
     if (clean) prism_walks_skipped++;
+    if (verify_arenas) check_arena_result(r->arena, out);
     /* Release the refcounted children the region's cells own. Arena-owned
      * children die with the region itself; the promotion above already took
      * fresh references for everything the escaping value keeps. */

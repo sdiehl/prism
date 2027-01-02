@@ -9,6 +9,8 @@ Runs have unique terminal answers. Batch substitution unfolds the way it should.
 Every term is either already terminal, able to step, or explicitly stuck. That
 last case matters because this model is untyped Core; bad programs are allowed
 to exist, but they should get stuck for a reason we can name.
+Safety.lean proves that well-typed programs in the pure fragment never reach
+any of these stuck configurations.
 -/
 namespace Prism
 

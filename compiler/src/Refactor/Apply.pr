@@ -4,10 +4,10 @@ import Refactor.Bindings (
   serialize, deserialize
 )
 import Refactor.Plan (
-  Edit, Add, Replace, Delete, Rename, Move, Definition, operations
+  Edit, Add, Replace, Delete, Rename, Move, Unimport, Definition, operations
 )
 import Refactor.Projection (
-  unit, rewrite, whole, rename_member, redirect, insert_moved
+  unit, rewrite, whole, rename_member, redirect, insert_moved, unimport
 )
 import Refactor.Sites (tokens, excerpt)
 import Semantic.Project (Member)
@@ -114,17 +114,20 @@ fn add(state : State, owner, d : Definition) =
       ed_insert_at(s.hi, " | {text}")
   advance(state, change(state.units, rewrite(u, [edit])), state.bindings, false)
 
+-- | Inspect exactly the source span that a replacement will overwrite.
+pub fn replacement_span(u : Member, bindings, b : Binding) =
+  if b.kind == "ctor" then
+    shape(u, b, by_name(bindings, b.owner, "data", b.parent))
+  else
+    whole(u.raw, b.span)
+
 fn replace_definition(state : State, b : Binding, d : Definition) =
   let u = unit(state.units, b.owner)
   let text = trim(d.source)
   let next = fragment(b.owner, text, b.parent)
   if key(next) /= key(b) then
     reject("use rename to change a binding")
-  let s =
-    if b.kind == "ctor" then
-      shape(u, b, by_name(state.bindings, b.owner, "data", b.parent))
-    else
-      whole(u.raw, b.span)
+  let s = replacement_span(u, state.bindings, b)
   advance(
       state,
       change(state.units, rewrite(u, [ed_replace(s, text)])),
@@ -175,6 +178,8 @@ fn remove(state : State, b : Binding) =
   advance(state, transfer(state, b, None), state.bindings, false)
 
 fn rename_binding(state : State, b : Binding, name) =
+  if b.kind == "test" then
+    reject("replace or add a test instead of rewriting references")
   let aliases = filter(
       \(a : Binding) -> a.owner == b.owner && a.name == b.name,
       state.bindings,
@@ -193,6 +198,8 @@ fn rename_binding(state : State, b : Binding, name) =
   result
 
 fn relocate(state : State, b : Binding, dest) =
+  if b.kind == "test" then
+    reject("add the test in its destination and delete the original")
   if dest == b.owner then
     reject("unchanged module")
   if b.kind == "ctor" then
@@ -216,6 +223,9 @@ fn perform(state : State, edit : Edit) =
     Delete(uid) => remove(state, get(uid))
     Rename(uid, name) => rename_binding(state, get(uid), name)
     Move(uid, dest) => relocate(state, get(uid), dest)
+    Unimport(owner, origin, name) =>
+      let updated = unimport(unit(state.units, owner), origin, name)
+      advance(state, change(state.units, updated), state.bindings, true)
 
 fn retained(names, subjects, b : Binding) =
   if b.kind /= "def" then
@@ -236,7 +246,10 @@ pub fn load_bindings(units, ledger, seed) =
   let bindings = bind_all(units, deserialize(ledger), seed)
   let receipt = serialize(bindings)
   if ledger /= "" && receipt /= ledger then
-    reject("inconsistent binding ledger")
+    -- Older ledgers left test declarations out of the namespace.
+    let ordinary = filter(\(b : Binding) -> b.kind /= "test", bindings)
+    if serialize(ordinary) /= ledger then
+      reject("inconsistent binding ledger")
   bindings
 
 -- | Return the source projection, namespace receipt and linked-address checks.

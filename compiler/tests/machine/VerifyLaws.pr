@@ -11,6 +11,8 @@ import Data.Set (set_empty, set_insert, set_to_list)
 fn block(label : String, body : List(Inst), term : Term) : Block =
   Block { label = label, body = body, term = term }
 
+let converted = 4
+
 -- A sound module that exercises every checked construct once.
 fn sound() : Module =
   Module {
@@ -23,10 +25,11 @@ fn sound() : Module =
               block(
                   "entry",
                   [
+                      Unary(converted, IntToFloat, Reg(1)),
                       Call(
                           Some(2),
                           External("measure"),
-                          [(Word, Reg(0)), (Double, Reg(1))],
+                          [(Word, Reg(0)), (Double, Reg(converted))],
                           Word,
                         ),
                       Call(
@@ -309,3 +312,61 @@ fn observe_loop(budget : Int) =
 test fn growing_sets_charge_one_visit_per_pop() =
   expect_equal(None, observe_loop(1))
   expect_equal(Some(([0], [0])), observe_loop(2))
+
+fn lane_problem(body, term) =
+  let m = first_function(
+      sound(),
+      \(f) -> { f | blocks = [block("start", body, term)] },
+    )
+  any_contains("inconsistent word and double", verify(m))
+
+test fn instruction_classes_follow_values() =
+  let real = Unary(2, IntToFloat, Reg(0))
+  let done = Return(Reg(3))
+  expect_equal(false, lane_problem([real, Unary(3, FloatToInt, Reg(2))], done))
+  expect_equal(true, lane_problem([real, Binary(3, Add, Reg(2), Reg(1))], done))
+  expect_equal(true, lane_problem([real, Unary(3, IntToFloat, Reg(2))], done))
+  expect_equal(
+      true,
+      lane_problem([real, Compare(3, Equal, Reg(2), Reg(1))], done),
+    )
+  expect_equal(true, lane_problem([real, Load(3, Reg(2), 0)], done))
+  expect_equal(
+      true,
+      lane_problem([real, Store(Reg(2), Reg(0), 0)], Return(Reg(0))),
+    )
+  expect_equal(
+      true,
+      lane_problem([real, Guard("report", Reg(2))], Return(Reg(0))),
+    )
+  expect_equal(
+      true,
+      lane_problem([real, Copy(3, Reg(2))], Branch(Reg(3), "start", "start")),
+    )
+  expect_equal(true, lane_problem([real], Recur([Reg(2), Reg(1)])))
+  expect_equal(
+      true,
+      lane_problem(
+          [real, Call(Some(3), Internal("step"), [(Word, Reg(2))], Word)],
+          done,
+        ),
+    )
+
+test fn incompatible_definitions_across_blocks_are_rejected() =
+  let blocks = [
+      block("entry", [], Branch(Reg(0), "yes", "no")),
+      block("join", [Copy(3, Reg(2))], Return(Reg(3))),
+      block("yes", [Unary(2, IntToFloat, Reg(1))], Jump("join")),
+      block("no", [Copy(2, Imm(1))], Jump("join")),
+    ]
+  let m = first_function(sound(), \(f) -> { f | blocks = blocks })
+  expect_equal(true, any_contains("inconsistent word and double", verify(m)))
+
+test fn return_paths_agree_even_without_a_join_register() =
+  let blocks = [
+      block("entry", [], Branch(Reg(0), "yes", "no")),
+      block("yes", [Unary(2, IntToFloat, Reg(1))], Return(Reg(2))),
+      block("no", [], Return(Imm(0))),
+    ]
+  let m = first_function(sound(), \(f) -> { f | blocks = blocks })
+  expect_equal(true, any_contains("inconsistent word and double", verify(m)))

@@ -49,6 +49,7 @@ fn check_type_rows(scope : Scope, t : CoreType) : Unit ! {InvalidCore} =
     TUnboxed(RecordLayout(names), ts) if length(names) /= length(ts) =>
       reject_core(WrongArity)
     TRow(row) => check_row(scope, row)
+    TData(_, ts) | TTuple(ts) => check_types(scope, ts)
     _ => check_types(scope, children(t))
 
 fn extend(scope : Scope, x : Local) : Scope ! {InvalidCore} =
@@ -63,11 +64,50 @@ fn parameters(scope : Scope, xs : List(Local)) : Scope ! {InvalidCore} =
     [] => scope
     x :: rest => parameters(extend(scope, x), rest)
 
+-- Most annotations are plain data. Prove exact agreement on this path
+-- without constructing equality dictionaries or suspending the caller.
+-- On a miss, the caller still checks the full type. Keep the fast branch
+-- separate so a successful match allocates no continuation for equality.
+fn simple_match(a : CoreType, b : CoreType) : Bool =
+  match (a, b) of
+    (TInt, TInt) | (TUnit, TUnit) | (TBool, TBool) => true
+    (TString, TString) | (TFloat, TFloat) => true
+    (TParam(i), TParam(j)) => i == j
+    (TData(n, xs), TData(m, ys)) => n == m && simple_args(xs, ys)
+    (TTuple(xs), TTuple(ys)) => simple_args(xs, ys)
+    _ => false
+
+fn simple_args(xs : List(CoreType), ys : List(CoreType)) : Bool =
+  match (xs, ys) of
+    ([], []) => true
+    (x :: left, y :: right) => simple_match(x, y) && simple_args(left, right)
+    _ => false
+
 fn expect_type(want : CoreType, got : CoreType) : Unit ! {InvalidCore} =
-  if same_type(want, got) then
+  if simple_match(want, got) then
+    ()
+  elif same_type(want, got) then
     ()
   else
     reject_core(WrongType(want, got))
+
+-- Constructor metadata must agree exactly, even for quantified fields.
+fn same_fields(xs : List(CoreType), ys : List(CoreType)) =
+  if simple_args(xs, ys) then
+    true
+  else
+    xs == ys
+
+fn same_params(xs : List(Int), ys : List(Int)) =
+  match (xs, ys) of
+    ([], []) => true
+    (x :: left, y :: right) => x == y && same_params(left, right)
+    _ => false
+
+fn same_labels(xs : List(String), ys : List(String)) =
+  match (xs, ys) of
+    ([], []) => true
+    _ => xs == ys
 
 fn check_variant(scope : Scope, v : Variant, args : List(CoreType)) =
   if length(v.params) /= length(args) then
@@ -78,7 +118,7 @@ fn check_variant(scope : Scope, v : Variant, args : List(CoreType)) =
       let Some(d) = map_lookup(v.parent, table.data)
       else
         reject_core(InvalidConstructor(v.parent))
-      if v.tag < 0 || v.params /= d.params then
+      if v.tag < 0 || not(same_params(v.params, d.params)) then
         reject_core(InvalidConstructor(v.symbol))
       let Some(expected) = nth(v.tag, d.variants)
       else
@@ -86,9 +126,9 @@ fn check_variant(scope : Scope, v : Variant, args : List(CoreType)) =
       if (expected.tag /= v.tag
           || expected.symbol /= v.symbol
           || expected.parent /= v.parent
-          || expected.params /= v.params
-          || expected.fields /= v.fields
-          || expected.labels /= v.labels) then
+          || not(same_params(expected.params, v.params))
+          || not(same_fields(expected.fields, v.fields))
+          || not(same_labels(expected.labels, v.labels))) then
         reject_core(InvalidConstructor(v.symbol))
 
 fn exhaustive(scope : Scope, ty : CoreType, arms : List((Branch, Comp))) =

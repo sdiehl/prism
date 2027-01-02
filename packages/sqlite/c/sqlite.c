@@ -15,6 +15,11 @@
 #endif
 
 static const char operation[] = "sqlite.transaction";
+static const char once[] = "sqlite.once";
+#define RECEIPTS "prism_receipts_v1"
+#ifndef PRISM_SQL_BOUNDARY
+#define PRISM_SQL_BOUNDARY(point) ((void)0)
+#endif
 static const char digits[] = "0123456789abcdef";
 enum {
     MAX_REQUEST = 1024 * 1024, MAX_REPLY = 8 * MAX_REQUEST,
@@ -27,6 +32,8 @@ typedef struct {
     sqlite3_str *rows;
     locale_t numeric;
     unsigned intervals, count;
+    const char *key, *batch;
+    int batch_len, cached, conflict;
 } Transaction;
 
 /* SQLite TEXT can contain arbitrary bytes after a CAST. Reject non-scalar
@@ -189,7 +196,12 @@ static int statement(Transaction *tx, char *line) {
 /* The caller owns neither transaction boundaries nor additional databases. */
 static int authorize(void *context, int action, const char *a, const char *b,
                      const char *db, const char *trigger) {
-    (void)context; (void)a; (void)db; (void)trigger;
+    (void)db; (void)trigger;
+    Transaction *tx = context;
+    if (tx->key && ((a && !sqlite3_stricmp(a, RECEIPTS)) ||
+                    (b && !sqlite3_stricmp(b, RECEIPTS)) ||
+                    action == SQLITE_ALTER_TABLE))
+        return SQLITE_DENY;
     switch (action) {
     case SQLITE_TRANSACTION: case SQLITE_SAVEPOINT:
     case SQLITE_ATTACH: case SQLITE_DETACH: case SQLITE_PRAGMA:
@@ -207,8 +219,60 @@ static int exhausted(void *context) {
     return ++tx->intervals >= MAX_INTERVALS;
 }
 
-static int execute(Transaction *tx, char *request) {
-    int rc = sqlite3_open(":memory:", &tx->db);
+/* The key identifies a workflow position. Compare the exact typed input
+ * separately so a changed request can never consume a prior response. */
+static int receipt(Transaction *tx, const char *answer) {
+    const char *sql = answer ?
+        "INSERT INTO main." RECEIPTS "(id,batch,reply) VALUES(?1,?2,?3)" :
+        "SELECT batch,reply FROM main." RECEIPTS " WHERE id=?1";
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(tx->db, sql, -1, &stmt, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(stmt, 1, tx->key, -1, SQLITE_STATIC);
+    if (answer && rc == SQLITE_OK)
+        rc = sqlite3_bind_blob(stmt, 2, tx->batch, tx->batch_len, SQLITE_STATIC);
+    if (answer && rc == SQLITE_OK)
+        rc = sqlite3_bind_blob(stmt, 3, answer, (int)strlen(answer), SQLITE_STATIC);
+    if (rc == SQLITE_OK) rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW && !answer) {
+        const void *batch = sqlite3_column_blob(stmt, 0);
+        const char *rows = sqlite3_column_blob(stmt, 1);
+        int n = sqlite3_column_bytes(stmt, 1);
+        if (sqlite3_errcode(tx->db) == SQLITE_NOMEM) rc = SQLITE_NOMEM;
+        else if (sqlite3_column_bytes(stmt, 0) != tx->batch_len ||
+                 (tx->batch_len && (!batch || memcmp(batch, tx->batch, tx->batch_len)))) {
+            tx->conflict = 1;
+            rc = SQLITE_CONSTRAINT;
+        } else if (!rows || n < 2 || n > MAX_REPLY || memchr(rows, 0, n) ||
+                   memcmp(rows, "OK", 2) || !utf8((const unsigned char *)rows, n)) {
+            rc = SQLITE_CORRUPT;
+        } else {
+            sqlite3_str_reset(tx->rows);
+            sqlite3_str_append(tx->rows, rows, n);
+            tx->cached = 1;
+            rc = sqlite3_str_errcode(tx->rows);
+        }
+    }
+    int final = sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE || rc == SQLITE_OK ? final : rc;
+}
+
+static int execute(Transaction *tx, char *request, const char *original) {
+    const char *path = ":memory:";
+    if (original) {
+        if (!request) return SQLITE_MISMATCH;
+        char *header = take(&request, '\n');
+        char *filename = take(&header, '\t');
+        int n = decode(filename, 1);
+        if (n <= 1 || filename[0] != '/' || memchr(filename, 0, (size_t)n) ||
+            !header || strlen(header) != 64 || strspn(header, digits) != 64 || !request)
+            return SQLITE_MISMATCH;
+        path = filename;
+        tx->key = header;
+        tx->batch = original + (request - filename);
+        tx->batch_len = (int)strlen(request);
+        if (!*request) request = NULL;
+    }
+    int rc = sqlite3_open_v2(path, &tx->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
     if (rc != SQLITE_OK) return rc;
     sqlite3 *db = tx->db;
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, MAX_REPLY);
@@ -217,10 +281,21 @@ static int execute(Transaction *tx, char *request) {
     sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
     tx->rows = sqlite3_str_new(db);
     sqlite3_str_appendall(tx->rows, "OK");
-    rc = sqlite3_exec(db, "PRAGMA temp_store=MEMORY; PRAGMA max_page_count=2048; BEGIN",
-                      NULL, NULL, NULL);
+    if (tx->key) {
+        rc = sqlite3_exec(db, "PRAGMA temp_store=MEMORY; PRAGMA synchronous=FULL;"
+                          "PRAGMA fullfsync=ON; BEGIN IMMEDIATE;"
+                          "CREATE TABLE IF NOT EXISTS main." RECEIPTS
+                          "(id TEXT PRIMARY KEY,batch BLOB NOT NULL,reply BLOB NOT NULL) WITHOUT ROWID",
+                          NULL, NULL, NULL);
+        if (rc == SQLITE_OK) rc = receipt(tx, NULL);
+        if (rc != SQLITE_OK || tx->cached) return rc;
+        PRISM_SQL_BOUNDARY("before-batch");
+    } else {
+        rc = sqlite3_exec(db, "PRAGMA temp_store=MEMORY; PRAGMA max_page_count=2048; BEGIN",
+                          NULL, NULL, NULL);
+    }
     if (rc != SQLITE_OK) return rc;
-    rc = sqlite3_set_authorizer(db, authorize, NULL);
+    rc = sqlite3_set_authorizer(db, authorize, tx);
     sqlite3_progress_handler(db, PROGRESS_INTERVAL, exhausted, tx);
     unsigned statements = 0;
     while (request && rc == SQLITE_OK) {
@@ -244,7 +319,8 @@ void prism_foreign_v1(const char *op, size_t op_len, const char *request, size_t
     Transaction tx = {0};
     char *copy = NULL;
     int rc = SQLITE_OK;
-    if (!op || op_len != sizeof(operation)-1 || memcmp(op, operation, op_len))
+    int keyed = op && op_len == sizeof(once)-1 && !memcmp(op, once, op_len);
+    if (!keyed && (!op || op_len != sizeof(operation)-1 || memcmp(op, operation, op_len)))
         rc = SQLITE_MISUSE;
     else if (request_len > MAX_REQUEST)
         rc = SQLITE_TOOBIG;
@@ -257,7 +333,7 @@ void prism_foreign_v1(const char *op, size_t op_len, const char *request, size_t
         else {
             if (request_len) memcpy(copy, request, request_len);
             copy[request_len] = 0;
-            rc = execute(&tx, request_len ? copy : NULL);
+            rc = execute(&tx, request_len ? copy : NULL, keyed ? request : NULL);
         }
     }
 
@@ -267,7 +343,16 @@ void prism_foreign_v1(const char *op, size_t op_len, const char *request, size_t
         sqlite3_progress_handler(tx.db, 0, NULL, NULL);
         sqlite3_set_authorizer(tx.db, NULL, NULL);
         if (rc == SQLITE_OK && !result) rc = SQLITE_NOMEM;
-        if (rc == SQLITE_OK) rc = sqlite3_exec(tx.db, "COMMIT", NULL, NULL, NULL);
+        if (rc == SQLITE_OK && tx.key && !tx.cached) {
+            PRISM_SQL_BOUNDARY("before-receipt");
+            rc = receipt(&tx, result);
+            PRISM_SQL_BOUNDARY("after-receipt");
+        }
+        if (rc == SQLITE_OK) {
+            PRISM_SQL_BOUNDARY("before-commit");
+            rc = sqlite3_exec(tx.db, "COMMIT", NULL, NULL, NULL);
+            if (rc == SQLITE_OK) PRISM_SQL_BOUNDARY("after-commit");
+        }
     }
     if (rc != SQLITE_OK) {
         sqlite3_free(result);
@@ -280,7 +365,7 @@ void prism_foreign_v1(const char *op, size_t op_len, const char *request, size_t
     if (tx.numeric) freelocale(tx.numeric);
 
     /* Even if constructing the error failed, deliver one allocation-free reply. */
-    const char *wire = result ? result : "ERR\t7\t6f7574206f66206d656d6f7279";
+    const char *wire = tx.conflict ? "CONFLICT" : result ? result : "ERR\t7\t6f7574206f66206d656d6f7279";
     reply(context, wire, strlen(wire));
     sqlite3_free(result);
 }

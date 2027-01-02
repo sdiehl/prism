@@ -49,6 +49,7 @@ fn declaration(
     inputs = inputs,
     answer = answer,
     private_cell = false,
+    written_cell = None,
     grade = op.grade
   }
 
@@ -64,6 +65,7 @@ pub fn failure_operation() =
     inputs = [],
     answer = TParam(0),
     private_cell = false,
+    written_cell = None,
     grade = Some("never")
   }
 
@@ -100,11 +102,12 @@ pub fn cell_operations(c : CellInfo) : List(Operation) =
       inputs = [TUnit],
       answer = t,
       private_cell = true,
+      written_cell = None,
       grade = None
     }
   [
       read,
-      { read | name = c.write, local_name = c.write, inputs = [t], answer = TUnit },
+      { read | name = c.write, local_name = c.write, written_cell = Some(c.source_name), inputs = [t], answer = TUnit },
     ]
 
 -- | The operation a named handler instance performs in place of the source
@@ -173,7 +176,8 @@ pub fn perform_call(
   op : Operation,
   inputs : List(Comp),
   ty : CoreType,
-  signature : CoreType
+  signature : CoreType,
+  origin : Option(SourcePoint)
 ) : Comp ! {Fresh, Refusal} =
   let TThunk(TFunction(_, _, _, row)) = signature
   else
@@ -196,7 +200,11 @@ pub fn perform_call(
   if (not(bind_parameters(op.variables, types, declared) == supplied)) then
     reject("inconsistent operation instantiation")
   operands(widened) fn(vs)
-    comp(ty, Perform(Request { op = op, types = types }, vs))
+    Comp {
+      origin = origin,
+      result = ty,
+      node = Perform(Request { op = op, types = types }, vs)
+    }
 
 type Resumption
   = Abort

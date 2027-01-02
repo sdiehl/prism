@@ -1,0 +1,9 @@
+import Data.String (chars_from)
+
+fn main() =
+  println(ord(chr(0)))
+  println(ord(chr(0xd7ff)))
+  println(ord(chr(0xe000)))
+  println(ord(chr(0x10ffff)))
+  println(show_char(chr(65)))
+  println(chars_from("abc", -1) == chars_from("abc", 0))

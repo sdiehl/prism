@@ -426,8 +426,8 @@ check(
 const instances = index.defs.filter((d) => d.kind === "instance");
 const performing = instances.filter((d) => rel.get("performs", "out", d.id).length > 0);
 check(
-  "across the library, thirty of them perform something",
-  performing.length === 30,
+  "across the library, thirty-one of them perform something",
+  performing.length === 31,
   `${performing.length} of ${instances.length}`,
 );
 check(
@@ -438,9 +438,9 @@ check(
 
 section("an effect relates to what interprets it");
 check(
-  "CLI output and test failure reports perform it",
+  "CLI, incremental output and test failure reports mention it",
   rel.get("performs", "in", "Output").join() ===
-    "Cli.run_main,Cli@print_lines,Test.expect,Test.expect_equal,Test.expect_text,Test.fail_with,Test.property,Test.property_with,Test@differ,Test@raise_context,Test@raise_failure",
+    "Cli.run_main,Cli@print_lines,Incr@t_widen,Test.expect,Test.expect_equal,Test.expect_text,Test.fail_with,Test.property,Test.property_with,Test@differ,Test@raise_context,Test@raise_failure",
   rel.get("performs", "in", "Output").join(),
 );
 check(

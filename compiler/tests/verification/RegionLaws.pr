@@ -1,0 +1,203 @@
+-- | Mutate the proposed policy and the expanded bracket separately.
+import Core (..)
+import Control.Fresh (run_fresh)
+import Common.Refusal (attempt)
+import Lower.Terms (RuntimeOp, ModuleBody, entry, ref, number, bound, unit)
+import Lower.Drive (done, chain, layouts)
+import Lower.Escape (Transfer, Promote)
+import Lower.Provenance (
+  independent_result, certify, boundary_parts, ScalarResult, OutsideResult,
+  CopyResult, CleanupOnly, cleanup_boundary
+)
+import Lower.Region (bracket, Closed, Aborting, expand_boundary)
+import Lower.Verify (verify, checked_body)
+import Test (expect_equal)
+
+fn typed(t, n) = Comp { origin = None, result = t, node = n }
+
+let pair_ty = TTuple([TInt, TInt])
+
+let fresh_pair =
+  typed(pair_ty, Return(Product([TInt, TInt], [IntVal(1), IntVal(0)])))
+
+fn read_pair(x) = typed(pair_ty, Return(use_local(x)))
+
+fn inside(x, body : Comp) = typed(body.result, Bind(fresh_pair, x, body))
+
+fn candidate(t, row) =
+  typed(t, Direct("Arena.with_arena", [], [], [UnitVal], row))
+
+fn policy(c, request) = fst(boundary_parts(certify(c, request, done(unit))))
+
+test fn outer_alias_is_relative_to_the_activation() =
+  let (x, y) = run_fresh(\() -> (local("x", pair_ty), local("x", pair_ty)))
+  let aliased = typed(pair_ty, Bind(read_pair(x), y, read_pair(y)))
+  expect_equal(true, independent_result(aliased))
+  expect_equal(false, independent_result(inside(x, aliased)))
+  expect_equal(true, independent_result(inside(y, read_pair(x))))
+  let capture = typed(TThunk(pair_ty), Return(Thunk(aliased)))
+  expect_equal(true, independent_result(capture))
+  expect_equal(false, independent_result(inside(x, capture)))
+
+test fn join_all_paths_and_follow_projections() =
+  let (x, y) = run_fresh(\() -> (local("x", pair_ty), local("y", pair_ty)))
+  let project = typed(pair_ty, Switch(use_local(x), [(Whole(y), read_pair(y))]))
+  expect_equal(true, independent_result(project))
+  expect_equal(false, independent_result(inside(x, project)))
+  let opaque_call = typed(pair_ty, Direct("unknown", [], [], [], []))
+  let choose = \(a, b) -> typed(pair_ty, IfThenElse(BoolVal(true), a, b))
+  expect_equal(true, independent_result(choose(project, read_pair(x))))
+  expect_equal(false, independent_result(choose(project, opaque_call)))
+  expect_equal(false, independent_result(choose(fresh_pair, project)))
+  expect_equal(
+      false,
+      independent_result(typed(pair_ty, Bind(opaque_call, x, project))),
+    )
+
+test fn scalar_evidence_requires_a_closed_installer() =
+  expect_equal(true, policy(candidate(TInt, []), Transfer) == ScalarResult)
+  expect_equal(true, policy(candidate(TInt, []), Promote) == CopyResult)
+  expect_equal(true, policy(candidate(pair_ty, []), Transfer) == CopyResult)
+  expect_equal(
+      true,
+      policy(candidate(TInt, [OpenTail(0)]), Transfer) == CopyResult,
+    )
+  expect_equal(
+      true,
+      policy(typed(TInt, Return(IntVal(1))), Transfer) == CopyResult,
+    )
+
+fn machine_ok(t) =
+  match (attempt(\() -> verify(ModuleBody(layouts(), [entry("worker", [], t)]), []))) of
+    Ok(_) => true
+    Err(_) => false
+
+fn accepted(reason, t) =
+  match attempt(\() -> checked_body(reason, t)) of
+    Ok(_) => true
+    Err(_) => false
+
+fn opened(leave) =
+  bound(
+      RuntimeOp("ArenaEnter", []),
+      "inner",
+      chain(done(unit), "answer", leave),
+    )
+
+fn closed_with(op, tok, v) =
+  bound(RuntimeOp(op, [ref(tok), ref(v)]), "result", done(ref("result")))
+
+test fn token_and_result_must_belong_to_this_continuation() =
+  let clean = closed_with("ArenaExitClean", "inner", "answer")
+  expect_equal(true, accepted(OutsideResult, opened(clean)))
+  expect_equal(false, accepted(CopyResult, opened(clean)))
+  expect_equal(false, accepted(CleanupOnly, opened(clean)))
+  expect_equal(false, accepted(ScalarResult, opened(done(unit))))
+  expect_equal(
+      false,
+      accepted(
+          ScalarResult,
+          opened(closed_with("ArenaExitClean", "outer", "answer")),
+        ),
+    )
+  expect_equal(
+      false,
+      accepted(
+          ScalarResult,
+          opened(closed_with("ArenaExitClean", "inner", "other")),
+        ),
+    )
+  expect_equal(
+      false,
+      accepted(ScalarResult, opened(bound(clean, "again", clean))),
+    )
+  expect_equal(false, accepted(ScalarResult, clean))
+  let abort = expand_boundary(cleanup_boundary(done(unit)))
+  expect_equal(true, accepted(CleanupOnly, abort))
+  expect_equal(false, accepted(ScalarResult, abort))
+
+test fn only_scoped_actions_may_open_or_close() =
+  let wrap = \(t) -> bracket(Closed, candidate(TInt, []), Transfer, t)
+  expect_equal(true, machine_ok(wrap(wrap(done(number(1))))))
+  expect_equal(
+      true,
+      machine_ok(
+          bracket(Aborting, candidate(TInt, []), Promote, wrap(done(unit))),
+        ),
+    )
+  expect_equal(false, machine_ok(wrap(done(ref("$region")))))
+  expect_equal(
+      false,
+      machine_ok(opened(closed_with("ArenaExit", "inner", "answer"))),
+    )
+  expect_equal(
+      false,
+      machine_ok(wrap(bound(RuntimeOp("ArenaEnter", []), "x", done(ref("x"))))),
+    )
+  expect_equal(
+      false,
+      machine_ok(
+          wrap(
+              bound(
+                  RuntimeOp("ArenaExitClean", [unit, unit]),
+                  "x",
+                  done(ref("x")),
+                ),
+            ),
+        ),
+    )
+  expect_equal(
+      false,
+      machine_ok(bound(done(unit), "$region", wrap(done(ref("$region"))))),
+    )
+
+-- Feed the checker a Transfer proposal even when the producer would copy.
+fn handler_case() =
+  let cell_ty = TData("Arena.Cell", [])
+  let n = local("n", TInt)
+  let x = local("cell", cell_ty)
+  let outer = local("outer", pair_ty)
+  let y = local("result", pair_ty)
+  let arrow = TFunction([], [cell_ty], pair_ty, [])
+  let k = local("resume", TThunk(arrow))
+  let op =
+    Operation {
+      name = "Arena.alloc",
+      local_name = "alloc",
+      owner = "Arena.Alloc",
+      variables = [],
+      rows = [],
+      arity = 1,
+      inputs = [TInt],
+      answer = cell_ty,
+      private_cell = false,
+      written_cell = None,
+      grade = Some("once")
+    }
+  let bump =
+    BuiltinOp {
+      name = "Bump",
+      convention = Call,
+      types = [],
+      params = [TInt],
+      result = cell_ty
+    }
+  let clause = \(size, v) -> let alloc = typed(cell_ty, BuiltinCall(bump, [size])) in let invoke = typed(pair_ty, App(typed(arrow, Force(use_local(k))), [v])) in ClauseBody { request = Request { op = op, types = [] }, params = [n], resume = k, body = typed(pair_ty, Bind(alloc, x, invoke)) }
+  let normal = clause(use_local(n), use_local(x))
+  let assess = \(body, ret, arm) -> policy(typed(pair_ty, Handle(body, y, ret, None, [arm], [], [])), Transfer) == OutsideResult
+  let old = read_pair(outer)
+  let identity_return = read_pair(y)
+  [
+      assess(old, identity_return, normal),
+      assess(fresh_pair, identity_return, normal),
+      assess(old, fresh_pair, normal),
+      assess(old, identity_return, clause(IntVal(0), use_local(x))),
+      assess(
+          old,
+          identity_return,
+          clause(use_local(n), use_local(local("cell", cell_ty))),
+        ),
+    ]
+
+test fn check_the_clause_and_return_even_on_forced_transfer() =
+  expect_equal([true, false, false, false, false], run_fresh(handler_case))

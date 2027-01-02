@@ -359,7 +359,7 @@ double strtod(const char *s, char **end) {
 struct File {
     int fd;
     size_t at, held;
-    char data[8192];
+    char data[BUFSIZ];
 };
 static FILE input = {.fd = STDIN}, output = {.fd = STDOUT}, errors = {.fd = STDERR};
 FILE *const stdin = &input;
@@ -401,7 +401,18 @@ int fputs(const char *s, FILE *f) {
     return 0;
 }
 
-static int next_byte(FILE *f) {
+/* The host stream supplies bytes or EOF. File opens fail before a stream
+ * is created, so there is no persistent stream error to clear. */
+int ferror(FILE *f) {
+    (void)f;
+    return 0;
+}
+
+void clearerr(FILE *f) {
+    (void)f;
+}
+
+int fgetc(FILE *f) {
     if (f->at == f->held) {
         f->at = 0;
         f->held = host_read(f->fd, f->data, sizeof f->data);
@@ -412,13 +423,13 @@ static int next_byte(FILE *f) {
 
 size_t fread(void *to, size_t size, size_t n, FILE *f) {
     size_t got = 0, want = size * n;
-    for (int c; got < want && (c = next_byte(f)) != EOF; got++) ((char *)to)[got] = (char)c;
+    for (int c; got < want && (c = fgetc(f)) != EOF; got++) ((char *)to)[got] = (char)c;
     return size ? got / size : 0;
 }
 
 ssize_t getline(char **line, size_t *cap, FILE *f) {
     size_t n = 0;
-    for (int c; (c = next_byte(f)) != EOF;) {
+    for (int c; (c = fgetc(f)) != EOF;) {
         if (!*line || n + 2 > *cap) {
             *cap = *cap < 64 ? 128 : *cap * 2;
             *line = realloc(*line, *cap);

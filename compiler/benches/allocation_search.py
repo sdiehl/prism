@@ -243,7 +243,7 @@ def evaluate(driver, work, entry, observations, candidates):
                 (out / mode).mkdir()
                 for part in observations["inputs"]:
                     (out / mode / part).symlink_to(work / part)
-            produce(work, out / "why.json", driver, "why-alloc", name, entry, "-O2", "--json")
+            produce(work, out / "why.json", driver, "why", "alloc", name, entry, "-O2", "--json")
             cmd = [name, row["site"], work / "lowered.json", out / "why.json"]
             edit = json.loads(run(trial, "--check", *cmd, cwd=out))
             if edit["origin"] != row["origin"] or edit["edited_body"] != row["edited_body"]:

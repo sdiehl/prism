@@ -14,7 +14,7 @@ def tags(table):
     if not entries or sorted(entries) != list(range(len(rows))):
         raise ValueError(f"non-contiguous wire ids in {table}")
     # Native extensions are appended after the frozen reference wire ids.
-    suffix = ["ForeignCall"] if table == "builtins" else []
+    suffix = ["ForeignCall", "WaitUntil"] if table == "builtins" else []
     return ",".join([entries[i] for i in range(len(entries))] + suffix)
 
 

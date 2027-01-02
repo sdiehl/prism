@@ -66,6 +66,7 @@ pub type Output
   | CoreCoverageOutput
   | TraceOutput
   | PlanOutput(Bool)
+  | RemarksOutput(Bool, Bool)
   | OptimizedOutput
   | SitesOutput(Bool)
   | MachineCode(Bool, Bool, Bool)
@@ -106,6 +107,10 @@ fn spelling(output : Output) =
     SessionOutput(true) => "expression-core"
     CoreCoverageOutput => "core-coverage"
     TraceOutput => "trace"
+    RemarksOutput(false, false) => "remarks"
+    RemarksOutput(false, true) => "remarks-json"
+    RemarksOutput(true, false) => "general-remarks"
+    RemarksOutput(true, true) => "general-remarks-json"
     PlanOutput(false) => "plan"
     PlanOutput(true) => "check-plan"
     OptimizedOutput => "optimized"
@@ -160,6 +165,10 @@ let outputs : List(Output) =
       SessionOutput(true),
       CoreCoverageOutput,
       TraceOutput,
+      RemarksOutput(false, false),
+      RemarksOutput(false, true),
+      RemarksOutput(true, false),
+      RemarksOutput(true, true),
       PlanOutput(false),
       PlanOutput(true),
       OptimizedOutput,
@@ -271,7 +280,8 @@ fn configured(out, level, lib, rest) =
           MachineCode(_, _, _) | NativeOutput(_) => true
           DebugOutput(_) | LoweredOutput(_) | BoundedOutput => true
           SitesOutput(_) | SessionOutput(_) => true
-          CoreOutput | ReadableCoreOutput | PlanOutput(_) => true
+          CoreOutput | ReadableCoreOutput | PlanOutput(_) | RemarksOutput(_, _) =>
+            true
           _ => false
       if allowed then
         source_request(At(out, level, defer), lib, remaining)

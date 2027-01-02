@@ -42,6 +42,8 @@ Inherited options (where applicable):
       --direct-object  Direct host object compilation (already the default, no ThinLTO)
       --verify-opt     Compare bounded Core observations after each pass
       --opt-stats
+      -Wmissed-optimization  Explain missed optimizations
+      --optimization-remarks=json  Write missed optimizations as JSON
       --compiler-stats
       --explain-cache
       --time-compile

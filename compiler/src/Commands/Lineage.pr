@@ -89,7 +89,7 @@ pub fn lineage_commands(lift, json) =
 pub fn output_command(lift, json) =
   leaf(
       lift,
-      "why-output",
+      "output",
       "Explain an output",
       why_command(
           json,

@@ -39,7 +39,16 @@
 -- A channel carries the shared result type `a`; fibers in one run share `a`
 -- (use a sum type for mixed messages or results).
 
-import Data.List (append)
+import Data.List (append, foldl, map)
+import Data.Foldable (any)
+import Data.Map (
+  map_empty, map_lookup, map_lookup_default, map_insert, map_delete, map_values
+)
+import Data.Set (set_from_list, set_member)
+import Data.Deque (
+  Deque, deque_empty, deque_length, deque_push_front, deque_push_back,
+  deque_pop_front, deque_to_list
+)
 
 -- | The async/await effect. `fork` spawns a fiber and returns its handle,
 -- `yield` reschedules, `await` blocks on a fiber's result, and `cancel` requests
@@ -254,13 +263,46 @@ type Ready(a, e : Row) = Ready(
   () -> Cmd(a, e) ! {e}
 )
 
--- `enq` is the scheduling policy: it decides where a newly-runnable fiber enters
--- the run queue, and is the ONLY thing that varies between schedulers. FIFO
--- (`run_async`) appends to the back for round-robin fairness; LIFO (`run_lifo`)
--- pushes to the front for depth-first, run-newest-first order. `drive` threads it
--- untouched, so a new policy is another handler over the same `Async` effect with
--- no change to the fibers: swap `enq`, swap the policy.
---
+-- Dequeue by key in FIFO order. Cancellation and poll expiry need the
+-- original interleaving across keys, so only the ordered index owns payloads.
+type Waiting(a) = Waiting {
+  next: Int,
+  tickets: Map(Int, Deque(Int)),
+  entries: Map(Int, (Int, Int, a))
+}
+
+fn vacant() : Waiting(a) =
+  Waiting { next = 0, tickets = map_empty, entries = map_empty }
+
+fn register(ws : Waiting(a), target, who, payload) =
+  let ids = map_lookup_default(target, deque_empty(), ws.tickets)
+  Waiting {
+    next = ws.next + 1,
+    tickets = map_insert(target, deque_push_back(ids, ws.next), ws.tickets),
+    entries = map_insert(ws.next, (target, who, payload), ws.entries)
+  }
+
+fn take_waiter(target, ws : Waiting(a)) =
+  let Some(ids) = map_lookup(target, ws.tickets) else None
+  let Some((ticket, rest)) = deque_pop_front(ids) else None
+  let Some((_, who, payload)) = map_lookup(ticket, ws.entries) else None
+  let tickets =
+    if deque_length(rest) == 0 then
+      map_delete(target, ws.tickets)
+    else
+      map_insert(target, rest, ws.tickets)
+  Some((
+      who,
+      payload,
+      Waiting {
+        ..ws,
+        tickets = tickets,
+        entries = map_delete(ticket, ws.entries)
+      },
+    ))
+
+-- The enqueue policy varies between FIFO and LIFO. Each wait queue
+-- delivers in registration order under either policy.
 -- `kids` records fork parentage so `cancel` reaches a fiber's descendants.
 -- `cancelled` is the deterministic set of fibers asked to stop, `finalizing`
 -- records fibers already unwinding (and masks their cleanups from repeated
@@ -269,23 +311,23 @@ type Ready(a, e : Row) = Ready(
 -- Keeping request and completion distinct makes `try_await` a join: it cannot
 -- report `Was_Cancelled` before the target's finalizers have finished.
 type Sched(a, e : Row) = Sched {
-  queue: List(Ready(a, e)),
+  queue: Deque(Ready(a, e)),
   results: List((Int, a)),
-  waiters: List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {e})),
+  waiters: Waiting((Wake(a)) -> Cmd(a, e) ! {e}),
   cancelled: List(Int),
   finalizing: List(Int),
   died: List(Int),
   failed: Bool,
   kids: List((Int, Int)),
-  chans: List((Int, List(a))),
+  chans: List((Int, Deque(a))),
   caps: List((Int, Int)),
-  recv_waiters: List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {e})),
-  senders: List((Int, Int, a, (Signal) -> Cmd(a, e) ! {e})),
-  parked: List((Int, Int, (Wake(Unit)) -> Cmd(a, e) ! {e})),
+  recv_waiters: Waiting((Wake(a)) -> Cmd(a, e) ! {e}),
+  senders: Waiting((a, (Signal) -> Cmd(a, e) ! {e})),
+  parked: Waiting((Wake(Unit)) -> Cmd(a, e) ! {e}),
   idle: Option((List(Int)) -> Idle ! {e}),
   closing: Option(a),
   next: Int,
-  enq: (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))
+  enq: (Deque(Ready(a, e)), Ready(a, e)) -> Deque(Ready(a, e))
 }
 
 fn lookup_result(fid : Int, rs : List((Int, a))) : Option(a) =
@@ -350,43 +392,33 @@ fn without(xs : List(Int), excluded : List(Int)) : List(Int) =
       else
         Cons(x, without(rest, excluded))
 
--- Move every awaiter of `fid` into the run queue, resumed with `w` (the `go`
--- delivery) or `Halt` (the `stop` delivery), entering the queue by policy `enq`.
+-- Finishing a fiber wakes only its own awaiters.
 fn wake(
   fid : Int,
   w : Wake(a),
-  ws : List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {| e})),
-  acc : List(Ready(a, e)),
-  enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))
-) : (List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {| e})), List(Ready(a, e))) =
-  match ws of
-    [] => (Nil, acc)
-    (f, who, k) :: rest =>
-      if f == fid then
-        wake(
-            fid,
-            w,
-            rest,
-            enq(acc, Ready(who, \() -> k(w), \() -> k(Halt))),
-            enq,
-          )
-      else
-        match wake(fid, w, rest, acc, enq) of
-          (kept, out) => (Cons((f, who, k), kept), out)
+  ws : Waiting((Wake(a)) -> Cmd(a, e) ! {| e}),
+  acc : Deque(Ready(a, e)),
+  enq : (Deque(Ready(a, e)), Ready(a, e)) -> Deque(Ready(a, e))
+) =
+  match take_waiter(fid, ws) of
+    None => (ws, acc)
+    Some((who, k, rest)) =>
+      let ready = Ready(who, \() -> k(w), \() -> k(Halt))
+      wake(fid, w, rest, enq(acc, ready), enq)
 
 -- Take the head of channel `cid`'s buffer if any, returning it with the buffers
 -- updated; `None` when the channel is empty.
 fn chan_take(
   cid : Int,
-  chans : List((Int, List(a)))
-) : Option((a, List((Int, List(a))))) =
+  chans : List((Int, Deque(a)))
+) : Option((a, List((Int, Deque(a))))) =
   match chans of
     [] => None
     (c, buf) :: rest =>
       if c == cid then
-        match buf of
-          [] => None
-          h :: t => Some((h, Cons((c, t), rest)))
+        match deque_pop_front(buf) of
+          None => None
+          Some((h, t)) => Some((h, Cons((c, t), rest)))
       else
         match chan_take(cid, rest) of
           None => None
@@ -396,35 +428,15 @@ fn chan_take(
 fn chan_put(
   cid : Int,
   v : a,
-  chans : List((Int, List(a)))
-) : List((Int, List(a))) =
+  chans : List((Int, Deque(a)))
+) : List((Int, Deque(a))) =
   match chans of
     [] => Nil
     (c, buf) :: rest =>
       if c == cid then
-        Cons((c, append(buf, [v])), rest)
+        Cons((c, deque_push_back(buf, v)), rest)
       else
         Cons((c, buf), chan_put(cid, v, rest))
-
--- Remove the first receiver blocked on channel `cid`, returning it plus the rest.
-fn take_recv(
-  cid : Int,
-  rws : List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e}))
-) : Option((Int, (Wake(b)) -> Cmd(a, e) ! {| e}, List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e})))) =
-  match rws of
-    [] => None
-    (c, who, k) :: rest =>
-      if c == cid then
-        Some((who, k, rest))
-      else
-        match take_recv(cid, rest) of
-          None => None
-          Some((who2, k2, kept)) => Some((who2, k2, Cons((c, who, k), kept)))
-
-fn list_len(xs : List(a)) : Int =
-  match xs of
-    [] => 0
-    _ :: r => 1 + list_len(r)
 
 -- The capacity of channel `cid`, or `None` if it is unbounded.
 fn cap_of(cid : Int, caps : List((Int, Int))) : Option(Int) @ bounded_stack =
@@ -437,76 +449,43 @@ fn cap_of(cid : Int, caps : List((Int, Int))) : Option(Int) @ bounded_stack =
         cap_of(cid, rest)
 
 -- The number of values currently buffered on channel `cid`.
-fn chan_len(cid : Int, chans : List((Int, List(a)))) : Int =
+fn chan_len(cid : Int, chans : List((Int, Deque(a)))) : Int =
   match chans of
     [] => 0
     (c, buf) :: rest =>
       if c == cid then
-        list_len(buf)
+        deque_length(buf)
       else
         chan_len(cid, rest)
 
--- Remove the first sender blocked on channel `cid` (its value and resume thunk),
--- returning it plus the remaining blocked senders.
-fn take_sender(
-  cid : Int,
-  ss : List((Int, Int, a, (Signal) -> Cmd(a, e) ! {| e}))
-) : Option((Int, a, (Signal) -> Cmd(a, e) ! {| e}, List((Int, Int, a, (Signal) -> Cmd(a, e) ! {| e})))) =
-  match ss of
-    [] => None
-    (c, who, v, k) :: rest =>
-      if c == cid then
-        Some((who, v, k, rest))
-      else
-        match take_sender(cid, rest) of
-          None => None
-          Some((w2, v2, k2, kept)) =>
-            Some((w2, v2, k2, Cons((c, who, v, k), kept)))
+fn victim(ids : Map(Int, Unit), entry) =
+  let (_, who, _) = entry
+  set_member(who, ids)
 
--- Pull every waiter belonging to a cancelled fiber out of `ws`, enqueuing each so
--- it runs its `kill` unwind (`Halt` delivery), and return the remaining waiters
--- with the grown queue. Used when a cancel lands on a fiber parked on `await`.
-fn evict_waiters(
-  victims : List(Int),
-  ws : List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e})),
-  q : List(Ready(a, e)),
-  enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))
-) : (List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e})), List(Ready(a, e))) =
-  match ws of
-    [] => (Nil, q)
-    (f, who, k) :: rest =>
-      if is_member(who, victims) then
-        evict_waiters(
-            victims,
-            rest,
-            enq(q, Ready(who, \() -> k(Halt), \() -> k(Halt))),
-            enq,
-          )
-      else
-        match evict_waiters(victims, rest, q, enq) of
-          (kept, out) => (Cons((f, who, k), kept), out)
+fn evict_one(ids : Map(Int, Unit), enq, stop, state, entry) =
+  let (kept, queue) = state
+  let (target, who, payload) = entry
+  if set_member(who, ids) then
+    let halt = stop(payload)
+    (kept, enq(queue, Ready(who, halt, halt)))
+  else
+    (register(kept, target, who, payload), queue)
 
--- Pull every blocked sender belonging to a cancelled fiber out of `ss`, enqueuing
--- each so it runs its `kill` unwind (`Stop` delivery).
-fn evict_senders(
-  victims : List(Int),
-  ss : List((Int, Int, a, (Signal) -> Cmd(a, e) ! {| e})),
-  q : List(Ready(a, e)),
-  enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))
-) : (List((Int, Int, a, (Signal) -> Cmd(a, e) ! {| e})), List(Ready(a, e))) =
-  match ss of
-    [] => (Nil, q)
-    (c, who, v, k) :: rest =>
-      if is_member(who, victims) then
-        evict_senders(
-            victims,
-            rest,
-            enq(q, Ready(who, \() -> k(Stop), \() -> k(Stop))),
-            enq,
-          )
-      else
-        match evict_senders(victims, rest, q, enq) of
-          (kept, out) => (Cons((c, who, v, k), kept), out)
+-- Rebuild only affected queues. Traverse by ticket so cancellation
+-- preserves registration order even when keys are interleaved.
+fn evict(ids, ws : Waiting(a), queue, enq, stop) =
+  let entries = map_values(ws.entries)
+  if any(\(x) -> victim(ids, x), entries) then
+    let collect = \(state, x) -> evict_one(ids, enq, stop, state, x)
+    foldl(collect, (vacant(), queue), entries)
+  else
+    (ws, queue)
+
+fn halt_waiter(k) = \() -> k(Halt)
+
+fn stop_sender(pair) =
+  let (_, k) = pair
+  \() -> k(Stop)
 
 -- Mark `roots` and their descendants cancelled (idempotently), and reschedule any
 -- of them parked on `await`/`recv`/`send` so they get a turn to run their
@@ -515,53 +494,37 @@ fn evict_senders(
 fn cancel_tree(roots : List(Int), s : Sched(a, e)) : Sched(a, e) =
   let victims = without(descendants(roots, s.kids, Nil), s.finalizing)
   let cancelled2 = fold_add(victims, s.cancelled)
-  match evict_waiters(victims, s.waiters, s.queue, s.enq) of
-    (waiters2, q1) =>
-      match evict_waiters(victims, s.recv_waiters, q1, s.enq) of
-        (recv2, q2) =>
-          match evict_senders(victims, s.senders, q2, s.enq) of
-            (senders2, q3) =>
-              match evict_waiters(victims, s.parked, q3, s.enq) of
-                (pending, q4) =>
-                  Sched {
-                    ..s,
-                    cancelled = cancelled2,
-                    waiters = waiters2,
-                    recv_waiters = recv2,
-                    senders = senders2,
-                    parked = pending,
-                    queue = q4
-                  }
+  let ids = set_from_list(victims)
+  let (waiters, q1) = evict(ids, s.waiters, s.queue, s.enq, halt_waiter)
+  let (receivers, q2) = evict(ids, s.recv_waiters, q1, s.enq, halt_waiter)
+  let (senders, q3) = evict(ids, s.senders, q2, s.enq, stop_sender)
+  let (parked, q4) = evict(ids, s.parked, q3, s.enq, halt_waiter)
+  Sched {
+    ..s,
+    cancelled = cancelled2,
+    waiters = waiters,
+    recv_waiters = receivers,
+    senders = senders,
+    parked = parked,
+    queue = q4
+  }
 
 -- Every live fiber except `me`: the ids in the run queue, waiters, recv-waiters,
 -- and senders. Used by the scheduler-global abort path when one fiber fails.
 fn others(me : Int, s : Sched(a, e)) : List(Int) =
-  let a1 = queue_ids(s.queue, Nil)
+  let a1 = queue_ids(deque_to_list(s.queue), Nil)
   let a2 = waiter_ids(s.waiters, a1)
   let a3 = waiter_ids(s.recv_waiters, a2)
-  let a4 = sender_ids(s.senders, a3)
+  let a4 = waiter_ids(s.senders, a3)
   remove(me, waiter_ids(s.parked, a4))
 
 fn queue_ids(q : List(Ready(a, e)), acc : List(Int)) : List(Int) =
   match q of
     [] => acc
-    Ready(id, _, _) :: rest => queue_ids(rest, Cons(id, acc))
+    Ready(fid, _, _) :: rest => queue_ids(rest, Cons(fid, acc))
 
-fn waiter_ids(
-  ws : List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e})),
-  acc : List(Int)
-) : List(Int) =
-  match ws of
-    [] => acc
-    (_, who, _) :: rest => waiter_ids(rest, Cons(who, acc))
-
-fn sender_ids(
-  ss : List((Int, Int, a, (Signal) -> Cmd(a, e) ! {| e})),
-  acc : List(Int)
-) : List(Int) =
-  match ss of
-    [] => acc
-    (_, who, _, _) :: rest => sender_ids(rest, Cons(who, acc))
+fn waiter_ids(ws : Waiting(a), acc) =
+  foldl(\(xs, item) -> let (_, who, _) = item in who :: xs, acc, map_values(ws.entries))
 
 fn remove(x : Int, xs : List(Int)) : List(Int) =
   match xs of
@@ -623,7 +586,7 @@ fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
           if is_member(fid, s.died) then
             drive(me, k(Gone), s)
           else
-            run_next(Sched { ..s, waiters = append(s.waiters, [(fid, me, k)]) })
+            run_next(Sched { ..s, waiters = register(s.waiters, fid, me, k) })
     Cancelling(fid, k) =>
       let s2 = cancel_tree([fid], s)
       let s3 =
@@ -644,7 +607,11 @@ fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
       drive(
           me,
           k(Chan(cid)),
-          Sched { ..s, next = cid + 1, chans = Cons((cid, Nil), s.chans) },
+          Sched {
+            ..s,
+            next = cid + 1,
+            chans = Cons((cid, deque_empty()), s.chans)
+          },
         )
     OpenedCap(cap, k) =>
       let cid = s.next
@@ -654,12 +621,12 @@ fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
           Sched {
             ..s,
             next = cid + 1,
-            chans = Cons((cid, Nil), s.chans),
+            chans = Cons((cid, deque_empty()), s.chans),
             caps = Cons((cid, cap), s.caps)
           },
         )
     Sent(cid, v, k) =>
-      match take_recv(cid, s.recv_waiters) of
+      match take_waiter(cid, s.recv_waiters) of
         Some((who, kr, rest)) =>
           let q =
             (s.enq)(s.queue, Ready(who, \() -> kr(Arrived(v)), \() -> kr(Halt)))
@@ -676,7 +643,7 @@ fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
                 run_next(
                     Sched {
                       ..s,
-                      senders = append(s.senders, [(cid, me, v, k)])
+                      senders = register(s.senders, cid, me, (v, k))
                     },
                   )
               else
@@ -688,12 +655,12 @@ fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
             None =>
               drive(me, k(Go), Sched { ..s, chans = chan_put(cid, v, s.chans) })
     Parked(key, k) =>
-      run_next(Sched { ..s, parked = append(s.parked, [(key, me, k)]) })
+      run_next(Sched { ..s, parked = register(s.parked, key, me, k) })
     Recving(cid, k) =>
       match chan_take(cid, s.chans) of
         Some((v, chans2)) =>
-          match take_sender(cid, s.senders) of
-            Some((who, sv, sk, srest)) =>
+          match take_waiter(cid, s.senders) of
+            Some((who, (sv, sk), srest)) =>
               let q =
                 (s.enq)(s.queue, Ready(who, \() -> sk(Go), \() -> sk(Stop)))
               let s2 = Sched {
@@ -712,8 +679,8 @@ fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
                 drive(me, k(Arrived(v)), s2)
             None => drive(me, k(Arrived(v)), Sched { ..s, chans = chans2 })
         None =>
-          match take_sender(cid, s.senders) of
-            Some((who, sv, sk, srest)) =>
+          match take_waiter(cid, s.senders) of
+            Some((who, (sv, sk), srest)) =>
               let q =
                 (s.enq)(s.queue, Ready(who, \() -> sk(Go), \() -> sk(Stop)))
               let s2 = Sched { ..s, senders = srest, queue = q }
@@ -729,7 +696,7 @@ fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
               run_next(
                   Sched {
                     ..s,
-                    recv_waiters = append(s.recv_waiters, [(cid, me, k)])
+                    recv_waiters = register(s.recv_waiters, cid, me, k)
                   },
                 )
     Died =>
@@ -775,16 +742,19 @@ fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
                 },
               )
 
-fn pending_keys(ws : List((Int, Int, b))) : List(Int) =
-  match ws of
-    [] => Nil
-    (key, _, _) :: rest => Cons(key, pending_keys(rest))
+fn pending_key(item) =
+  let (ticket, _, _) = item
+  ticket
 
-fn expire(ws : List((Int, Int, (Wake(Unit)) -> Cmd(a, e) ! {| e}))) : List(Ready(a, e)) =
+fn expire(
+  ws : List((Int, Int, (Wake(Unit)) -> Cmd(a, e) ! {| e})),
+  q : Deque(Ready(a, e))
+) : Deque(Ready(a, e)) =
   match ws of
-    [] => Nil
+    [] => q
     (_, who, k) :: rest =>
-      Cons(Ready(who, \() -> k(Gone), \() -> k(Halt)), expire(rest))
+      let ready = Ready(who, \() -> k(Gone), \() -> k(Halt))
+      expire(rest, deque_push_back(q, ready))
 
 -- No current fiber owns a failed poll. Cancel every waiter, including root.
 fn abort_idle(s : Sched(a, e)) : Sched(a, e) =
@@ -794,7 +764,8 @@ fn abort_idle(s : Sched(a, e)) : Sched(a, e) =
 -- Resume only one reader per observation. A read can consume the entire
 -- readiness of a socket, including for other waiters on the same key.
 fn idle_step(s : Sched(a, _e)) : a =
-  match s.parked of
+  let pending = map_values(s.parked.entries)
+  match pending of
     [] =>
       match s.closing of
         Some(r) =>
@@ -807,66 +778,55 @@ fn idle_step(s : Sched(a, _e)) : a =
       match s.idle of
         None => fail()
         Some(wait) =>
-          match wait(pending_keys(s.parked)) of
+          match wait(map(pending_key, pending)) of
             PollError => run_next(abort_idle(s))
             Expired =>
-              run_next(Sched { ..s, queue = expire(s.parked), parked = Nil })
+              run_next(
+                  Sched {
+                    ..s,
+                    queue = expire(pending, deque_empty()),
+                    parked = vacant()
+                  },
+                )
             Selected(key) =>
-              match take_recv(key, s.parked) of
+              match take_waiter(key, s.parked) of
                 None => run_next(abort_idle(s))
                 Some((who, k, rest)) =>
                   drive(who, k(Arrived(())), Sched { ..s, parked = rest })
 
--- Dequeue the next runnable fiber. A cancelled fiber runs its `stop` thunk (into
--- its `kill` unwind); otherwise its `go` thunk. While failure is pending, fiber
--- 0 waits behind every other ready fiber; once it is alone, it may enter or resume
--- its cancellation unwind, while its ordinary continuation re-raises failure.
--- This failed-main branch intentionally precedes the generic cancelled branch:
--- even a requested main stop rotates until all other ready cleanup has run.
+-- On failure the main fiber drains last, even if it was cancelled.
+-- Rotate it to the back under both policies so ready cleanups can run.
 fn run_next(s : Sched(a, _e)) : a =
-  match s.queue of
-    [] => idle_step(s)
-    Ready(id, go, stop) :: rest =>
-      if s.failed && id == 0 then
-        match rest of
-          _ :: _ =>
-            run_next(Sched { ..s, queue = append(rest, [Ready(id, go, stop)]) })
-          [] =>
-            if is_member(id, s.cancelled) then
-              drive(
-                  id,
-                  stop(),
-                  Sched {
-                    ..s,
-                    queue = Nil,
-                    cancelled = remove(id, s.cancelled),
-                    finalizing = fold_add([id], s.finalizing)
-                  },
-                )
-            elif is_member(id, s.finalizing) then
-              drive(id, go(), Sched { ..s, queue = Nil })
-            else
-              fail()
-      elif is_member(id, s.cancelled) then
+  match deque_pop_front(s.queue) of
+    None => idle_step(s)
+    Some((Ready(fid, go, stop), rest)) =>
+      let failed_main = s.failed && fid == 0
+      if failed_main && deque_length(rest) > 0 then
+        run_next(
+            Sched { ..s, queue = deque_push_back(rest, Ready(fid, go, stop)) },
+          )
+      elif is_member(fid, s.cancelled) then
         drive(
-            id,
+            fid,
             stop(),
             Sched {
               ..s,
               queue = rest,
-              cancelled = remove(id, s.cancelled),
-              finalizing = fold_add([id], s.finalizing)
+              cancelled = remove(fid, s.cancelled),
+              finalizing = fold_add([fid], s.finalizing)
             },
           )
+      elif failed_main && not(is_member(fid, s.finalizing)) then
+        fail()
       else
-        drive(id, go(), Sched { ..s, queue = rest })
+        drive(fid, go(), Sched { ..s, queue = rest })
 
 -- The initial scheduler state, parameterised only by the enqueue policy `enq`.
-fn fresh(enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))) : Sched(a, e) =
+fn fresh(enq : (Deque(Ready(a, e)), Ready(a, e)) -> Deque(Ready(a, e))) : Sched(a, e) =
   Sched {
-    queue = Nil,
+    queue = deque_empty(),
     results = Nil,
-    waiters = Nil,
+    waiters = vacant(),
     cancelled = Nil,
     finalizing = Nil,
     died = Nil,
@@ -874,9 +834,9 @@ fn fresh(enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))) : Sched(a,
     kids = Nil,
     chans = Nil,
     caps = Nil,
-    recv_waiters = Nil,
-    senders = Nil,
-    parked = Nil,
+    recv_waiters = vacant(),
+    senders = vacant(),
+    parked = vacant(),
     closing = None,
     idle = None,
     next = 1,
@@ -897,7 +857,7 @@ fn fresh(enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))) : Sched(a,
 -- 42
 -- ```
 pub fn run_async(main : () -> a ! {Async(a), Fail | e}) : a =
-  drive(0, step(main), fresh(\(q, r) -> append(q, [r])))
+  drive(0, step(main), fresh(deque_push_back))
 
 -- | An idle handler selects one pending index, expires the waiting group
 -- or aborts the run after unwinding every parked fiber.
@@ -909,7 +869,7 @@ pub fn run_waiting(
   main : () -> a ! {Async(a), Fail | e},
   wait : (List(Int)) -> Idle ! {Fail | e}
 ) : a =
-  let initial = fresh(\(q, r) -> append(q, [r]))
+  let initial = fresh(deque_push_back)
   drive(0, step(main), Sched { ..initial, idle = Some(wait) })
 
 -- | The policy-neutral entry point: run `main` under the deployment's default
@@ -928,7 +888,7 @@ pub fn run_cooperative(main : () -> a ! {Async(a), Fail | e}) : a = run_async(ma
 -- prints) differs. This is the concrete proof that policy is a handler: the fibers
 -- are unchanged, only the run function is swapped.
 pub fn run_lifo(main : () -> a ! {Async(a), Fail | e}) : a =
-  drive(0, step(main), fresh(\(q, r) -> Cons(r, q)))
+  drive(0, step(main), fresh(deque_push_front))
 
 -- Fork every task, returning the fiber handles in order.
 fn fork_all(tasks : List(() -> a ! {Async(a) | e})) : List(Fiber) =

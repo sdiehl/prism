@@ -1,0 +1,261 @@
+-- | Deterministic single-answer mutations. Only the pinned evaluator runs
+-- here. Host calls, output publication and native checks belong to the driver.
+import Core.Evaluate (
+  Restart, Execution, Exited, Trapped, TraceMismatch, index_source,
+  restart_step, resume_inputs, run_until
+)
+import Execution.Policy (EventSite, InspectSource, source_stride)
+import Execution.Trace (
+  Input, LineInput, IntegerInput, HostInput, Event, Consumed, Answered,
+  CheckedHost, HostRequest, Missing, Unexpected
+)
+import Data.Map (map_to_list)
+import Data.String (starts_with)
+import Data.Foldable (elem, length, find)
+import Data.List (
+  count, map, nth, take, drop, reverse, filter_map, zip, append, map_accum
+)
+import Json (JStr, JInt, JArr, JObj)
+import Test.Differential (Different, Inconclusive, Agree)
+import Test.Mutation (mutate)
+import Test.Reduce (Strategy, reduce_case_by)
+import Test.Replay (Receipt, replay_reduction)
+
+type Fault = Fault {
+  event: Int,
+  offset: Int,
+  site: EventSite,
+  op: String,
+  keys: List(String),
+  reply: String
+}
+
+-- | File mutations are requests even when replay refuses the new arguments.
+pub fn writing(name) =
+  elem(name, [
+      "FileSystem.write_file",
+      "FileSystem.append_file",
+      "FileSystem.write_bytes",
+      "FileSystem.remove_file",
+    ])
+
+-- Text protocols are explicit. A timeout is a domain reply, never a
+-- fabricated result of an unsupported live network or foreign operation.
+fn alternative(op, old, policy) =
+  if op == "FileSystem.file_exists" && old == "true" then
+    Some("false")
+  elif op == "FileSystem.read_file_bytes" && old /= "" then
+    Some("")
+  elif op == "FileSystem.read_file" then
+    match policy of
+      p if p == "busy" =>
+        if old == "OK" || starts_with("OK\n", old) then
+          Some("ERR\t5\t62757379")
+        else
+          None
+      _ => Some(policy)
+  elif writing(op) && op /= "FileSystem.remove_file" && old == "" then
+    Some("Permission denied")
+  else
+    None
+
+fn propose(state, pair : (EventSite, Event), policy) =
+  let (event, offset) = state
+  let (site, item) = pair
+  let next = (event + 1, offset + 1)
+  match item of
+    Answered(op, keys, old) =>
+      match alternative(op, old, policy) of
+        Some(reply) if reply /= old =>
+          (
+              next,
+              Some(
+                  Fault {
+                    event = event,
+                    offset = offset,
+                    site = site,
+                    op = op,
+                    keys = keys,
+                    reply = reply
+                  },
+                ),
+            )
+        _ => (next, None)
+    Consumed(_) => (next, None)
+    _ => ((event + 1, offset), None)
+
+fn writes(pair : (EventSite, Event)) =
+  match snd(pair) of
+    Answered(name, _, _) => writing(name)
+    _ => false
+
+fn first_write(report : Execution, step) =
+  let pairs = zip(report.event_sites, report.events)
+  match find(\(p) -> fst(p).step > step && writes(p), pairs) of
+    Some((site, Answered(name, _, _))) => Some((site, name))
+    _ =>
+      match (report.blocked, report.result) of
+        (
+          Some(site),
+          Err(TraceMismatch(Missing(HostRequest(op, _))))
+        ) | (Some(site), Err(TraceMismatch(Unexpected(HostRequest(op, _), _)))) =>
+          if site.step > step && writing(op) then
+            Some((site, op))
+          else
+            None
+        _ => None
+
+fn failure_site(site : EventSite) =
+  match site.origin of
+    Some((span, _)) => show(span)
+    None => site.owner
+
+fn classify(report : Execution, fault : Fault, forbid) =
+  match first_write(report, fault.site.step) of
+    Some((site, op)) if forbid => Different("write {op} {failure_site(site)}")
+    _ =>
+      match report.result of
+        Ok(_) | Err(Exited(0, _)) => Agree
+        Err(Exited(code, site)) => Different("exit {code} {failure_site(site)}")
+        Err(Trapped(reason)) => Different("trap {reason}")
+        _ => Inconclusive("unmatched request or unsupported computation")
+
+fn replacement(f : Fault) = CheckedHost(f.op, f.keys, f.reply)
+
+fn candidate(f : Fault, inputs, suffix) =
+  append(take(f.offset, inputs), replacement(f) :: suffix)
+
+fn checkpoint(saved : List(Restart), step) =
+  let prior = find(\(point) -> restart_step(point) <= step, saved)
+  match prior of
+    None => None
+    Some(point) => Some((point, restart_step(point)))
+
+fn consumed(pair : (EventSite, Event)) =
+  match snd(pair) of
+    Answered(_, _, _) | Consumed(_) => true
+    _ => false
+
+fn runner(functions, parent : Execution, inputs, fuel) =
+  let saved = reverse(map(snd, map_to_list(parent.saved)))
+  let pairs = zip(parent.event_sites, parent.events)
+  \(fault, suffix, cold) -> retry(functions, (saved, pairs), fuel, (fault, cold), candidate(fault, inputs, suffix))
+
+fn retry(functions, index, fuel, choice : (Fault, Bool), stream) =
+  let (saved, pairs) = index
+  let (fault, cold) = choice
+  match checkpoint(saved, fault.site.step) of
+    Some((point, step)) if not(cold) =>
+      let skipped = count(
+          \(p : (EventSite, Event)) -> fst(p).step < step && consumed(p),
+          pairs,
+        )
+      resume_inputs(functions, point, fuel, drop(skipped, stream))
+    _ => run_until(functions, ("main", []), fuel, stream, InspectSource)
+
+-- Only remove trailing answers. Deleting an interior reply could let a
+-- repeated request consume an answer belonging to a later occurrence.
+fn truncate(xs : List(Input), i) =
+  if i < length(xs) then
+    Some(take(i, xs))
+  else
+    None
+
+fn fingerprint(xs : List(Input)) = blake3(show(xs))
+
+fn size(xs : List(Input)) = length(xs)
+
+fn wire(x) =
+  match x of
+    CheckedHost(op, keys, text) =>
+      JArr([JStr(op), JArr(map(JStr, keys)), JStr(text)])
+    LineInput(text) => JStr(text)
+    IntegerInput(n) => JInt(n)
+    HostInput(text) => JArr([JStr(text)])
+
+fn shrink(judge, fault : Fault, reason, budget, inputs) =
+  let start = drop(fault.offset + 1, inputs)
+  let strategy = Strategy { key = fingerprint, size = size, child = truncate }
+  let best = reduce_case_by(
+      start,
+      reason,
+      budget,
+      strategy,
+      \(suffix) -> judge(fault, suffix, false),
+    )
+  let receipt =
+    Receipt(fingerprint(start), fingerprint(best.value), reason, best.path)
+  let reduced = replay_reduction(
+      receipt,
+      start,
+      fingerprint,
+      truncate,
+      \(suffix) -> judge(fault, suffix, true),
+    )?
+  let result = JObj([
+      ("event", JInt(fault.event)),
+      ("slot", JInt(fault.offset)),
+      ("reply", JStr(fault.reply)),
+      ("reason", JStr(reason)),
+      ("before", JInt(size(start))),
+      ("after", JInt(size(reduced))),
+      ("path", JArr(map(JInt, best.path))),
+      ("inputs", JArr(map(wire, candidate(fault, inputs, reduced)))),
+    ])
+  Ok((best.probes, result))
+
+fn key(x : Option(Fault)) =
+  match x of
+    Some(f) => show(f.event)
+    None => ""
+
+fn search(judge, inputs, faults, remaining, state) =
+  let (stats, acc) = state
+  let (tried, blocked, shrinks) = stats
+  let trial = \(proposal : Option(Fault)) -> match proposal of { Some(f) => judge(f, drop(f.offset + 1, inputs), false), None => Agree }
+  let batch = mutate(
+      None,
+      remaining,
+      key,
+      \(_, i) -> match nth(i, faults) of { Some(f) => Some(Some(f)), None => None },
+      trial,
+    )
+  let total = tried + batch.tested
+  let unknown = blocked + batch.blocked
+  match batch.witness of
+    Some((i, Some(f), why)) =>
+      let left = remaining - batch.tested
+      let rest = drop(i + 1, faults)
+      let spare = max(0, left - length(rest))
+      let (cost, result) = shrink(judge, f, why, spare, inputs)?
+      search(judge, inputs, rest, left - cost, (
+          (total, unknown, shrinks + cost),
+          result :: acc,
+        ))
+    _ => Ok((total, unknown, shrinks, acc))
+
+-- | Validate each reduced finding by restarting the evaluator at main.
+pub fn explore(functions, inputs, fuel, budget, options) =
+  let (policy, forbid) = options
+  let parent = index_source(functions, fuel, inputs, source_stride)
+  let _done =
+    match parent.result of
+      Ok(_) | Err(Exited(0, _)) => Ok(())
+      _ =>
+        Err("expected a successful recording within the source history limit")
+  let _valid = _done?
+  let pairs = zip(parent.event_sites, parent.events)
+  let (_, proposals) =
+    map_accum(\(s, p) -> propose(s, p, policy), (1, 0), pairs)
+  let faults = filter_map(\(x) -> x, proposals)
+  let run = runner(functions, parent, inputs, fuel)
+  let judge = \(f, suffix, cold) -> classify(run(f, suffix, cold), f, forbid)
+  let (tried, blocked, shrinks, findings) = search(judge, inputs, faults, budget, ((0, 0, 0), []))?
+  Ok(JObj([
+      ("sites", JInt(length(faults))),
+      ("skipped", JInt(length(pairs) - length(faults))),
+      ("tried", JInt(tried)),
+      ("blocked", JInt(blocked)),
+      ("shrinks", JInt(shrinks)),
+      ("findings", JArr(reverse(findings))),
+    ]))

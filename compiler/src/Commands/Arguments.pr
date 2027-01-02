@@ -100,6 +100,7 @@ pub fn normalized(argv) =
     cmd :: rest if cmd == "bootstrap" => Cons(cmd, Cons("build", rest))
     cmd :: verb :: rest if cmd == "store" && not(starts_with("-", verb)) && not(elem(verb, store_verbs)) =>
       Cons(cmd, Cons("read", Cons(verb, rest)))
+    cmd :: rest => expand_why(why_aliases, cmd, rest)
     _ => argv
 
 -- Cli has fixed-arity arguments. Keep program arguments after -- opaque.
@@ -143,3 +144,19 @@ pub fn separated(argv) =
       let (flags, paths) = operands(rest, cmd /= "run")
       (Cons(cmd, flags), paths)
     _ => (argv, [])
+
+-- The flat spellings stay accepted but out of help.
+let why_aliases =
+  [
+      ("why-output", "output"),
+      ("why-effect", "effect"),
+      ("why-alloc", "alloc"),
+      ("why-slower", "slower"),
+      ("why-rebuild", "rebuild"),
+    ]
+
+fn expand_why(words : List((String, String)), cmd, rest) =
+  match words of
+    [] => Cons(cmd, rest)
+    (old, verb) :: _ if old == cmd => "why" :: verb :: rest
+    _ :: more => expand_why(more, cmd, rest)

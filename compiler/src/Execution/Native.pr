@@ -1,0 +1,533 @@
+-- | Binary trace framing shared by replay, lineage and durable migration.
+import Tool.Evidence (field)
+import Json (JInt, JStr, JArr, JNull, encode)
+import Data.List (reverse)
+import Data.Foldable (elem)
+import Data.Bytes (hex_encode, hex_decode)
+import Wire (bytes_of_buf, bytes_buf)
+
+let magic = "prism.native.trace/1\n"
+
+let digest_bytes = 64
+
+let high_word_offset = 4
+
+-- | A request and its outcome in the native wire format.
+pub type Frame = Frame { tag: Int, key: Buf, body: Buf, status: Int, answer: Buf }
+
+-- | Check the seal before handing any frame to a consumer.
+pub fn open_native(raw) =
+  let start = byte_len(magic)
+  let end = buf_len(raw) - digest_bytes
+  if (end < start + digest_bytes
+      || not(buf_eq(buf_slice(raw, 0, start), buf_of_string(magic)))) then
+    Err("expected a native trace")
+  else
+    let data = buf_slice(raw, 0, end)
+    if (buf_utf8_valid(buf_slice(raw, start, digest_bytes))
+        && buf_eq(
+            buf_of_string(buf_hash(data)),
+            buf_slice(raw, end, digest_bytes),
+          )) then
+      Ok((
+          string_of_buf(buf_slice(raw, start, digest_bytes)),
+          data,
+          start + digest_bytes,
+        ))
+    else
+      Err("unsealed native trace")
+
+-- Little-endian words and operation numbers match Runtime/replay.c.
+let byte_base = 256
+
+-- | Width of signed values and segment lengths.
+pub let word_bytes = 8
+
+let tag_args_count = 1
+
+let tag_arg = 2
+
+-- | Environment lookup, subject to the export policy.
+pub let tag_getenv = 3
+
+let tag_file_exists = 4
+
+let tag_read_file = 5
+
+let tag_read_bytes = 6
+
+let tag_write = 7
+
+let tag_append = 8
+
+let tag_write_bytes = 9
+
+let tag_remove = 10
+
+let tag_exit = 17
+
+let tag_return = 18
+
+let tag_read_line = 11
+
+let tag_read_int = 12
+
+let tag_print = 13
+
+let tag_float = 14
+
+let tag_redacted = 24
+
+let tag_wait = 25
+
+-- | A stream line break has no text payload.
+pub let tag_newline = 15
+
+let tag_eprint = 16
+
+let tag_wall_now = 19
+
+let tag_mono_now = 20
+
+let tag_entropy = 21
+
+let tag_rand = 22
+
+let tag_seed = 23
+
+-- | Append a signed little endian integer.
+pub fn word(out : Buf, n : Int, left : Int) : Buf =
+  if left == 0 then
+    out
+  else
+    let low = mod(mod(n, byte_base) + byte_base, byte_base)
+    word(buf_push(out, low), (n - low) / byte_base, left - 1)
+
+-- | Length-prefixed byte string shared with the portable envelope.
+pub fn sized(out, bytes) = buf_cat(word(out, buf_len(bytes), word_bytes), bytes)
+
+fn numeric(text) =
+  let Some(n) = parse_int(text) else Err("E7501: invalid integer observation")
+  if int_of_i64(to_i64(n)) /= n then
+    Err("E7501: integer outside the native trace range")
+  else
+    Ok(word(buf_empty(), n, word_bytes))
+
+fn encoding(row) =
+  let JStr(op) = field(row, "op") else Err("E7501: missing operation")
+  let JStr(value) = field(row, "preview") else Err("E7501: missing value")
+  let arg =
+    match field(row, "arguments") of
+      JArr([JStr(s)]) => s
+      _ => ""
+  match op of
+    _ if op == "Env.args_count" =>
+      let n = numeric(value)?
+      Ok((tag_args_count, buf_empty(), n))
+    _ if op == "Env.arg" =>
+      let i = numeric(arg)?
+      Ok((tag_arg, i, buf_of_string(value)))
+    _ if op == "Env.getenv" =>
+      Ok((tag_getenv, buf_of_string(arg), buf_of_string(value)))
+    _ if op == "FileSystem.file_exists" =>
+      Ok((
+          tag_file_exists,
+          buf_of_string(arg),
+          word(buf_empty(), if value == "true" then 1 else 0, word_bytes),
+        ))
+    _ if op == "FileSystem.read_file" =>
+      Ok((tag_read_file, buf_of_string(arg), buf_of_string(value)))
+    _ if op == "Console.read_line" =>
+      Ok((tag_read_line, buf_empty(), buf_of_string(value)))
+    _ if op == "Console.read_int" =>
+      let n = numeric(value)?
+      Ok((tag_read_int, buf_empty(), n))
+    _ => encode_output(op, value)
+
+fn encode_output(op, value) =
+  match op of
+    _ if op == "Console.print" =>
+      Ok((tag_print, buf_of_string(value), buf_empty()))
+    _ if op == "Console.newline" => Ok((tag_newline, buf_empty(), buf_empty()))
+    _ if op == "Console.eprint" =>
+      Ok((tag_eprint, buf_of_string(value), buf_empty()))
+    _ if op == "Clock.wall_now" =>
+      let n = numeric(value)?
+      Ok((tag_wall_now, buf_empty(), n))
+    _ if op == "Clock.mono_now" =>
+      let n = numeric(value)?
+      Ok((tag_mono_now, buf_empty(), n))
+    _ if op == "Entropy.read" =>
+      let n = numeric(value)?
+      Ok((tag_entropy, buf_empty(), n))
+    _ if op == "Random.rand" =>
+      let n = numeric(value)?
+      Ok((tag_rand, buf_empty(), n))
+    _ => Err("E7501: unsupported journal operation {op}")
+
+-- Decode only the native trace format. Keep secrets out of the public graph.
+-- | Read one bounded byte string and return the next offset.
+pub fn segment(raw, at) =
+  if (at + word_bytes > buf_len(raw)
+      || buf_load_u32_le(raw, at + high_word_offset) /= 0) then
+    Err("invalid trace length")
+  else
+    let n = buf_load_u32_le(raw, at)
+    if n < 0 || at + word_bytes + n > buf_len(raw) then
+      Err("short trace frame")
+    else
+      Ok((buf_slice(raw, at + word_bytes, n), at + word_bytes + n))
+
+-- | Segment lengths are checked before indexing the following field.
+pub fn read_frame(raw, at) =
+  if at < 0 || at >= buf_len(raw) then
+    Err("missing trace frame")
+  else
+    let (key, second) = segment(raw, at + 1)?
+    let (body, status) = segment(raw, second)?
+    let (answer, next) = segment(raw, status + 1)?
+    Ok((
+        Frame {
+          tag = buf_get(raw, at),
+          key = key,
+          body = body,
+          status = buf_get(raw, status),
+          answer = answer
+        },
+        next,
+      ))
+
+fn binary(s) =
+  let Some(bs) = hex_decode(s) else Err("invalid byte value")
+  Ok(bytes_buf(bs))
+
+fn payload(tag, key, body, status, result) =
+  let fields = sized(sized(buf_push(buf_empty(), tag), key), body)
+  sized(buf_push(fields, status), result)
+
+fn write_parts(op, data) =
+  match op of
+    _ if op == "FileSystem.write_file" => Ok((tag_write, buf_of_string(data)))
+    _ if op == "FileSystem.append_file" => Ok((tag_append, buf_of_string(data)))
+    _ if op == "FileSystem.write_bytes" =>
+      let bytes = binary(data)?
+      Ok((tag_write_bytes, bytes))
+    _ => Err("unknown file operation")
+
+-- | Encode the same frames for a durable migration and a sealed branch.
+pub fn encode_frame(row) =
+  let JStr(op) = field(row, "op") else Err("missing operation")
+  let JStr(s) = field(row, "preview") else Err("missing answer")
+  match field(row, "arguments") of
+    JArr([JStr(at), JStr(queue)]) if op == "Clock.wait_until" =>
+      let deadline = numeric(at)?
+      let wake = numeric(s)?
+      Ok(payload(tag_wait, deadline, buf_of_string(queue), 0, wake))
+    JArr([JStr(path), JStr(data)]) =>
+      let (tag, body) = write_parts(op, data)?
+      Ok(
+          payload(
+              tag,
+              buf_of_string(path),
+              body,
+              if s == "" then 0 else 1,
+              buf_of_string(s),
+            ),
+        )
+    JArr([JStr(seed)]) if op == "Random.seed" =>
+      let key = numeric(seed)?
+      Ok(payload(tag_seed, key, buf_empty(), 0, buf_empty()))
+    JArr([JStr(path)]) if op == "FileSystem.remove_file" =>
+      Ok(payload(tag_remove, buf_of_string(path), buf_empty(), 0, buf_empty()))
+    JArr([JStr(path)]) if op == "FileSystem.read_file_bytes" =>
+      let bytes = binary(s)?
+      Ok(payload(tag_read_bytes, buf_of_string(path), buf_empty(), 0, bytes))
+    _ =>
+      let (tag, key, value) = encoding(row)?
+      Ok(payload(tag, key, buf_empty(), 0, value))
+
+let base32 = 4294967296
+
+let unsigned_max = 18446744073709551616
+
+let sign_bit = 9223372036854775808
+
+-- | Decode a signed little-endian observation.
+pub fn signed(bytes) =
+  if buf_len(bytes) /= word_bytes then
+    Err("invalid integer frame")
+  else
+    let n = buf_load_u32_le(bytes, 0)
+      + base32 * buf_load_u32_le(bytes, high_word_offset)
+    Ok(if n >= sign_bit then n - unsigned_max else n)
+
+fn pinned(op, keys, value) = JArr([JStr(op), JArr(keys), JStr(value)])
+
+fn integer_label(t) =
+  match t of
+    _ if t == tag_args_count => Ok("Env.args_count")
+    _ if t == tag_wall_now => Ok("Clock.wall_now")
+    _ if t == tag_mono_now => Ok("Clock.mono_now")
+    _ if t == tag_entropy => Ok("Entropy.read")
+    _ if t == tag_rand => Ok("Random.rand")
+    _ => Err("E7501: unsupported branch operation {t}")
+
+fn write_reply(f : Frame) =
+  let op =
+    if f.tag == tag_write then
+      "FileSystem.write_file"
+    elif f.tag == tag_append then
+      "FileSystem.append_file"
+    else
+      "FileSystem.write_bytes"
+  let data =
+    if f.tag == tag_write_bytes then
+      hex_encode(bytes_of_buf(f.body))
+    else
+      string_of_buf(f.body)
+  pinned(op, [JStr(string_of_buf(f.key)), JStr(data)], string_of_buf(f.answer))
+
+fn checked_reply(f : Frame) =
+  match f.tag of
+    t if t == tag_read_line => Ok(JStr(string_of_buf(f.answer)))
+    t if t == tag_read_int =>
+      let n = signed(f.answer)?
+      Ok(JInt(n))
+    t if t == tag_wait =>
+      let deadline = signed(f.key)?
+      let wake = signed(f.answer)?
+      if not(buf_utf8_valid(f.body)) then
+        Err("invalid timer queue")
+      else
+        Ok(
+            pinned(
+                "Clock.wait_until",
+                [JStr(show(deadline)), JStr(string_of_buf(f.body))],
+                show(wake),
+              ),
+          )
+    t if t == tag_seed =>
+      let n = signed(f.key)?
+      Ok(pinned("Random.seed", [JStr(show(n))], ""))
+    t if t == tag_arg =>
+      let i = signed(f.key)?
+      Ok(pinned("Env.arg", [JStr(show(i))], string_of_buf(f.answer)))
+    t if t == tag_getenv =>
+      Ok(
+          pinned(
+              "Env.getenv",
+              [JStr(string_of_buf(f.key))],
+              string_of_buf(f.answer),
+            ),
+        )
+    t if t == tag_file_exists =>
+      let n = signed(f.answer)?
+      Ok(
+          pinned(
+              "FileSystem.file_exists",
+              [JStr(string_of_buf(f.key))],
+              show(n == 1),
+            ),
+        )
+    t if t == tag_read_file =>
+      Ok(
+          pinned(
+              "FileSystem.read_file",
+              [JStr(string_of_buf(f.key))],
+              string_of_buf(f.answer),
+            ),
+        )
+    t if t == tag_read_bytes =>
+      Ok(
+          pinned(
+              "FileSystem.read_file_bytes",
+              [JStr(string_of_buf(f.key))],
+              hex_encode(bytes_of_buf(f.answer)),
+            ),
+        )
+    t if t == tag_remove =>
+      Ok(pinned("FileSystem.remove_file", [JStr(string_of_buf(f.key))], ""))
+    t if t >= tag_write && t <= tag_write_bytes => Ok(write_reply(f))
+    t =>
+      let op = integer_label(t)?
+      let n = signed(f.answer)?
+      Ok(pinned(op, [], show(n)))
+
+-- The terminal frame must be unique and last. Never pass program output
+-- back to the evaluator as a reply.
+fn collect_inputs(raw, at, acc, prefix) =
+  let (frame, next) = read_frame(raw, at)?
+  let t = frame.tag
+  if (t == tag_return || t == tag_exit || prefix && t == tag_redacted) then
+    if next == buf_len(raw) then
+      Ok(acc)
+    else
+      Err("extra frames")
+  elif t == tag_print || t == tag_newline || t == tag_eprint then
+    collect_inputs(raw, next, acc, prefix)
+  elif frame.status > 1 then
+    Err("unsupported failed observation")
+  else
+    let value = checked_reply(frame)?
+    collect_inputs(raw, next, value :: acc, prefix)
+
+-- | Recover ordered, request-bound answers for an offline Core run.
+pub fn native_inputs(raw, identity) = extract_inputs(raw, identity, false)
+
+-- | A stopped witness can supply a prefix, never a successful parent.
+pub fn witness_inputs(raw, identity) = extract_inputs(raw, identity, true)
+
+fn extract_inputs(raw, identity, prefix) =
+  let (pin, data, start) = open_native(raw)?
+  if pin /= identity then
+    Err("E7501: program or library mismatch")
+  else
+    let inputs = collect_inputs(data, start, [], prefix)?
+    Ok(reverse(inputs))
+
+fn emit_rows(out, rows) =
+  match rows of
+    [] => Ok(out)
+    row :: rest =>
+      let frame = encode_frame(row)?
+      emit_rows(buf_cat(out, frame), rest)
+
+-- | The child is independently replayable without the original file.
+pub fn sealed_trace(identity : String, rows, status) =
+  seal_from(buf_of_string("{magic}{identity}"), rows, status)
+
+fn prefix_end(data, at, n : Int) =
+  if n == 0 then
+    Ok(at)
+  else
+    let (_, next) = read_frame(data, at)?
+    prefix_end(data, next, n - 1)
+
+-- | Copy the original bytes up to the edited frame. The caller has
+-- checked equality of that prefix against the reconstructed execution.
+pub fn fork_trace(parent, count, suffix, status) =
+  let (_, data, start) = open_native(parent)?
+  let end = prefix_end(data, start, count)?
+  seal_from(buf_slice(data, 0, end), suffix, status)
+
+fn seal_from(prefix, rows, status) =
+  let out = emit_rows(prefix, rows)?
+  let ending =
+    match status of
+      JNull => Ok(payload(tag_return, buf_empty(), buf_empty(), 0, buf_empty()))
+      JInt(code) =>
+        let key = numeric(show(code))?
+        Ok(payload(tag_exit, key, buf_empty(), 0, buf_empty()))
+      _ => Err("invalid termination")
+  let terminal = ending?
+  let data = buf_cat(out, terminal)
+  let checksum = buf_hash(data)
+  Ok(buf_append_str(data, checksum))
+
+-- | Drop the selected event and everything derived from it, including
+-- termination. A redaction marker can never stand in for a normal return.
+pub fn redact_native(raw, count) =
+  let (_, data, start) = open_native(raw)?
+  let end = prefix_end(data, start, count)?
+  let marker = payload(tag_redacted, buf_empty(), buf_empty(), 0, buf_empty())
+  let prefix = buf_cat(buf_slice(data, 0, end), marker)
+  Ok(buf_append_str(prefix, buf_hash(prefix)))
+
+fn valid_request(f : Frame) =
+  let t = f.tag
+  let key_ok =
+    if elem(t, [tag_arg, tag_float, tag_exit, tag_seed, tag_wait]) then
+      buf_len(f.key) == word_bytes
+    elif (t >= tag_getenv && t <= tag_remove || t == tag_print || t == tag_eprint) then
+      buf_utf8_valid(f.key)
+    else
+      buf_len(f.key) == 0
+  let body_ok =
+    if t == tag_write || t == tag_append || t == tag_wait then
+      buf_utf8_valid(f.body)
+    else
+      t == tag_write_bytes || buf_len(f.body) == 0
+  t >= tag_args_count && t <= tag_wait && key_ok && body_ok
+
+-- | Only a successful read can be the point of a counterfactual edit.
+pub fn editable(t) =
+  t >= tag_args_count && t <= tag_read_bytes
+    || t == tag_read_line
+    || t == tag_read_int
+    || t >= tag_wall_now && t <= tag_rand
+
+fn valid_answer(f : Frame) =
+  let t = f.tag
+  if f.status == 1 then
+    t >= tag_write && t <= tag_write_bytes && buf_utf8_valid(f.answer)
+  elif f.status /= 0 then
+    false
+  elif t == tag_file_exists then
+    match signed(f.answer) of
+      Ok(n) => n == 0 || n == 1
+      _ => false
+  elif (elem(t, [
+        tag_args_count,
+        tag_read_int,
+        tag_wall_now,
+        tag_mono_now,
+        tag_entropy,
+        tag_rand,
+        tag_wait,
+      ])) then
+    buf_len(f.answer) == word_bytes
+  elif elem(t, [tag_arg, tag_getenv, tag_read_file, tag_read_line]) then
+    buf_utf8_valid(f.answer)
+  else
+    t == tag_read_bytes || buf_len(f.answer) == 0
+
+-- | Check the wire types of a frame before interpreting its payload.
+pub fn valid_frame(f) = valid_request(f) && valid_answer(f)
+
+-- | Both forms of termination and the explicit redaction boundary end a tape.
+pub fn terminal_frame(f : Frame) = elem(f.tag, [tag_exit, tag_return, tag_redacted])
+
+-- | A cut stream carries no substitute answer.
+pub fn redacted_frame(f : Frame) = f.tag == tag_redacted
+
+-- | Render UTF-8 payloads as one JSON string.
+pub fn quoted(bytes) = encode(JStr(string_of_buf(bytes)))
+
+fn number(bytes) =
+  let Ok(n) = signed(bytes) else ""
+  show(n)
+
+-- | Only render validated frames. Quote untrusted text even in the debugger.
+pub fn frame_preview(f : Frame) =
+  let t = f.tag
+  if t == tag_redacted then
+    "cannot replay this event or its successors"
+  elif t == tag_print || t == tag_eprint then
+    quoted(f.key)
+  elif t == tag_float then
+    "bits {number(f.key)}"
+  elif elem(t, [tag_exit, tag_seed]) then
+    number(f.key)
+  elif (elem(t, [
+        tag_args_count,
+        tag_file_exists,
+        tag_read_int,
+        tag_wall_now,
+        tag_mono_now,
+        tag_entropy,
+        tag_rand,
+        tag_wait,
+      ])) then
+    number(f.answer)
+  elif elem(t, [tag_arg, tag_getenv, tag_read_file, tag_read_line]) then
+    quoted(f.answer)
+  else
+    other_preview(f)
+
+fn other_preview(f : Frame) =
+  if f.tag == tag_read_bytes then
+    "{buf_len(f.answer)} bytes"
+  elif f.status == 1 then
+    "failed"
+  else
+    ""

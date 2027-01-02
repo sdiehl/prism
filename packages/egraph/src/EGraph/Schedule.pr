@@ -1,0 +1,140 @@
+-- | Every search reads one snapshot. Only whole rule batches may reach application.
+import EGraph.Rewrite (Rule, Matches, search_counted)
+import Data.List (map, foldl, reverse, append, partition)
+import Data.Foldable (length)
+
+-- Checked and Blocked are valid only while the snapshot has not changed.
+type Status = Ready | Checked | Blocked
+
+type Slot = Slot {
+  rule: Rule,
+  quota: Int,
+  delay: Int,
+  skip: Int,
+  status: Status
+}
+
+opaque type Schedule = Strict(List(Rule)) | Adaptive(List(Slot))
+
+-- | Require the entire rule set to fit in a single round.
+pub fn strict(rules) = Strict(rules)
+
+-- | Begin with an equal share of the probe budget for each rule.
+pub fn adaptive(rules, limit) =
+  let n = length(rules)
+  let share =
+    if n > 0 && limit >= n then
+      limit / n
+    else
+      1
+  Adaptive(
+      map(
+          \(r) -> Slot { rule = r, quota = share, delay = 1, skip = 0, status = Ready },
+          rules,
+        ),
+    )
+
+type Pass = Pass {
+  left: Int,
+  slots: List(Slot),
+  batches: List((Rule, List(Matches))),
+  deferred: Int,
+  blocked: Int
+}
+
+fn defer_one(acc : Pass, slot) =
+  { acc | slots = slot :: acc.slots, deferred = acc.deferred + 1 }
+
+fn postpone(acc : Pass, slot : Slot, limit, allowance) =
+  let spent = { acc | left = acc.left - allowance }
+  if allowance == limit then
+    defer_one(
+        { spent | blocked = spent.blocked + 1 },
+        { slot | status = Blocked },
+      )
+  elif allowance < slot.quota && allowance < limit then
+    defer_one(spent, slot)
+  else
+    defer_one(
+        spent,
+        { slot | quota = slot.quota + slot.quota, skip = slot.delay, delay = slot.delay + slot.delay },
+      )
+
+fn visit(g, limit, acc : Pass, slot : Slot) =
+  match slot.status of
+    Checked => { acc | slots = slot :: acc.slots }
+    Blocked => defer_one({ acc | blocked = acc.blocked + 1 }, slot)
+    Ready if slot.skip > 0 => defer_one(acc, { slot | skip = slot.skip - 1 })
+    Ready =>
+      let allowance =
+        if slot.quota < acc.left then
+          slot.quota
+        else
+          acc.left
+      let Some((hits, unused)) = search_counted(g, [slot.rule], allowance)
+      else
+        postpone(acc, slot, limit, allowance)
+      { acc
+      | left = acc.left - allowance + unused
+      , slots = { slot | status = Checked } :: acc.slots
+      , batches = append(hits, acc.batches)
+      }
+
+-- | Pending scheduler state. A completed scan may still have deferred rules.
+opaque type Scan = Scan(Schedule, List((Rule, List(Matches))), Int, Int)
+
+-- | A strict search fails atomically. Adaptive searches charge failed probes too.
+pub fn scan(g, schedule, limit) =
+  match schedule of
+    Strict(rules) =>
+      let Some((hits, _)) = search_counted(g, rules, limit) else None
+      Some(Scan(schedule, hits, 0, 0))
+    Adaptive(slots) =>
+      let start =
+        Pass {
+          left = limit,
+          slots = [],
+          batches = [],
+          deferred = 0,
+          blocked = 0
+        }
+      let end = foldl(\(acc, slot) -> visit(g, limit, acc, slot), start, slots)
+      Some(
+          Scan(
+              Adaptive(reverse(end.slots)),
+              reverse(end.batches),
+              end.deferred,
+              end.blocked,
+            ),
+        )
+
+-- | Successful batches in scan order.
+pub fn batches(scan_result : Scan) =
+  let Scan(_, hits, _, _) = scan_result
+  hits
+
+-- | Rules still owed a complete scan on this snapshot.
+pub fn deferred(scan_result : Scan) =
+  let Scan(_, _, n, _) = scan_result
+  n
+
+-- After progress, invalidate old checks but retain backoff. On a quiet
+-- graph, skip cooldowns and give the remaining rules the whole next round.
+fn waiting_turn(s : Slot) =
+  match s.status of
+    Ready => true
+    _ => false
+
+-- | Retry unfinished scans ahead of rules that used their turn.
+pub fn advance(scan_result : Scan, changed, limit) =
+  let Scan(schedule, _, waiting, blocked) = scan_result
+  match schedule of
+    Strict(_) => Some(schedule)
+    Adaptive(slots) if changed =>
+      let (pending, tried) = partition(waiting_turn, slots)
+      Some(
+          Adaptive(map(\(s) -> { s | status = Ready }, append(pending, tried))),
+        )
+    Adaptive(_) if blocked > 0 && waiting == blocked => None
+    Adaptive(slots) =>
+      Some(Adaptive(map(\(s) -> { s | skip = 0, quota = limit }, slots)))

@@ -17,3 +17,11 @@ long prism_int_compare(long a, long b) {
     if (b & 1) return big_count(a) < 0 ? -1 : 1;
     return prism_big_cmp(a, b);
 }
+
+/* Preserve the low status byte, but never let a nonzero request report
+ * success. Adapt before the live and recording runtimes diverge. */
+long prism_exit_int(long w) {
+    long status = prism_int_word(w) & 255;
+    /* Tagged zero is the only representation allowed to exit successfully. */
+    return prism_exit(w != 1 && !status ? 1 : status);
+}

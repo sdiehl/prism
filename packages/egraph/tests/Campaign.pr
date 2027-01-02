@@ -1,0 +1,241 @@
+import EGraph (..)
+import EGraph.Arithmetic (size_bound)
+import Data.Foldable (any)
+import EGraph.Language (Expr, Term, render)
+import EGraph.Extract (extract, ast_size)
+import EGraph.Rewrite (rewrite)
+import EGraph.Runner (run_adaptive, saturate, defaults, Saturated)
+import Data.List (map, append, concat_map, sort_by, nth)
+import Quickcheck (Gen, gen_at, gen_one_of, gen_choose, gen_map2, gen_sized)
+import Test (expect, expect_equal)
+import Test.Generator (campaign, Complete, Stopped)
+import Test.Differential (Agree, Different, Inconclusive, compare_case)
+import Test.Metamorphic (check_law)
+import Test.Reduce (Strategy, reduce_case_by)
+import Test.Replay (Receipt, replay_reduction)
+import Test.Mutation (mutate)
+
+fn atom(s) = Term(s, [])
+
+fn trees(depth : Int) : Gen(Expr) =
+  let leaf = gen_one_of(atom("x"), [atom("y"), atom("0"), atom("1")])
+  if depth <= 0 then
+    leaf
+  else
+    let sub = trees(depth - 1)
+    gen_choose(leaf, [
+        gen_map2(\(a, b) -> Term("+", [a, b]), sub, sub),
+        gen_map2(\(a, b) -> Term("*", [a, b]), sub, sub),
+      ])
+
+-- Exact N[x,y] semantics. Repeated monomials encode coefficients.
+fn polynomial(e : Expr) : Option(List((Int, Int))) =
+  match e of
+    Term(s, []) if s == "0" => Some([])
+    Term(s, []) if s == "1" => Some([(0, 0)])
+    Term(s, []) if s == "x" => Some([(1, 0)])
+    Term(s, []) if s == "y" => Some([(0, 1)])
+    Term(op, [a, b]) =>
+      let Some(xs) = polynomial(a) else None
+      let Some(ys) = polynomial(b) else None
+      if op == "+" then
+        Some(append(xs, ys))
+      elif op == "*" then
+        Some(
+            concat_map(
+                \(x) -> map(\(y) -> (fst(x) + fst(y), snd(x) + snd(y)), ys),
+                xs,
+              ),
+          )
+      else
+        None
+    _ => None
+
+fn normal(e) =
+  let Some(terms) = polynomial(e) else None
+  Some(
+      sort_by(
+          \(a, b) -> if fst(a) == fst(b) then cmp(snd(a), snd(b)) else cmp(fst(a), fst(b)),
+          terms,
+        ),
+    )
+
+fn repair(input) =
+  let (e, backwards) = input
+  let (g, x) = add(empty_graph, Node("x", []))
+  let (h, y) = add(g, Node("y", []))
+  let (base, z) = add(h, Node("0", []))
+  let (graph, k) = add_expr(base, e)
+  let merged =
+    if backwards then
+      merge(merge(graph, z, y), y, x)
+    else
+      merge(merge(graph, x, y), y, z)
+  let rebuilt = rebuild_graph(merged)
+  (classes(rebuilt), find(rebuilt, k))
+
+-- Check support independently on the expanded polynomial in x and y.
+let binary_size = 3
+
+fn expanded_bound(terms : List((Int, Int))) =
+  let x = any(\(pair) -> fst(pair) > 0, terms)
+  let y = any(\(pair) -> snd(pair) > 0, terms)
+  if x && y then
+    binary_size
+  else
+    1
+
+fn inspect(rules, e) =
+  let Some(terms) = polynomial(e) else Inconclusive("unknown polynomial")
+  if size_bound(e) /= expanded_bound(terms) then
+    Different("size bound")
+  else
+    inspect_rules(rules, e)
+
+-- Allow roughly two rule scans per round. A deferred rule can still
+-- change the minimum, so compare the final cost as well as the polynomial.
+let probes_per_node = 8
+
+let retry_rounds = 80
+
+fn scheduled(rules, e, adaptive) =
+  let (g, k) = add_expr(empty_graph, e)
+  let limits = { defaults | probes = probes_per_node * node_count(g), iterations = retry_rounds }
+  let r =
+    if adaptive then
+      run_adaptive(g, rules, limits, \(_) -> false)
+    else
+      saturate(g, rules, defaults)
+  let Saturated = r.reason else Err(show(r.reason))
+  let Some(best) = extract(r.graph, k, ast_size) else Err("no extraction")
+  Ok((best.cost, normal(best.expr)))
+
+fn trial(rules, e) =
+  let Ok((_, value)) = scheduled(rules, e, false)
+  else
+    Inconclusive("strict run failed")
+  if normal(e) == value then
+    Agree
+  else
+    Different("polynomial")
+
+fn compare_schedule(rules, e) =
+  compare_case(e, \(x) -> scheduled(rules, x, false), \(x) -> scheduled(rules, x, true)) fn(a, b)
+    match (a, b) of
+      (Err(why), _) | (_, Err(why)) => Inconclusive(why)
+      (Ok(x), Ok(y)) =>
+        if snd(x) /= normal(e) then
+          Different("polynomial")
+        elif x == y then
+          Agree
+        else
+          Different("schedule")
+
+fn inspect_rules(rules, e) =
+  let same = compare_schedule(rules, e)
+  let Agree = same else same
+  check_law("union order", (e, false), \(input) -> Some((fst(input), true)), repair) fn(a, b)
+    if a == b then
+      Agree
+    else
+      Different("congruence")
+
+fn smaller(e : Expr) : List(Expr) =
+  match e of
+    Term(op, [a, b]) =>
+      append(
+          [a, b],
+          append(
+              map(\(x) -> Term(op, [x, b]), smaller(a)),
+              map(\(x) -> Term(op, [a, x]), smaller(b)),
+            ),
+        )
+    _ => []
+
+fn child(e, i) = nth(i, smaller(e))
+
+fn weight(e : Expr) : Int =
+  let Term(op, xs) = e
+  ast_size(op, map(weight, xs))
+
+let first_seed = 45u64
+
+let full_depth = 4
+
+let full_trials = 512
+
+let reduction_budget = 128
+
+fn minimize(e, reason, verify_case) =
+  let strategy = Strategy { key = render, size = weight, child = child }
+  let r = reduce_case_by(e, reason, reduction_budget, strategy, verify_case)
+  Receipt {
+    original = render(e),
+    reduced = render(r.value),
+    reason = reason,
+    path = r.path
+  }
+
+fn equation(lhs, rhs) =
+  let Ok(rule) = rewrite(lhs, lhs, rhs) else fail()
+  rule
+
+fn check_generated(start, depth, trials) =
+  let rules = [
+      equation("(+ ?a 0)", "?a"),
+      equation("(* ?a 1)", "?a"),
+      equation("(* ?a 0)", "0"),
+      equation("(+ ?a ?b)", "(+ ?b ?a)"),
+      equation("(* ?a ?b)", "(* ?b ?a)"),
+    ]
+  let verify_case = \(e) -> inspect(rules, e)
+  let gen = gen_sized(trees)
+  match campaign(gen, start, depth, trials, verify_case) of
+    Complete(n) => expect_equal(trials, n)
+    Stopped(seed, size, e, Different(reason)) =>
+      let record = minimize(e, reason, verify_case)
+      let original = gen_at(gen, seed, size)
+      let Ok(_) = replay_reduction(record, original, render, child, verify_case)
+      else
+        fail()
+      expect(false, "seed {seed} size {size} {show(record)}")
+    Stopped(seed, size, e, why) =>
+      expect(false, "seed {seed} size {size} {render(e)} {show(why)}")
+
+-- A deliberately unsound identity must be caught, shrunk and reproducible.
+test fn bad_rewrite_control() =
+  let bad = equation("(* ?a 0)", "?a")
+  let verify_case = \(e) -> trial([bad], e)
+  let x = atom("x")
+  let wrong = Term("*", [x, atom("0")])
+  let big = Term("+", [wrong, atom("1")])
+  let result =
+    mutate(x, 3, render, \(_, i) -> nth(i, [x, atom("1"), big]), verify_case)
+  let Some((2, e, reason)) = result.witness else fail()
+  let record = minimize(e, reason, verify_case)
+  expect_equal("polynomial", reason)
+  expect_equal(
+      Ok(wrong),
+      replay_reduction(record, e, render, child, verify_case),
+    )
+  let Err(_) =
+    replay_reduction({ record | reduced = "x" }, e, render, child, verify_case)
+  else
+    fail()
+  expect_equal(0, result.blocked)
+
+-- Keep deterministic batches inside the per-test step budget.
+let batch_size = 4
+
+test fn generated_equivalence() = check_generated(first_seed, 2, batch_size)
+
+test fn generated_equivalence_next() =
+  check_generated(first_seed + to_u64(batch_size), 2, batch_size)
+
+test fn generated_equivalence_last() =
+  check_generated(first_seed + to_u64(batch_size + batch_size), 2, batch_size)
+
+fn main() =
+  handle check_generated(first_seed, full_depth, full_trials) with
+    never fail() => exit(1)
+    return _ => println("{full_trials} generated expressions passed")

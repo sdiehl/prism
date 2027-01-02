@@ -1,0 +1,192 @@
+-- | Select raw binary64 words after ownership has established last uses.
+-- A loop keeps its ordinary boxed entry. Only a closed chain of loads,
+-- arithmetic and stores may cross a back edge with raw words.
+import Lowered (..)
+import Data.List (is_nil, map, filter, concat_map, foldr, zip)
+import Data.Foldable (elem, all, any, length)
+import Data.Map (map_insert)
+import Runtime.ABI (
+  box_symbol, unbox_symbol, load_bits_symbol, store_bits_symbol,
+  parse_bits_symbol
+)
+
+-- These adapters exist only during emission, outside the input language.
+let load_bits = "LoadFloatBits"
+
+let parse_bits = "ParseFloatBits"
+
+let store_bits = "StoreFloatBits"
+
+let take_bits = "TakeFloatBits"
+
+let box_bits = "BoxFloatBits"
+
+fn adapters(table) =
+  let add = \(name, symbol, inputs, consumes, t) -> map_insert(name, Builtin(symbol, inputs, false, consumes), t)
+  let a = add(load_bits, load_bits_symbol, [PassWord, IndexWord], false, table)
+  let b = add(parse_bits, parse_bits_symbol, [PassWord], false, a)
+  let c =
+    add(store_bits, store_bits_symbol, [PassWord, PassWord, PassWord], true, b)
+  let d = add(take_bits, unbox_symbol, [PassWord], false, c)
+  add(box_bits, box_symbol, [PassWord], true, d)
+
+-- | These binary instructions accept and return unboxed IEEE bits.
+pub fn float_math(op : String) =
+  op == "Addf" || op == "Subf" || op == "Mulf" || op == "Divf"
+
+fn local_bits(raw : List(String), a : Atom) =
+  match a of
+    NamedLocal(x) => elem(x, raw)
+    _ => false
+
+fn ordinary(raw : List(String), a : Atom) =
+  match a of
+    NamedLocal(x) => not(elem(x, raw))
+    Immediate(_) | TextLiteral(_) | BoxedWord(_) => true
+    _ => false
+
+-- A loop parameter qualifies only when an owned floating operation
+-- consumes it. A loan cannot be released by the wrapper.
+fn inputs(name, body : Action, used : List(String)) : Option(List(String)) =
+  match body of
+    Bind(BinaryOp(op, Owned(NamedLocal(x)), Owned(NamedLocal(y))), _, rest) if float_math(op) =>
+      inputs(name, rest, x :: y :: used)
+    Bind(_, _, rest) => inputs(name, rest, used)
+    Direct(target, _) if target == name => Some(used)
+    _ => None
+
+fn simple(raw, a : Action) =
+  match a of
+    BuiltinCall(op, xs) if op == "TbufGet" && all(\(x) -> ordinary(raw, x), xs) =>
+      Some((BuiltinCall(load_bits, xs), true))
+    BuiltinCall(op, [TextLiteral(n)]) if op == "ParseFloat" =>
+      Some((BuiltinCall(parse_bits, [TextLiteral(n)]), true))
+    BuiltinCall(op, [b, i, v]) if op == "TbufSet" && ordinary(raw, b) && ordinary(raw, i) && local_bits(raw, v) =>
+      Some((BuiltinCall(store_bits, [b, i, v]), false))
+    BinaryOp(op, Owned(x), Owned(y)) if float_math(op) && local_bits(raw, x) && local_bits(raw, y) =>
+      Some((Primitive(op, [x, y]), true))
+    BinaryOp(_, x, y) if ordinary(raw, operand_atom(x)) && ordinary(raw, operand_atom(y)) =>
+      Some((a, false))
+    Primitive(op, [x]) if (op == "Drop" || op == "Dup") && ordinary(raw, x) =>
+      Some((a, false))
+    _ => None
+
+-- Ownership may prefix a single read with retains. Preserve their order.
+fn instruction(raw, a : Action) : Option((Action, Bool)) =
+  match a of
+    Bind(Primitive(op, [x]), name, rest) if name == "_" && ordinary(raw, x) && (op == "Dup" || op == "Drop") =>
+      let Some((body, bits)) = instruction(raw, rest) else None
+      Some((Bind(Primitive(op, [x]), name, body), bits))
+    _ => simple(raw, a)
+
+type Edge = Edge {
+  source: String,
+  target: String,
+  params: List(String),
+  slots: List(String)
+}
+
+fn compatible(edge : Edge, raw, pair) =
+  let (x, a) = pair
+  if elem(x, edge.slots) then
+    local_bits(raw, a)
+  else
+    ordinary(raw, a)
+
+fn iteration(edge : Edge, raw, active, body : Action) : Option(Action) =
+  match body of
+    Bind(first, x, rest) if not(elem(x, raw)) =>
+      let Some((value, bits)) = instruction(raw, first) else None
+      if bits && x == "_" then
+        None
+      else
+        let next =
+          if bits then
+            x :: raw
+          else
+            raw
+        let Some(tail) = iteration(edge, next, active || bits, rest) else None
+        Some(Bind(value, x, tail))
+    Direct(name, xs) if active && name == edge.source && length(xs) == length(edge.params) =>
+      if (all(\(p) -> compatible(edge, raw, p), zip(edge.params, xs))) then
+        Some(Direct(edge.target, xs))
+      else
+        None
+    _ => None
+
+fn convert(op, slots : List(String), body) =
+  foldr(
+      \(x, rest) -> Bind(BuiltinCall(op, [NamedLocal(x)]), x, rest),
+      body,
+      slots,
+    )
+
+fn entries_for(f : Entry, edge : Edge, guard, back, no) =
+  let (test, flag) = guard
+  let stop = convert(box_bits, edge.slots, no)
+  let worker = Entry(
+      edge.target,
+      f.params,
+      Bind(test, flag, Choose(NamedLocal(flag), back, stop)),
+    )
+  if is_nil(edge.slots) then
+    [worker]
+  else
+    let call = Direct(edge.target, map(NamedLocal, f.params))
+    [{ f | body = convert(take_bits, edge.slots, call) }, worker]
+
+fn floating(action : Action) : Bool =
+  match action of
+    Bind(a, _, b) => floating(a) || floating(b)
+    BuiltinCall(op, _) => op == "TbufGet"
+    BinaryOp(op, _, _) => float_math(op)
+    _ => false
+
+fn fallback(f : Entry, body, report, reason) =
+  if report && floating(body) then
+    Err(reason)
+  else
+    Ok([f])
+
+-- | Use the emission proof itself to explain a boxed numerical loop.
+pub fn numeric_decision(entries : List(Entry), f : Entry, report : Bool) =
+  let Bind(test, flag, Choose(NamedLocal(cond), yes, no)) = f.body else Ok([f])
+  let BinaryOp(_, a, b) = test else Ok([f])
+  let Some(used) = inputs(f.name, yes, []) else Ok([f])
+  let slots = filter(\(x) -> elem(x, used), f.params)
+  if (flag /= cond
+      || elem(flag, slots)
+      || not(ordinary(slots, operand_atom(a)))
+      || not(ordinary(slots, operand_atom(b)))) then
+    fallback(f, yes, report, "a loop-carried float is also needed by the guard")
+  else
+    let target =
+      if is_nil(slots) then
+        f.name
+      else
+        "{f.name}$binary64"
+    let edge = Edge(f.name, target, f.params, slots)
+    let Some(back) = iteration(edge, slots, false, yes)
+    else
+      fallback(
+          f,
+          yes,
+          report,
+          "the loop has a shared float or an unsupported operation on the back edge",
+        )
+    if (target /= f.name && any(\(other : Entry) -> other.name == target, entries)) then
+      fallback(f, yes, report, "the unboxed worker symbol is already occupied")
+    else
+      Ok(entries_for(f, edge, (test, flag), back, no))
+
+-- | Apply once at the last common boundary of LLVM and machine emission.
+pub fn numeric_loops(p : Program) =
+  let entries = concat_map(
+      \(f) -> match numeric_decision(p.entries, f, false) of { Ok(out) => out, Err(_) => [f] },
+      p.entries,
+    )
+  let layout = p.layout
+  { p
+  | entries = entries
+  , layout = { layout | builtins = adapters(layout.builtins) }
+  }

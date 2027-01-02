@@ -175,6 +175,9 @@ fn check_links(core, preserved) =
 fn binding(root : String, projection : String) =
   "{store_version}{project_scheme}\t{root}\n{projection_scheme}\t{projection}\n"
 
+-- | Keep the generation path separate from the human-readable report.
+pub type Staged = Staged { dir: String, report: String }
+
 fn summary(dir : String, s : Snapshot) : String =
   let open = concat_map(
       \(c : Coverage) -> map(\(label) -> "open\t{c.file}\t{label}", c.open),
@@ -201,7 +204,7 @@ fn summary(dir : String, s : Snapshot) : String =
 -- answer reports the roots and every declaration without a Core identity.
 pub fn publish_tree(container : String, stream : String, tree : Tree) =
   let (summary_text, _) = publish_checked(container, stream, tree, None)?
-  Ok(summary_text)
+  Ok(summary_text.report)
 
 -- | Bind a checked transaction to the exact source tiles it proposed and,
 -- during publication, the precise generation previously reviewed.
@@ -265,7 +268,7 @@ fn publish_parts(
   let objects = map(\((h, text)) -> (h, buf_of_string(text)), unique)
   let dir =
     run_filesystem(\() -> generation(container, digest(stamp), files, objects))
-  summary(dir, s)
+  Staged { dir = dir, report = summary(dir, s) }
 
 -- | Read a single verified source tile.
 pub fn object(root : String, h : String) : String ! {FileSystem, Refusal} =

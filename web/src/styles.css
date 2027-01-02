@@ -290,6 +290,19 @@ main.show-ir .irpane {
 /* Prism token colours (`tk-*`) now live in theme.css, shared with the scrubber
    page; the highlight layer that consumes them stays here. */
 
+/* Keep all three tools reachable when the editor toolbar needs a second row. */
+@media (min-width: 721px) and (max-width: 1200px) {
+  header {
+    flex-wrap: wrap;
+  }
+  header .controls {
+    order: 1;
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}
+
 /* Narrow viewports (phones): the two side-by-side panes stack vertically, the
    header wraps onto multiple rows, controls grow to fill the width with larger
    tap targets, and the page scrolls instead of being locked to the viewport. */

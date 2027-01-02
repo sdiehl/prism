@@ -1,0 +1,165 @@
+-- | The only file names used here come from the command line.
+import Execution.Recording (
+  Recording, Tape, event_name, check_tape, hide_after, pack_recording,
+  unpack_recording, branch_point, recording_limit
+)
+import Execution.Native (
+  Frame, frame_preview, redacted_frame, tag_getenv, tag_newline
+)
+import Tool.Debugger (debug_rows)
+import Tool.Journal (publish_private)
+import Proc (run_proc, collect, check, command)
+import Data.String (starts_with)
+import Data.List (map, nth)
+import Json (JObj, JStr)
+
+-- Bound the actual read, even for a file that changes after opening.
+-- | Bound native traces, portable inputs and regression receipts alike.
+pub fn bounded_file(file : String) =
+  let path =
+    if starts_with("/", file) then
+      file
+    else
+      "./{file}"
+  let cmd = command("/usr/bin/head", ["-c", show(recording_limit + 1), path])
+  let Ok(raw) = check(run_proc(\() -> collect(cmd)))
+  else
+    Err("cannot read recording input")
+  if buf_len(raw) > recording_limit then
+    Err("recording too large")
+  else
+    Ok(raw)
+
+fn load_recording(file) =
+  let raw = bounded_file(file)?
+  let doc = unpack_recording(raw)?
+  Ok((buf_hash(raw), doc))
+
+fn list_frames(events : List(Frame), index : Int) =
+  match events of
+    [] => ()
+    f :: rest =>
+      if redacted_frame(f) then
+        println("{index} onwards cannot replay (redacted)")
+      else
+        println(
+            "{index}  {event_name(f.tag)}  {buf_len(f.key)} + {buf_len(f.body)} + {buf_len(f.answer)} bytes",
+          )
+      list_frames(rest, index + 1)
+
+-- | A value-free inventory for choosing a disclosure boundary.
+pub fn review_trace(file) =
+  let raw = bounded_file(file)?
+  let tape = check_tape(raw)?
+  println("program {tape.program}")
+  list_frames(tape.events, 1)
+  Ok(())
+
+fn parent_link(file, tape) =
+  if file == "" then
+    Ok(("", 0))
+  else
+    let (id, parent) = load_recording(file)?
+    let fork = branch_point(parent.tape, tape)?
+    Ok((id, fork))
+
+-- Older producers may use a different credential policy. Never share an
+-- environment reply, irrespective of the name used by the guest.
+fn sensitive(events : List(Frame), index : Int) =
+  match events of
+    [] => ""
+    f :: rest =>
+      if f.tag == tag_getenv then
+        show(index)
+      else
+        sensitive(rest, index + 1)
+
+-- | Never publish the source alongside a cut trace. It can contain a literal
+-- that produced the omitted request.
+pub fn export_recording(source, identity, trace, options) =
+  let (dest, parent, redact) = options
+  let raw = bounded_file(trace)?
+  let original = check_tape(raw)?
+  if original.program /= identity then
+    Err("program or library mismatch")
+  else
+    let selected = hide_after(original, redact)?
+    let tape = hide_after(selected, sensitive(selected.events, 1))?
+    export_tape(source, tape, dest, parent)
+
+fn export_tape(source, tape : Tape, dest, parent) =
+  let (id, fork) = parent_link(parent, tape)?
+  let entry =
+    if tape.cut > 0 then
+      Ok(buf_empty())
+    else
+      bounded_file(source)
+  let text = entry?
+  if (not(buf_utf8_valid(text)) || tape.cut == 0 && buf_len(text) == 0) then
+    Err("expected an entry source file")
+  else
+    let doc = Recording { tape = tape, source = text, parent = id, fork = fork }
+    publish_recording(doc, dest)
+
+fn publish_recording(doc : Recording, dest) =
+  let tape = doc.tape
+  let bundle = pack_recording(doc)?
+  publish_private(dest, bundle)?
+  if tape.cut > 0 then
+    println("event {tape.cut} onwards cannot replay (redacted)")
+  Ok(())
+
+fn print_events(events : List(Frame), index : Int) =
+  match events of
+    [] => ()
+    f :: rest =>
+      println("{index}  {event_name(f.tag)} {frame_preview(f)}")
+      print_events(rest, index + 1)
+
+fn debug_event(f : Frame) =
+  let op = event_name(f.tag)
+  let value =
+    if f.tag == tag_newline then
+      "\n"
+    else
+      frame_preview(f)
+  JObj([("op", JStr(op)), ("preview", JStr(value))])
+
+fn compare_parent(file, doc : Recording) =
+  if file == "" then
+    Ok("")
+  else
+    let (id, parent) = load_recording(file)?
+    if id /= doc.parent then
+      Err("wrong parent recording")
+    else
+      let fork = branch_point(parent.tape, doc.tape)?
+      if fork /= doc.fork then
+        Err("incorrect branch point")
+      else
+        compare_replies(parent.tape, doc.tape, fork)
+
+fn compare_replies(parent : Tape, child : Tape, fork : Int) =
+  let Some(a) = nth(fork - 1, parent.events) else Err("missing parent event")
+  let Some(b) = nth(fork - 1, child.events) else Err("missing child event")
+  Ok(
+      "verified parent, first changed reply at event {fork}: {frame_preview(a)} -> {frame_preview(b)}",
+    )
+
+-- | No compilation, live input, file writes or guest code on this path.
+pub fn open_recording(file, parent, source, debug) =
+  let (id, doc) = load_recording(file)?
+  let comparison = compare_parent(parent, doc)?
+  println("recording {id}")
+  println("program {doc.tape.program}")
+  if doc.parent /= "" then
+    println("parent {doc.parent} at event {doc.fork}")
+  if comparison /= "" then
+    println(comparison)
+  if source && doc.tape.cut == 0 then
+    println(Execution.Native.quoted(doc.source))
+  if debug then
+    debug_rows(map(debug_event, doc.tape.events))
+  else
+    print_events(doc.tape.events, 1)
+  Ok(())

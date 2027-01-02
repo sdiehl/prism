@@ -1,0 +1,84 @@
+-- | Definition fingerprints explain a refusal. Only the full program pin
+-- can authorize resuming a journal.
+import Tool.Evidence (packet)
+import Common.Refusal (attempt)
+import Semantic.Graph (Subject)
+import Store.Native (core_subjects)
+import Driver.Source (frontend)
+import Driver.Worker (artifact_within)
+import Tool.Package (Target)
+import Common.Install (installation)
+import Driver.Request (IndexOutput, ReportRequest)
+import Tool.Execution (launch)
+import Json (JArr, JStr, JObj, encode)
+import Data.Map (map_from_list, map_lookup)
+import Data.List (map, filter, append, take)
+import Data.String (str_join)
+
+let report_limit = 8
+
+-- Use the semantic store's local body and direct references. A renumbered
+-- binder or an edit inside a callee does not change the caller's fingerprint.
+fn fingerprint(pair : (Subject, String)) =
+  let (subject, _) = pair
+  let key =
+    blake3(encode(JArr([JStr(subject.body), JArr(map(JStr, subject.links))])))
+  (subject.key, JStr(key))
+
+fn fingerprints(source : (String, Option(Target))) =
+  let result =
+    match snd(source) of
+      None => frontend(fst(source), ReportRequest(IndexOutput(false)))
+      Some(aim) =>
+        let paths = installation()
+        artifact_within(
+            paths.worker,
+            IndexOutput(false),
+            aim.entry,
+            paths.lib,
+            aim.roots,
+          )
+  let core = result?
+  attempt(\() -> map(fingerprint, core_subjects(core)))
+
+fn changes(old, current) =
+  let previous = map_from_list(map(\(x) -> (fst(x), encode(snd(x))), old))
+  let latest = map_from_list(map(\(x) -> (fst(x), true), current))
+  let edited = filter(
+      \(item) -> map_lookup(fst(item), previous) /= Some(encode(snd(item))),
+      current,
+    )
+  let removed = filter(\(item) -> map_lookup(fst(item), latest) == None, old)
+  map(
+      \(item) -> encode(JStr(fst(item))),
+      take(report_limit, append(edited, removed)),
+    )
+
+fn explain_mismatch(file, current) =
+  let doc = packet(read_file(file))?
+  let JObj(old) = doc else Err("invalid journal definition index")
+  match changes(old, current) of
+    [] =>
+      eprintln(
+          "definition bodies agree, check declarations, spans and the library pin",
+        )
+    names =>
+      let names_text = str_join(", ", names)
+      eprintln("changed definitions: {names_text}")
+  Ok(())
+
+-- | Exchange the two indexes through a private scratch directory. The runtime
+-- returns the old one only after locking and checking the journal.
+pub fn launch_durable(binary : String, log, pin, source, argv) =
+  let current = fingerprints(source)?
+  let index = "{binary}.defs"
+  let prior = "{binary}.previous"
+  let _saved = write_file(index, encode(JObj(current)))?
+  let status = launch(binary, "recover" :: log :: pin :: index :: prior :: argv)?
+  let report =
+    if file_exists(prior) then
+      explain_mismatch(prior, current)
+    else
+      Ok(())
+  report?
+  Ok(status)

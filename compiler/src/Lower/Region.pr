@@ -1,0 +1,217 @@
+-- | Select the allocation domain before the driver introduces its own
+-- packets. Only source products in a closed region can use the bump pointer.
+import Core (..)
+import Optimize.Facts (inspect, uses, refers)
+import Data.Name (bound_name)
+import Data.List (append, concat_map, filter, map, is_nil, foldr)
+import Data.List.Traversal (indexed)
+import Data.Foldable (all, any, length)
+import Data.Graph (graph_from_edges, graph_reachable)
+import Data.Set (set_from_list, set_empty, set_member, set_difference)
+import Lower.Terms (
+  Term, Scoped, WordValue, WConstructor, WTuple, InitializeWord, RuntimeOp, ref,
+  bound, number, unit, closure
+)
+import Lower.Escape (Exit)
+import Lower.Provenance (
+  certify, cleanup_boundary, boundary_parts, ScalarResult, OutsideResult,
+  CopyResult, CleanupOnly
+)
+import Lower.Drive (done, chain)
+import Lower.Steps (ensure)
+
+-- | A throwing scope can own a region but its error payload bypasses
+-- promotion. A resumable operation could keep the entire activation alive.
+pub type Lifetime = Closed | Aborting | Suspends deriving (Eq)
+
+-- | Shared helpers retain their ordinary allocation convention.
+pub type Regions = Regions {
+  enabled: Bool,
+  aborts: Bool,
+  exclusive: Map(String, Unit),
+  never: Map(String, Unit)
+}
+
+let root = "$region.entry"
+
+-- | Recognize the resolved library operation rather than a local spelling.
+pub fn installs(arms : List(ClauseBody)) =
+  match arms of
+    [arm] =>
+      arm.request.op.name == "Arena.alloc"
+        && arm.request.op.grade == Some("once")
+    _ => false
+
+-- | Before inlining the library installer, the instantiated row is on
+-- its call. After inlining it is on the handler itself.
+pub fn installer(name) = name == "Arena.with_arena"
+
+fn abort_only(labels, label) =
+  match label of
+    NamedEffect(name, _) => set_member(name, labels)
+    OpenTail(_) => false
+
+-- | Unknown effects retain the ordinary calling and allocation conventions.
+pub fn lifetime(plan : Regions, row) =
+  if not(plan.enabled) then
+    Suspends
+  elif is_nil(row) then
+    Closed
+  elif all(\(e) -> abort_only(plan.never, e), row) then
+    Aborting
+  else
+    Suspends
+
+fn next_call(c : Comp) =
+  match c.node of
+    Bind(first, _, _) => first.node
+    _ => c.node
+
+-- | ANF binds a named callback immediately before passing it to the
+-- installer. Never move an arbitrary, potentially shared thunk into a region.
+pub fn callback_scope(plan, first : Comp, x : Local, rest) =
+  match (first.node, next_call(rest)) of
+    (Return(Thunk(_)), Direct(name, _, _, [input], row)) if installer(name) && refers(input, x) =>
+      lifetime(plan, row) == Closed
+        && uses(inspect(rest), bound_name(x.binder)) == 1
+    _ => false
+
+fn edges(plan : Regions, owner, c : Comp) : List((String, String)) =
+  match c.node of
+    Handle(a, _, ret, None, arms, _, row) if installs(arms) && lifetime(plan, row) == Closed =>
+      append(edges(plan, root, a), edges(plan, owner, ret))
+    Bind(first, x, rest) if callback_scope(plan, first, x, rest) =>
+      append(edges(plan, root, first), edges(plan, owner, rest))
+    Direct(name, _, _, _, row) =>
+      let source =
+        if installer(name) && lifetime(plan, row) == Closed then
+          root
+        else
+          owner
+      (owner, name) :: descendants(plan, source, c)
+    _ => descendants(plan, owner, c)
+
+fn descendants(plan, owner, c) =
+  concat_map(\(part) -> edges(plan, owner, part), nested_comps(c))
+
+fn aborts(plan, c : Comp) : Bool =
+  match c.node of
+    Handle(_, _, _, _, arms, _, row) if installs(arms) && lifetime(plan, row) == Aborting =>
+      true
+    Direct(name, _, _, _, row) if installer(name) && lifetime(plan, row) == Aborting =>
+      true
+    _ => any(\(part) -> aborts(plan, part), nested_comps(c))
+
+-- | Split the graph at the boundary, then subtract every entry which
+-- remains reachable from main without crossing it.
+pub fn regions(fs : List(CoreFn), ops : List(Operation)) =
+  let empty = Regions {
+    enabled = false,
+    aborts = false,
+    exclusive = set_empty,
+    never = set_empty
+  }
+  if not(any(\(op) -> op.name == "Arena.alloc", ops)) then
+    empty
+  else
+    let owners = set_from_list(map(\(op) -> op.owner, ops))
+    let other = filter(\(op) -> op.grade /= Some("never"), ops)
+    let never =
+      set_difference(owners, set_from_list(map(\(op) -> op.owner, other)))
+    let plan = { empty | enabled = true, never = never }
+    -- A callback may be passed from a closed activation to one that
+    -- aborts. Until we track that flow, keep their payloads on the heap.
+    if any(\(f) -> aborts(plan, f.body), fs) then
+      { plan | aborts = true }
+    else
+      exclusive(plan, fs)
+
+fn exclusive(plan : Regions, fs : List(CoreFn)) =
+  let graph =
+    graph_from_edges(concat_map(\(f) -> edges(plan, f.name, f.body), fs))
+  let inside = set_from_list(graph_reachable(graph, root))
+  let outside = set_from_list(graph_reachable(graph, "main"))
+  { plan | exclusive = set_difference(inside, outside) }
+
+-- | A region is a single lexical node until both the body and the exit
+-- policy have been checked. A suspension cannot retain a region token.
+pub fn bracket(mode, source : Comp, proposal : Exit, action : Term) =
+  match mode of
+    Suspends => action
+    Closed => Scoped(certify(source, proposal, action))
+    Aborting => Scoped(cleanup_boundary(action))
+
+-- | Reserved for the projection, never in scope in the source action.
+pub let region_token = "$region"
+
+fn leave_region(op, value) =
+  let leave = RuntimeOp(op, [ref(region_token), value])
+  bound(leave, "$promoted", done(ref("$promoted")))
+
+-- | Introduce the private token only at projection. The body has no
+-- access to it. Nested scopes bind their own token and close it first.
+pub fn expand_boundary(scope) =
+  let (policy, action) = boundary_parts(scope)
+  let body =
+    match policy of
+      CleanupOnly =>
+        ensure(action, closure([], leave_region("ArenaExit", unit)))
+      CopyResult =>
+        chain(action, "$answer", leave_region("ArenaExit", ref("$answer")))
+      ScalarResult | OutsideResult =>
+        chain(action, "$answer", leave_region("ArenaExitClean", ref("$answer")))
+  bound(RuntimeOp("ArenaEnter", []), region_token, body)
+
+-- Argument computation (for example, parsing a float) can introduce a
+-- strict prefix inside the RHS. Preserve its evaluation order.
+fn buffer_tail(c : Comp) : Option((List((Comp, Local)), List(Value))) =
+  match c.node of
+    BuiltinCall(op, vs) if op.name == "TbufNew" => Some(([], vs))
+    Bind(a, x, b) =>
+      let Some((prefix, vs)) = buffer_tail(b) else None
+      Some(((a, x) :: prefix, vs))
+    _ => None
+
+-- | A raw float buffer cannot be promoted as a product. Only redirect a
+-- fresh buffer whose sole consumer immediately reads its length or an element.
+pub fn local_buffer(a : Comp, x : Local, rest : Comp) =
+  match next_call(rest) of
+    BuiltinCall(read, v :: _) if read.name == "TbufLen" || read.name == "TbufGet" =>
+      if (refers(v, x) && uses(inspect(rest), bound_name(x.binder)) == 1) then
+        buffer_tail(a)
+      else
+        None
+    _ => None
+
+-- Simplification can nest boxed products inside a return. Evaluate their
+-- initializers before allocating the containing cell, in field order.
+fn field(pair : (Int, WordValue)) =
+  let (i, v) = pair
+  match product(v) of
+    None => (v, None)
+    Some(t) =>
+      let name = "$field.{i}"
+      (ref(name), Some((name, t)))
+
+fn initialize(pair, body) =
+  match snd(pair) of
+    None => body
+    Some((name, t)) => bound(t, name, body)
+
+fn allocate(fields, build) =
+  let cells = map(field, indexed(fields))
+  let value = build(map(fst, cells))
+  let cell = RuntimeOp("Bump", [number(length(fields))])
+  foldr(
+      initialize,
+      bound(cell, "$cell", InitializeWord(ref("$cell"), value)),
+      cells,
+    )
+
+-- | Fuse the standard handler's single resume with the allocation request.
+pub fn product(w : WordValue) : Option(Term) =
+  match w of
+    WConstructor(name, tag, fields, origin) =>
+      Some(allocate(fields, \(xs) -> WConstructor(name, tag, xs, origin)))
+    WTuple(fields) => Some(allocate(fields, WTuple))
+    _ => None

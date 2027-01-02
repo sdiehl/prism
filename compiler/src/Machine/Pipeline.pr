@@ -160,7 +160,7 @@ pub fn link_machine(
   let input =
     if options.keep then
       let (header, text) = unpack_report(packet)?
-      let rows = locations(header)?
+      let rows = locations(header, getenv("PRISM_BOOTSTRAP_ROOT"))?
       Ok((Some(rows), text))
     else
       Ok((None, packet))
@@ -269,7 +269,14 @@ fn publish_object(cache, entry, data) =
 fn link_objects(link : Link, objects) =
   let (program, driver) = link.cc
   let libraries = host_inputs(link.runtime, link.out, link.binding)
-  let cmd = command(program, append(driver, append(objects, libraries)))
+  -- ld includes the absolute object path in the debug map. Each bootstrap
+  -- stage links from its own directory, with the same relative object names.
+  let flags =
+    match link.format of
+      Apple if getenv("PRISM_BOOTSTRAP_ROOT") /= "" =>
+        "-Wl,-oso_prefix,." :: driver
+      _ => driver
+  let cmd = command(program, append(flags, append(objects, libraries)))
   -- Do not bake the retained object's modification time into the debug map.
   let invocation =
     match (link.format, link.sources) of

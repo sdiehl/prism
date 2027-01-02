@@ -208,3 +208,13 @@
   border-radius: 4px;
 }
 pre[data-prism-run][hidden] { display: none; }
+
+#mdbook-menu-bar .prism-tools {
+  display: inline-flex;
+  gap: 1em;
+  margin-right: 1em;
+  font-size: 1.35rem;
+}
+@media (max-width: 800px) {
+  #mdbook-menu-bar .prism-tools { display: none; }
+}

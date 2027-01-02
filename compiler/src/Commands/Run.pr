@@ -1,6 +1,10 @@
 import Data.List.Traversal (list_each)
 import Common.Install (installation)
-import Cli (Command, Tree, arg_str, opt_str, switch, build2, build3, build4)
+import Tool.Recovery (launch_durable)
+import Tool.Portable (review_trace, export_recording, open_recording)
+import Cli (
+  map_p, Command, Tree, arg_str, opt_str, switch, build2, build3, build4
+)
 import Tool.Atomic (publish_text)
 import Tool.Lineage (run_graph)
 import Tool.Execution (launch, scratch, launch_example)
@@ -9,7 +13,11 @@ import Tool.Console (display_steps)
 import Tool.Checkpoint (
   Session, cut_target, suspend_run, resume_run, show_ruler, live_run
 )
-import Tool.Debugger (debug_log, replay_output)
+import Tool.Branch (
+  Inspection, Inspector, Timeline, Regression, Branch, Compare, inspect_trace,
+  debug_verified, compare_source
+)
+import Tool.Debugger (replay_output)
 import Tool.Recorded (replay_legacy, legacy_file, migrate_legacy)
 import Tool.Host (matching)
 import Tool.Package (Target)
@@ -26,8 +34,13 @@ import Commands.Context (bundle_for)
 pub type RunRequest
   = Examples(String, Result(Policy, String), Playback, List(String), String)
   | RunProgram(String, Result(Policy, String), Playback, List(String))
+  | ReviewTrace(String)
+  | ExportTrace(String, String, (String, String, String))
+  | OpenRecording(String, String, Bool, Bool)
   | LiveRun(String)
   | MigrateRun(String, String, String)
+  | InspectRun(String, String, Inspection)
+  | CompareSource(String, String, String)
   | ConsoleRun(String, Bool, Bool)
   | PauseRun(String, (String, String, String), String)
   | ResumeRun(String, String)
@@ -41,7 +54,8 @@ fn recording_request(backend) =
 type Playback
   = PlainRun(String)
   | RecordRun(String, String, String)
-  | DurableRun(String, String)
+  | PrivateRun(String, String)
+  | DurableRun(String, String, String)
   | Deferred(Playback)
   | InvalidRun(String)
   | ReplayRun(String, String, Bool)
@@ -54,11 +68,28 @@ fn recording(backend, trace, journal, lineage) =
   elif lineage /= "" && lineage == trace then
     InvalidRun("expected a fresh lineage path")
   elif journal /= "" then
-    DurableRun(backend, journal)
+    DurableRun(backend, journal, "")
   elif trace == "" then
     PlainRun(backend)
   else
     RecordRun(backend, trace, lineage)
+
+fn privacy(mode, private_inputs) =
+  if not(private_inputs) then
+    mode
+  else
+    match mode of
+      RecordRun(backend, trace, lineage) if lineage == "" =>
+        PrivateRun(backend, trace)
+      _ => InvalidRun("--private-inputs requires --record without --lineage")
+
+fn branch_from(mode, parent) =
+  if parent == "" then
+    mode
+  else
+    match mode of
+      DurableRun(backend, journal, _) => DurableRun(backend, journal, parent)
+      _ => InvalidRun("--branch-from requires a fresh --durable journal")
 
 -- | Parse run command.
 pub fn run_command(lift, file, selection, extra) =
@@ -75,9 +106,25 @@ pub fn run_command(lift, file, selection, extra) =
         ),
       opt_str("lineage", "", "PATH", "Write the recorded run graph", ""),
     )
-  let mode = build2(
-      \(m) -> \(d) -> if d then Deferred(m) else m,
+  let recovery = build2(
+      \(m) -> \(parent) -> branch_from(m, parent),
       recording_options,
+      opt_str(
+          "branch-from",
+          "",
+          "LOG",
+          "Verify a durable prefix under new code",
+          "",
+        ),
+    )
+  let mode = build3(
+      \(m) -> \(hide) -> \(d) -> if d then Deferred(privacy(m, hide)) else privacy(m, hide),
+      recovery,
+      switch(
+          "private-inputs",
+          "",
+          "End the recording before the first private read",
+        ),
       switch("defer-holes", "", "Fault on reaching a typed hole"),
     )
   leaf(
@@ -126,9 +173,52 @@ fn playback_request(debug) =
 fn replay_request(s, o, b, debug) =
   \(t) -> RunProgram(s, o, ReplayRun(b, t, debug), [])
 
+fn branch_request(at) =
+  \(reply) -> \(out) -> \(allow) -> Branch(at, reply, out, allow)
+
+fn open_request(f) =
+  \(base) -> \(src) -> \(dbg) -> OpenRecording(f, base, src, dbg)
+
+fn portable_options() =
+  let parent = opt_str("parent", "", "PRT", "Parent recording for a branch", "")
+  let sharing = build3(
+      \(out) -> \(base) -> \(cut) -> (out, base, cut),
+      opt_str("out", "o", "PRT", "New portable recording", ""),
+      parent,
+      opt_str(
+          "redact",
+          "",
+          "EVENT",
+          "Remove source and events from this number onwards",
+          "",
+        ),
+    )
+  let opening = build4(
+      open_request,
+      arg_str("PRT", "Portable recording"),
+      parent,
+      switch("source", "", "Show recorded entry source"),
+      switch("debug", "", "Navigate recorded events"),
+    )
+  (sharing, opening)
+
 -- | Parse exec command.
 pub fn exec_command(lift, file, selection) =
   let trace = arg_str("TRACE", "Recorded execution")
+  let (sharing, opening) = portable_options()
+  let change = build4(
+      branch_request,
+      opt_str("at", "", "EVENT", "One-based input event number", ""),
+      opt_str("reply", "", "JSON", "Replacement answer of the same type", ""),
+      opt_str("out", "o", "PATH", "Fresh offline regression trace", ""),
+      opt_str(
+          "allow",
+          "",
+          "READ",
+          "Allow this live read capability after divergence",
+          "",
+        ),
+    )
   let playback = \(debug) -> build4(playback_request(debug), file, selection, generator(), trace)
   let stop = build3(
       \(s) -> \(f) -> \(op) -> (s, f, op),
@@ -151,6 +241,24 @@ pub fn exec_command(lift, file, selection) =
     name = "exec",
     about = "Inspect recorded executions",
     body = Tree([
+        leaf(
+            lift,
+            "review",
+            "List payload sizes without values",
+            map_p(ReviewTrace, trace),
+          ),
+        leaf(
+            lift,
+            "export",
+            "Export a portable recording",
+            build3(
+                \(f) -> \(t) -> \(opts) -> ExportTrace(f, t, opts),
+                file,
+                trace,
+                sharing,
+              ),
+          ),
+        leaf(lift, "open", "Play back a portable recording offline", opening),
         leaf(
             lift,
             "interpret",
@@ -186,6 +294,51 @@ pub fn exec_command(lift, file, selection) =
             "debug",
             "Step through a verified recording",
             playback(true),
+          ),
+        leaf(
+            lift,
+            "timeline",
+            "Locate events in source and Core",
+            build2(\(f) -> \(t) -> InspectRun(f, t, Timeline), file, trace),
+          ),
+        leaf(
+            lift,
+            "branch",
+            "Change one answer and save an offline regression",
+            build3(
+                \(f) -> \(t) -> \(c) -> InspectRun(f, t, c),
+                file,
+                trace,
+                change,
+              ),
+          ),
+        leaf(
+            lift,
+            "compare",
+            "Replay a verified recording against edited source offline",
+            build3(
+                \(f) -> \(t) -> \(edited) -> CompareSource(f, t, edited),
+                file,
+                trace,
+                arg_str("EDITED", "Edited entry file"),
+              ),
+          ),
+        leaf(
+            lift,
+            "diff",
+            "Compare two verified timelines",
+            build3(
+                \(f) -> \(t) -> \(other) -> InspectRun(f, t, Compare(other)),
+                file,
+                trace,
+                arg_str("OTHER", "Second trace"),
+              ),
+          ),
+        leaf(
+            lift,
+            "test",
+            "Check a recorded regression offline",
+            build2(\(f) -> \(t) -> InspectRun(f, t, Regression), file, trace),
           ),
         leaf(
             lift,
@@ -242,6 +395,8 @@ fn traced_program(source, opts, binary, request, argv) =
     match result of
       Err(msg) =>
         Err("E7501: unsupported operation or missing trace runtime\n{msg}")
+      Ok(_) if mode == "durable" =>
+        launch_durable(binary, trace, identity, source, argv)
       Ok(_) => launch(binary, mode :: trace :: identity :: argv)
 
 -- | Validate a recorded execution for lineage verification.
@@ -262,6 +417,10 @@ pub fn replay_check(source, trace) =
     else
       Err("replay failed")
 
+fn open_debug(source, dir, trace, log) =
+  let session = inspection_session(source, dir)?
+  debug_verified(session, trace, log)
+
 fn native_program(
   input : (String, Option(Target)),
   opts : Policy,
@@ -280,8 +439,22 @@ fn native_program(
       let (aim, warnings) = with_target(source, \(_worker, lib, f, rs) -> deferred_target(f, rs, lib))?
       list_each(\(msg) -> eprintln(msg), warnings)
       native_program((source, Some(aim)), opts, inner, argv, dir)
-    DurableRun(backend, journal) =>
-      traced_program(input, opts, binary, (backend, "durable", journal), argv)
+    DurableRun(backend, journal, parent) =>
+      traced_program(
+          input,
+          opts,
+          binary,
+          (backend, "durable", journal),
+          parent :: argv,
+        )
+    PrivateRun(backend, trace) =>
+      traced_program(
+          input,
+          opts,
+          binary,
+          (backend, "record-private", trace),
+          argv,
+        )
     RecordRun(backend, trace, lineage) =>
       if lineage /= "" && file_exists(lineage) then
         Err("refusing to overwrite {lineage}")
@@ -304,7 +477,7 @@ fn native_program(
         let log = "{dir}/events"
         let status = traced_program(input, opts, binary, (backend, "debug", trace), [log])?
         if status == 0 then
-          debug_log(log)
+          open_debug(source, dir, trace, log)
         else
           Ok(status)
       else
@@ -330,11 +503,12 @@ type Control
   | Ruler(Bool)
   | Legacy(String, Bool)
 
+fn inspection_session(source, dir) =
+  with_target(source) fn(worker, lib, entry, roots)
+    Ok(Session(dir, worker, (entry, lib, roots)))
+
 fn session_command(source, dir, control) =
-  let session = with_target(
-      source,
-      \(worker, lib, entry, roots) -> Ok(Session(dir, worker, (entry, lib, roots))),
-    )?
+  let session = inspection_session(source, dir)?
   match control of
     Pause((step, name, op), file) =>
       let cut = cut_target(step, name, op)?
@@ -397,9 +571,39 @@ fn run_native(source, selection, mode, argv) =
     exit(status)
   Ok(())
 
+-- | Prepare a replay-only binary and its matching Core worker.
+pub fn ctx_inspect(source, dir : String, name : String) =
+  let input = (source, None)
+  let identity = trace_identity(input)?
+  let opts =
+    Policy { level = Standard, general = false, backend = "0", unwind = false }
+  let binary = "{dir}/{name}"
+  build_at(
+      input,
+      binary,
+      opts,
+      (false, false, "llvm"),
+      "{runtime_path()}/replay",
+    )?
+  let session = inspection_session(source, dir)?
+  Ok(
+      Inspector {
+        session = session,
+        binary = binary,
+        identity = identity,
+        dir = dir
+      },
+    )
+
 -- | Run a parsed run command.
 pub fn execute_run(request : RunRequest) =
   match request of
+    ReviewTrace(trace) => review_trace(trace)
+    ExportTrace(source, trace, opts) =>
+      let identity = trace_identity((source, None))?
+      export_recording(source, identity, trace, opts)
+    OpenRecording(file, parent, source, debug) =>
+      open_recording(file, parent, source, debug)
     Examples(root, selection, mode, argv, input) =>
       run_examples(root, selection, mode, argv, input)
     RunProgram(source, selection, mode, argv) =>
@@ -416,6 +620,15 @@ pub fn execute_run(request : RunRequest) =
               dest,
               identity,
             )
+    InspectRun(source, trace, action) =>
+      scratch() fn(dir)
+        let ctx = ctx_inspect(source, dir, "program")?
+        inspect_trace(ctx, trace, action)
+    CompareSource(source, trace, edited) =>
+      scratch() fn(dir)
+        let original = ctx_inspect(source, dir, "original")?
+        let candidate = ctx_inspect(edited, dir, "edited")?
+        compare_source(original, trace, candidate)
     LiveRun(source) => controlled(source, Live)
     ConsoleRun(source, true, json) => controlled(source, Ruler(json))
     ConsoleRun(source, ruler, json) =>

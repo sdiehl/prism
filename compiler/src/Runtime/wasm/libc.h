@@ -12,7 +12,7 @@ typedef long ssize_t;
 typedef long time_t;
 
 extern int errno;
-enum { ENOENT = 2, EINTR = 4, EBADF = 9, ENOMEM = 12, EINVAL = 22, ERANGE = 34, ENOSYS = 38 };
+enum { ENOENT = 2, EINTR = 4, EBADF = 9, ENOMEM = 12, EINVAL = 22, ESPIPE = 29, ERANGE = 34, ENOSYS = 38 };
 
 _Noreturn void abort(void);
 _Noreturn void exit(int);
@@ -41,12 +41,16 @@ int isspace(int);
 
 typedef struct File FILE;
 extern FILE *const stdin, *const stdout, *const stderr;
+#define BUFSIZ 8192
 #define EOF (-1)
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
 FILE *fopen(const char *, const char *);
 int fclose(FILE *);
+int fgetc(FILE *);
+int ferror(FILE *);
+void clearerr(FILE *);
 int fflush(FILE *);
 int fseek(FILE *, long, int);
 long ftell(FILE *);

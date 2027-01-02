@@ -9,13 +9,15 @@ import Core.Wire (
   Verified, verified_entries, checked_document, verify_module, reverify
 )
 import Lower (lower_module)
-import Lower.Handler (handlers)
+import Lower.Handler (handlers, handler_decisions)
+import Backend.Missed (numeric_misses)
+import Optimize.Remark (StateLoop, render_misses)
 import Lower.Wire (document)
-import Optimize.Callbacks (callbacks_with)
+import Optimize.Callbacks (callbacks_with, callback_decisions)
 import Data.Foldable (elem)
 import Optimize.Constructor (constructors)
 import Optimize (run_pass, pipeline)
-import Data.List (foldl, reverse, map, filter_map)
+import Data.List (append, foldl, reverse, map, filter_map)
 import Optimize.Probe (compare_transition)
 import Optimize.Evidence (snapshot, pass_label)
 import Optimize.Substitute (Simplify, Share, Specialize, Inline)
@@ -100,11 +102,7 @@ fn select_verified(level, original : Verified, audit) =
     Raw => ((original, []), start)
     _ =>
       let (passes, specialize, fusion) = schedule(level)
-      let (selected, log) = foldl(
-          \(state, pass) -> checked_pass(original, audit, state, pass),
-          (entries, start),
-          passes,
-        )
+      let (selected, log) = before_callbacks(original, audit, start, passes)
       let chosen =
         if specialize then
           specialize_callbacks(original, selected, fusion)
@@ -118,6 +116,13 @@ fn select_verified(level, original : Verified, audit) =
         )
       (chosen, reverse(history))
 
+fn before_callbacks(original, audit, start, passes) =
+  foldl(
+      \(state, pass) -> checked_pass(original, audit, state, pass),
+      (verified_entries(original), start),
+      passes,
+    )
+
 fn checked_pass(original, audit, state, pass) =
   let next = verified_entries(reverify(original, run_pass(fst(state), pass)))
   (next, snapshot(audit, snd(state), pass_label(pass), next))
@@ -128,12 +133,15 @@ fn specialize_callbacks(original, entries : List((CoreFn, Span)), fusion) =
 
 -- Keep the saved Core independent of routing. Only the machine routes
 -- consume the specialized revision and its recomputed call graph.
-fn for_lowering(level, route, chosen) =
+fn use_handlers(level, route) =
   let late =
     match level of
       Selected(enabled, _) => enabled
       _ => level == Full
-  if route /= Stepwise && late then
+  route /= Stepwise && late
+
+fn for_lowering(level, route, chosen) =
+  if use_handlers(level, route) then
     constructors(handlers(fst(chosen), snd(chosen)), snd(chosen))
   else
     chosen
@@ -195,3 +203,35 @@ pub fn machine_module(options, ops, data, entries) =
     "{core}\n{capture}\n{ir}"
   else
     ir
+
+-- | Replay only the requested policy. Do not retain diagnostic state during builds.
+pub fn optimization_remarks(options, source, ops, data, program) =
+  let (level, route, json) = options
+  let (file, sites) = source
+  let original = verify_module(data, program)
+  let (checked, stepped, callbacks) = early_remarks(level, original)
+  let (chosen, loops) =
+    if use_handlers(level, route) then
+      let (next, origins) = handler_decisions(checked, stepped, true)
+      (constructors(next, stepped), origins)
+    else
+      ((checked, stepped), [])
+  let lowered = lower_module(route, ops, data, chosen)
+  let raw = lift_terms(runtime_layout(), fst(lowered))
+  let owned = or_reject(own_selected("reuse", raw, level /= Raw))
+  let state = filter_map(
+      \((name, worker)) -> match worker of { Err(why) => Some((name, StateLoop(why))), Ok(_) => None },
+      loops,
+    )
+  let numeric = numeric_misses(owned, map(fst, sites), loops)
+  render_misses(file, sites, append(callbacks, append(state, numeric)), json)
+
+fn early_remarks(level, original) =
+  let (passes, specialize, fusion) = schedule(level)
+  let (entries, _) = before_callbacks(original, false, [], passes)
+  let ((out, stepped), callbacks) =
+    if specialize then
+      callback_decisions(entries, fusion, true)
+    else
+      ((entries, []), [])
+  (reverify(original, out), stepped, callbacks)

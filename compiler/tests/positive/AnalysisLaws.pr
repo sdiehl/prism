@@ -17,9 +17,10 @@ fn entry(name, body) =
     body = body
   }
 
-fn invoke(name) = Comp { result = TInt, node = Direct(name, [], [], [], []) }
+fn invoke(name) =
+  Comp { origin = None, result = TInt, node = Direct(name, [], [], [], []) }
 
-let value = Comp { result = TInt, node = Return(IntVal(1)) }
+let value = Comp { origin = None, result = TInt, node = Return(IntVal(1)) }
 
 test fn forced_trampolines_invalidate_callers() =
   let caller = entry("caller", invoke("leaf"))
@@ -37,12 +38,13 @@ test fn forced_trampolines_invalidate_callers() =
 
 fn deferred() =
   let x = local("x", TInt)
-  let finish = Comp { result = TUnit, node = Return(UnitVal) }
+  let finish = Comp { origin = None, result = TUnit, node = Return(UnitVal) }
   let handled = Comp {
+    origin = None,
     result = TInt,
     node = Handle(invoke("external"), x, value, Some(finish), [], [], [])
   }
-  Comp { result = TThunk(TInt), node = Return(Thunk(handled)) }
+  Comp { origin = None, result = TThunk(TInt), node = Return(Thunk(handled)) }
 
 test fn delayed_cleanup_does_not_add_strict_edges() =
   let body = run_fresh(deferred)

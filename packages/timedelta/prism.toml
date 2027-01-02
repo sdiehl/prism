@@ -1,0 +1,12 @@
+[package]
+name = "timedelta"
+version = "0.1.0"
+authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+maintainers = ["stephen.m.diehl@gmail.com"]
+license = "MIT"
+description = "Signed durations and Gregorian calendar arithmetic."
+license-files = ["../../LICENSE"]
+readme-files = ["README.md"]
+
+[bin]
+entry = "src/Main.pr"

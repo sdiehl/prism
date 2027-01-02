@@ -4,7 +4,9 @@ import Data.String (str_repeat)
 import Runtime.Layout (runtime_layout)
 import Lowered (..)
 import Lowered.Verify (verify)
-import Data.Map (map_empty)
+import Data.Map (map_empty, map_insert, map_to_list)
+import Data.Foldable (elem, all)
+import Runtime.Primitive (select_primitive, CallAdapted, CallWords)
 import Test (expect_equal)
 
 let word = Immediate(tagged(1))
@@ -149,3 +151,103 @@ test fn malformed_worker_packet() =
   expect_equal(true, rejected(nested_packet("[] []")))
   expect_equal(true, rejected(nested_packet("1,")))
   expect_equal(true, rejected(concat(nested_packet("1"), "[]")))
+
+fn arena(body) = result({ program(body) | layout = runtime_layout() })
+
+test fn arena_initialization_requires_an_exact_fresh_cell() =
+  let cell = NamedLocal("p")
+  let bump = \(n) -> BuiltinCall("Bump", [Immediate(tagged(n))])
+  let fill = Initialize(cell, Product(0, None, [word]))
+  let invalid = Err("arena initialization requires a fresh constant-size bump")
+  expect_equal(Ok(true), arena(Bind(bump(1), "p", fill)))
+  expect_equal(
+      Ok(true),
+      arena(Bind(bump(0), "p", Initialize(cell, Product(0, None, [])))),
+    )
+  expect_equal(
+      Err("arena cell expected 0 words, got 1"),
+      arena(Bind(bump(0), "p", fill)),
+    )
+  expect_equal(
+      Err("arena cell expected 2 words, got 1"),
+      arena(Bind(bump(2), "p", fill)),
+    )
+  expect_equal(Err("invalid arena cell size"), arena(bump(0 - 1)))
+  expect_equal(invalid, arena(Bind(read, "p", fill)))
+  expect_equal(
+      invalid,
+      arena(Bind(BuiltinCall("Bump", [NamedLocal("x")]), "p", fill)),
+    )
+  expect_equal(invalid, arena(Bind(bump(1), "p", Bind(fill, "a", fill))))
+  let cycle = Initialize(cell, Product(0, None, [cell]))
+  expect_equal(Err("unbound local p"), arena(Bind(bump(1), "p", cycle)))
+
+test fn imported_layout_cannot_change_the_arena_protocol() =
+  let layout = runtime_layout()
+  let call = program(BuiltinCall("ArenaExitClean", [word, word]))
+  let wrong =
+    Builtin("prism_arena_exit_clean", [KnownImmediate, PassWord], false, false)
+  let changed = map_insert("ArenaExitClean", wrong, layout.builtins)
+  let forged = { layout | builtins = changed }
+  expect_equal(
+      Err("invalid arena ABI for ArenaExitClean"),
+      result({ call | layout = forged }),
+    )
+  let small = { layout | header = layout.word }
+  let bump = program(BuiltinCall("Bump", [word]))
+  expect_equal(
+      Err("invalid arena ABI for Bump"),
+      result({ bump | layout = small }),
+    )
+
+test fn ownership_prefix_may_retain_a_field_but_not_the_fresh_cell() =
+  let bump = BuiltinCall("Bump", [word])
+  let fill = Initialize(NamedLocal("p"), Product(0, None, [NamedLocal("x")]))
+  let retain =
+    \(v) -> Bind(bump, "p", Bind(Primitive("Dup", [NamedLocal(v)]), "_", fill))
+  expect_equal(Ok(true), arena(retain("x")))
+  expect_equal(Err("unbound local p"), arena(retain("p")))
+
+-- Deliberate changes to narrowing require a corresponding boundary probe.
+fn covered_mode(op, mode) =
+  match mode of
+    KnownImmediate =>
+      elem(op, ["ArenaExit", "ArenaExitClean", "DriveLeave", "ShowBool"])
+    CheckedDeadline => op == "WaitUntil"
+    CheckedPrecision => op == "ShowFloatPrec"
+    WrappingByte => op == "BufNew"
+    WrappingWord => false
+    PassWord | IndexWord | Unbox => true
+
+fn forged(op, mode) =
+  let layout = runtime_layout()
+  let spec = Builtin("prism_terminal_finish", [mode], false, false)
+  let changed = map_insert(op, spec, layout.builtins)
+  result({ program(read) | layout = { layout | builtins = changed } })
+
+test fn narrowing_contracts() =
+  let layout = runtime_layout()
+  let covered = \((name, spec) : (String, Builtin)) -> all(\(mode) -> covered_mode(name, mode), spec.inputs)
+  expect_equal(true, all(covered, map_to_list(layout.builtins)))
+  expect_equal(Ok(true), forged("TerminalFinish", IndexWord))
+  expect_equal(
+      Err("invalid runtime ABI for TerminalFinish"),
+      forged("TerminalFinish", WrappingWord),
+    )
+  expect_equal(
+      Err("invalid runtime ABI for Unregistered"),
+      forged("Unregistered", KnownImmediate),
+    )
+  let edge = 2 ^ 62
+  expect_equal(Ok(true), check(Yield(Immediate(tagged(0 - edge)))))
+  expect_equal(
+      Err("immediate outside machine word"),
+      check(Yield(Immediate(tagged(edge)))),
+    )
+  match select_primitive("Srand", [word]) of
+    (CallAdapted(symbol, WrappingWord, _), Some(_)) =>
+      expect_equal("prism_srand", symbol)
+    _ => expect_equal(true, false)
+  match select_primitive("ErrorInt", [word]) of
+    (CallWords(symbol, [_]), None) => expect_equal("prism_error_value", symbol)
+    _ => expect_equal(true, false)

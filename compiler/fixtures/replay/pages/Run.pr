@@ -1,0 +1,17 @@
+import Pages (..)
+
+fn reply(text) =
+  if text == "timeout" then
+    Timeout
+  else
+    Page(text)
+
+fn main() =
+  let result =
+    handle research() with
+      fetch(_, path, _) resume k => k(reply(read_file(path)))
+      save(text) resume k =>
+        let _result = append_file("report", text)
+        k(())
+      return output => output
+  println(result)

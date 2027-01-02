@@ -1,7 +1,5 @@
 import Project (..)
 
--- Package entry point.
--- lint: allow(L0111)
 fn config() : Project =
   { project("prism-in-prism", "0.1.0")
   | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
@@ -16,7 +14,7 @@ fn config() : Project =
           ),
         pinned_dependency(
             "lint",
-            "prism-core-hash-v2:84015bc23b3c2648da06bce76802ba94dc86a9b2221f8d2423b80b915ef436c6",
+            "prism-core-hash-v2:220f65a39635821f5587f9627653b7342bbfbc3c53ed5e997c1a090e79a270d2",
           ),
         pinned_dependency(
             "llvm",

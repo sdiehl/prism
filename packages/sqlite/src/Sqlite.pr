@@ -1,4 +1,5 @@
 -- | Only live transactions require the linked SQLite adapter.
+import Json (encode, JArr, JStr)
 pub import Sqlite.Protocol (..)
 
 -- | Execute in order, collecting all returned rows in statement order.
@@ -7,3 +8,35 @@ pub import Sqlite.Protocol (..)
 pub fn transaction(statements : List(Statement)) : Result(List(List(SqlValue)), SqlError) ! {Foreign} =
   let request = encode_transaction(statements)?
   decode_reply(prim_foreign_call("sqlite.transaction", request))
+
+-- | Commit the batch and its rows together. Reusing a workflow position
+-- returns the persisted rows or rejects a different batch at that position.
+pub fn transaction_once(
+  path : String,
+  workflow : String,
+  ordinal : Int,
+  statements : List(Statement)
+) : Result(List(List(SqlValue)), SqlError) ! {Foreign} =
+  let request = encode_once(path, workflow, ordinal, statements)?
+  let response = prim_foreign_call("sqlite.once", request)
+  if response == "CONFLICT" then
+    Err(RequestConflict)
+  else
+    decode_reply(response)
+
+-- | Project two one-row SELECTs bracketing a write in the same committed
+-- transaction. The caller supplies a stable logical key and owns persistence.
+-- No database is opened when a debugger reads this receipt.
+pub fn row_receipt(
+  key : String,
+  rows : List(List(SqlValue))
+) : Result(String, SqlError) =
+  match rows of
+    [old, next] if key /= "" =>
+      Ok(encode(JArr([
+          JStr("prism.row/1"),
+          JStr(key),
+          JStr(show(old)),
+          JStr(show(next)),
+        ])))
+    _ => Err(InvalidReply("expected a row key and two row observations"))

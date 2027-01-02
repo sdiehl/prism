@@ -1,7 +1,6 @@
 -- | The type-and-row core of a Prism typechecker, written in Prism.
 --
--- This library is the Prism-written type-and-row heart of the shadow checker:
--- the type, row, scheme, and error ADTs, the free-variable collectors, rigid
+-- Defines types, rows, schemes, errors, free-variable collectors, rigid
 -- substitution with composition, metavariable zonking, row normalization, type
 -- and row unification with occurs checks, and generalization and
 -- instantiation. The grammar mirrors the statics sketch: value types and
@@ -132,6 +131,7 @@ pub type TcError
   | OccursRow(Int, String)
   | DuplicateLabel(String)
   | EscapingType
+  | InstanceDepth(String)
   deriving (Eq, Show)
 
 -- | The aborting refusal effect: `tc_fail` abandons the current check with a

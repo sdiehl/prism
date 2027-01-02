@@ -74,7 +74,7 @@ There are two fairly different senses in which a compiler can fail. If you made 
 | Checked HIR          | The type of a use and the evidence picked for it           | `Infer.HIR` in the compiler                                        |
 | Typed Core           | Values, computations, explicit calls and handlers          | `:core` in the shell or `prism dump core FILE` at the command line |
 | Lowered Core         | Calling conventions, closures and the suspension machinery | `prism dump lowered FILE`                                          |
-| Owned program        | Transfers, drops and opportunities to reuse a cell         | `prism why-alloc FUNCTION FILE`                                    |
+| Owned program        | Transfers, drops and opportunities to reuse a cell         | `prism why alloc FUNCTION FILE`                                    |
 | Machine instructions | Blocks, operands and external calls                        | `prism dump machine FILE`                                          |
 | LLVM IR              | The text passed to Clang                                   | `prism dump llvm FILE`                                             |
 
@@ -1167,6 +1167,14 @@ return $lower.bind(
 
 An arena groups allocations with the same lifetime. Before using one, the compiler has to account for a value that might escape in a closure or a saved continuation. Returning from the function that made the value is insufficient evidence that the value is dead. See [the runtime representation](#arena-substrate).
 
+Suppose `scratch` builds a list and returns its sum. In `with_arena(scratch)`, all the list cells can die together. If you also call the list builder outside the arena, that shared function keeps its usual allocator. `Lower.Region` works this out on the call graph before lowering introduces any of its own closures or packets.
+
+A resumable effect can keep a continuation alive past the end of the scope, so its scope uses ordinary storage. A throw can carry a value out without going through the return clause. When the program has an arena that can throw, the compiler keeps the products on the heap and arranges cleanup on either exit.
+
+Try compiling `examples/arena.pr` and running the executable with `PRISM_PROMOTE_STATS=1`. Look for the number of regions entered and exited, cells bumped and promotion walks skipped. The sum is an integer, so the runtime can reclaim the region without inspecting the result.
+
+What if you return a list instead? If every branch returns a list you brought into the arena, `Lower.Escape` can skip walking that list too. If even one branch might return a list built inside the arena, the runtime walks the result and copies the cells that need to survive.
+
 ### 10.2 Concurrency {#concurrency}
 
 A cooperative scheduler can hold on to a suspended computation and choose when to resume it. The continuation records what to do next. The scheduler decides whose turn it is. In particular, suspending a task is quite different from dropping it and running the cleanup clauses it owes.
@@ -1382,7 +1390,7 @@ fn adder(v4135) =
 
 {{#endtabs }}
 
-**Reuse.** In `bump` we take a `Cons` apart and build another one with the same number of fields. The Core tab shows the computation before ownership insertion. To ask what happened to the old cell, save the source as `Bump.pr` and run `prism why-alloc bump Bump.pr`. If somebody else still has the list, overwriting it would come as quite a surprise to them.
+**Reuse.** In `bump` we take a `Cons` apart and build another one with the same number of fields. The Core tab shows the computation before ownership insertion. To ask what happened to the old cell, save the source as `Bump.pr` and run `prism why alloc bump Bump.pr`. If somebody else still has the list, overwriting it would come as quite a surprise to them.
 
 {{#tabs }}
 
@@ -1481,7 +1489,7 @@ The reuse pass of [reference counting and FBIP reuse](#reference-counting-and-fb
 
 The region allocator is on the canonical runtime manifest and rides with the memory core, so it links into every native program. CI also compiles and runs its standalone self-test. It is a block-chained bump allocator with create, aligned allocate, reset, destroy, and usage operations, and it knows nothing about Prism cells, reference counts, or handlers. The runtime keeps a stack of open regions: `arena_enter` pushes one, `arena_exit` pops and reclaims it, and `prism_bump(n)` carves a cell from the innermost open region (falling back to `prism_alloc(n)` when the stack is empty), so the `alloc`/`InitAt` lowering allocates from a region exactly where the [arena-allocation](#arena-allocation) pass reified it.
 
-A region cell carries an arena-owned marker in its reference-count word, kept out of the tag word so match dispatch, which compares tag words directly, never sees it. `prism_rc_inc`, `prism_rc_dec`, the child-scan decrement, and the reuse-token path all treat a marked cell inertly, so `dup`/`drop` are no-ops inside a region, the region stays the cell's sole owner, and no `rc == 1` uniqueness fast path ever mistakes a shared region cell for unique. Each region cell is also threaded onto an intrusive per-region list. At `arena_exit` the runtime deep-promotes every arena-owned cell reachable from the activation's result into ordinary reference-counted cells (so a value may outlive its region for the cost of a copy, never a use-after-free), walks that list to release the reference-counted children the region's cells own, and returns the whole block chain in one pass. The promotion walk forwards as it copies: a copied region cell records its copy's address in the tag word it is about to abandon, so a cell reached along several paths is copied once and the one copy shared. Sharing inside the region therefore survives promotion instead of being expanded into a tree, which is the difference between linear and exponential cost when the escaping value is a diamond. The walk is iterative over an explicit worklist, like the child-scan decrement, so depth costs no C stack.
+A region cell carries an arena-owned marker in its reference-count word, kept out of the tag word so match dispatch, which compares tag words directly, never sees it. `prism_rc_inc`, `prism_rc_dec`, the child-scan decrement, and the reuse-token path all treat a marked cell inertly, so `dup`/`drop` are no-ops inside a region, the region stays the cell's sole owner, and no `rc == 1` uniqueness fast path ever mistakes a shared region cell for unique. Each region cell is also threaded onto an intrusive per-region list. At `arena_exit` the runtime deep-promotes every arena-owned cell reachable from the activation's result into ordinary reference-counted cells (so a value may outlive its region for the cost of a copy, never a use-after-free), walks that list to release the reference-counted children the region's cells own, and returns the whole block chain in one pass. The promotion walk forwards as it copies: a copied region cell temporarily records its copy's address in the tag word, so a cell reached along several paths is copied once and the one copy shared. A nested walk restores the original tags before returning because cells from an enclosing region can still be in use. Sharing inside the region therefore survives promotion instead of being expanded into a tree, which is the difference between linear and exponential cost when the escaping value is a diamond. The walk is iterative over an explicit worklist, like the child-scan decrement, so depth costs no C stack.
 
 ### 14.6 Integers {#integers}
 
@@ -1644,6 +1652,26 @@ prism build Main.pr -O2 --backend-opt 2 -o fast
 
 Each pass hands its result back to the verifier. A program can be impeccably well typed and still compute the wrong answer, so there's a second check. `--verify-opt` compares bounded observations of the intermediate programs. `--opt-stats` helps tell whether the pass you're investigating actually did anything.
 
+To see why a loop kept its original implementation, ask for missed optimizations.
+
+```sh
+prism build Main.pr -O2 -Wmissed-optimization
+prism build Main.pr -O2 --optimization-remarks=json
+prism why slower Main.pr
+```
+
+The build flags replay the selected optimization passes and write warnings or a JSON array to standard error. They run an extra compilation through ownership analysis and are off by default. `why slower Main.pr` runs the same analysis at `-O2` without linking. Add `--json` to read the array on standard output. Each warning points to the enclosing declaration in the entry file. Repeated reasons in one function appear once.
+
+| Code  | What the compiler could not establish                               |
+| ----- | ------------------------------------------------------------------- |
+| W0401 | Float intermediates can stay unboxed across a loop iteration.       |
+| W0402 | A local state loop can carry its state in tail-call arguments.      |
+| W0403 | A buffer update can reuse storage without copying a retained value. |
+| W0404 | A data callback can use a specialized direct call.                  |
+| W0405 | A list producer and consumer can safely run in one traversal.       |
+
+For example, a loop that prints on every iteration can trigger W0402. Moving the print after the loop changes what the program does. Keep the print where it belongs if those intermediate values matter. These warnings describe compiler decisions. Profile the program to measure their cost.
+
 `prism lint` judges source rather than Core. Rule `L0110` rejects a module longer than 1000 lines. A package can choose its own limit in `prism.pr`:
 
 ```prism,ignore
@@ -1719,7 +1747,7 @@ The answer to “did this check succeed?” is much smaller than the checked pro
 
 ### 21.4 Incremental Compilation as a Query {#incremental-compilation}
 
-Run `prism check --stats Main.pr` twice. Now edit the body of an imported function and try again. The importer cares about the interface it saw. If that digest stays put, the check can stop propagating there, even though a build still has to pick up the new body. Try `prism why-rebuild Main.pr` to investigate a miss or `prism check --no-cache Main.pr` to start without the receipt.
+Run `prism check --stats Main.pr` twice. Now edit the body of an imported function and try again. The importer cares about the interface it saw. If that digest stays put, the check can stop propagating there, even though a build still has to pick up the new body. Try `prism why rebuild Main.pr` to investigate a miss or `prism check --no-cache Main.pr` to start without the receipt.
 
 ### The prepared prelude {#the-prepared-prelude}
 
@@ -1863,7 +1891,7 @@ import Test (..)
 test fn simple() = expect(1 + 1 == 2, "arithmetic")
 ```
 
-If you're wondering how a program that only adds one got an IO effect, try `prism why-effect main IO Main.pr`. Now ask the same question about `inc`.
+If you're wondering how a program that only adds one got an IO effect, try `prism why effect main IO Main.pr`. Now ask the same question about `inc`.
 
 #### `prism patch`: digest-pinned semantic edits
 
@@ -1886,7 +1914,194 @@ $ prism exec replay Main.pr demo.trace
 42
 ```
 
+Run `prism run Main.pr --durable work.log` to resume an interrupted program. Use the same command and journal each time. Prism replays the committed prefix silently, then continues live. It records an intent before each file or console write. If the program dies before recording the result, Prism stops with `E7501` and a journal-local request key. Check the destination before deciding how to recover. Deleting the journal and starting again can repeat a write.
+
+This covers process crashes. It cannot reconstruct a missing receipt from an older journal or undo a write to the outside world. The linked SQLite package offers `transaction_once` for writes that can store the result in the same transaction as the change.
+
+Edited the program since the crash? Prism checks the program and library before resuming. New journals also keep fingerprints so the error can name changed definitions. To try the edit, give it a fresh journal.
+
+```sh
+prism run Main.pr --branch-from work.log --durable edited.log
+```
+
+The edited program has to ask for the same inputs and make the same writes through the saved prefix. Prism supplies the old answers and skips the writes. A mismatch stops the branch before it creates `edited.log`. Once the prefix agrees, new effects run live. Resume that branch with `--durable edited.log` alone.
+
+For cooperative tasks, `packages/durable` provides `run_timed`, `wait_until`, `delay_ms` and `retry`. A retry starts with attempt zero and only retries an explicit `Err`. Pending timers keep their wall-clock deadlines across restarts. Ties wake in registration order. Prism rebuilds the fibers by replaying the program from the start. It checks the pending deadlines at each wake, so a completed wait costs no extra sleep.
+
+To try a different input, start with a program such as `fn main() = println(read_line())`. Record it once, then use the event number from the timeline. Event numbers start at one and include outputs.
+
+```sh
+printf 'yes\n' | prism run Main.pr --record yes.trace
+prism exec timeline Main.pr yes.trace
+prism exec branch Main.pr yes.trace --at 1 --reply '"no"' -o no.trace
+prism exec diff Main.pr yes.trace no.trace
+prism exec replay Main.pr no.trace
+prism exec test Main.pr no.trace
+```
+
+The reply is JSON. Use a string for text, a hex string for bytes, a number for an integer and a boolean for a file existence check. Outputs and writes cannot be edited. Use a fresh output path. Each trace contains the entire prefix and can run without its parent. Keep recordings private because they can contain file contents, environment values and other sensitive inputs.
+
+By default a branch uses only the next recorded answer and checks the operation and its arguments first. A new request stops the branch at that source location. To permit a live read, pass one capability explicitly, for example `--allow FileSystem.read_file`. This permits **any path** requested through that operation. The first new read discards the unused suffix. Up to 64 live reads of that capability are allowed. Writes never run live.
+
+The timeline shows the enclosing definition and Core step. The comparison reports the first changed event, output and writes, the net effect on files, termination and deterministic counts of steps, events and writes. File effects describe changes relative to the initial files, without inspecting the current filesystem. Use replay to see the actual output.
+
+These commands require a sealed native recording and the original program and library. The Core evaluator must reproduce the recording within its one-million-step budget. The compiler also replays a proposed branch natively before saving it. `exec test` repeats both checks offline and fails on disagreement. When Core inspection is unavailable, `exec debug` can still show the native event log.
+
+To send the run to a friend, first check what you'd be sending. `review` lists event numbers and payload sizes without printing the values. Check the entry file too. An ordinary export includes its text.
+
+```sh
+prism exec review yes.trace
+prism exec export Main.pr yes.trace -o run.prt
+prism exec export Main.pr no.trace --parent run.prt -o no.prt
+prism exec open no.prt --source
+prism exec open no.prt --parent run.prt --debug
+```
+
+Your friend only needs `no.prt`. They can play back the observations and step through them with `--debug`. Give them the parent too and Prism checks the fork and shows the two replies. Opening a [portable recording](spec.md#portable-recordings) never runs its source. Keep the native trace if you want to check the program again with `exec test`.
+
+If an input could be private, record with `prism run Main.pr --record demo.trace --private-inputs`. The trace ends before the first argument value, environment lookup, file read, existence check, console input or entropy read. The program still runs and can print or save its own data. Ordinary recording also cuts off at common credential names such as `API_KEY` and `GITHUB_TOKEN`. Durable and lineage runs refuse those lookups.
+
+To share less, use `prism exec export Main.pr demo.trace --redact 3 -o short.prt`. This drops event three and everything after it, since an innocent-looking print might echo the answer. Export always cuts at the first environment lookup. A cut recording leaves out the source and marks where playback stops. Export leaves the original private trace alone.
+
+#### Time travel debugging {#time-travel-debugging}
+
+A customer gets a discount of 20 on an invoice for 100. Somehow they end up paying 120. [Step through the example in your browser](debug/) or put this in `Invoice.pr`.
+
+```prism,no_run
+fn charge(price : Int, discount : Int) =
+  let total = price + discount
+  println(total)
+
+fn main() =
+  charge(100, 0)
+  charge(100, read_int())
+```
+
+Record both sales. We only have to supply the discount once.
+
+```console
+$ printf '20\n' | prism run Invoice.pr --record invoice.trace
+100
+120
+$ prism exec debug Invoice.pr invoice.trace
+```
+
+At the `(debug)` prompt, stop on the line that prints the total. Visit it twice, then go back to the first sale.
+
+```text
+break Invoice.pr:3
+continue
+locals
+continue
+locals
+reverse-continue
+locals
+```
+
+Here are the three answers, in order.
+
+```text
+locals: total : Int = 100, price : Int = 100, discount : Int = 0
+locals: total : Int = 120, price : Int = 100, discount : Int = 20
+locals: total : Int = 100, price : Int = 100, discount : Int = 0
+```
+
+At the second stop, try `last total`. Prism shows where the total changed from 100 to 120. Try `last local discount` and you'll see the discount change from 0 to 20. Go back to the first sale and neither change has happened yet.
+
+The second call got both arguments right. The mistake is on line 2. Adding the discount happened to work on the first sale because the discount was zero.
+
+Type `quit`. Keep the original file and change the `+` to a `-` in a copy called `Corrected.pr`.
+
+```sh
+prism exec compare Invoice.pr invoice.trace Corrected.pr
+```
+
+Prism reports a difference at event 4. The first sale printed a number and a newline, then we read the discount. The fourth event is the second total. Here we wanted the output to change, so the comparison fails. When a comparison succeeds it covers just the recorded run.
+
+The debugger starts before the first observation. A source stop shows the bindings in scope **before** the selected computation. Use `list` to see how the observations are numbered.
+
+| Command                                 | Action                                              |
+| --------------------------------------- | --------------------------------------------------- |
+| `line`, `back-line`                     | Move to the next or previous source line            |
+| `call`, `back-call`                     | Move between source calls                           |
+| `effect`, `back-effect`                 | Visit a handled operation or host event             |
+| `break Main.pr:12`, `break fetch`       | Add a line or definition breakpoint                 |
+| `continue`, `reverse-continue`, `clear` | Find the next or previous breakpoint, or clear them |
+| `locals`, `stack`, `handlers`, `state`  | Inspect one part of the current scope or all three  |
+| `next`, `back`, `goto 3`, `list`        | Navigate the numbered host observations             |
+| `last count`                            | Find the last change to a cell named `count`        |
+| `last local x`                          | Compare observations of the same lexical binding    |
+| `last row counter`                      | Find the last recorded change to a SQLite row       |
+| `verify`                                | Revisit every source stop and check the state       |
+
+`last` searches back from the cursor. It skips assignments that left the value unchanged. If several cells share a name, it searches writes to all of them. With no writes it tries a local binding. Use `last local` to compare the same binding across calls, ignoring shadowing. Prism reports opaque or clipped values as unavailable.
+
+For SQLite, read a receipt made with `Sqlite.row_receipt` during the run. `last row` shows the old and new rows at the point the program read the receipt. The debugger never opens the database.
+
+When you open the recording, Prism checks the native run against the Core interpreter. It saves a checkpoint in memory every 16 source stops. Ask for the locals and Prism starts at the nearest preceding checkpoint, reads the answers from the recording and checks the result against the forward run. Going back over a file write never writes the file again.
+
+Keep the original source, imports and library for source debugging. If Prism can't reconstruct the run within a million Core steps or 8,192 source stops, you can still step through the recorded events. A portable recording opened with `exec open --debug` also gives you event navigation only. The debugger never forces a suspended computation to show a value. Keep its output private.
+
+#### What if a retry failed?
+
+The example in `compiler/fixtures/replay/pages` fetches five pages from local files. It reads `b` twice. Let's make only the fifth request time out. In this example the handler translates the string `"timeout"` into the application's `Timeout` reply.
+
+```sh
+work=$(mktemp -d)
+cp compiler/fixtures/replay/pages/* "$work/"
+cd "$work"
+for key in a b c d; do printf '%s' "$key" > "$key"; done
+prism run Run.pr --record original.trace
+prism exec branch Run.pr original.trace --at 5 --reply "$(cat timeout.json)" -o failed.trace
+prism exec replay Run.pr failed.trace
+prism exec test Run.pr failed.trace
+```
+
+`timeout.json` contains `[["FileSystem.read_file",["b"]],"timeout","timeout"]`. The first pair checks the operation and arguments at event five. The two replies answer that read and its retry. Leave off the second reply and Prism stops at the new request on line 12. Supply `"b"` instead and the retry succeeds. The report on disk stays untouched either way.
+
+A script accepts up to 64 answers for the same keyed request. Every answer must have the expected type and the program must consume them in order. You can't combine a script with `--allow`.
+
 For a program long enough to be worth stopping halfway through, try [suspend and resume](spec.md#suspend-and-resume).
+
+#### `prism explore`: turn a recording into a regression test
+
+What if we don't know which page will cause trouble? The program in `compiler/fixtures/replay/Partial.pr` has a deliberate bug. If the last page times out, it saves an incomplete report. Start in the repository root.
+
+```sh
+work=$(mktemp -d)
+cp compiler/fixtures/replay/Partial.pr "$work/"
+cd "$work"
+for key in a b c d; do printf '%s' "$key" > "$key"; done
+prism run Partial.pr --record good.trace
+prism explore Partial.pr good.trace --budget 20 --forbid-writes
+```
+
+We told Prism one rule. After a fault, the program mustn't write anything. Prism tries each eligible answer in order, changing one per run. It finds the second read of `b`, at event five, and points to the offending `append_file` on line 11. The report on disk still contains `abcdb`.
+
+```sh
+prism exec open failures/1.prt --debug
+prism explore Partial.pr failures/*.case --check
+```
+
+The second command fails. Delete the line beginning with `let _partial` and run it again. It passes. The test checks that the same request receives the fault and the program respects the rule. The corrected program can print something different.
+
+Use a native trace or a complete `.prt` with the original trusted source. Prism never compiles source from the recording. It refuses redacted parents and recordings with environment replies. Each trial resumes from a Core checkpoint. A new request without an answer is inconclusive. An attempted write already breaks `--forbid-writes`, even if it has no recorded reply. A trap or nonzero exit also fails. The guest never gets live access.
+
+For text reads, the default answer is `"timeout"`. Use it with a handler that understands that reply. Use `--fault empty` for empty text or `--fault busy` for a recorded SQLite success in the package's text protocol. Prism also tries a missing file for a positive existence check, empty bytes for a nonempty byte read and permission denied for a successful file write. Other events are skipped.
+
+The budget covers mutation and reduction trials. Prism keeps the input prefix through the fault and shortens the remaining answers while the same failure reproduces. It checks each finding again from the start. Completed runs must agree with native replay. Traps and blocked writes leave a marked prefix in the `.prt`. The accompanying `.case` runs the property again offline. Keep both private and use a fresh directory with `-o` for another search.
+
+Which answer mattered? Before fixing the program, compare the failing recording with the good one.
+
+```sh
+prism explore Partial.pr failures/1.prt --causes good.trace --forbid-writes --seed 7 --budget 20 -o pairs
+prism exec open pairs/control.prt
+prism exec open pairs/alternative.prt
+```
+
+Prism checks that the failure reproduces, then changes one answer at a time. It restores the good answer at the fault and tries alternatives at up to seven nearby requests. Both sides use the same recorded replies for matching requests, including randomness. The seed sets the first of three consecutive clock offsets. The budget limits the number of pairs. Keep both input recordings and `pairs/settings.json` to repeat the experiment.
+
+The ranking shows how often the same failure recurred at the same source location. Each occurrence gets its own row, even for repeated reads of the same file. An unmatched request, an exhausted run or an untried alternative widens the bounds. The lower bound assumes all missing trials reproduce the failure and the upper bound assumes none do. A different failure counts separately. These bounds describe the alternatives Prism tried or planned. They say nothing about how often the bug happens in production.
 
 #### `prism lineage`: explaining artifacts
 

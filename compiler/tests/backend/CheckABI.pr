@@ -1,5 +1,8 @@
 import Runtime.Layout (runtime_layout)
-import Lowered (InputMode, PassWord, Untag, Unbox, Builtin)
+import Lowered (
+  InputMode, PassWord, KnownImmediate, IndexWord, CheckedDeadline,
+  CheckedPrecision, WrappingByte, WrappingWord, Unbox, Builtin
+)
 import Json (JInt, JStr, JBool, JArr, JObj, encode)
 import Data.List (map)
 import Data.Map (map_to_list)
@@ -11,7 +14,12 @@ fn prototype(row) =
 fn mode(m : InputMode) =
   match m of
     PassWord => JStr("word")
-    Untag => JStr("immediate")
+    KnownImmediate => JStr("immediate")
+    IndexWord => JStr("index")
+    WrappingByte => JStr("byte-modulo")
+    WrappingWord => JStr("word-modulo")
+    CheckedDeadline => JStr("deadline")
+    CheckedPrecision => JStr("precision")
     Unbox => JStr("float")
 
 fn convention(p : (String, Builtin)) =

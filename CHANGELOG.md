@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.45.0 - Sepia
+
+- Prism now has a time-traveling debugger.
+- Inspect locals, calls and handlers in the CLI or your browser.
+- Change one answer and replay the branch offline without repeating writes.
+- Share a portable recording or turn a failed branch into a regression test.
+- `prism explore` finds and minimizes failures in successful recordings.
+- Durable runs resume timers and retries from the last saved answer.
+- `prism draft` checks graph edits together and writes files on commit.
+- Arena allocation is back, and Prism skips unnecessary promotions.
+- Our dot product kernel now allocates 47 cells, down from 1,048,622.
+- Our 4,096-step update loop copies the buffer once if shared, otherwise never.
+- Our 10,000-fiber benchmark fell from 3.88 s to 18.8 ms on Apple Silicon.
+- The new ready queue cut total allocations by 99.1% in that benchmark.
+- Large integers can no longer wrap into valid array indices or ports.
+- Lean proved type safety for a pure subset of Core.
+- The new `egraph` library supports equality saturation.
+
 ## 0.44.0 - Aurora
 
 - Prism improved its own compiler over four successive generations.

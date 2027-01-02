@@ -1,0 +1,68 @@
+-- | A cost function must be monotone and strictly more expensive than each child.
+import EGraph (..)
+import EGraph.Analysis (Analysis, analyze)
+import EGraph.Language (Expr, Term)
+import Data.List (map, foldl, sort_by)
+import Data.List.Traversal (each_some)
+import Data.Foldable (elem)
+import Data.Map (map_lookup)
+
+-- | A finite expression and its cost under the requested metric.
+pub type Best = Best { cost: Int, expr: Expr } deriving (Eq, Show)
+
+-- | Count every occurrence, including repeated subtrees.
+pub fn ast_size(_op : String, costs : List(Int)) = foldl(\(a, b) -> a + b, 1, costs)
+
+-- | Count the longest root-to-leaf path, including the root.
+pub fn ast_depth(_op : String, costs : List(Int)) =
+  1 + foldl(\(a, b) -> if a > b then a else b, 0, costs)
+
+fn score(price, op, parts : List(Best)) =
+  let amount = price(op, map(\(b) -> b.cost, parts))
+  Best { cost = amount, expr = Term(op, map(\(b) -> b.expr, parts)) }
+
+fn cheaper(a : Best, b : Best) =
+  if b.cost < a.cost then
+    Some(b)
+  else
+    None
+
+-- | Relax all classes together. No finite minimum needs to repeat a class on one path.
+pub fn extract(g, k, price) =
+  let base = rebuild_graph(g)
+  let spec =
+    Analysis { make = \(op, xs) -> score(price, op, xs), improve = cheaper }
+  let Some(table) = analyze(base, spec, class_count(base) + 1) else None
+  map_lookup(find(base, k), table)
+
+fn estimate(price, n) =
+  let Node(op, ids) = n
+  price(op, map(\(_) -> 1, ids))
+
+fn choose(
+  g : Graph,
+  k : ClassId,
+  price : (String, List(Int)) -> Int,
+  path : List(ClassId)
+) : Option(Best) =
+  if elem(k, path) then
+    None
+  else
+    let ordered = sort_by(
+        \(a, b) -> cmp(estimate(price, a), estimate(price, b)),
+        nodes(g, k),
+      )
+    try_nodes(g, ordered, price, k :: path)
+
+fn try_nodes(g, options, price, path) : Option(Best) =
+  match options of
+    [] => None
+    Node(op, ids) :: rest =>
+      match each_some(\(i) -> choose(g, i, price, path), ids) of
+        Some(xs) => Some(score(price, op, xs))
+        None => try_nodes(g, rest, price, path)
+
+-- | Try the cheapest local shape first, backtracking instead of emitting cycle markers.
+pub fn greedy(g, k, price) =
+  let base = rebuild_graph(g)
+  choose(base, find(base, k), price, [])

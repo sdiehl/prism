@@ -57,6 +57,7 @@ pub type Expr
   | Perform(Operation, List(Expr))
   | Interpret(Expr, Expr, List((Operation, Expr)))
   | Failure
+  | Fault(String)
   | Recover(Expr, Local, Expr, Expr)
   | Bind(Local, Expr, Expr)
   | Choose(Expr, Expr, Expr)

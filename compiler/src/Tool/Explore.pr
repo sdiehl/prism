@@ -1,0 +1,215 @@
+-- | The evaluator searches. The driver reconstructs every finding from main,
+-- verifies complete observations natively and publishes private regressions.
+import Tool.Checkpoint (Target, inspect_run)
+import Tool.Branch (Inspector, successful_inputs, native_check)
+import Tool.Debugger (location)
+import Tool.Evidence (field)
+import Tool.Portable (bounded_file, export_recording)
+import Tool.Host (ensure_dir)
+import Tool.Journal (publish_private)
+import Execution.Native (sealed_trace, redact_native)
+import Execution.Explore (writing)
+import Execution.Recording (recording_limit)
+import Data.Set (set_from_list, set_size)
+import Test.Corpus (insert_case)
+import Filesystem (run_filesystem)
+import Path (path, file_name)
+import Data.List (drop, nth, map, take, count)
+import Data.Foldable (length, find)
+import Json (Json, JStr, JInt, JBool, JArr, decode, encode)
+
+let format = "prism.explore/1"
+
+type Witness = Witness {
+  event: Int,
+  reply: String,
+  slot: Int,
+  inputs: List(Json),
+  forbid: Bool
+}
+
+fn number(doc, name) =
+  let JInt(n) = field(doc, name) else Err("missing {name}")
+  Ok(n)
+
+fn witness(item, forbid) =
+  let event = number(item, "event")?
+  let slot = number(item, "slot")?
+  let JStr(reply) = field(item, "reply") else Err("missing fault")
+  let JArr(inputs) = field(item, "inputs") else Err("missing answers")
+  if event <= 0 || slot < 0 || slot >= event then
+    Err("invalid fault site")
+  else
+    Ok(
+        Witness {
+          event = event,
+          slot = slot,
+          reply = reply,
+          inputs = inputs,
+          forbid = forbid
+        },
+      )
+
+-- | Name the request in a recorded observation.
+pub fn op(row) =
+  let JStr(name) = field(row, "op") else ""
+  name
+
+fn reached(rows, w : Witness) =
+  let Some(row) = nth(w.event - 1, rows)
+  else
+    Err("inconclusive: fault site not reached")
+  let Some(expected) = nth(w.slot, w.inputs) else Err("missing fault answer")
+  let answer = JArr([field(row, "op"), field(row, "arguments"), JStr(w.reply)])
+  let slot = count(is_input, take(w.event - 1, rows))
+  if (slot /= w.slot
+      || encode(answer) /= encode(expected)
+      || encode(field(row, "preview")) /= encode(JStr(w.reply))) then
+    Err("inconclusive: changed fault site")
+  else
+    Ok(row)
+
+-- | Only requests advance the answer cursor.
+pub fn is_input(row) =
+  match field(row, "arguments") of
+    JArr(_) => true
+    _ => op(row) == "Console.read_line" || op(row) == "Console.read_int"
+
+fn attempted(doc) =
+  match field(doc, "request") of
+    JArr([JStr(name), _]) if writing(name) =>
+      Some((name, field(doc, "boundary")))
+    _ => None
+
+fn violation(doc, rows, w : Witness) =
+  if w.forbid then
+    match find(\(r) -> writing(op(r)), drop(w.event, rows)) of
+      Some(row) => Some((op(row), row))
+      None => attempted(doc)
+  else
+    None
+
+fn outcome(doc, rows, w) =
+  let site = field(doc, "boundary")
+  match violation(doc, rows, w) of
+    Some(pair) => Ok(Some(pair))
+    None =>
+      match (field(doc, "state"), field(doc, "exit")) of
+        (JStr(s), _) if s == "trap" => Ok(Some(("trap", site)))
+        (JStr(s), JInt(n)) if s == "done" && n /= 0 =>
+          Ok(Some(("exit {n}", site)))
+        (JStr(s), _) if s == "done" => Ok(None)
+        _ => Err("inconclusive: unmatched request at {location(site)}")
+
+fn inspect_case(ctx : Inspector, w : Witness, label : String) =
+  let doc = inspect_run(ctx.session, Target("witness", "", 0), w.inputs)?
+  let JArr(rows) = field(doc, "rows") else Err("missing observations")
+  let row = reached(rows, w)?
+  let verdict = outcome(doc, rows, w)?
+  let trace = keep_trace(ctx, doc, rows, label)?
+  Ok((row, verdict, trace))
+
+-- | Preserve an inspectable prefix for a stopped witness.
+pub fn keep_trace(ctx : Inspector, doc, rows, label : String) =
+  let trace = "{ctx.dir}/{label}.trace"
+  let bytes = sealed_trace(ctx.identity, rows, field(doc, "exit"))?
+  let JStr(state) = field(doc, "state") else Err("missing status")
+  if state == "done" then
+    publish_private(trace, bytes)?
+    native_check(ctx, trace, label)?
+    Ok(trace)
+  else
+    -- Never represent a blocked request or a trap as a successful return.
+    let prefix = redact_native(bytes, length(rows))?
+    publish_private(trace, prefix)?
+    Ok(trace)
+
+fn save_case(ctx : Inspector, out : String, item, forbid) =
+  let text = encode(JArr([JStr(format), JBool(forbid), item]))
+  if byte_len(text) > recording_limit then
+    Err("regression case exceeds recording limit")
+  else
+    store_case(ctx, out, text)
+
+fn store_case(ctx : Inspector, out : String, text) =
+  let Ok(dir) = path("{ctx.dir}/cases") else Err("invalid case directory")
+  let (id, _) = run_filesystem(\() -> insert_case(dir, text))?
+  let dest = "{out}/{id}.case"
+  publish_private(dest, buf_of_string(text))?
+  Ok(dest)
+
+fn publish(ctx : Inspector, source, item, options : (Int, Bool, String)) =
+  let (index, forbid, _) = options
+  let w = witness(item, forbid)?
+  let (row, verdict, trace) = inspect_case(ctx, w, show(index))?
+  let Some((reason, at)) = verdict else Err("failure did not reproduce")
+  let (dest, file, sizes) = save(ctx, source, item, options, trace)?
+  println("event {w.event} {op(row)} = {show(w.reply)} at {location(row)}")
+  println("violation: {reason} at {location(at)}")
+  println("suffix answers: {sizes}, witness {dest}, regression {file}")
+  Ok(())
+
+fn save(ctx : Inspector, source, item, options : (Int, Bool, String), trace) =
+  let (index, forbid, out) = options
+  let before = number(item, "before")?
+  let after = number(item, "after")?
+  ensure_dir(out)?
+  let dest = "{out}/{index}.prt"
+  export_recording(source, ctx.identity, trace, (dest, "", ""))?
+  let file = save_case(ctx, out, item, forbid)?
+  Ok((dest, file, "{before} -> {after}"))
+
+fn publish_all(ctx, source, findings, options) =
+  let (index, forbid, out) = options
+  match findings of
+    [] => Ok(())
+    item :: rest =>
+      publish(ctx, source, item, options)?
+      publish_all(ctx, source, rest, (index + 1, forbid, out))
+
+-- | One search in the worker, followed by cold confirmation of each witness.
+pub fn campaign(ctx : Inspector, source, raw, options) =
+  let (budget, policy, forbid, out) = options
+  let inputs = successful_inputs(ctx, raw)?
+  let spec = encode(JArr([JStr(policy), JBool(forbid)]))
+  let doc = inspect_run(ctx.session, Target("explore", spec, budget), inputs)?
+  let JArr(items) = field(doc, "findings") else Err("missing findings")
+  publish_all(ctx, source, items, (1, forbid, out))?
+  let distinct = set_size(
+      set_from_list(map(\(item) -> encode(field(item, "reason")), items)),
+    )
+  summary(doc, length(items), distinct)
+
+fn summary(doc, failures : Int, distinct : Int) =
+  let sites = number(doc, "sites")?
+  let skipped = number(doc, "skipped")?
+  let tried = number(doc, "tried")?
+  let unknown = number(doc, "blocked")?
+  let shrinks = number(doc, "shrinks")?
+  println(
+      "eligible {sites}, tried {tried}, skipped {skipped}, inconclusive {unknown}, reductions {shrinks}, failures {failures}, distinct {distinct}",
+    )
+  Ok(())
+
+-- | Recheck the property, allowing a repair to change output or omit a write.
+pub fn recheck(ctx : Inspector, file) =
+  let w = read_case(file)?
+  let (_, verdict, _) = inspect_case(ctx, w, "regression")?
+  match verdict of
+    None =>
+      println("offline property passed at event {w.event}")
+      Ok(())
+    Some((reason, at)) => Err("violation: {reason} at {location(at)}")
+
+fn read_case(file) =
+  let raw = bounded_file(file)?
+  let Ok(p) = path(file) else Err("invalid case path")
+  let Some(name) = file_name(p) else Err("missing case name")
+  let Ok(JArr([JStr(version), JBool(forbid), item])) =
+    decode(string_of_buf(raw))
+  else
+    Err("invalid case")
+  if version /= format || name /= "{buf_hash(raw)}.case" then
+    Err("case version or digest mismatch")
+  else
+    witness(item, forbid)

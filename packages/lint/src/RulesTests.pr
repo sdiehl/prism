@@ -12,7 +12,7 @@ import Data.String (index_of)
 import Findings (..)
 import Limits (..)
 import Pragma (pg_has_doc, pg_line_codes)
-import Rules (lint_doc, lint_report, rl_decl_rules, rl_family_prefix)
+import Rules (lint_doc, lint_report, lint_file, rl_decl_rules, rl_family_prefix)
 import Syntax.Ast (..)
 import Syntax.Codec (SurfaceDoc)
 import Syntax.Source (SourceFile, Span)
@@ -104,7 +104,7 @@ fn lt_unit_body() : Sp(Expr) = lt_e(EUnit)
 
 -- The registry.
 
-test fn registry_has_every_rule() = guard(length(fd_rules()) == 17)
+test fn registry_has_every_rule() = guard(length(fd_rules()) == 18)
 
 test fn registry_titles_resolve() =
   guard(fd_known(fd_l0101) && not(fd_title(fd_l0204) == ""))
@@ -420,6 +420,18 @@ test fn allow_file_exempts_a_long_module() =
 -- bound in the continuation. A shadowing binder must never count as a read.
 fn lt_usage(items) = lint_doc([], lt_doc("", items))
 
+test fn package_entry_is_only_live_in_a_manifest() =
+  let config = lt_fn(lt_decl("config", [], lt_int("1")))
+  let helper = lt_fn(lt_decl("helper", [], lt_int("1")))
+  let bad = lt_fn(lt_decl("config", [lt_param("x")], lt_e(EVar("x"))))
+  let unused = \(path, items) -> lt_fires(fd_l0111, lint_file(path, [], lm_max_module_lines, lt_doc("", items)).findings)
+  guard(not(unused("prism.pr", [config])))
+  guard(not(unused("pkg/prism.pr", [config])))
+  guard(unused("pkg/notprism.pr", [config]))
+  guard(unused("Main.pr", [config]))
+  guard(unused("prism.pr", [config, helper]))
+  guard(unused("prism.pr", [bad]))
+
 test fn private_recursion_does_not_count_as_a_client() =
   let f = lt_fn(lt_decl("go", [], lt_call("go", [])))
   let client = lt_fn(lt_decl("main", [], lt_call("go", [])))
@@ -545,3 +557,38 @@ test fn file_allow_applies_to_all_usage_codes() =
   let f = lt_fn(lt_decl("f", [lt_param("x")], body))
   let r = lint_report([], lm_max_module_lines, lt_doc(source, [f]))
   guard(r.suppressed == 3 && r.findings == [])
+
+fn lt_nested_match(n : Int) : Sp(Expr) =
+  if n <= 0 then
+    lt_unit_body()
+  else
+    lt_e(EMatch(lt_nested_match(n - 1), []))
+
+test fn seven_matches_warn_once() =
+  let fs = rl_decl_rules(lt_decl("deep", [], lt_nested_match(7)))
+  guard(lt_fires(fd_l0114, fs) && not(lt_fires(fd_l0101, fs)))
+
+test fn six_matches_do_not_warn() =
+  let body = lt_nested_match(6)
+  let mixed = lt_e(EIf(lt_e(EBool(true)), body, lt_unit_body()))
+  let fs = rl_decl_rules(lt_decl("mixed", [], mixed))
+  guard(not(lt_fires(fd_l0114, rl_decl_rules(lt_decl("six", [], body)))))
+  guard(lt_fires(fd_l0101, fs) && not(lt_fires(fd_l0114, fs)))
+
+test fn match_allow_counts() =
+  let text = "-- lint: allow(L0114)\nfn deep() = 0\n"
+  let lo = index_of("fn deep", text)
+  let base = lt_decl("deep", [], lt_nested_match(7))
+  let decl = { base | span = Span { lo = lo, hi = lo + 1 } }
+  let report =
+    lint_report(Nil, lm_max_module_lines, lt_doc(text, [lt_fn(decl)]))
+  guard(report.suppressed == 1 && not(lt_fires(fd_l0114, report.findings)))
+
+test fn general_nesting_allow_covers_matches() =
+  let text = "-- lint: allow(L0101)\nfn deep() = 0\n"
+  let lo = index_of("fn deep", text)
+  let base = lt_decl("deep", [], lt_nested_match(7))
+  let decl = { base | span = Span { lo = lo, hi = lo + 1 } }
+  let report =
+    lint_report(Nil, lm_max_module_lines, lt_doc(text, [lt_fn(decl)]))
+  guard(report.suppressed == 1 && not(lt_fires(fd_l0114, report.findings)))

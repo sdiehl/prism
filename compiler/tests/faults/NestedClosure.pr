@@ -1,0 +1,11 @@
+fn call(body : () -> a) : a = body()
+
+fn main() =
+  let f = call(\() -> \() -> 1)
+  println(f())
+  let g = call(\() -> let inner = \() -> 2 in inner)
+  println(g())
+  let add = call(\() -> \(x : Int) -> x + 3)
+  println(add(4))
+  let write = call(\() -> \() -> println(8))
+  write()

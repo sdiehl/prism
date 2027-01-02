@@ -113,7 +113,7 @@ static void prism_radix(long *heads, unsigned long *keys, size_t n) {
  * rc_inc). Either way the live-cell balance holds. Cons/Nil tags are read off
  * the input spine, so no constructor layout is baked in here. */
 long prism_sort_prim(long kind, long list) {
-    kind >>= 1; /* untag the small-int kind */
+    kind = prism_immediate_word(kind); /* compiler-selected ordering */
     /* The spine length counts in size_t: a list of n cells occupies at least
      * 4n words, so the count sits far below SIZE_MAX and cannot wrap where a
      * signed counter would be undefined; it also feeds mallocs directly. */

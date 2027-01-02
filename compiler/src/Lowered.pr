@@ -61,7 +61,16 @@ pub type Lifted = Lifted {
 } deriving (Serialize)
 
 -- | Runtime argument representation and ownership.
-pub type InputMode = PassWord | Untag | Unbox
+pub type InputMode
+  = PassWord
+  | KnownImmediate
+  | IndexWord
+  | CheckedDeadline
+  | CheckedPrecision
+  | WrappingByte
+  | WrappingWord
+  | Unbox
+  deriving (Eq)
 
 -- | Physical adaptation for a registered builtin.
 pub type Builtin = Builtin {
@@ -69,7 +78,7 @@ pub type Builtin = Builtin {
   inputs: List(InputMode),
   retag: Bool,
   consumes: Bool
-}
+} deriving (Eq)
 
 -- | Machine layout and runtime signatures from the same build as the program.
 pub type Layout = Layout {

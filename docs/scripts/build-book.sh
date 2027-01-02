@@ -31,9 +31,9 @@ python3 "$PRISM_DOC_COMPILER/scripts/browser.py" "$PRISM_DOC_IMAGE" docs/src --p
 rm -f docs/src/pkg/{prism.js,prism_bg.wasm,warm.js,worker.js}
 if [[ ${1:-build} == web ]]; then
     cp -R docs/src/pkg web/dist/
-    # The standalone preview serves both entry points from the same directory.
-    for page in index.html viewer.html; do
-        sed 's|href="../play/"|href="./"|g; s|href="../viewer/"|href="./viewer.html"|g' \
+    # The standalone preview serves all entry points from the same directory.
+    for page in index.html viewer.html debug.html; do
+        sed 's|href="../play/"|href="./"|g; s|href="../viewer/"|href="./viewer.html"|g; s|href="../debug/"|href="./debug.html"|g' \
             "web/dist/$page" > "web/dist/$page.tmp"
         mv "web/dist/$page.tmp" "web/dist/$page"
     done
@@ -43,10 +43,13 @@ rm -rf docs/src/play/assets
 mkdir -p docs/src/play
 cp web/dist/index.html web/dist/prism.png docs/src/play/
 cp -R web/dist/assets docs/src/play/
-# The viewer and playground share the Vite bundle in both serve and Pages builds.
-mkdir -p docs/src/viewer
-sed 's|\./assets/|../play/assets/|g' web/dist/viewer.html > docs/src/viewer/index.html
-cp web/dist/prism.png web/dist/stdlib-index.json docs/src/viewer/
+# Share the playground's assets across all three tools.
+for tool in viewer debug; do
+    mkdir -p "docs/src/$tool"
+    sed 's|\./assets/|../play/assets/|g' "web/dist/$tool.html" > "docs/src/$tool/index.html"
+    cp web/dist/prism.png "docs/src/$tool/"
+done
+cp web/dist/stdlib-index.json docs/src/viewer/
 if [[ ${1:-build} == serve ]]; then
     exec mdbook serve docs --open
 fi

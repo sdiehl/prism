@@ -1,0 +1,99 @@
+-- | Search backward through observations that have already happened. Never
+-- use the current contents of a file or guess the value of an opaque binding.
+import Data.List (reverse, take, filter)
+import Data.Foldable (find)
+import Data.String (starts_with)
+import Json (Json, JStr, JInt, JArr, decode)
+import Tool.Evidence (field)
+import Tool.Cursor (History, Cursor)
+
+alias Lookup = (Json) -> Result(Json, String)
+
+fn before(row, step : Int) =
+  match field(row, "step") of
+    JInt(n) => n <= step
+    _ => false
+
+fn receipt(row, key) =
+  match (field(row, "op"), field(row, "preview")) of
+    (JStr(op), JStr(text)) if op == "FileSystem.read_file" && starts_with("[", text) =>
+      match decode(text) of
+        Ok(JArr([JStr(version), JStr(id), JStr(old), JStr(next)])) if version == "prism.row/1" && id == key && old /= next =>
+          Some((show(old), show(next)))
+        _ => None
+    _ => None
+
+fn last_row(rows, key) =
+  match rows of
+    [] => Err("no recorded change for this row")
+    row :: rest =>
+      match receipt(row, key) of
+        Some(pair) => Ok((row, pair))
+        None => last_row(rest, key)
+
+fn writes(row, name) =
+  match field(row, "change") of
+    JArr([JStr(n), _, _]) => n == name
+    _ => false
+
+fn last_write(rows, recover : Lookup) =
+  match rows of
+    [] => Err("no earlier change to this cell")
+    row :: rest =>
+      let state = recover(row)?
+      match field(state, "change") of
+        JArr([_, JStr(old), JStr(next)]) =>
+          if old == next then
+            last_write(rest, recover)
+          else
+            Ok((row, (old, next)))
+        _ => Err("unavailable assignment")
+
+fn binding(row, name) =
+  let JArr(items) = field(row, "bindings") else None
+  let hit = find(
+      \(item) -> match item of { JArr([JStr(n), _, _]) => n == name, _ => false },
+      items,
+    )
+  match hit of
+    Some(JArr([_, JInt(id), value])) => Some((id, value))
+    _ => None
+
+-- Compare successive observations of the same lexical binder, including
+-- different invocations. Shadowing introduces a different binder.
+fn last_binding(rows, name, recover : Lookup, current) =
+  match rows of
+    [] => Err("no earlier change to this binding")
+    row :: rest =>
+      let state = recover(row)?
+      match (binding(state, name), current) of
+        (None, _) => last_binding(rest, name, recover, current)
+        (Some((i, JStr(text))), None) =>
+          last_binding(rest, name, recover, Some((row, (i, text))))
+        (Some((id, value)), Some((site, (key, next)))) =>
+          if id /= key || field_owner(row) /= field_owner(site) then
+            last_binding(rest, name, recover, current)
+          else
+            match value of
+              JStr(old) if old == next =>
+                last_binding(rest, name, recover, Some((row, (key, next))))
+              JStr(old) => Ok((site, (old, next)))
+              _ => Err("unavailable binding")
+        _ => Err("unavailable binding")
+
+fn field_owner(row) =
+  let JStr(owner) = field(row, "definition") else ""
+  owner
+
+-- | A receipt names a recorded logical row. Cell writes carry both operands.
+pub fn last_change(h : History, pos : Cursor, recover : Lookup, args) =
+  let rows = reverse(filter(\(s) -> before(s, pos.step), h.stops))
+  match args of
+    [kind, key] if kind == "row" =>
+      last_row(reverse(take(pos.index, h.events)), key)
+    [kind, key] if kind == "local" => last_binding(rows, key, recover, None)
+    [name] =>
+      match filter(\(s) -> writes(s, name), rows) of
+        [] => last_binding(rows, name, recover, None)
+        assignments => last_write(assignments, recover)
+    _ => Err("usage: last NAME, last local NAME or last row KEY")

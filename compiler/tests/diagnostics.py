@@ -46,6 +46,26 @@ def exercise(image, work):
 
     leaf = work / "Leaf.pr"
     main = work / "Main.pr"
+    main.write_text("""fn f(x : Int) : Int = g(x)
+fn g(x : Int) : Int = if x == 0 then "oops" else f(x - 1)
+fn main() = println(f(2))
+""")
+    mutual = failure("check")
+    assert mutual["code"] == "E1022" and mutual["primary"]["line"] == 2, mutual
+    assert mutual["primary"]["column"] == 38, mutual
+
+    main.write_text("""class Size(a)
+  size : (a) -> Int
+instance sizeList : Size([a]) given Size(a)
+  fn size(_xs) = 0
+alias Deep(a) = [[[[[[a]]]]]]
+fn go(x : Deep(Deep(Deep(Deep(Deep(Deep(Int))))))) : Int = size(x)
+fn main() = println(1)
+""")
+    depth = failure("check")
+    assert depth["code"] == "E3008" and depth["primary"]["line"] == 6, depth
+    assert "instance resolution too deep for Size" in depth["message"], depth
+
     leaf.write_text("pub fn get_value() = true\n")
     main.write_text("import Leaf (get_value)\nfn main() : Int = get_value()\n")
     mismatch = failure("check")

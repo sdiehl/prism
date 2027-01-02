@@ -1,13 +1,15 @@
 -- | The capture format is independent of the in-memory control flow.
+import Lower.Region (expand_boundary)
 import Lower.Verify (contents)
 import Lower.Drive (instruction_word, frame_word)
 import Lower.Terms (
-  target, WordValue, WStack, Issue, WUnit, WLocal, WInt, WBool, WText, WLong,
-  WUnsigned, WTuple, WConstructor, WNullable, WMobile, WLambda, IgnoreWord,
-  BindWord, SplitWords, MatchWords, MatchNull, MatchPresent, Term, Give,
-  SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide, BranchOn, Arithmetic,
-  NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp, MakeCell, ReadCell,
-  WriteCell, FailWith, Definition, ModuleBody
+  target, WordValue, WStack, Issue, Scoped, WUnit, WLocal, WInt, WBool, WText,
+  WLong, WUnsigned, WTuple, WConstructor, WNullable, WMobile, WLambda,
+  IgnoreWord, BindWord, SplitWords, MatchWords, MatchNull, MatchPresent, Term,
+  Give, SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide, BranchOn,
+  Arithmetic, NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp,
+  InitializeWord, MakeCell, ReadCell, WriteCell, FailWith, Definition,
+  ModuleBody
 )
 import Lower.Fields (
   slot, node, term, ref, number, ret, tuple, call, cond, binary, select
@@ -84,6 +86,7 @@ fn binds(t : Term) : List(Json) =
 
 fn action(t : Term) : Json =
   match t of
+    Scoped(scope) => action(expand_boundary(scope))
     Issue(cmd) => action(Give(instruction_word(cmd)))
     Give(v) => ret(operand(v))
     SequenceTerm(_, _, _) => term("Binds", binds(t))
@@ -101,6 +104,8 @@ fn action(t : Term) : Json =
     NegLong(a) => term("Neg", [JStr("I64"), operand(a)])
     MathOp(op, x) => term("FloatBuiltin", [JStr(op), operand(x)])
     PortOp(op, xs) => term("Io", [JStr(op), JArr(map(operand, xs))])
+    InitializeWord(cell, value) =>
+      term("InitAt", [operand(cell), operand(value)])
     RuntimeOp(op, xs) => term("StrBuiltin", [JStr(op), JArr(map(operand, xs))])
     MakeCell(v) => node("RefNew", operand(v))
     ReadCell(v) => node("RefGet", operand(v))

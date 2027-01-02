@@ -1,0 +1,11 @@
+import Arena (with_arena)
+
+type Box = Box(String)
+
+fn keep() =
+  let value = Box(show_int(1))
+  \() -> match value of { Box(s) => s }
+
+fn main() =
+  let read = with_arena(keep)
+  println(read())

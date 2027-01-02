@@ -28,7 +28,7 @@ def exercise(driver, work, tool):
     def compare(name, source):
         run(sys.executable, HERE / "why_alloc.py", name, source, "--backend", "prism",
             "--tool", tool, "--installed", driver, "--ownership", body, "--runs", "1", "-o", profile)
-        query = [driver, "why-alloc", name, source, "-O0", "--json"]
+        query = [driver, "why", "alloc", name, source, "-O0", "--json"]
         report.write_bytes(run(*query))
         static = json.loads(run(client, report, body))["sites"]
         assert static and all(s["fresh_bytes"] is None for s in static)

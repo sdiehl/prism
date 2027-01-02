@@ -1,0 +1,354 @@
+import Test (expect, expect_equal)
+import EGraph (..)
+import EGraph.Arithmetic (size_bound)
+import EGraph.Language (
+  Term, parse, render, UnexpectedEnd, UnexpectedClose, MissingOperator, Trailing
+)
+import EGraph.Rewrite (
+  Binding, variables, parse_pattern, search, search_class, rewrite, rule_name,
+  Unbound
+)
+import EGraph.Runner (
+  defaults, saturate, run_with_clock, run_until, run_adaptive, GoalReached,
+  Saturated, IterLimit, NodeLimit, ProbeLimit, TimeLimit
+)
+import EGraph.Analysis (fold_constants, Inconsistent, constants, analyze)
+import EGraph.Extract (extract, greedy, ast_size, ast_depth)
+import Data.List (map)
+import Data.Foldable (length)
+
+fn example(s) =
+  let Ok(tree) = parse(s) else fail()
+  add_expr(empty_graph, tree)
+
+fn leaf(g, name) =
+  let Some(id) = lookup(g, Node(name, [])) else fail()
+  id
+
+fn law(spec) =
+  let (label, left, right) = spec
+  let Ok(r) = rewrite(label, left, right) else fail()
+  r
+
+fn result(g, k) =
+  let Some(best) = extract(g, k, ast_size) else fail()
+  (best.cost, render(best.expr))
+
+test fn language() =
+  let text = "(if (< x 0) 0 (f α b c))"
+  let Ok(e) = parse(text) else fail()
+  expect_equal(text, render(e))
+  expect_equal(Ok(Term("x", [])), parse(" (x) "))
+  expect_equal(Err(UnexpectedEnd), parse("(+ 1"))
+  expect_equal(Err(UnexpectedEnd), parse(""))
+  expect_equal(Err(UnexpectedClose), parse(")"))
+  expect_equal(Err(MissingOperator), parse("()"))
+  expect_equal(Err(Trailing("b")), parse("a b"))
+
+test fn shared_subexpressions() =
+  let (g, k) = example("(+ (* a b) (* a b))")
+  expect_equal(4, node_count(g))
+  let [Node(_, [x, y])] = nodes(g, k) else fail()
+  expect_equal(x, y)
+  let (again, z) = add(g, Node("*", [leaf(g, "a"), leaf(g, "b")]))
+  expect_equal(x, z)
+  expect_equal(4, class_count(again))
+  let Some(short) = extract(g, k, ast_depth) else fail()
+  expect_equal(3, short.cost)
+  expect_equal(7, fst(result(g, k)))
+
+test fn diamond_and_snapshot() =
+  let (a, i) = example("(top (f a b))")
+  let Ok(t) = parse("(top (f c d))") else fail()
+  let (b, j) = add_expr(a, t)
+  let Some(x) = lookup(b, Node("c", [])) else fail()
+  let Some(y) = lookup(b, Node("d", [])) else fail()
+  let pending = merge(merge(b, leaf(b, "a"), x), leaf(b, "b"), y)
+  expect(not(clean(pending)), "pending")
+  let g = rebuild_graph(pending)
+  expect(clean(g), "dirty")
+  expect(equivalent(g, i, j), "two levels")
+  expect(not(equivalent(b, i, j)), "snapshot changed")
+  expect_equal(4, class_count(g))
+  expect_equal(6, node_count(g))
+  expect_equal(classes(g), classes(rebuild_graph(g)))
+
+test fn rebuilt_node_roundtrip() =
+  let (g, a) = add(empty_graph, Node("a", []))
+  let (g1, b) = add(g, Node("b", []))
+  let (g2, parent) = add(g1, Node("f", [b]))
+  let base = rebuild_graph(merge(g2, a, b))
+  let [n] = nodes(base, parent) else fail()
+  expect_equal(Node("f", [a]), n)
+  expect_equal(Some(parent), lookup(base, n))
+  expect_equal(Some(parent), lookup(base, Node("f", [b])))
+
+test fn patterns() =
+  let Ok(p) = parse_pattern("(* ?a (+ ?b ?a))") else fail()
+  expect_equal(["?a", "?b"], variables(p))
+  let (g, _) = example("(* a (+ b a))")
+  let a = leaf(g, "a")
+  let b = leaf(g, "b")
+  let Some(sum_id) = lookup(g, Node("+", [b, a])) else fail()
+  let [hit] = search(g, p) else fail()
+  expect_equal([[Binding("?a", a), Binding("?b", b)]], hit.substitutions)
+  let Ok(repeated) = parse_pattern("(+ ?x ?x)") else fail()
+  expect_equal(0, length(search(g, repeated)))
+  let together = rebuild_graph(merge(g, a, b))
+  expect_equal([[Binding("?x", a)]], search_class(together, repeated, sum_id))
+  let Err(Unbound(v)) = rewrite("bad", "?a", "(f ?b)") else fail()
+  expect_equal("?b", v)
+
+fn arithmetic_rules() =
+  map(law, [
+      ("comm-add", "(+ ?a ?b)", "(+ ?b ?a)"),
+      ("comm-mul", "(* ?a ?b)", "(* ?b ?a)"),
+      ("assoc-l", "(+ ?a (+ ?b ?c))", "(+ (+ ?a ?b) ?c)"),
+      ("assoc-r", "(+ (+ ?a ?b) ?c)", "(+ ?a (+ ?b ?c))"),
+      ("zero", "(+ ?a 0)", "?a"),
+      ("one", "(* ?a 1)", "?a"),
+      ("annihilate", "(* ?a 0)", "0"),
+    ])
+
+test fn additive_identity() =
+  let rules = arithmetic_rules()
+  let (g, k) = example("(+ x 0)")
+  let r = saturate(g, rules, defaults)
+  expect_equal((1, "x"), result(r.graph, k))
+  expect_equal(extract(r.graph, k, ast_size), greedy(r.graph, k, ast_size))
+
+test fn nested_identity() =
+  let rules = arithmetic_rules()
+  let (h, j) = example("(+ (+ x 0) y)")
+  expect_equal(3, fst(result(saturate(h, rules, defaults).graph, j)))
+
+test fn annihilation() =
+  let rules = arithmetic_rules()
+  let (z, i) = example("(* (+ a (* b c)) 0)")
+  expect_equal((1, "0"), result(saturate(z, rules, defaults).graph, i))
+
+test fn cyclic_extraction() =
+  let (g, k) = example("(f a b)")
+  let (next, j) = add(g, Node("wrap", [k]))
+  let cycle = rebuild_graph(merge(next, k, j))
+  expect_equal((3, "(f a b)"), result(cycle, k))
+  expect_equal(extract(cycle, k, ast_size), greedy(cycle, k, ast_size))
+
+test fn saturation_and_limits() =
+  let (g, _) = example("x")
+  let rule = law(("expand", "x", "(f x)"))
+  expect_equal("expand", rule_name(rule))
+  let rules = [rule]
+  let r = saturate(g, rules, defaults)
+  expect_equal(Saturated, r.reason)
+  expect_equal([1, 0], map(\(row) -> row.applied, r.history))
+  expect_equal(
+      IterLimit(1),
+      saturate(g, rules, { defaults | iterations = 1 }).reason,
+    )
+  expect_equal(
+      NodeLimit(2),
+      saturate(g, rules, { defaults | nodes = 1 }).reason,
+    )
+  let short = saturate(g, rules, { defaults | probes = 1 })
+  expect_equal(ProbeLimit(1), short.reason)
+  expect_equal(classes(g), classes(short.graph))
+  var clock := 0
+  let tick = \() -> let _ = clock := clock + 1 in clock
+  let timed = run_with_clock(g, rules, { defaults | nanos = 1 }, tick)
+  expect_equal(TimeLimit(2), timed.reason)
+
+test fn constant_analysis() =
+  let (g, k) = example("(* (+ 1 2) (- 10 4))")
+  let Ok(folded) = fold_constants(g) else fail()
+  expect_equal((1, "18"), result(folded, k))
+  let None = analyze(g, constants, 0) else fail()
+  let (partial_graph, j) = example("(+ x (neg 3))")
+  let Ok(partial_result) = fold_constants(partial_graph) else fail()
+  expect_equal((3, "(+ x -3)"), result(partial_result, j))
+  let Err(Inconsistent(_)) =
+    fold_constants(merge(g, leaf(g, "1"), leaf(g, "2")))
+  else
+    fail()
+  expect_equal(7, node_count(g))
+
+test fn prefer_lower_weight() =
+  let (g, k) = example("(expensive a)")
+  let swap = law(("alternative", "(expensive ?x)", "(cheap ?x ?x)"))
+  let r = saturate(g, [swap], defaults)
+  let weighted =
+    \(op, costs) -> ast_size(op, costs) + (if op == "expensive" then 5 else 0)
+  let Some(best) = extract(r.graph, k, weighted) else fail()
+  expect_equal("(cheap a a)", render(best.expr))
+  expect_equal((2, "(expensive a)"), result(r.graph, k))
+
+test fn snapshot_rounds() =
+  let (g, k) = example("(length (map f (range n)))")
+  let rules = map(law, [
+      ("map", "(length (map ?f ?xs))", "(length ?xs)"),
+      ("range", "(length (range ?n))", "?n"),
+    ])
+  let first = saturate(g, rules, { defaults | iterations = 1 })
+  expect_equal((3, "(length (range n))"), result(first.graph, k))
+  let second = saturate(first.graph, rules, defaults)
+  expect_equal((1, "n"), result(second.graph, k))
+  expect_equal((5, "(length (map f (range n)))"), result(g, k))
+
+test fn absorption() =
+  let (g, k) = example("(and x (or x y))")
+  let absorb = law(("absorb", "(and ?a (or ?a ?b))", "?a"))
+  let r = saturate(g, [absorb], defaults)
+  expect_equal((1, "x"), result(r.graph, k))
+
+test fn rollback_growth() =
+  let (g, _) = example("x")
+  let rules = [law(("first", "x", "y")), law(("second", "x", "(big a b c)"))]
+  let r = saturate(g, rules, { defaults | nodes = 3 })
+  expect_equal(NodeLimit(4), r.reason)
+  expect_equal([], r.history)
+  expect_equal(classes(g), classes(r.graph))
+  expect_equal(NodeLimit(1), saturate(g, [], { defaults | nodes = 0 }).reason)
+  expect_equal(
+      Saturated,
+      saturate(g, [law(("same", "x", "x"))], { defaults | nodes = 1 }).reason,
+    )
+
+fn bound_of(text) =
+  let Ok(tree) = parse(text) else fail()
+  size_bound(tree)
+
+test fn essential_variables() =
+  expect_equal(5, bound_of("(+ (+ a b) (+ c 0))"))
+  expect_equal(3, bound_of("(* x (+ y 0))"))
+  expect_equal(1, bound_of("(+ x x)"))
+  expect_equal(1, bound_of("(* (+ x y) 0)"))
+  expect_equal(1, bound_of("(+ (* 0 x) y)"))
+  expect_equal(1, bound_of("(* (+ x y) -2)"))
+  expect_equal(1, bound_of("(f x y)"))
+
+test fn goal_stops_between_rounds() =
+  let (g, k) = example("(+ 0 x)")
+  let rules = arithmetic_rules()
+  let goal = \(snapshot) -> match extract(snapshot, k, ast_size) of { Some(best) => best.cost == 1, None => false }
+  let limits = { defaults | iterations = 2 }
+  let r = run_until(g, rules, limits, goal)
+  expect_equal(GoalReached, r.reason)
+  expect_equal(2, length(r.history))
+  expect_equal((1, "x"), result(r.graph, k))
+  expect_equal([], run_until(r.graph, rules, limits, goal).history)
+  expect_equal(IterLimit(2), saturate(g, rules, limits).reason)
+  expect_equal(
+      ProbeLimit(0),
+      run_until(g, rules, { limits | probes = 0 }, goal).reason,
+    )
+
+test fn repair_frontier() =
+  let (g, _) = example("(p (u z) (f b b) (f a a) (v z))")
+  let Some(a) = lookup(g, Node("a", [])) else fail()
+  let Some(b) = lookup(g, Node("b", [])) else fail()
+  let (h, visited) = rebuild_counted(merge(g, a, b))
+  expect_equal(2, visited)
+  expect_equal(0, snd(rebuild_counted(h)))
+  expect_equal(node_count(g) - 1, node_count(h))
+  expect_equal(lookup(h, Node("f", [a, a])), lookup(h, Node("f", [b, b])))
+
+test fn repair_during_batch() =
+  let (g, _) = example("(p a b c (f b c))")
+  let a = leaf(g, "a")
+  let b = leaf(g, "b")
+  let c = leaf(g, "c")
+  let Some(f) = lookup(g, Node("f", [b, c])) else fail()
+  let (pending, k) = add(merge(merge(g, a, b), a, c), Node("f", [a, a]))
+  let (h, visited) = rebuild_counted(pending)
+  expect_equal(2, visited)
+  expect(equivalent(h, k, f), "late parent escaped")
+  expect_equal(Some(f), lookup(h, Node("f", [a, a])))
+  expect_equal(None, lookup(g, Node("f", [a, a])))
+
+fn scheduler_rules() =
+  [law(("pair", "(pair (f ?x) (f ?y))", "?x")), law(("alias", "y", "x"))]
+
+test fn defer_explosive_rule() =
+  let (g, k) = example("(pair (f x) (f y))")
+  let rules = scheduler_rules()
+  let limits = { defaults | probes = 20 }
+  expect_equal(ProbeLimit(20), saturate(g, rules, limits).reason)
+  let x = leaf(g, "x")
+  let y = leaf(g, "y")
+  let quick = run_adaptive(g, rules, limits, \(h) -> equivalent(h, x, y))
+  expect_equal(GoalReached, quick.reason)
+  expect_equal([1], map(\(row) -> row.deferred_rules, quick.history))
+  let r = run_adaptive(g, rules, limits, \(_) -> false)
+  expect_equal(Saturated, r.reason)
+  expect_equal((1, "x"), result(r.graph, k))
+  expect_equal(classes(saturate(g, rules, defaults).graph), classes(r.graph))
+
+test fn retry_without_progress() =
+  let (g, k) = example("(pair (f x) (f y))")
+  let rules =
+    [law(("pair", "(pair (f ?x) (f ?y))", "?x")), law(("noop", "x", "x"))]
+  let run = \(limit) -> run_adaptive(g, rules, { defaults | probes = limit }, \(_) -> false)
+  let tight = run(12)
+  expect_equal(ProbeLimit(12), tight.reason)
+  expect_equal(classes(g), classes(tight.graph))
+  let r = run(20)
+  expect_equal(Saturated, r.reason)
+  expect_equal((1, "x"), result(r.graph, k))
+
+test fn compact_after_repeated_repairs() =
+  let (g, _) = example("(p a b c d (f d) (g d) (h d) (i d) (j d))")
+  let a = leaf(g, "a")
+  let b = leaf(g, "b")
+  let c = leaf(g, "c")
+  let d = leaf(g, "d")
+  let Some(f) = lookup(g, Node("f", [d])) else fail()
+  let h = rebuild_graph(merge(g, c, d))
+  let i = rebuild_graph(merge(h, b, c))
+  let j = rebuild_graph(merge(i, a, b))
+  expect_equal(node_count(g), node_count(j))
+  expect_equal(Some(f), lookup(j, Node("f", [a])))
+  expect_equal(Some(f), lookup(g, Node("f", [d])))
+  valid(j)
+  let (after, k) = add(j, Node("f", [d]))
+  expect_equal(f, k)
+  expect_equal(classes(j), classes(after))
+  let again = rebuild_graph(merge(after, a, f))
+  expect_equal(Some(a), lookup(again, Node("f", [a])))
+
+test fn blocked_rule_does_not_starve_others() =
+  let (g, _) = example("(pair (f x) (f y))")
+  let r = run_adaptive(
+      g,
+      scheduler_rules(),
+      { defaults | probes = 10 },
+      \(_) -> false,
+    )
+  expect(
+      equivalent(r.graph, leaf(g, "x"), leaf(g, "y")),
+      "blocked first rule starved alias",
+    )
+  expect_equal(ProbeLimit(10), r.reason)
+
+test fn rotate_after_progress() =
+  let (g, x) = example("x")
+  let rules = [law(("first", "x", "y")), law(("second", "x", "z"))]
+  let limits = { defaults | probes = 2, iterations = 3 }
+  let r =
+    run_adaptive(g, rules, limits, \(h) -> lookup(h, Node("z", [])) == Some(x))
+  expect_equal(GoalReached, r.reason)
+  expect_equal([0, 1, 1], map(\(row) -> row.applied, r.history))
+
+fn valid(g) =
+  match check_invariants(g) of
+    Ok(_) => ()
+    Err(problem) => expect(false, show(problem))
+
+test fn invalid_handle() =
+  let (base, _) = add(empty_graph, Node("x", []))
+  let (middle, _) = add(base, Node("y", []))
+  let (later, future) = add(middle, Node("z", []))
+  let (bad, _) = add(base, Node("f", [future]))
+  let Err(MissingClass(missing)) = check_invariants(bad) else fail()
+  expect_equal(future, missing)
+  valid(base)
+  valid(later)

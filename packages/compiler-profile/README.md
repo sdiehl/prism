@@ -19,6 +19,8 @@ prism build src/Main.pr -o profile
 
 Metrics such as `fresh_by_owner` and `rc_guards_by_owner` come from [bootstrap_sites.py](../../compiler/benches/bootstrap_sites.py). For other inputs, pass a `Test.Reduce` strategy and a measurement oracle to `Test.Performance.reduce_regression`.
 
+<a id="investigate-an-allocation"></a>
+
 ## Investigate an allocation
 
 [Hotspots.pr](src/Hotspots.pr) ranks fresh product allocations by their 64-bit runtime charge and explains why each one missed reuse.

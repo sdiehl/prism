@@ -3,19 +3,19 @@ import Driver.Policy (Standard, Stepwise, Fast, Bounded)
 import Infer.Coverage (
   CheckOnly, ParseOnly, ShowTypes, CheckCoverage, ShowSchemes, Interfaces,
   Reference, CheckProofs, EmitContracts, SemanticIndex, SemanticBundle,
-  EmitCore, SessionCore, CoreCoverage, EmitTrace, EmitPlan, EmitOptimized,
-  EmitNative, EmitMachine, GraphNative, LowerOnly, SaveCore, DebugLines,
-  AllocationSites, EmitSelected, EmitReadable, EmitConfig, ObserveEntry,
-  StepRuler, RunExample, DocRun, DocCheck
+  EmitCore, SessionCore, CoreCoverage, EmitTrace, EmitPlan, EmitRemarks,
+  EmitOptimized, EmitNative, EmitMachine, GraphNative, LowerOnly, SaveCore,
+  DebugLines, AllocationSites, EmitSelected, EmitReadable, EmitConfig,
+  ObserveEntry, StepRuler, RunExample, DocRun, DocCheck
 )
 import Driver.Request (
   Output, SuiteOutput, GraphOutput, IndexOutput, BundleOutput, ParseOutput,
   TypesOutput, CoverageOutput, SchemesOutput, InterfacesOutput, ReferenceOutput,
   ProofsOutput, ContractsOutput, CoreOutput, ReadableCoreOutput, SessionOutput,
-  CoreCoverageOutput, TraceOutput, PlanOutput, OptimizedOutput, SitesOutput,
-  MachineCode, NativeOutput, DebugOutput, LoweredOutput, BoundedOutput,
-  CheckOutput, ConfigOutput, ObserveOutput, StepsOutput, ExampleOutput,
-  DocsOutput, TestOutput
+  CoreCoverageOutput, TraceOutput, PlanOutput, RemarksOutput, OptimizedOutput,
+  SitesOutput, MachineCode, NativeOutput, DebugOutput, LoweredOutput,
+  BoundedOutput, CheckOutput, ConfigOutput, ObserveOutput, StepsOutput,
+  ExampleOutput, DocsOutput, TestOutput
 )
 
 fn convention(general) =
@@ -50,6 +50,8 @@ pub fn report_mode(output : Output, selected) =
     SessionOutput(expr) => SessionCore(expr)
     CoreCoverageOutput => CoreCoverage
     TraceOutput => EmitTrace
+    RemarksOutput(general, json) =>
+      EmitRemarks(level, convention(general), json, ("", ""))
     PlanOutput(compare) => EmitPlan(level, compare)
     OptimizedOutput => EmitOptimized
     SitesOutput(general) => AllocationSites(level, convention(general), None)

@@ -104,7 +104,11 @@ fn binding(s : Scope, a : Comp, x : Local, b : Comp) : Comp ! {Fresh} =
       _ =>
         let (inner, y) = introduce(s, x)
         let body = rewrite(record_rhs(inner, y, first), b)
-        Comp { result = body.result, node = Bind(first, y, body) }
+        Comp {
+          origin = None,
+          result = body.result,
+          node = Bind(first, y, body)
+        }
 
 fn call(
   s : Scope,
@@ -114,6 +118,7 @@ fn call(
   row : List(CoreEffect)
 ) : Comp ! {Fresh} =
   let original = Comp {
+    origin = None,
     result = result,
     node = Direct(key.target, key.types, key.rows, vs, row)
   }
@@ -177,7 +182,7 @@ fn conditional(s : Scope, v : Value, a : Comp, b : Comp) : CompNode ! {Fresh} =
     IfThenElse(test_value, rewrite(s, a), rewrite(s, b))
 
 fn node(s : Scope, n : CompNode, result : CoreType) : Comp ! {Fresh} =
-  let make = \(op) -> Comp { result = result, node = op }
+  let make = \(op) -> Comp { origin = None, result = result, node = op }
   match n of
     Bind(a, x, b) => binding(s, a, x, b)
     Return(v) => make(Return(value(s, v)))

@@ -7,6 +7,10 @@ export PRISM_HOME="${PRISM_HOME:-${bin%/*}}"
 if [ -t 2 ]; then PRISM_STDERR_TTY=1; else PRISM_STDERR_TTY=0; fi
 export PRISM_STDERR_TTY
 case "${1-} ${2-}" in
+    "draft "*)
+        if [ "$#" = 3 ] && [ "${2#-}" = "$2" ]; then
+            exec "$bin/store-host" draft-lock "$bin/compiler" "$@"
+        fi ;;
     "pkg publish"|"patch serve"|"patch apply"|"patch commit"|"patch discard")
         case "$2:$#" in
             apply:5|commit:4|discard:4)

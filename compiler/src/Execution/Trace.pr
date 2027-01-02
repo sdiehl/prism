@@ -8,6 +8,7 @@ pub type Input
   = LineInput(String)
   | IntegerInput(Int)
   | HostInput(String)
+  | CheckedHost(String, List(String), String)
   deriving (Eq, Show)
 
 -- | A request to the external observation cursor.
@@ -41,6 +42,11 @@ opaque type Cursor = Cursor(List(Input), List(Event))
 -- | Start with no events and the complete pinned input.
 pub fn begin_trace(inputs : List(Input)) = Cursor(inputs, [])
 
+-- | A restart owns only the pending suffix, never the recorded output.
+pub fn pending_inputs(cursor : Cursor) =
+  let Cursor(rest, _) = cursor
+  rest
+
 -- | Includes unconsumed input so a caller can require exact consumption.
 pub fn finish_trace(cursor : Cursor) =
   let Cursor(rest, events) = cursor
@@ -62,6 +68,11 @@ pub fn advance_trace(
       match (request, x) of
         (NextLine, LineInput(_)) | (NextInteger, IntegerInput(_)) =>
           Ok((Some(x), Cursor(xs, Consumed(x) :: events)))
+        (HostRequest(op, args), CheckedHost(label, keys, value)) if label == op && args == keys =>
+          Ok((
+              Some(HostInput(value)),
+              Cursor(xs, Answered(op, args, value) :: events),
+            ))
         (HostRequest(op, args), HostInput(value)) =>
           Ok((Some(x), Cursor(xs, Answered(op, args, value) :: events)))
         _ => Err(Unexpected(request, x))
@@ -80,6 +91,7 @@ let labels =
       ("Getenv", "Env.getenv"),
       ("Rand", "Random.rand"),
       ("Entropy", "Entropy.read"),
+      ("WaitUntil", "Clock.wait_until"),
       ("WallNow", "Clock.wall_now"),
       ("MonoNow", "Clock.mono_now"),
     ]

@@ -1,13 +1,14 @@
-import Cli (arg_str, opt_str, switch, build2, build3, build4)
+import Data.String (ends_with, trim)
+import Cli (arg_str, arg_str_default, opt_str, switch, build2, build3, build4)
 import Tool.Evidence (evidence, packet, field)
 import Tool.Explain (allocation, effect_report, slower)
 import Data.List (append)
 import Json (JStr, JObj, encode)
 import Driver.ReuseReport (reuse_report)
 import Tool.Check (explain_check)
-import Driver.Request (SitesOutput, RebuildReason)
+import Driver.Request (SitesOutput, RemarksOutput, RebuildReason)
 import Driver.Worker (artifact_at, effect_artifact)
-import Driver.Policy (Policy)
+import Driver.Policy (Policy, Full)
 import Commands.Arguments (leaf)
 import Commands.Context (diagnose)
 
@@ -36,7 +37,7 @@ fn why_alloc(name, source, selection : Result(Policy, String), alloc_flags) =
 pub fn effect_command(lift, function, file, json) =
   leaf(
       lift,
-      "why-effect",
+      "effect",
       "Trace a checked effect through calls and handlers",
       build4(
           effect_request,
@@ -51,7 +52,7 @@ pub fn effect_command(lift, function, file, json) =
 pub fn alloc_command(lift, function, file, selection, json) =
   leaf(
       lift,
-      "why-alloc",
+      "alloc",
       "Explain reuse in verified ownership output",
       build4(
           alloc_request,
@@ -67,17 +68,21 @@ pub fn alloc_command(lift, function, file, selection, json) =
     )
 
 -- | Parse slower command.
-pub fn slower_command(lift, function, json) =
+pub fn slower_command(lift, json) =
   leaf(
       lift,
-      "why-slower",
-      "Compare profiles with matching runtime and output",
+      "slower",
+      "Explain missed optimizations in a .pr file or compare matching profiles",
       build4(
           slow_request,
-          function,
+          arg_str("SOURCE_OR_FUNCTION", "Source file or profiled function"),
           build2(
               \(b) -> \(a) -> (a, b),
-              arg_str("PROFILE", "Current profile"),
+              arg_str_default(
+                  "PROFILE",
+                  "Current profile (omit for source remarks)",
+                  "",
+                ),
               opt_str("against", "", "FILE", "Baseline profile", ""),
             ),
           build2(
@@ -99,7 +104,7 @@ pub fn slower_command(lift, function, json) =
 pub fn rebuild_command(lift, file) =
   leaf(
       lift,
-      "why-rebuild",
+      "rebuild",
       "Compare current sources with the last successful check",
       build3(
           \(s) -> \(j) -> \(dir) -> WhyRebuild(s, j, dir),
@@ -124,6 +129,17 @@ pub fn execute_trace(request : TraceRequest) =
         effect_report(entry, text, json)
     WhyAlloc(name, source, selection, alloc_flags) =>
       why_alloc(name, source, selection, alloc_flags)
+    WhySlower(source, files, roots, json) if files == ("", "") && roots == ("", "") && ends_with(".pr", source) =>
+      diagnose(source) fn(worker, lib, entry, roots)
+        let report = artifact_at(
+            worker,
+            RemarksOutput(false, json),
+            entry,
+            (lib, roots),
+            Full,
+          )?
+        let text = trim(report)
+        Ok(if text == "" then "No missed optimizations reported." else text)
     WhySlower(name, files, roots, json) =>
       let answer = slower(name, files, roots, json)?
       println(answer)

@@ -1,0 +1,18 @@
+fn check_port(n : Int) =
+  match prim_net_listen("127.0.0.1", n, 1) of
+    Err(code) => println(code)
+    Ok(h) =>
+      prim_net_close(h)
+      println(0)
+
+fn main() =
+  let big = 2 ^ 64
+  check_port(65536)
+  check_port(big)
+  check_port(0 - big)
+  match prim_net_connect("127.0.0.1", big) of
+    Err(code) => println(code)
+    Ok(_) => println(0)
+  match prim_net_poll(buf_new(8, 1), big) of
+    Err(code) => println(code)
+    Ok(_) => println(0)

@@ -251,6 +251,23 @@ pub type GroupContext = GroupContext {
   validating: Bool
 }
 
+-- Offsets are local to a module. Attribute a located error only if one
+-- member owns the position, never to an arbitrary member of the group.
+fn error_members(inputs : List(SourceDecl), err : TcError) =
+  match inputs of
+    [_] => inputs
+    _ =>
+      let position =
+        match err of
+          GoalAt(_, pos, _) => Some(pos)
+          FaultAt(_, pos, _, _) => Some(pos)
+          MismatchAt(pos, _, _, _) => Some(pos)
+          MissingOperator(pos, _, _, _) => Some(pos)
+          RowMismatchAt(pos, _, _, _) => Some(pos)
+          _ => None
+      let Some(pos) = position else inputs
+      filter(\(d) -> d.decl.span.lo <= pos && pos < d.decl.span.hi, inputs)
+
 fn group_failure(
   run : Run,
   inputs : List(SourceDecl),
@@ -267,14 +284,14 @@ fn group_failure(
         Some(p) => refuse(in_module(p, owner_of(input.decl)))
         None => ()
     _ => ()
-  match (inputs, err) of
+  match (error_members(inputs, err), err) of
     -- Only the generated renderer can request a display fallback.
     -- A Show constraint in session_result is an ordinary user error.
     ([input], GoalAt(_, _, cls)) if cls == "Show" && mode == SessionValue && input.display == Some("main") =>
       { run | missing_show = true }
-    ([input], GoalAt(code, pos, cls)) =>
+    ([input], GoalAt(code, pos, _)) =>
       let site = goal_site(input.decl, pos)
-      report_problem(input, site, index, code, "no instance for {cls}")
+      report_problem(input, site, index, code, diagnostic(err))
     ([input], FaultAt(code, lo, hi, _)) =>
       report_problem(input, Span { lo = lo, hi = hi }, index, code, message)
     ([input], MismatchAt(lo, hi, _, _)) =>
@@ -285,6 +302,8 @@ fn group_failure(
       report_problem(input, Span { lo = lo, hi = hi }, index, "E1998", message)
     ([input], RowMismatch(_, _)) =>
       report_problem(input, input.decl.span, index, "E5004", message)
+    ([input], InstanceDepth(_)) =>
+      report_problem(input, input.decl.body.span, index, "E3008", message)
     ([input], DimensionMismatch(a, b)) =>
       report_problem(
           input,

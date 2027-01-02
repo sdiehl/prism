@@ -39,12 +39,13 @@ def render(rows, schemes):
             f"pub let implicit_rows =\n  {quoted}\n")
 
 
-RELEASE_LIBRARY = "9f0602566c539a887b83fd3f3da41f7edb5f8fa838bb830fbd27b441d91a5635"
+def library_digest(lib):
+    pair = tree_digest(lib / "prelude.pr") + tree_digest(lib / "std")
+    return sha256(pair.encode()).hexdigest()
 
 
 def require_library(lib, *, release=False):
-    pair = tree_digest(lib / "prelude.pr") + tree_digest(lib / "std")
-    if sha256(pair.encode()).hexdigest() != (RELEASE_LIBRARY if release else LIBRARY):
+    if library_digest(lib) != (seed.RELEASE_LIBRARY if release else LIBRARY):
         raise ValueError("cannot reuse the published ABI for a changed library")
 
 

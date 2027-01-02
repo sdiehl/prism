@@ -81,7 +81,7 @@ cp tests/{HandlerLaws.lean,ObserveHandlers.lean,lakefile.toml} "$work/"
     fi
     lake build --wfail HandlerLaws observeHandlers 2>&1 | tee handlers.log
     if grep -Fq sorryAx handlers.log; then exit 1; fi
-    ./extract HandlerRefusals.json recursive unsafe_ratio try_callback > Failures.lean
+    ./extract HandlerRefusals.json recursive unsafe_ratio try_callback checked_scalar > Failures.lean
     lean -DwarningAsError=true -o Failures.olean Failures.lean
     LEAN_PATH=. lean -DwarningAsError=true --run "$package/tests/FailureLaws.lean" > expected-failures
     samples=({-8..8} -4611686018427387904 4611686018427387903)
@@ -98,6 +98,11 @@ cp tests/{HandlerLaws.lean,ObserveHandlers.lean,lakefile.toml} "$work/"
             "$prism" build "$package/tests/HandlerRefusals.pr" "${flags[@]}" -o failures
             ./failures > observed-failures
             cmp expected-failures observed-failures
+            code=0
+            ./failures invalid > observed-failures 2> scalar-err || code=$?
+            test "$code" = 1
+            cmp expected-failures observed-failures
+            grep -Fq 'chr: invalid Unicode scalar value' scalar-err
             "$prism" build "$package/tests/Streams.pr" "${flags[@]}" -o streams
             ./streams "${messages[@]}" > observed-streams
             cmp expected-streams observed-streams

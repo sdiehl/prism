@@ -13,6 +13,6 @@ This book has six parts:
 - **[Packages](./packages/index.md)** documents the packages in the repository, generated from their source by `prism docs`.
 - **[Semantics](./semantics.pdf)** is a work-in-progress, unverified sketch of the Core terms and types. It is incomplete and subject to change.
 
-Use the **[Playground](https://sdiehl.github.io/prism/play/)** to edit, run, and inspect Prism code via an interpreter run in the browser.
+**[Playground](play/)** · **[Viewer](viewer/)** · **[Time travel debugger](debug/)**
 
-Use the **[Viewer](https://sdiehl.github.io/prism/viewer/)** to explore the standard library and packages.
+Run Prism in your browser, explore library definitions or step backwards through a program.

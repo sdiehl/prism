@@ -1,0 +1,50 @@
+-- | A cooperative timer queue. Replay reconstructs fibers from the start
+-- and uses the original deadline even if the process was down for hours.
+import Concurrent (Async, Selected, PollError, run_waiting, await_ready)
+import Data.List (minimum)
+import Time (nanos_per_milli)
+
+let last_deadline = 4611686018427387903
+
+-- | Park the current fiber until this Unix time in nanoseconds. Equal
+-- deadlines wake in registration order.
+pub fn wait_until(deadline : Int) : Unit ! {Async(a), Fail} =
+  if deadline < 0 || deadline > last_deadline then
+    fail()
+  else
+    let _ready = await_ready(deadline)
+    ()
+
+-- | Save the clock reading before parking. Nonpositive delays return now.
+pub fn delay_ms(ms : Int) : Unit ! {Async(a), Fail, IO} =
+  if ms > 0 then
+    wait_until(prim_wall_now() + ms * nanos_per_milli())
+
+fn retry_loop(task, retries, ms, i : Int) =
+  match task(i) of
+    Err(_) if i < retries =>
+      delay_ms(ms)
+      retry_loop(task, retries, ms, i + 1)
+    value => value
+
+-- | Attempt zero runs immediately. Only an explicit Err permits another
+-- attempt. Uncertain external writes still require reconciliation.
+pub fn retry(
+  retries : Int,
+  ms : Int,
+  task : (Int) -> Result(b, c) ! {Async(a), Fail, IO | e}
+) : Result(b, c) ! {Async(a), Fail, IO | e} =
+  retry_loop(task, retries, ms, 0)
+
+-- | Only block when the FIFO runnable queue is empty. The wake request
+-- binds the earliest deadline and the ordered pending queue.
+pub fn run_timed(action : () -> a ! {Async(a), Fail, IO | e}) : a ! {Fail, IO | e} =
+  run_waiting(action) fn(keys)
+    match minimum(keys) of
+      Some(deadline) =>
+        let wake = prim_wait_until(deadline, blake3(show(keys)))
+        if wake < deadline then
+          PollError
+        else
+          Selected(deadline)
+      None => PollError

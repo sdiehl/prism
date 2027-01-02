@@ -10,11 +10,12 @@
 /* The fault traps do not return (each prints to stderr and exits); the _Noreturn
  * marker lets a caller in another module see that the code after a guarded trap
  * is unreachable, which the single-file build got from the visible exit(). */
+_Noreturn void prism_runtime_trap(void);
 _Noreturn void prism_div_zero(void);
 _Noreturn void prism_apply_error(void);
 _Noreturn void prism_match_error(void);
 _Noreturn void prism_fatal(long s);
-_Noreturn void prism_error_int(long n);
+_Noreturn void prism_error_value(long w);
 long prism_prim_read_int(void);
 long prism_prim_read_line(void);
 void prism_print_int(long w);

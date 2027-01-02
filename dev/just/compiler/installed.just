@@ -26,6 +26,25 @@ sweep:
 routes *options:
     {{regression}} "{{compiler}}" routes "$@"
 
+# Check arena allocation, promotion and cleanup with the installed compiler.
+[group('installed')]
+[positional-arguments]
+arena *options:
+    python3 tests/arena.py "{{compiler}}" "$@"
+
+# Check cell layout and use, region lifetime, both exits and release balance.
+[group('installed')]
+arena-check:
+    #!/usr/bin/env bash
+    set -eu
+    for suite in verification/RegionLaws verification/LoweredLaws machine/VerifyLaws; do
+        "{{compiler}}" test "tests/$suite.pr" --opt 2 --backend-opt 0
+    done
+    for backend in llvm native native-stack; do
+        python3 tests/arena.py "{{compiler}}" --backend "$backend"
+        python3 tests/arena.py "{{compiler}}" --backend "$backend" --general
+    done
+
 # Compare reference execution with default and general effect lowering.
 [group('installed')]
 effect-routes:

@@ -1,0 +1,341 @@
+-- | Persistent e-graph. IDs belong to the graph that allocated them and its descendants.
+import Data.List.Traversal (list_each)
+import Data.Foldable (length, elem)
+import Data.UnionFind (UnionFind, uf_empty, uf_find, uf_union)
+import Data.HashCons (Arena, arena_empty, arena_size, arena_node, hash_cons)
+import Data.PagedArray (
+  PagedArray, paged_empty, paged_length, paged_get, paged_push
+)
+import Data.Map (..)
+import Data.List (map, map_accum, foldl)
+import Data.Set (set_empty, set_insert, set_delete, set_union)
+import Data.Worklist (Worklist, work_empty, work_push, work_pop)
+import EGraph.Language (Expr, Term)
+
+-- | A stable handle to a class in this graph and its descendants.
+opaque newtype ClassId = ClassId(Int) deriving (Show)
+
+instance eqClassId : Eq(ClassId)
+  fn eq(a, b) =
+    let ClassId(x) = a
+    let ClassId(y) = b
+    x == y
+
+instance ordClassId : Ord(ClassId)
+  fn cmp(a, b) =
+    let ClassId(x) = a
+    let ClassId(y) = b
+    cmp(x, y)
+
+-- Arena slots expire on compaction and never escape this module.
+newtype NodeId = NodeId(Int) deriving (Eq, Show)
+
+-- | A symbol and its ordered child class IDs.
+pub type Node = Node(String, List(ClassId)) deriving (Eq, Show)
+
+fn compare_ids(a : List(ClassId), b : List(ClassId)) : Int =
+  match (a, b) of
+    ([], []) => 0
+    ([], _) => -1
+    (_, []) => 1
+    (x :: xs, y :: ys) =>
+      if x == y then
+        compare_ids(xs, ys)
+      else
+        cmp(x, y)
+
+instance ordNode : Ord(Node)
+  fn cmp(a, b) =
+    let Node(x, xs) = a
+    let Node(y, ys) = b
+    if x == y then
+      compare_ids(xs, ys)
+    else
+      cmp(x, y)
+
+opaque type Graph = Graph {
+  next: ClassId,
+  sets: UnionFind(ClassId),
+  arena: Arena(Node),
+  owners: PagedArray(ClassId),
+  groups: Map(ClassId, Map(Node, Unit)),
+  parents: Map(ClassId, Map(Node, Unit)),
+  pending: Worklist(ClassId),
+  live: Int,
+  dirty: Bool
+}
+
+-- | Start a fresh ID space.
+pub let empty_graph =
+  Graph {
+    next = ClassId(0),
+    sets = uf_empty,
+    arena = arena_empty(),
+    owners = paged_empty(),
+    groups = map_empty,
+    parents = map_empty,
+    pending = work_empty(),
+    live = 0,
+    dirty = false
+  }
+
+-- | Resolve an ID from this graph to its representative.
+pub fn find(g : Graph, k) = uf_find(g.sets, k)
+
+-- | Test whether two IDs currently share a class.
+pub fn equivalent(g, i, j) = find(g, i) == find(g, j)
+
+-- | True when the graph has no pending congruence repairs.
+pub fn clean(g : Graph) = not(g.dirty)
+
+-- | Count live classes, excluding merged IDs.
+pub fn class_count(g : Graph) = map_size(g.groups)
+
+-- | Count interned nodes. Rebuild first to coalesce duplicates.
+pub fn node_count(g : Graph) = g.live
+
+-- | Representatives without materializing every class's alternatives.
+pub fn class_ids(g : Graph) = map_keys(g.groups)
+
+-- | Return classes in representative order.
+pub fn classes(g : Graph) =
+  map(\(pair) -> (fst(pair), map_keys(snd(pair))), map_to_list(g.groups))
+
+fn members(index : Map(ClassId, Map(Node, Unit)), k) =
+  map_lookup_default(k, set_empty, index)
+
+fn include_node(index, k, n) =
+  map_insert(k, set_insert(n, members(index, k)), index)
+
+fn exclude_node(index : Map(ClassId, Map(Node, Unit)), k, n) =
+  let Some(bucket) = map_lookup(k, index) else index
+  let rest = set_delete(n, bucket)
+  match map_min(rest) of
+    None => map_delete(k, index)
+    Some(_) => map_insert(k, rest, index)
+
+fn edges(index, n : Node, update) =
+  let Node(_, ids) = n
+  foldl(\(acc, i) -> update(acc, i, n), index, ids)
+
+-- | Read the alternatives belonging to an ID, following any merges.
+pub fn nodes(g : Graph, k) = map_keys(members(g.groups, find(g, k)))
+
+-- | Replace child IDs by their current representatives.
+pub fn canonicalize(g, n : Node) =
+  let Node(op, xs) = n
+  Node(op, map(\(i) -> find(g, i), xs))
+
+-- Arena offsets are private to a rebuild. Class IDs survive every rebuild.
+fn intern_key(arena : Arena(Node), key) =
+  let (next, offset) = hash_cons(arena, key)
+  (next, NodeId(offset))
+
+fn owner(g : Graph, slot : NodeId) =
+  let NodeId(offset) = slot
+  let Some(k) = paged_get(g.owners, offset) else None
+  Some(find(g, k))
+
+-- | Look up a node in a clean index. Discard the tentative arena on a miss.
+pub fn lookup(g : Graph, n) =
+  let (_, offset) = intern_key(g.arena, canonicalize(g, n))
+  owner(g, offset)
+
+-- A new key either belongs to a fresh class or retains its old class on repair.
+fn intern(g : Graph, key, k) =
+  let (arena, offset) = intern_key(g.arena, key)
+  match owner(g, offset) of
+    Some(existing) => (g, existing)
+    None =>
+      let updated = { g | arena = arena, owners = paged_push(g.owners, k), groups = include_node(g.groups, k, key), parents = edges(g.parents, key, include_node), live = g.live + 1 }
+      (updated, k)
+
+-- | Intern one node whose children already belong to this graph.
+pub fn add(g : Graph, n : Node) =
+  let (next, k) = intern(g, canonicalize(g, n), g.next)
+  if k == g.next then
+    let ClassId(i) = k
+    ({ next | next = ClassId(i + 1) }, k)
+  else
+    (next, k)
+
+-- | Intern a tree bottom up, sharing repeated subexpressions.
+pub fn add_expr(g : Graph, e : Expr) : (Graph, ClassId) =
+  let Term(op, xs) = e
+  let (after, ids) = map_accum(add_expr, g, xs)
+  add(after, Node(op, ids))
+
+-- | Assert an equality. Call rebuild_graph after a batch of unions.
+pub fn merge(g : Graph, i, j) =
+  let a = find(g, i)
+  let b = find(g, j)
+  if a == b then
+    g
+  else
+    let sets = uf_union(g.sets, a, b)
+    let root = uf_find(sets, a)
+    let other =
+      if root == a then
+        b
+      else
+        a
+    let joined = set_union(members(g.groups, root), members(g.groups, other))
+    { g
+    | sets = sets
+    , groups = map_insert(root, joined, map_delete(other, g.groups))
+    , pending = work_push(g.pending, other)
+    , dirty = true
+    }
+
+-- Only losing representatives change their parents' keys. Remove each old
+-- edge before reinsertion, including edges from children that did not move.
+-- A collision can enqueue further parents, including a newly formed cycle.
+fn repair(g : Graph, old) =
+  let (_, offset) = intern_key(g.arena, old)
+  let Some(k) = owner(g, offset) else g
+  let detached = { g | groups = exclude_node(g.groups, k, old), parents = edges(g.parents, old, exclude_node), live = g.live - 1 }
+  let (next, other) = intern(detached, canonicalize(g, old), k)
+  merge(next, k, other)
+
+-- An obsolete key contains a retired ID and can never be canonical again.
+-- Reclaim those arena slots only after their count exceeds the live set.
+fn compact(g : Graph) =
+  if arena_size(g.arena) - g.live <= g.live then
+    g
+  else
+    let start = { g | arena = arena_empty(), owners = paged_empty() }
+    foldl(copy_class, start, classes(g))
+
+fn copy_class(g : Graph, entry) =
+  let (k, keys) = entry
+  foldl(\(acc, key) ->
+    let (arena, _) = intern_key(acc.arena, key) in
+    {acc | arena = arena, owners = paged_push(acc.owners, k)}, g, keys)
+
+fn drain(g : Graph, visits : Int) : (Graph, Int) =
+  match work_pop(g.pending) of
+    None => (compact({ g | dirty = false }), visits)
+    Some((retired, rest)) =>
+      let affected = map_keys(members(g.parents, retired))
+      let start =
+        { g | pending = rest, parents = map_delete(retired, g.parents) }
+      drain(foldl(repair, start, affected), visits + length(affected))
+
+-- | Count parent repairs, including those induced by congruence collisions.
+pub fn rebuild_counted(g : Graph) =
+  if clean(g) then
+    (g, 0)
+  else
+    drain(g, 0)
+
+-- | Restore congruence and canonical child IDs throughout the index.
+pub fn rebuild_graph(g : Graph) = fst(rebuild_counted(g))
+
+-- | The first violated graph invariant. Diagnostics retain the offending key.
+pub type Violation
+  = MissingClass(ClassId)
+  | InvalidGroup(ClassId)
+  | WrongOwner(ClassId, Node)
+  | MissingParent(ClassId, Node)
+  | EmptyParents(ClassId)
+  | ExtraParent(ClassId, Node)
+  | Unscheduled(ClassId, Node)
+  | InvalidQueue
+  | InvalidArena
+  | Incongruent(Node)
+  | WrongCount(Int, Int)
+  deriving (Eq, Show)
+
+error Broken(Violation)
+
+fn require_class(g : Graph, k : ClassId) =
+  if (cmp(k, ClassId(0)) < 0
+      || cmp(k, g.next) >= 0
+      || not(map_member(find(g, k), g.groups))) then
+    throw Broken(MissingClass(k))
+
+fn check_domain(g : Graph, i : Int) : Unit ! {Broken} =
+  if ClassId(i) /= g.next then
+    require_class(g, ClassId(i))
+    check_domain(g, i + 1)
+
+fn queued(g : Graph, pending, seen) =
+  match work_pop(pending) of
+    None => seen
+    Some((k, rest)) =>
+      require_class(g, k)
+      if k == find(g, k) || map_member(k, seen) then
+        throw Broken(InvalidQueue)
+      queued(g, rest, set_insert(k, seen))
+
+fn check_edge(g : Graph, waiting, n : Node, child) =
+  require_class(g, child)
+  if child /= find(g, child) && not(map_member(child, waiting)) then
+    throw Broken(Unscheduled(child, n))
+  if not(map_member(n, members(g.parents, child))) then
+    throw Broken(MissingParent(child, n))
+
+fn check_member(g : Graph, waiting, k, n : Node) =
+  let (_, slot) = intern_key(g.arena, n)
+  if owner(g, slot) /= Some(k) then
+    throw Broken(WrongOwner(k, n))
+  let Node(_, ids) = n
+  list_each(\(child) -> check_edge(g, waiting, n, child), ids)
+
+fn check_group(g, waiting, entry) =
+  let (k, ns) = entry
+  require_class(g, k)
+  if k /= find(g, k) || length(ns) == 0 then
+    throw Broken(InvalidGroup(k))
+  list_each(\(n) -> check_member(g, waiting, k, n), ns)
+
+fn check_parent(g : Graph, child, n : Node) =
+  let Node(_, ids) = n
+  let (_, slot) = intern_key(g.arena, n)
+  let Some(k) = owner(g, slot) else throw Broken(ExtraParent(child, n))
+  if not(elem(child, ids) && map_member(n, members(g.groups, k))) then
+    throw Broken(ExtraParent(child, n))
+
+fn check_reverse(g : Graph, entry) =
+  let (child, parents) = entry
+  require_class(g, child)
+  if map_size(parents) == 0 then
+    throw Broken(EmptyParents(child))
+  list_each(\(n) -> check_parent(g, child, n), map_keys(parents))
+
+-- Retired keys can remain in the arena. Once clean they must resolve to
+-- the same owner as their current canonical key, even across later unions.
+fn check_slot(g : Graph, slot : NodeId) : Unit ! {Broken} =
+  let NodeId(i) = slot
+  if i < arena_size(g.arena) then
+    let Some(n) = arena_node(g.arena, i) else throw Broken(InvalidArena)
+    let Some(raw) = paged_get(g.owners, i) else throw Broken(InvalidArena)
+    require_class(g, raw)
+    let (_, actual) = intern_key(g.arena, n)
+    if actual /= slot then
+      throw Broken(InvalidArena)
+    let k = find(g, raw)
+    if (canonicalize(g, n) == n && not(map_member(n, members(g.groups, k)))) then
+      throw Broken(WrongOwner(k, n))
+    if clean(g) && lookup(g, n) /= Some(k) then
+      throw Broken(Incongruent(n))
+    check_slot(g, NodeId(i + 1))
+
+fn audit(g : Graph) =
+  if arena_size(g.arena) /= paged_length(g.owners) then
+    throw Broken(InvalidArena)
+  let waiting = queued(g, g.pending, set_empty)
+  if clean(g) /= (map_size(waiting) == 0) then
+    throw Broken(InvalidQueue)
+  check_domain(g, 0)
+  let groups = classes(g)
+  list_each(\(entry) -> check_group(g, waiting, entry), groups)
+  list_each(\(entry) -> check_reverse(g, entry), map_to_list(g.parents))
+  let total = foldl(\(acc, entry) -> acc + length(snd(entry)), 0, groups)
+  if total /= g.live then
+    throw Broken(WrongCount(g.live, total))
+  check_slot(g, NodeId(0))
+
+-- | Inspect the supplied snapshot without repairing it. Pending merges
+-- may leave stale children only when their retired IDs are queued.
+pub fn check_invariants(g) = try Ok(audit(g)) catch { Broken(fault) => Err(fault) }

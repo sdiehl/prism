@@ -2,8 +2,19 @@
 -- instruction selection depends on the target.
 import Data.Foldable (elem)
 import Data.List (map)
+import Lowered (InputMode, WrappingWord)
 import Runtime.ABI (retain_name, release_name)
 import Runtime.Calls (float_calls)
+
+-- | Integer arithmetic symbols shared by both native emitters.
+pub let int_ops =
+  [
+      ("Add", "prism_rt_int_add"),
+      ("Sub", "prism_rt_int_sub"),
+      ("Mul", "prism_rt_int_mul"),
+      ("Div", "prism_rt_int_div"),
+      ("Rem", "prism_rt_int_rem"),
+    ]
 
 let unary_math = map(snd, float_calls())
 
@@ -13,7 +24,7 @@ pub type Rounding = TowardZero | Downward | Upward
 -- | A primitive on already evaluated operands.
 pub type Step(a)
   = CallWords(String, List(a))
-  | CallInt(String, a)
+  | CallAdapted(String, InputMode, a)
   | CallDouble(String, a)
   | RandomWord
   | NegDouble(a)
@@ -26,9 +37,10 @@ pub type Step(a)
 pub fn select_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
   match xs of
     [_] if op == "Fatal" => (CallWords("prism_fatal", xs), None)
-    [n] if op == "ErrorInt" => (CallInt("prism_error_int", n), None)
+    [_] if op == "ErrorInt" => (CallWords("prism_error_value", xs), None)
     [] if op == "Rand" => (RandomWord, None)
-    [n] if op == "Srand" => (CallInt("prism_srand", n), Some(n))
+    [n] if op == "Srand" =>
+      (CallAdapted("prism_srand", WrappingWord, n), Some(n))
     [] if op == "PrintNl" => (CallWords("prism_print_nl", xs), None)
     [] if op == "ReadInt" => (CallWords("prism_prim_read_int", xs), None)
     [] if op == "ReadLine" => (CallWords("prism_prim_read_line", xs), None)

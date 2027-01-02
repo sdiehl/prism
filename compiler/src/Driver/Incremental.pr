@@ -4,9 +4,7 @@
 import Data.Bytes (read_bytes, bytes_to_string)
 import Data.Result (map_err)
 import Common.Content (digest, framed)
-import Data.List (
-  map, append, concat_map, filter, foldl, is_nil, reverse, drop, sort_by
-)
+import Data.List (map, append, concat_map, filter, foldl, is_nil, sort_by)
 import Data.Foldable (length, elem)
 import Data.Map (
   map_lookup, map_from_list, map_insert, map_member, map_size, map_keys,
@@ -535,9 +533,6 @@ fn changes(old : List(Input), fresh : List(Input)) =
 
 -- Group normalized scheme packets by qualified module, including predicates
 -- and latent effects. A declaration header covers types and instances too.
-fn owner_of(name) =
-  str_join(".", reverse(drop(1, reverse(split(ord('.'), name)))))
-
 fn unit_signature(groups, complete, i : Input) =
   let entries = unwrap_or([], map_lookup(i.key, groups))
   let ordered = sort_by(\(a, b) -> cmp(fst(a), fst(b)), entries)
@@ -549,7 +544,10 @@ fn type_facts(snapshot : Snapshot, units : List(Input)) =
   let lines = split(newline_byte, snapshot.interfaces)
   let groups = map_from_list_with(
       \(xs, ys) -> append(ys, xs),
-      map(\(pair) -> (owner_of(fst(pair)), [pair]), replacements(lines)),
+      map(
+          \(pair) -> (Common.Content.definition_owner(fst(pair)), [pair]),
+          replacements(lines),
+        ),
     )
   let complete = not(elem("@incomplete", lines))
   map_from_list(map(\(i) -> unit_signature(groups, complete, i), units))

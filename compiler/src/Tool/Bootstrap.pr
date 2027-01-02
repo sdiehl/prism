@@ -47,7 +47,7 @@ fn freeze(tree : String, packages : List(Kept)) =
         let _dir = ensure_dir("{dest}/{k.sources}")?
         let _manifest = utility("/bin/cp", [k.manifest, dest])?
         let _src = utility("/bin/cp", [
-            "-R",
+            "-RL",
             "{k.dir}/{k.sources}/.",
             "{dest}/{k.sources}",
           ])?
@@ -58,7 +58,7 @@ fn freeze(tree : String, packages : List(Kept)) =
 fn sources(tree : String, packages : List(Kept)) =
   match packages of
     [] =>
-      let _src = utility("/bin/cp", ["-R", "src", "{tree}/src"])?
+      let _src = utility("/bin/cp", ["-RL", "src", "{tree}/src"])?
       Ok(())
     _ => freeze(tree, packages)
 
@@ -110,6 +110,7 @@ fn invoke(dir : String, worker, program, argv) =
       SetVar("TZ", "UTC"),
       SetVar("PATH", getenv("PATH")),
       SetVar("PRISM_CC", cc),
+      SetVar("PRISM_BOOTSTRAP_ROOT", "{dir}/"),
       SetVar("PRISM_HOME", dir),
       SetVar("PRISM_FRONTEND", worker),
     ]

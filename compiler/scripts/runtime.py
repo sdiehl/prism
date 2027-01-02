@@ -23,10 +23,12 @@ CROSS = {
 
 
 def stage_units(root):
-    """Keep the integer projection in the same translation unit as the limb code."""
+    """Compile word adapters alongside the private runtime helpers they use."""
     sources = ROOT / "src/Runtime"
     (root / "prism_int.c").rename(root / "prism_int.inc")
     shutil.copyfile(sources / "int_word.c", root / "prism_int.c")
+    (root / "prism_tbuf.c").rename(root / "prism_tbuf.inc")
+    shutil.copyfile(sources / "tbuf_word.c", root / "prism_tbuf.c")
     shutil.copyfile(sources / "prism_mobile.c", root / "prism_mobile.c")
 
 
@@ -60,7 +62,7 @@ def libraries(dest=RUNTIME, *, source=None, cc=(CC,), system=sys.platform):
         stage_units(root)
         editor = seed.editor_sources()
         units = [*root.glob("prism_*.c"), ROOT / "src/Runtime/prism_terminal.c",
-                 ROOT / "src/Runtime/prism_foreign.c", editor / "linenoise.c"]
+                 ROOT / "src/Runtime/prism_foreign.c", ROOT / "src/Runtime/prism_timer.c", editor / "linenoise.c"]
         objects = archive("libprism_rt.a", units, ["-I", root, "-I", editor])
         # A separate link surface keeps unsupported capabilities unresolved.
         # New host units require an explicit review before joining this list.

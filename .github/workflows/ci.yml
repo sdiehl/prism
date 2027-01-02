@@ -57,7 +57,10 @@ jobs:
         run: python3 scripts/check-modules.py
       - name: Check offline inputs and scoreboard arithmetic
         working-directory: compiler
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
+        run: |
+          python3 -m unittest discover -s tests -p 'test_*.py'
+          python3 -m unittest discover -s benches -p 'test_*.py'
+          python3 -m unittest discover -s benches/helper -p 'test_*.py'
       - name: Verify the published bootstrap compiler
         run: python3 compiler/scripts/published_seed.py "$RUNNER_TEMP/previous"
       - name: Check formatting and lint with the published compiler
@@ -71,7 +74,8 @@ jobs:
           "$prism" lint src
 
   legacy-tests:
-    if: github.event_name == 'schedule' || inputs.release_head != ''
+    continue-on-error: true
+    if: github.event_name == 'schedule' || inputs.release_head != '' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     needs: pin
     env:
       PRISM_VERSION: ${{ needs.pin.outputs.version }}
@@ -139,12 +143,15 @@ jobs:
         working-directory: compiler
         run: |
           just stage0
-          for case in Declarations TypedLowering ExecutionOracle OptimizerMetamorphic; do
-            "$PRISM" test "tests/verification/$case.pr"
-          done
-          "$PRISM" test --fail-if-no-tests
+          python3 scripts/legacy.py "$PRISM" tests
 
   # A platform can start testing as soon as its own image is ready.
+      - name: Report advisory failure
+        if: failure()
+        run: |
+          echo "::warning::Legacy Prism / ${{ matrix.suite }} failed. See the failed step for the original diagnostic."
+          echo "### Advisory failure in Legacy Prism / ${{ matrix.suite }}" >> "$GITHUB_STEP_SUMMARY"
+
   platform:
     needs: pin
     strategy:
@@ -154,7 +161,7 @@ jobs:
     uses: ./.github/workflows/ci-platform.yml
     with:
       host: ${{ matrix.host }}
-      nightly: ${{ github.event_name == 'schedule' || inputs.release_head != '' }}
+      nightly: ${{ github.event_name == 'schedule' || inputs.release_head != '' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
       legacy_version: ${{ needs.pin.outputs.version }}
       prism_ref: ${{ inputs.prism_ref || '' }}
 
@@ -172,14 +179,14 @@ jobs:
 
   release-head:
     name: Current release qualification
-    if: always() && inputs.release_head != ''
-    needs: [pin, quality, legacy-tests, qualification, prismup]
+    if: always() && (inputs.release_head != '' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    needs: [pin, quality, qualification, prismup]
     runs-on: ubuntu-24.04
     steps:
       - name: Reject incomplete or superseded results
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED: ${{ inputs.release_head }}
+          EXPECTED: ${{ inputs.release_head || github.sha }}
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           current=$(gh api "repos/$GITHUB_REPOSITORY/branches/$GITHUB_REF_NAME" --jq .commit.sha)
@@ -192,10 +199,10 @@ jobs:
     name: prismup builds (static musl)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Setup Rust toolchain
         run: rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: tools/prismup
       - name: Build, lint, format

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+from project_projection import projection
 from project_publication import interrupted, writers
 from project_refactor import generation
 
@@ -174,7 +175,10 @@ def transactions(run, snapshot, work, manifest_name, manifest, lock):
     patch("publish", edits, candidate, refused="inconsistent project seal")
     assert not (store / "HEAD").exists()
     index.write_bytes(original)
+    patch("project", candidate, refused="")
     patch("publish", edits, candidate)
+    patch("project", other, refused="expected the published project transition")
+    projection(run, git, project, base, candidate, out)
     edits.write_text(alternative)
     patch("publish", edits, other, refused="stale project head")
     assert (store / "HEAD").read_text() == f"{base.name} {candidate.name}\n"

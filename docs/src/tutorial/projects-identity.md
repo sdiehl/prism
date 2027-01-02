@@ -307,7 +307,7 @@ You can use the ID anywhere you see `target`. All targets refer to the starting 
 | `rename`  | `target` and a local `name`                                |
 | `move`    | `target` and an existing destination `module`              |
 
-Use `""` for the entry module. The keys start with `def`, `data`, `ctor`, `alias`, `class` or `instance`. To add a constructor, include the parent name in `type` and write just the alternative in `source`, for example `"Blue(Int)"`. Constructors move with their type. The resulting imports and dependencies must still form a valid project.
+Use `""` for the entry module. The keys start with `def`, `data`, `ctor`, `alias`, `class`, `instance` or `test`. To add a constructor, include the parent name in `type` and write just the alternative in `source`, for example `"Blue(Int)"`. Constructors move with their type. The resulting imports and dependencies must still form a valid project.
 
 ```shell
 prism patch publish "$before" edits.jsonl "$candidate"
@@ -315,6 +315,66 @@ prism patch rollback "$candidate" "$before"
 ```
 
 Publication changes the store head once for the whole batch. Rollback checks the current head and its immediate predecessor. Both leave the checkout alone. Keep the generation to retain the IDs. A fresh snapshot of exported source has no record of earlier renames.
+
+### Edit the graph and update the working tree {#edit-the-graph-and-update-the-working-tree}
+
+Start from an unpublished snapshot or the latest accepted generation. Run these commands from the package root in Git. You can snapshot a library or a test module without adding a `main` function.
+
+Use the rename plan above on a fresh snapshot. Inspect the binding first. The result includes its ID, declaration and, when available, the direct calls into and out of its Core definition.
+
+```shell
+prism patch inspect "$before" Colour.band
+prism patch preview "$before" plan.json > review.json
+jq -r .diff review.json
+```
+
+Preview checks the edited program and formats new declarations without touching the working tree. Read the diff before accepting it. You can use the same plan to update a function and its tests together. Use `test my_test` to look up a test in the entry module. Tests support add, replace and delete. To move or rename one, delete it and add it under the new key.
+
+```shell
+candidate=$(jq -r .candidate review.json)
+prism patch land "$before" plan.json "$candidate"
+git diff
+prism test
+```
+
+Land rechecks the plan against the reviewed generation, publishes it and updates the tracked files. It leaves the Git index alone. Use `$candidate` as the base for the next change so the binding IDs survive.
+
+Publication and writing files are separate steps. If another edit intervenes after publication, reconcile it before retrying `prism patch project "$before" "$candidate"`. Projection accepts the original or already projected contents. It refuses conflicting edits and staged source changes.
+
+An addition needs an existing module. For a new package, start with the manifest and module imports in a scratch directory. Publish the declarations with the separate staging commands above, then use `prism store checkout` to materialize the accepted tree in an empty directory.
+
+### Edit the compiler in a draft
+
+For a change that crosses modules, open a draft from the compiler directory. Use a fresh directory outside the checkout on the same filesystem as the store. This example uses a Prism installation with the optional draft command.
+
+```shell
+cd compiler
+mkdir -p "$HOME/.cache/prism"
+before=$(prism store snapshot "$HOME/.cache/prism/compiler-store" src/Main.pr |
+    awk '$1 == "generation" { print $2 }')
+prism draft "$HOME/.cache/prism/my-edit" "$before"
+```
+
+Send one JSON value per line. Inspect returns the base definition, its stable ID and its direct Core edges. Each array adds a batch to the draft. A type error leaves the batch in place so you can fix its callers in another module.
+
+```json
+{"op":"inspect","target":"Core.precedes"}
+[{"op":"rename","target":"def Core.precedes","name":"ordered_before"}]
+{"op":"check"}
+{"op":"diff"}
+{"op":"undo"}
+{"op":"abort"}
+```
+
+To remove a name from an explicit import list, include a row such as `{"op":"unimport","module":"Demo","from":"Core","name":"inc"}`. Use an empty module name for the entry file. At least one name must remain in the list. The editor refuses ambiguous imports and re-exports.
+
+Each edit reports a provisional type check and lint findings for the changed files. Ask for a test or build separately, for example `{"op":"test","args":["tests/positive/CoreLaws.pr","--fail-if-no-tests"]}` if the draft contains that test. Output names for builds must be new files in the draft. Close the stream to keep the journal. Repeat the draft command with the same arguments to resume it. Undo drops the most recent batch. Abort discards the whole draft and leaves the checkout and store head unchanged.
+
+Send `{"op":"diff"}` to see a unified diff against the base, even when the draft has type errors. Paths are relative to the project. An unchanged draft returns an empty diff. Linked files remain symlinks to private copies. You can read them from the draft, but you must edit a linked module in its owning project.
+
+Send `{"op":"commit"}` to check the complete plan and sync the generation and tracked files. This leaves the Git index and history alone. A stale base refuses publication and retains the journal. Open a new session to reconcile changes by hand. There is no automatic merge.
+
+The writer lock serializes commits to one store. Ordinary file readers can see the projection in progress. After an interruption, open any draft for the same store and checkout before editing those files. Prism checks the store journal under the writer lock. If the head advanced, it keeps the published files. Otherwise it restores the old files and keeps the original draft for repair. Recovery refuses to overwrite unrelated changes.
 
 ### Build an edit before publishing it
 

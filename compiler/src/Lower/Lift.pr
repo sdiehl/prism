@@ -1,13 +1,14 @@
 -- | Close typed post-effect terms without constructing an interchange document.
+import Lower.Region (expand_boundary)
 import Lower.Verify (Checked, contents)
 import Lower.Drive (instruction_word, frame_word)
 import Lower.Terms (
-  WordValue, WStack, Issue, WUnit, WLocal, WInt, WBool, WText, WLong, WUnsigned,
-  WTuple, WConstructor, WNullable, WMobile, WLambda, IgnoreWord, BindWord,
-  SplitWords, MatchWords, MatchNull, MatchPresent, Term, Give, SequenceTerm,
-  NamedCall, ForceWord, ApplyTerm, Decide, BranchOn, Arithmetic, NegInt,
-  NegLong, NegReal, MathOp, PortOp, RuntimeOp, MakeCell, ReadCell, WriteCell,
-  FailWith, Definition, ModuleBody
+  WordValue, WStack, Issue, Scoped, WUnit, WLocal, WInt, WBool, WText, WLong,
+  WUnsigned, WTuple, WConstructor, WNullable, WMobile, WLambda, IgnoreWord,
+  BindWord, SplitWords, MatchWords, MatchNull, MatchPresent, Term, Give,
+  SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide, BranchOn, Arithmetic,
+  NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp, InitializeWord, MakeCell,
+  ReadCell, WriteCell, FailWith, Definition, ModuleBody
 )
 import Lowered (..)
 import Lowered.Collect (
@@ -63,6 +64,7 @@ fn action(
   t : Term
 ) : Action ! {Collect, Refusal} =
   match t of
+    Scoped(scope) => action(cs, expand_boundary(scope))
     Issue(cmd) => Yield(word(cs, instruction_word(cmd)))
     Give(x) | ForceWord(x) => Yield(word(cs, x))
     SequenceTerm(a, x, b) => Bind(action(cs, a), x, action(cs, b))
@@ -83,6 +85,7 @@ fn action(
     NegReal(x) => Primitive("NegFloat", [word(cs, x)])
     MathOp(op, x) => Primitive(op, [word(cs, x)])
     PortOp(op, xs) => Primitive(op, operands(cs, xs))
+    InitializeWord(cell, value) => Initialize(word(cs, cell), word(cs, value))
     RuntimeOp(op, xs) => runtime_call(op, operands(cs, xs))
     MakeCell(x) => Primitive("RefNew", [word(cs, x)])
     ReadCell(x) => Primitive("RefGet", [word(cs, x)])

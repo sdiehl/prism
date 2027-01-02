@@ -5,6 +5,7 @@ import Refactor.Sites (tokens, spelling, references)
 import Semantic.Project (Member)
 import Store.Tree (parsed)
 import Common.Refusal (reject)
+import Syntax.Format (format)
 import Syntax.Source (Span)
 import Syntax.Edit (ed_apply, ed_replace, ed_message, ed_insert_at)
 import Syntax.Token (Token, TFixed)
@@ -31,6 +32,8 @@ pub fn rewrite(u : Member, edits) =
 
 let newline = 10
 
+let separator_width = 2
+
 fn line_start(raw, i) =
   if i == 0 || byte_at(raw, i - 1) == newline then
     i
@@ -41,8 +44,22 @@ fn line_start(raw, i) =
 pub fn whole(raw, s : Span) =
   let start = line_start(raw, s.lo)
   let prefix = trim(str_slice(raw, start, s.lo))
-  if prefix == "pub" || prefix == "opaque" then
+  if prefix == "pub" || prefix == "opaque" || prefix == "test" then
     { s | lo = start }
+  else
+    s
+
+-- Remove the separator alongside the declaration, never a neighbour's comment.
+fn deletion_span(raw, source) =
+  let s = whole(raw, source)
+  if (byte_at(raw, s.hi) == newline && byte_at(raw, s.hi + 1) == newline) then
+    { s | hi = s.hi + separator_width }
+  elif (s.hi + 1 == byte_len(raw)
+      && byte_at(raw, s.hi) == newline
+      && s.lo >= separator_width
+      && byte_at(raw, s.lo - 1) == newline
+      && byte_at(raw, s.lo - separator_width) == newline) then
+    Span { lo = s.lo - 1, hi = s.hi + 1 }
   else
     s
 
@@ -224,7 +241,7 @@ pub fn redirect(u : Member, b : Binding, destination : Option(String)) =
             )
     let remove =
       if u.name == b.owner && b.kind /= "ctor" then
-        [ed_replace(whole(u.raw, b.span), "")]
+        [ed_replace(deletion_span(u.raw, b.span), "")]
       else
         []
     rewrite(u, append(remove, append(drops, changes)))
@@ -279,3 +296,31 @@ pub fn insert_moved(origin : Member, dest : Member, b : Binding, text : String) 
     updated
   else
     rewrite(updated, [ed_insert_at(0, imports)])
+
+-- | Narrow one unambiguous selection without rewriting unrelated declarations.
+pub fn unimport(u : Member, owner, name) =
+  let [item] = filter(\(i) -> selects_name(i, name), sources(u, owner))
+  else
+    reject("expected a single import of {owner}")
+  let (ns, s) =
+    match item of
+      IImport {
+        names = Some(selected),
+        reexport = false,
+        mod_alias = None,
+        glob = false,
+        span = area,
+        ..
+      } =>
+        (selected, area)
+      _ => reject("expected an explicit private import")
+  let rest = filter(\(n) -> n /= name, ns)
+  if is_nil(rest) || length(rest) + 1 /= length(ns) then
+    reject("expected one selection to remove and at least one to keep")
+  let raw = str_slice(u.raw, s.lo, s.hi)
+  if (contains("--", raw) || contains("\{-", raw) || contains(" as ", raw)) then
+    reject("cannot rewrite annotated import")
+  let Ok(text) = format("import {owner} ({str_join(", ", rest)})")
+  else
+    reject("invalid import")
+  rewrite(u, [ed_replace(s, trim(text))])

@@ -72,7 +72,7 @@ static void replace_file(char *stage, char *dest) {
 }
 
 /* Open relative to a pinned directory. Never follow a sidecar's links. */
-static int beneath_fd(int dir, char *path, int *parent_fd, char **leaf) {
+static int beneath_fd(int dir, char *path, int *parent_fd, char **leaf, int read_link) {
     for (;;) {
         char *sep = strchr(path, '/');
         if (sep) *sep = '\0';
@@ -87,7 +87,9 @@ static int beneath_fd(int dir, char *path, int *parent_fd, char **leaf) {
         dir = next;
         path = sep + 1;
     }
-    int fd = openat(dir, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    /* Draft comparison can read an unchanged linked module. All parent
+     * components, witnesses and projection destinations remain no-follow. */
+    int fd = openat(dir, path, O_RDONLY | O_NONBLOCK | (read_link ? 0 : O_NOFOLLOW));
     struct stat st;
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) fail(path);
     *parent_fd = dir;
@@ -98,7 +100,7 @@ static int beneath_fd(int dir, char *path, int *parent_fd, char **leaf) {
 static int beneath(const char *base, char *path, int *parent_fd, char **leaf) {
     int dir = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (dir < 0) fail(base);
-    return beneath_fd(dir, path, parent_fd, leaf);
+    return beneath_fd(dir, path, parent_fd, leaf, 0);
 }
 
 /* Report file identity alongside age. A replacement made between the
@@ -145,16 +147,29 @@ static void census(const char *root, const char *days) {
     }
 }
 
-void prism_lock_store(const char *index_path, int inherit) {
+static void lock_writer_path(const char *index_path, int inherit, int session) {
     /* Rust writers use flock on this same inode. Inherit the descriptor
      * through exec so even SIGKILL releases the lock without unlinking it. */
     int dir = open(index_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (dir < 0) fail(index_path);
     int lock = openat(dir, "lock", O_WRONLY | O_CREAT | O_NOFOLLOW | (inherit ? 0 : O_CLOEXEC), 0600);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) fail("store writer lock");
+    if (lock < 0) fail("open store lock");
+    /* A child completing an interrupted projection can still own the
+     * inherited lock. Allow it to finish before replaying the journal. */
+    const struct timespec pause = {0, 50000000};
+    int attempts = session ? 200 : 0;
+    while (flock(lock, inherit == 2 ? LOCK_EX : LOCK_EX | LOCK_NB)) {
+        if (errno == EINTR) continue;
+        if (errno != EWOULDBLOCK || !attempts--) fail("store writer lock");
+        nanosleep(&pause, NULL);
+    }
     close(dir);
     umask(077);
     if (setenv("PRISM_LOCKED_INDEX", index_path, 1)) fail("store writer");
+}
+
+void prism_lock_store(const char *index_path, int inherit) {
+    lock_writer_path(index_path, inherit, 0);
 }
 
 /* Walk an output path relative to pinned directories. Missing components
@@ -255,12 +270,14 @@ static int digest_name(const char *text) {
 /* The store lock excludes other publishers, not a user's editor. Compare
  * the private snapshot with regular files below the working directory as
  * late as possible. Neither tree is modified. */
-static int same_source(const char *snapshot, const char *name) {
+static int same_source(const char *snapshot, const char *name, int draft) {
     char *a = strdup(name), *b = strdup(name), *leaf;
     int left, right;
     if (!a || !b) fail("source path");
     int saved = beneath(snapshot, a, &left, &leaf);
-    int live = beneath(".", b, &right, &leaf);
+    int cwd = open(".", O_RDONLY | O_DIRECTORY);
+    if (cwd < 0) fail("checkout");
+    int live = beneath_fd(cwd, b, &right, &leaf, draft);
     char expected[file_chunk], actual[file_chunk];
     int same = 0;
     for (;;) {
@@ -305,7 +322,7 @@ static int recorded_checkout(int dir, const char *base, const char *stamp) {
 
 static int advance_project(const char *store, const char *base, const char *next,
                            const char *stamp, const char *snapshot, int count, char **names,
-                           int continuation) {
+                           int continuation, int draft) {
     if (!digest_name(base) || !digest_name(next) || !strcmp(base, next) ||
         (stamp && !digest_name(stamp))) return 2;
     prism_lock_store(store, 0);
@@ -340,7 +357,7 @@ static int advance_project(const char *store, const char *base, const char *next
         snprintf(receipt, sizeof receipt, ".checkout-%s", next);
         stage_record(dir, ".next-checkout", stamp, width);
         for (int i = 0; i < count; i++) {
-            if (!same_source(snapshot, names[i])) {
+            if (!same_source(snapshot, names[i], draft)) {
                 fprintf(stderr, "working source conflict in %s\n", names[i]);
                 discard_stage(dir, ".next-head");
                 discard_stage(dir, ".next-checkout");
@@ -356,24 +373,68 @@ static int advance_project(const char *store, const char *base, const char *next
     return 0;
 }
 
+
+/* A draft owns one private directory for its whole lifetime. */
+void prism_lock_draft(const char *dir, int inherit) {
+    if (mkdir(dir, 0700) && errno != EEXIST) fail(dir);
+    struct stat st;
+    if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+        errno = EINVAL;
+        fail(dir);
+    }
+    mode_t previous = umask(077);
+    lock_writer_path(dir, inherit, 1);
+    umask(previous);
+}
+
+static void move_new(char *src, char *dst) {
+    const char *from, *to;
+    int a = open_parent(src, &from), b = open_parent(dst, &to);
+    struct stat st;
+    if (!fstatat(b, to, &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) {
+        errno = EEXIST;
+        fail(to);
+    }
+    if (renameat(a, from, b, to)) fail(to);
+    sync_parent(a, "source directory sync");
+    sync_parent(b, "destination directory sync");
+}
+
 int main(int argc, char **argv) {
+    if (argc == 6 && !strcmp(argv[1], "draft-lock")) {
+        prism_lock_draft(argv[4], 1);
+        execv(argv[2], argv + 2);
+        fail(argv[2]);
+    }
+    if (argc >= 4 && !strcmp(argv[1], "wait-lock")) {
+        mode_t previous = umask(077);
+        prism_lock_store(argv[2], 2);
+        umask(previous);
+        execv(argv[3], argv + 3);
+        fail(argv[3]);
+    }
+    if (argc == 4 && !strcmp(argv[1], "move")) {
+        move_new(argv[2], argv[3]);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "witness")) {
         int root = checkout_dir(-1, argv[2], 0);
         if (root < 0) fail(argv[2]);
         int dir;
         char *leaf;
-        int fd = beneath_fd(root, argv[3], &dir, &leaf);
+        int fd = beneath_fd(root, argv[3], &dir, &leaf, 0);
         close(fd);
         close(dir);
         return 0;
     }
     if (argc >= 5 && !strcmp(argv[1], "checkout"))
         return checkout_files(argv[2], argv[3], argc - 4, argv + 4);
-    if (argc >= 8 && (!strcmp(argv[1], "publish") || !strcmp(argv[1], "continue")))
+    if (argc >= 8 && (!strcmp(argv[1], "publish") || !strcmp(argv[1], "continue") ||
+                      !strcmp(argv[1], "draft-publish")))
         return advance_project(argv[2], argv[3], argv[4], argv[5], argv[6], argc - 7, argv + 7,
-                               !strcmp(argv[1], "continue"));
+                               !strcmp(argv[1], "continue"), !strcmp(argv[1], "draft-publish"));
     if (argc == 5 && !strcmp(argv[1], "rollback"))
-        return advance_project(argv[2], argv[3], argv[4], NULL, NULL, 0, NULL, 0);
+        return advance_project(argv[2], argv[3], argv[4], NULL, NULL, 0, NULL, 0, 0);
     if (argc == 4 && !strcmp(argv[1], "inventory")) {
         census(argv[2], argv[3]);
         return fflush(stdout) != 0;

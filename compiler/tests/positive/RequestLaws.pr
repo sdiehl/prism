@@ -230,3 +230,14 @@ test fn implicit_core_is_distinct_from_standard_selection() =
   let bare = decode_request("core" :: search_args())
   let selected = decode_request(append(["core", "--opt", "1"], search_args()))
   expect_equal(true, bare /= None && selected /= None && bare /= selected)
+
+test fn optimization_remarks_round_trip() =
+  let names =
+    ["remarks", "remarks-json", "general-remarks", "general-remarks-json"]
+  expect_equal(
+      true,
+      all(
+          \(name) -> round_trip(append([name, "--opt", "2"], search_args())),
+          names,
+        ),
+    )

@@ -9,7 +9,7 @@ prism check Main.pr
 prism build --explain-cache Main.pr -o program
 ./program
 printf 'fn value() = 43\npub fn answer() = value()\n' > Leaf.pr
-prism why-rebuild --json Main.pr
+prism why rebuild --json Main.pr
 prism build --explain-cache Main.pr -o program
 ./program
 ```
@@ -18,7 +18,7 @@ The first program prints 42 and the second prints 43. The type of `answer` staye
 
 ## What the checker sees
 
-`why-rebuild --json` asks what the next check would do and leaves the last successful receipt alone. Look in `dependencies.units` in its output. Each unit in `prism.dependencies/1` has a file, source digest, interface digest, direct imports and a reason for its action. Follow `Main.imports` to `Leaf`. The interface matches and the body changed. The checker can stop at `Leaf`. A `reuse-check` action means the checker can keep its previous verdict for that unit. It doesn't restore a typed tree.
+`why rebuild --json` asks what the next check would do and leaves the last successful receipt alone. Look in `dependencies.units` in its output. Each unit in `prism.dependencies/1` has a file, source digest, interface digest, direct imports and a reason for its action. Follow `Main.imports` to `Leaf`. The interface matches and the body changed. The checker can stop at `Leaf`. A `reuse-check` action means the checker can keep its previous verdict for that unit. It doesn't restore a typed tree.
 
 The interface covers the declaration skeleton and sorted, qualified type schemes, including constraints and effects. It's conservative. Even changes to private declarations can change it. An incomplete interface is reported as `null`. The body is the digest of the whole source file. This catches changes to private helpers an inliner might see. We don't track which definitions it actually inlined yet.
 
@@ -189,7 +189,7 @@ Run these commands from the same working directory with the same entry spelling.
 ```sh
 prism check Main.pr
 prism build --reuse-core target/checked Main.pr -o app
-prism why-rebuild --reuse-core target/checked --json Main.pr
+prism why rebuild --reuse-core target/checked --json Main.pr
 ```
 
 The check verdict predicts what the next check will do. `checked_imports.last_worker` describes the last recorded import trial, which can predate the current sources or a failed link. It gives the entry digest, each module key, snapshot validation, publication status and decisions by declaration. Look for `resolution` to see whether the module reused its imported names. Bypasses include the reason when the worker lacks a dependency interface or cannot save inference evidence. A validated snapshot can still miss if a dependency's checked interface changed. An absent key can mean a new input or eviction. Use the dependency path and changed files to distinguish them. Missing or unreadable history returns `null`.

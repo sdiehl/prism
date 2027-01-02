@@ -55,6 +55,13 @@ struct PrismArena {
     size_t used; /* bytes handed out since the last reset (stats) */
 };
 
+int prism_arena_contains(const PrismArena *a, const void *p) {
+    for (const PrismBlock *b = a->head; b; b = b->next) {
+        if ((uintptr_t)p - (uintptr_t)b->data < b->off) return 1;
+    }
+    return 0;
+}
+
 /* Round address `n` up to a multiple of the power-of-two `align`. Aligning the
  * absolute address (not the block-relative offset) is what lets an arena serve
  * an alignment stronger than the block's own base alignment. */

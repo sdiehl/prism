@@ -486,8 +486,8 @@ fn lex_long(specs, tok, rest, opts_acc, pos_acc) =
 
 fn lex_eq(specs, name, rest, opts_acc, pos_acc) =
   let eq = index_of("=", name)
-  let k = substring(name, 0, eq)
-  let v = substring(name, eq + 1, str_len(name) - eq - 1)
+  let k = str_slice(name, 0, eq)
+  let v = str_slice(name, eq + 1, byte_len(name))
   match find_long(specs, k) of
     None => Err(UnknownFlag(concat("--", k)))
     Some(spec) =>

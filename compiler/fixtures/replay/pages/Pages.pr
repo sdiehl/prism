@@ -1,0 +1,29 @@
+-- | A duplicate request tests selection by position rather than by path.
+pub type Reply = Page(String) | Timeout deriving (Eq, Show)
+
+-- | The live and scripted interpreters share the same domain requests.
+pub effect Pages
+  fetch(Int, String, Bool) : Reply
+  save(String) : Unit
+
+fn grab(index, path) =
+  match fetch(index, path, false) of
+    Page(text) => Page(text)
+    Timeout => fetch(index, path, true)
+
+fn collect(
+  paths : List(String),
+  index : Int,
+  report : String
+) : String ! {Pages} =
+  match paths of
+    [] =>
+      save(report)
+      report
+    path :: rest =>
+      match grab(index, path) of
+        Timeout => "failed"
+        Page(text) => collect(rest, index + 1, concat(report, text))
+
+-- | Retry each page at most once. A failed request never publishes a report.
+pub fn research() = collect(["a", "b", "c", "d", "b"], 1, "")

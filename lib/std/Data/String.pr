@@ -377,10 +377,7 @@ fn collect_chars(s, pos, acc) =
 
 -- | The characters of `s` from character index `i`. Time complexity: O(n) for nonnegative indices.
 pub fn chars_from(s : String, i : Int) : List(Char) =
-  if i < 0 then
-    Cons(chr(-1), chars_from(s, i + 1))
-  else
-    collect_chars(s, skip_chars(s, 0, i), Nil)
+  collect_chars(s, skip_chars(s, 0, i), Nil)
 
 -- | The list of characters in `s`.
 -- Time complexity: O(n).

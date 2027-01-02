@@ -4,7 +4,7 @@ import Store.Edit (Member, revision, members, check_source)
 import Store.Tree (write_member)
 import Store.Index (store_text)
 import Semantic.Patch (source_proposal)
-import Tool.GraphGit (relative_project)
+import Tool.GraphGit (graph_prefix)
 import Tool.Execution (scratch)
 import Tool.Host (utility, search_tool, run)
 import Common.Content (digest)
@@ -124,7 +124,7 @@ fn changes(repo : Repository, index, patch) =
 pub fn graph_import(base, file) =
   let git = search_tool("git")?
   let prefix =
-    match relative_project(git) of
+    match graph_prefix(git) of
       Ok(p) => p
       Err(_) => ""
   let format =

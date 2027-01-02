@@ -31,3 +31,7 @@ graph-history archive claim *earlier:
 # Screen a retained proposal with reviewer-owned inputs and budgets.
 graph-screen image archive claim out *args:
     python3 -Bu compiler/benches/reuse_judge.py "{{image}}/bin/prism" "{{archive}}" "{{claim}}" "{{out}}" {{args}}
+
+# Open or resume an opt-in compiler draft. Arguments are relative to the repo.
+graph-session session base image="target/standalone":
+    cd compiler && "{{absolute_path(image)}}/bin/prism" draft "{{absolute_path(session)}}" "{{absolute_path(base)}}"

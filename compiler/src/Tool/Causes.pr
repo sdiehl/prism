@@ -1,0 +1,346 @@
+-- | Pair each intervention with the same failing run. The script includes
+-- entropy and scheduling replies, so one verified control serves every pair.
+import Tool.Checkpoint (Target, inspect_run)
+import Tool.Branch (Inspector, successful_inputs)
+import Tool.Debugger (location)
+import Tool.Explore (is_input, keep_trace)
+import Tool.Evidence (field)
+import Tool.Journal (publish_private)
+import Tool.Host (ensure_dir)
+import Tool.Portable (export_recording)
+import Execution.Explore (writing)
+import Execution.Native (witness_inputs, Frame, tag_getenv)
+import Execution.Recording (Tape)
+import Data.List (
+  take, drop, append, filter, map, map_accum, reverse, sort_by, nth
+)
+import Data.Foldable (length, any)
+import Json (Json, JStr, JArr, JInt, JBool, JObj, encode)
+
+let neighbours = 7
+
+let last_offset = 2
+
+type Site = Site { slot: Int, event: Int, row: Json }
+
+type Trial = Trial { doc: Json, rows: List(Json) }
+
+type Score = Score {
+  site: Site,
+  avoided: Int,
+  same: Int,
+  other: Int,
+  missing: Int,
+  exhausted: Int,
+  total: Int,
+  sample: Option(Json)
+}
+
+fn run(ctx : Inspector, script) =
+  let doc = inspect_run(ctx.session, Target("paired", "", 0), script)?
+  let JArr(rows) = field(doc, "rows") else Err("missing paired observations")
+  Ok(Trial { doc = doc, rows = rows })
+
+-- Steps may shift. Compare the operation and source span, never the step count.
+fn signature(name : String, row) =
+  let keys = ["definition", "file", "line", "column"]
+  encode(JArr([JStr(name), JArr(map(\(k) -> field(row, k), keys))]))
+
+fn first_write(rows, doc) =
+  match rows of
+    [] =>
+      match field(doc, "request") of
+        JArr([JStr(name), _]) if writing(name) =>
+          Some((name, field(doc, "boundary")))
+        _ => None
+    row :: rest =>
+      if writing(Tool.Explore.op(row)) then
+        Some((Tool.Explore.op(row), row))
+      else
+        first_write(rest, doc)
+
+type Outcome
+  = Broken(String)
+  | Finished
+  | Unmatched
+  | Exhausted
+
+fn outcome(t : Trial, injection, forbid) =
+  let doc = t.doc
+  let boundary = field(doc, "boundary")
+  let requests = filter(is_input, t.rows)
+  match first_write(drop(injection + 1, requests), doc) of
+    Some((op, row)) if forbid && length(requests) > injection =>
+      Broken(signature(op, row))
+    _ =>
+      match (field(doc, "state"), field(doc, "exit")) of
+        (JStr(state), _) if state == "exhausted" => Exhausted
+        (JStr(state), _) if state == "trap" =>
+          Broken(signature(encode(field(doc, "trap_id")), boundary))
+        (JStr(state), JInt(n)) if state == "done" && n /= 0 =>
+          Broken(signature("exit {n}", boundary))
+        (JStr(state), _) if state == "done" => Finished
+        _ => Unmatched
+
+fn injected(good, bad, i) =
+  match (good, bad) of
+    (g :: gs, b :: bs) =>
+      if encode(g) == encode(b) then
+        injected(gs, bs, i + 1)
+      else
+        match (g, b) of
+          (JArr([op, keys, _]), JArr([name, arguments, _])) if encode(op) == encode(name) && encode(keys) == encode(arguments) =>
+            if (encode(JArr(bs)) == encode(JArr(take(length(bs), gs)))) then
+              Ok((i, g, b))
+            else
+              Err("expected a single injected answer")
+          _ => Err("the first changed request must differ only in its answer")
+    _ => Err("no injected answer found")
+
+fn change(inputs, i, value) =
+  append(take(i, inputs), value :: drop(i + 1, inputs))
+
+fn sites(rows) =
+  let (_, indexed) = map_accum(
+      \((slot, event), row) -> let site = Site { slot = slot, event = event, row = row } in ((if is_input(row) then slot + 1 else slot, event + 1), site),
+      (0, 1),
+      rows,
+    )
+  filter(\(s : Site) -> is_input(s.row), indexed)
+
+-- Enumerate a finite set without counting identical deterministic replays
+-- as independent samples. The seed selects the clock perturbations.
+fn answers(op, text, seed : Int) =
+  match op of
+    name if name == "Clock.wall_now" || name == "Clock.mono_now" =>
+      let Some(n) = parse_int(text) else []
+      map(\(k) -> show(n + k), [seed, seed + 1, seed + last_offset])
+    name if name == "FileSystem.file_exists" =>
+      [if text == "true" then "false" else "true"]
+    name if name == "FileSystem.read_file" => ["", "timeout"]
+    name if name == "FileSystem.read_file_bytes" => [""]
+    _ => []
+
+fn choices(script, site : Site, injection, original, seed) =
+  if site.slot == injection then
+    [original]
+  else
+    let Some(JArr([JStr(op), keys, JStr(text)])) = nth(site.slot, script)
+    else
+      []
+    let values = filter(\(s) -> s /= text, answers(op, text, seed))
+    map(\(s) -> JArr([JStr(op), keys, JStr(s)]), values)
+
+fn score(site, total) =
+  Score {
+    site = site,
+    total = total,
+    same = 0,
+    avoided = 0,
+    other = 0,
+    missing = 0,
+    exhausted = 0,
+    sample = None
+  }
+
+fn tally(s : Score, result, expected, answer) =
+  match result of
+    Unmatched => { s | missing = s.missing + 1 }
+    Exhausted => { s | exhausted = s.exhausted + 1 }
+    Broken(key) if key == expected =>
+      let sample =
+        match s.sample of
+          None => Some(answer)
+          _ => s.sample
+      { s | same = s.same + 1, sample = sample }
+    Broken(_) =>
+      { s
+      | avoided = s.avoided + 1
+      , other = s.other + 1
+      , sample = Some(answer)
+      }
+    Finished => { s | avoided = s.avoided + 1, sample = Some(answer) }
+
+fn completed(s : Score) = s.same + s.avoided
+
+fn rank(a : Score, b : Score) =
+  if completed(a) == 0 || completed(b) == 0 then
+    completed(b) - completed(a)
+  else
+    b.avoided * completed(a) - a.avoided * completed(b)
+
+type Experiment = Experiment {
+  script: List(Json),
+  injection: Int,
+  original: Json,
+  forbid: Bool,
+  seed: Int,
+  expected: String
+}
+
+fn intervene(ctx, e : Experiment, site : Site, value) =
+  run(ctx, change(e.script, site.slot, value))
+
+-- A successful parent can write its complete report. Still check
+-- whether the *same* offending write occurs on the restored path.
+fn measure(ctx, e : Experiment, options, s : Score) =
+  match options of
+    [] => Ok(s)
+    value :: rest =>
+      let t = intervene(ctx, e, s.site, value)?
+      let result =
+        match outcome(t, e.injection, e.forbid) of
+          Broken(key) if s.site.slot == e.injection && key /= e.expected =>
+            outcome(t, e.injection, false)
+          verdict => verdict
+      measure(ctx, e, rest, tally(s, result, e.expected, value))
+
+fn survey(ctx, e : Experiment, candidates, left, acc) =
+  match candidates of
+    [] => Ok(acc)
+    site :: rest =>
+      let options = choices(e.script, site, e.injection, e.original, e.seed)
+      let total = length(options)
+      if total == 0 then
+        survey(ctx, e, rest, left, acc)
+      else
+        let trials = min(total, left)
+        let s = measure(ctx, e, take(trials, options), score(site, total))?
+        survey(ctx, e, rest, left - trials, s :: acc)
+
+fn describe(s : Score) =
+  let n = completed(s)
+  let site = s.site
+  let untried = s.total - n - s.missing - s.exhausted
+  let upper = s.total - s.same
+  let rate =
+    if n == 0 then
+      "inconclusive"
+    else
+      "recurrence {n}/{n} -> {s.same}/{n}"
+  println(
+      "event {site.event} {Tool.Explore.op(site.row)} at {location(site.row)}",
+    )
+  println("  {rate}, reduction bounds {s.avoided}/{s.total}..{upper}/{s.total}")
+  println(
+      "  other failures {s.other}, unmatched {s.missing}, execution budget exhausted {s.exhausted}, untried {untried}",
+    )
+
+fn ambiguous(best : Score, other : Score) =
+  best.avoided * other.total <= (other.total - other.same) * best.total
+
+fn conclusion(scores : List(Score)) =
+  match scores of
+    best :: rest if completed(best) > 0 =>
+      if best.avoided == 0 || any(\(s) -> ambiguous(best, s), rest) then
+        println(
+            "inconclusive: no unique reduction across the tested alternatives",
+          )
+      else
+        println(
+            "largest reduction at event {best.site.event} for these alternatives only",
+          )
+    _ => ()
+
+fn report(scores) =
+  match scores of
+    [] => ()
+    s :: rest =>
+      describe(s)
+      report(rest)
+
+fn save(ctx : Inspector, source, out : String, label : String, trace) =
+  let dest = "{out}/{label}.prt"
+  export_recording(source, ctx.identity, trace, (dest, "", ""))?
+  Ok(dest)
+
+fn save_pair(ctx, e, s : Score, paths, control) =
+  let (source, out) = paths
+  let Some(value) = s.sample else Err("missing trial")
+  let t = intervene(ctx, e, s.site, value)?
+  let right = keep_trace(ctx, t.doc, t.rows, "alternative")?
+  let a = save(ctx, source, out, "control", control)?
+  let b = save(ctx, source, out, "alternative", right)?
+  println("event {s.site.event} pair: {a} and {b}")
+  Ok(())
+
+fn evidence(ctx, e, scores : List(Score), paths, control) =
+  match scores of
+    s :: _ if completed(s) > 0 => save_pair(ctx, e, s, paths, control)
+    _ =>
+      println("inconclusive: no completed pairs")
+      Ok(())
+
+fn verify(ctx, failed : Tape, bad) =
+  let t = run(ctx, bad)?
+  let trace = keep_trace(ctx, t.doc, t.rows, "witness")?
+  if not(buf_eq(read_file_bytes(trace), failed.raw)) then
+    Err("the failing recording does not reproduce")
+  else
+    Ok(t)
+
+fn before_failure(rows : List(Site), event, forbid) =
+  match rows of
+    [] => []
+    site :: rest =>
+      if (forbid && site.event > event && writing(Tool.Explore.op(site.row))) then
+        []
+      else
+        site :: before_failure(rest, event, forbid)
+
+fn setup(good, bad, t : Trial, options) =
+  let (forbid, seed) = options
+  let (i, original, fault) = injected(good, bad, 0)?
+  let indexed = sites(t.rows)
+  let Some(site) = nth(i, indexed) else Err("injection not reached")
+  let Broken(key) = outcome(t, i, forbid)
+  else
+    Err("no reproduced failure, check --forbid-writes")
+  let e =
+    Experiment {
+      script = change(good, i, fault),
+      injection = i,
+      original = original,
+      forbid = forbid,
+      expected = key,
+      seed = seed
+    }
+  let nearby = reverse(before_failure(indexed, site.event, forbid))
+  Ok((e, site :: take(neighbours, filter(\(s : Site) -> s.slot /= i, nearby))))
+
+fn baseline(ctx, e : Experiment) =
+  let t = run(ctx, e.script)?
+  match outcome(t, e.injection, e.forbid) of
+    Broken(key) if key == e.expected =>
+      keep_trace(ctx, t.doc, t.rows, "control")
+    _ => Err("inconclusive: full script did not reproduce the same failure")
+
+fn analyze(ctx, paths, e : Experiment, candidates, budget) =
+  let (_, out) = paths
+  let control = baseline(ctx, e)?
+  let results = survey(ctx, e, candidates, budget, [])?
+  let scores = sort_by(rank, reverse(results))
+  println("paired offline trials, seed {e.seed}, budget {budget}")
+  report(scores)
+  conclusion(scores)
+  ensure_dir(out)?
+  let settings = JObj([
+      ("seed", JInt(e.seed)),
+      ("budget", JInt(budget)),
+      ("forbid_writes", JBool(e.forbid)),
+    ])
+  publish_private("{out}/settings.json", buf_of_string(encode(settings)))?
+  evidence(ctx, e, scores, paths, control)
+
+-- | A failed recording and its parent must agree up to a single edit.
+-- Use the parent's remaining script even if reduction removed its tail.
+pub fn paired_search(ctx : Inspector, source, raw, failed : Tape, options) =
+  let (budget, forbid, out, seed) = options
+  if any(\(f : Frame) -> f.tag == tag_getenv, failed.events) then
+    Err("environment replies cannot be paired")
+  else
+    let good = successful_inputs(ctx, raw)?
+    let bad = witness_inputs(failed.raw, ctx.identity)?
+    let t = verify(ctx, failed, bad)?
+    let (e, candidates) = setup(good, bad, t, (forbid, seed))?
+    analyze(ctx, (source, out), e, candidates, budget)

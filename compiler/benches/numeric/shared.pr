@@ -1,0 +1,10 @@
+fn main() =
+  let n = read_int()
+  let old = tbuf_new(n, 1.0)
+  var out := old
+  var i := 0
+  while i < n do
+    out := tbuf_set(out, i, tbuf_get(out, i) + 1.0)
+    i += 1
+  println(tbuf_sum(out))
+  println(tbuf_sum(old))

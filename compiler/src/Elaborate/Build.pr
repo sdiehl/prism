@@ -7,7 +7,8 @@ import Elaborate.Types (bound_at)
 import Common.Refusal (Refusal, reject)
 
 -- | Attach a result type to a Core node.
-pub fn comp(ty : CoreType, node : CompNode) = Comp { result = ty, node = node }
+pub fn comp(ty : CoreType, node : CompNode) =
+  Comp { origin = None, result = ty, node = node }
 
 -- | A computation that only returns a string.
 pub fn pure_text(s : String) : Comp = comp(TString, Return(TextVal(s)))

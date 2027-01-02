@@ -4,7 +4,7 @@ import Semantic.Graph (schema)
 import Semantic.Namespace (Artifact, Project, artifacts, namespace_root)
 import Store.Project (refresh)
 import Tool.Candidate (candidate)
-import Data.Graph (graph_reachable, graph_reverse)
+import Data.Graph (graph_bfs, graph_reachable, graph_reverse)
 import Store.Index (Index, open_index)
 import Store.Object (scheme, valid_digest)
 import Store.Transaction (
@@ -24,10 +24,7 @@ import Data.Bytes (string_to_bytes, bytes_to_string)
 import Wire (bytes_of_buf)
 import Data.Foldable (elem)
 import Data.List (map, filter, foldl, reverse, append, is_nil)
-import Data.Map (
-  map_empty, map_from_list, map_insert, map_lookup, map_lookup_default,
-  map_to_list
-)
+import Data.Map (map_empty, map_from_list, map_insert, map_lookup, map_to_list)
 import Data.String (str_slice, str_join, starts_with, trim)
 import Filesystem (Fs, FsError, read_text, explain)
 import Path (path)
@@ -396,25 +393,15 @@ fn add_label(
   match binding of
     (name, h) => map_insert(h, name, m)
 
--- Every definition that reaches the target through recorded reverse edges.
-fn cone(
-  index : Index,
-  frontier : List(String),
-  seen : List(String)
-) : List(String) =
-  match frontier of
-    [] => seen
-    h :: rest =>
-      let fresh = filter(
-          \(d) -> not(elem(d, seen)),
-          map_lookup_default(h, [], index.reverse_edges),
-        )
-      cone(index, append(rest, fresh), append(seen, fresh))
-
 fn importers(index : Index, target : String) : Json =
   let labels = foldl(add_label, map_empty, map_to_list(index.names))
   let row = \(h) -> JObj([("name", match map_lookup(h, labels) of { Some(n) => JStr(n), None => JNull }), ("digest", JStr(h))])
-  JArr(map(row, filter(\(h) -> h /= target, cone(index, [target], [target]))))
+  JArr(
+      map(
+          row,
+          filter(\(h) -> h /= target, graph_bfs(index.reverse_edges, target)),
+        ),
+    )
 
 -- | The term, store identity and importers of one definition.
 pub fn fetch(root : String, entry : String, name : String) =
